@@ -223,6 +223,15 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
 
+/// The written module of every program has one back edge per loop
+/// (`bitcode::Module::single_latches`): on by default (Linux line: what
+/// vkd3d-proton's DXIL converter needs); `VICTORY_SINGLE_LATCH=0` writes the
+/// loops as lowered. Part of the translation (the shader cache keys on it).
+pub fn single_latch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SINGLE_LATCH").is_none_or(|v| v != "0"))
+}
+
 /// On a host whose shaders run on the console's own kind of hardware (AMD
 /// RDNA, [`set_host_rdna`]): which of the console's float instructions are
 /// written as the one host operation the driver makes the same instruction

@@ -48,6 +48,14 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// When a worker began making it (`host::now_ms`, 0: not begun).
+    began_ms: AtomicU64,
+    /// Given up on: its making took past [`give_up_after`]; draws no longer
+    /// wait for it (the worker may still finish it).
+    given_up: AtomicBool,
+    /// Taken by whoever counts it out of [`WAITING`] (the worker that made
+    /// it or the give-up), so it is counted out once.
+    counted_out: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -130,6 +138,9 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            began_ms: AtomicU64::new(0),
+            given_up: AtomicBool::new(false),
+            counted_out: AtomicBool::new(false),
         }
     }
 
@@ -156,6 +167,8 @@ impl Pending {
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
+        None if p.left_out.is_some() => p.left_out.map(String::from),
+        None if p.given_up.load(Ordering::Relaxed) => Some("given up on (its making never ended)".into()),
         None => Some("being made".into()),
         Some(None) => {
             let failed: Vec<String> = p
@@ -230,10 +243,59 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
+        if p.given_up.load(Ordering::Relaxed) || give_up(p) {
+            return None;
+        }
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
     p.made.get()?.as_ref()
+}
+
+/// How long a worker may take over one pipeline before draws stop waiting
+/// for it (`VICTORY_PIPELINE_GIVE_UP_S`, 60 s; 0: never). On Wine a
+/// pipeline whose compile ended the worker thread (vkd3d-proton's DXIL
+/// converter ran out of stack) stayed "being made" for the whole run, and
+/// every frame one draw waited the whole budget for it.
+fn give_up_after() -> u64 {
+    static S: OnceLock<u64> = OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_PIPELINE_GIVE_UP_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(60)
+    }) * 1000
+}
+
+/// Gives up on `p` if a worker began it longer than [`give_up_after`] ago;
+/// whether it did. Logged once per pipeline.
+fn give_up(p: &Pending) -> bool {
+    let limit = give_up_after();
+    let began = p.began_ms.load(Ordering::Relaxed);
+    if limit == 0 || began == 0 || crate::host::now_ms().saturating_sub(began) < limit {
+        return false;
+    }
+    if p.given_up.swap(true, Ordering::Relaxed) {
+        return true;
+    }
+    if !p.counted_out.swap(true, Ordering::Relaxed) {
+        count_out();
+    }
+    let kinds: Vec<&str> = p.shaders.iter().map(|s| s.stage).collect();
+    tracing::warn!(
+        seconds = limit / 1000,
+        stages = ?kinds,
+        shaders = ?p.shaders,
+        translated = p.shaders.iter().all(|s| s.translated.get().is_some_and(|t| t.is_some())),
+        "a host pipeline was given up on: its making did not end; its draws are dropped without waiting (VICTORY_PIPELINE_GIVE_UP_S)"
+    );
+    true
+}
+
+/// One pipeline less waiting: the workers ran out of work when it was the last.
+fn count_out() {
+    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        drained();
+    } else {
+        super::library::save(false);
+    }
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -514,16 +576,15 @@ fn workers() -> bool {
                     }
                     loop {
                         let p = next(screens_only);
+                        p.began_ms.store(crate::host::now_ms().max(1), Ordering::Relaxed);
                         p.make();
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
                             AVAILABLE.notify_all();
                         }
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
-                        } else {
-                            super::library::save(false);
+                        if !p.counted_out.swap(true, Ordering::Relaxed) {
+                            count_out();
                         }
                     }
                 });
