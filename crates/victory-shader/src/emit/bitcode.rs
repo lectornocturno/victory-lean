@@ -517,6 +517,82 @@ impl Module {
         self.named.push((name.into(), nodes));
     }
 
+    /// Gives every loop one back edge: a header reached over back edges
+    /// from more than one block gets a new latch that those blocks branch
+    /// to instead, and that alone branches back to the header (its phis
+    /// merge what the back edges carried). DXC's loops always have one
+    /// latch; vkd3d-proton's DXIL converter (dxil-spirv) assumes so in the
+    /// passes it runs before its structurizer, and a compute program with
+    /// a lane read (`WaveReadLaneAt`/`QuadReadLaneAt`) and a loop with two
+    /// back edges sent its dominator walk round in a circle until the
+    /// compiling thread's stack ran out: those pipelines were never made.
+    /// Returns how many latches were added.
+    pub fn single_latches(&mut self) -> usize {
+        let n = self.blocks.len();
+        if n == 0 {
+            return 0;
+        }
+        // Depth first from the entry: an edge to a block still on the path
+        // is a back edge (the graph is reducible).
+        let mut state = vec![0u8; n];
+        let mut back: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+        let mut stack = vec![(0usize, 0usize)];
+        state[0] = 1;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match successors(self.blocks[b].term).get(k) {
+                Some(&t) => match state[t] {
+                    0 => {
+                        state[t] = 1;
+                        stack.push((t, 0));
+                    }
+                    1 => {
+                        let from = back.entry(t).or_default();
+                        if !from.contains(&b) {
+                            from.push(b);
+                        }
+                    }
+                    _ => {}
+                },
+                None => {
+                    state[b] = 2;
+                    stack.pop();
+                }
+            }
+        }
+        let mut added = 0;
+        for (header, from) in back {
+            if from.len() < 2 {
+                continue;
+            }
+            let latch = self.new_block();
+            for &b in &from {
+                let to = |t: usize| if t == header { latch } else { t };
+                self.blocks[b].term = match self.blocks[b].term {
+                    Some(Term::Br(t)) => Some(Term::Br(to(t))),
+                    Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, to(t), to(f))),
+                    other => other,
+                };
+            }
+            self.blocks[latch].term = Some(Term::Br(header));
+            for i in self.blocks[header].phis.clone() {
+                let Op::Phi(incoming) = &self.insts[i as usize].op else {
+                    continue;
+                };
+                let (moved, mut kept): (Vec<(V, usize)>, Vec<(V, usize)>) =
+                    incoming.iter().copied().partition(|(_, b)| from.contains(b));
+                let ty = self.insts[i as usize].ty;
+                let merged = self.phi(latch, ty);
+                self.set_phi(merged, moved);
+                kept.push((merged, latch));
+                self.set_phi(V::Inst(i), kept);
+            }
+            added += 1;
+        }
+        added
+    }
+
     /// The module as bitcode.
     /// Which instructions are written: every body instruction, the branch
     /// conditions, and whatever they read, transitively (a phi nothing reads
@@ -1233,6 +1309,48 @@ mod tests {
             m.write()
         };
         assert_eq!(build(false), build(true));
+    }
+
+    #[test]
+    fn a_loop_with_two_back_edges_gets_one_latch() {
+        // head -> a -> (head | b); b -> (head | exit): two back edges.
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(void, vec![i32t]);
+        let f = m.function("sink", fty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let (entry, head, a, b, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let (z, one, two, ten) = (m.i32(0), m.i32(1), m.i32(2), m.i32(10));
+        m.terminate(entry, Term::Br(head));
+        let i = m.phi(head, i32t);
+        m.terminate(head, Term::Br(a));
+        let na = m.bin(a, Bin::Add, i, one);
+        let ca = m.cmp(a, pred::IULT, na, two);
+        m.terminate(a, Term::CondBr(ca, head, b));
+        let nb = m.bin(b, Bin::Add, na, two);
+        let cb = m.cmp(b, pred::IULT, nb, ten);
+        m.terminate(b, Term::CondBr(cb, head, exit));
+        m.set_phi(i, vec![(z, entry), (na, a), (nb, b)]);
+        let _ = m.call(exit, f, vec![nb]);
+        m.terminate(exit, Term::Ret);
+
+        assert_eq!(m.single_latches(), 1);
+        let latch = m.blocks.len() - 1;
+        assert!(matches!(m.blocks[latch].term, Some(Term::Br(h)) if h == head));
+        assert!(matches!(m.blocks[a].term, Some(Term::CondBr(_, t, f)) if t == latch && f == b));
+        assert!(matches!(m.blocks[b].term, Some(Term::CondBr(_, t, f)) if t == latch && f == exit));
+        let V::Inst(n) = i else { unreachable!() };
+        let Op::Phi(incoming) = &m.insts[n as usize].op else { unreachable!() };
+        assert_eq!(incoming.len(), 2);
+        assert_eq!(incoming[0], (z, entry));
+        assert_eq!(incoming[1].1, latch);
+        let V::Inst(q) = incoming[1].0 else { unreachable!() };
+        assert!(matches!(&m.insts[q as usize].op, Op::Phi(v) if v == &vec![(na, a), (nb, b)]));
+        // Nothing left to do, and it writes.
+        assert_eq!(m.single_latches(), 0);
+        assert!(!m.write().is_empty());
     }
 
     #[test]
