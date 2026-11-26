@@ -78,6 +78,9 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_BOUNDS",
             "VICTORY_SINGLE_LATCH",
             "VICTORY_THREAD_TICKET",
+            // node tests answer no hit unless the builder runs (intersect.rs)
+            "VICTORY_BVH_NO_HIT",
+            "VICTORY_BVH_BUILDER",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
