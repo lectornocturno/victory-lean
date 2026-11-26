@@ -816,6 +816,31 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging.uploaded.store(true, Relaxed);
         return;
     }
+    // Uploads in the list's prelude (`VICTORY_PRELUDE_UPLOAD`, on unless
+    // `0`): whether to copy is asked at submission, after the staging buffer
+    // was refreshed for this submission, and the copy is recorded on the
+    // prelude that runs just before the list. A change found at submission
+    // is on the card for this very list, not for the next one that samples
+    // the texture; and the record-time look at `uploaded` / `dirty` below,
+    // which lists recorded on other threads (`VICTORY_THIN`) or refreshed
+    // ahead of their part (`VICTORY_JOIN_PARTS`) raced, is not needed.
+    // (After Belobug 5d6bd841.)
+    if prelude_upload() {
+        if no_wait() && fill_unlocked() && (!staging.uploaded.load(Relaxed) || staging.dirty.load(Relaxed)) {
+            let there = match picking {
+                Some(there) if there != u64::MAX => there,
+                _ => mapped_bytes(staging.memory, staging.read),
+            };
+            staging.expected.store(there, Relaxed);
+        }
+        let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
+        list.defer_upload(PreludeUpload {
+            staging,
+            copy,
+            on_demand,
+        });
+        return;
+    }
     // The host texture has the staging buffer's contents: only the check
     // at submission is left, and what it finds changed the next list that
     // samples the texture uploads (a frame late where every list of the
@@ -879,6 +904,115 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             crate::descriptor::host::levels_waiting(staging.memory as u64);
         }
     });
+}
+
+/// Whether title textures are uploaded on the prelude of the list that
+/// samples them, decided at submission ([`PreludeUpload`]): on unless
+/// `VICTORY_PRELUDE_UPLOAD=0` (recorded in the list, decided when it is
+/// recorded, as before).
+pub(crate) fn prelude_upload() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_PRELUDE_UPLOAD").is_none_or(|v| v != "0");
+        tracing::info!(on, "title texture uploads in the list prelude (VICTORY_PRELUDE_UPLOAD)");
+        on
+    })
+}
+
+/// Claims an upload for [`PreludeUpload::finish_refresh`]: `Some(first)`
+/// when the host texture was never uploaded (`first`) or the staging buffer
+/// was detiled since its last upload, `None` when the host texture holds
+/// what the staging buffer holds.
+fn claim_upload(uploaded: &std::sync::atomic::AtomicBool, dirty: &std::sync::atomic::AtomicBool) -> Option<bool> {
+    use std::sync::atomic::Ordering::AcqRel;
+    let was_uploaded = uploaded.swap(true, AcqRel);
+    let was_dirty = dirty.swap(false, AcqRel);
+    (!was_uploaded || was_dirty).then_some(!was_uploaded)
+}
+
+/// A title texture a list samples, whose upload is decided at submission
+/// once its staging buffer was refreshed, and recorded on the list's
+/// prelude ([`prelude_upload`]).
+#[derive(Clone)]
+pub(crate) struct PreludeUpload {
+    pub(crate) staging: Arc<Staging>,
+    pub(crate) copy: Arc<crate::resource::HostTexture>,
+    on_demand: Option<crate::resource::OnDemand>,
+}
+
+// SAFETY: the host texture is named only in queue calls, which any thread
+// may make (as `crate::resource::OnDemand`); `Staging` is both.
+unsafe impl Send for PreludeUpload {}
+// SAFETY: as above.
+unsafe impl Sync for PreludeUpload {}
+
+impl PreludeUpload {
+    /// On the submitting thread, after the staging buffer was refreshed for
+    /// this submission: `Some(first)` when the list's prelude is to copy it
+    /// into the host texture (`first`: its first upload), with what the
+    /// recorded-in-the-list upload did after its copy done here.
+    pub(crate) fn finish_refresh(&self) -> Option<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(first) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexSkipped, 1);
+            return None;
+        };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::TexUploads, 1);
+        let staging = &self.staging;
+        // A host copy that took the place of one with fewer levels: the
+        // slots that show that one are made again once this upload has run.
+        if staging.first == staging.level0 && self.copy.grown.swap(false, Relaxed) {
+            crate::descriptor::host::levels_changed_after(staging.memory as u64);
+        }
+        // Levels on demand (`crate::tiles`): the levels the staging buffer
+        // holds as the title's are given the card's memory, if they have
+        // none, before the prelude copies every level.
+        if let Some(on_demand) = &self.on_demand {
+            let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
+            staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
+            // A texture picked by index has no staging buffer after this
+            // upload: its slots are made due again by the texture pass.
+            if waiting {
+                crate::descriptor::host::levels_waiting(staging.memory as u64);
+            }
+        } else {
+            staging.note_held();
+        }
+        Some(first)
+    }
+
+    /// Records the copy of the staging buffer into the host texture on
+    /// `list` (a prelude), where the host texture is in the copy destination
+    /// state. The staging buffer lives until the list that holds this
+    /// upload is reset.
+    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
+        let staging = &self.staging;
+        for (i, footprint) in staging.footprints.iter().enumerate() {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(&self.copy.texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: staging.first - staging.level0 + i as u32,
+                },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(&staging.buffer) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: staging.base + footprint.Offset,
+                        ..*footprint
+                    },
+                },
+            };
+            // SAFETY: an open list; both locations name live resources.
+            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+    }
 }
 
 fn record_upload(
@@ -1489,7 +1623,7 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
-        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.dirty.store(true, std::sync::atomic::Ordering::Release);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
