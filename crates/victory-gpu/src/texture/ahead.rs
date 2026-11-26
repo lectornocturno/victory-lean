@@ -50,7 +50,7 @@ pub(crate) fn on() -> bool {
 pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
-    asked: std::time::Instant,
+    asked: crate::clock::Instant,
     /// What to do when it has run; `None`: it has.
     then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
 }
@@ -133,7 +133,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let job = Arc::new(Job { staging, copy, asked: crate::clock::Instant::now(), then: Mutex::new(Some(Vec::new())) });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -158,7 +158,7 @@ pub(crate) fn drain() -> usize {
     }
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let waiting = way.len();
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     while !way.is_empty() && started.elapsed().as_millis() < 2000 {
         way = LANDED
             .wait_timeout(way, std::time::Duration::from_millis(50))
@@ -176,7 +176,7 @@ pub(crate) fn listed(copy: &HostTexture) {
     }
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }

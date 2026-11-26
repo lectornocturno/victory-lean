@@ -419,7 +419,7 @@ pub(crate) static REFRESH_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { st
 
 /// `f`'s result, its time added to [`REFRESH_WAITS`]' place `slot`.
 fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let out = f();
     REFRESH_WAITS[slot].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     out
@@ -1230,7 +1230,7 @@ impl Staging {
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(&self) {
         use std::sync::atomic::Ordering::Relaxed;
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now();
         let preparing = &crate::host::PREPARING;
@@ -1254,7 +1254,7 @@ impl Staging {
 
     /// Returns the bytes of title memory read.
     fn refresh_now(&self) -> usize {
-        let whole = std::time::Instant::now();
+        let whole = crate::clock::Instant::now();
         let read = self.refresh_timed();
         REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         read
@@ -2100,7 +2100,7 @@ mod allocation_costs {
     }
 
     fn timed(what: &str, n: usize, threads: usize, make: &(dyn Fn(usize) -> ID3D12Resource + Sync)) {
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         let all: Vec<_> = std::thread::scope(|s| {
             (0..threads)
                 .map(|t| s.spawn(move || (t..n).step_by(threads).map(make).collect::<Vec<_>>()))
@@ -2138,7 +2138,7 @@ mod allocation_costs {
             }
             for (how, at) in [("asking the host", asked), ("by the views", noted)] {
                 const N: u32 = 200;
-                let began = std::time::Instant::now();
+                let began = crate::clock::Instant::now();
                 for _ in 0..N {
                     assert_eq!(super::mapped_bytes(at as *const u8, blocks * BLOCK), (there * BLOCK) as u64);
                 }
@@ -2201,7 +2201,7 @@ mod allocation_costs {
         let per_mb = |t: std::time::Duration| t.as_secs_f64() * 1e3 / (f64::from(N) * size as f64 / 1e6);
         let timed = |what: &str, f: &mut dyn FnMut()| {
             f();
-            let started = std::time::Instant::now();
+            let started = crate::clock::Instant::now();
             (0..N).for_each(|_| f());
             println!("{what}: {:.3} ms/MB", per_mb(started.elapsed()));
         };

@@ -1480,7 +1480,7 @@ fn spin(there: impl Fn() -> bool) {
     if most == 0 {
         return;
     }
-    let began = std::time::Instant::now();
+    let began = crate::clock::Instant::now();
     while !there() && (began.elapsed().as_micros() as u64) < most {
         for _ in 0..16 {
             std::hint::spin_loop();
@@ -2415,7 +2415,7 @@ mod merge_tests {
         let best = |f: &dyn Fn()| {
             (0..500)
                 .map(|_| {
-                    let t = std::time::Instant::now();
+                    let t = crate::clock::Instant::now();
                     f();
                     t.elapsed().as_secs_f64() * 1e6
                 })
@@ -3172,7 +3172,7 @@ impl Shadow {
             // submission (on several threads: gigabytes a frame, bound by
             // memory speed), title memory read only where the GPU wrote.
             #[cfg(feature = "diagnostics")]
-            let scanning = std::time::Instant::now();
+            let scanning = crate::clock::Instant::now();
             let differing = match found {
                 Some(found) => found,
                 None => self.differing(from, to, before),
@@ -3182,7 +3182,7 @@ impl Shadow {
                 use crate::copystat::{C, add};
                 add(C::BackScanUs, scanning.elapsed().as_micros() as u64);
                 add(C::BackDiffer, differing.len() as u64);
-                std::time::Instant::now()
+                crate::clock::Instant::now()
             };
             // Where the copy changes (the GPU wrote, and below the title's
             // bytes come in), a kept snapshot is no longer current.
@@ -3776,7 +3776,7 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         self.copy(from, to);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
@@ -4477,7 +4477,7 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
-        let waiting = std::time::Instant::now();
+        let waiting = crate::clock::Instant::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
         let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
@@ -4519,7 +4519,7 @@ impl Shadow {
         if self.card.is_some() || n == 0 || at + n > self.len as usize {
             return 0;
         }
-        let waiting = std::time::Instant::now();
+        let waiting = crate::clock::Instant::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
         // The snapshot's memory stays where it is until the range is done

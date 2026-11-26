@@ -82,8 +82,8 @@ fn level() -> u8 {
     match mode() {
         (level, false) => level,
         (level, true) => {
-            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
+            static EPOCH: std::sync::OnceLock<crate::clock::Instant> = std::sync::OnceLock::new();
+            let on = (EPOCH.get_or_init(crate::clock::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
             static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
             let last = LAST.swap(u8::from(on), Relaxed);
             if last != u8::from(on) {
@@ -321,7 +321,7 @@ fn put(sampler: bool, key: Option<Key>, resource: Option<&ID3D12Resource>, at: D
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
-            let t = std::time::Instant::now();
+            let t = crate::clock::Instant::now();
             let g = shard.lock().unwrap_or_else(|e| e.into_inner());
             STATS[12].fetch_add(1, Relaxed);
             STATS[13].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);

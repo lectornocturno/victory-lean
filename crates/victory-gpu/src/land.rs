@@ -125,8 +125,8 @@ pub(crate) fn count(which: usize, n: u64) {
 }
 
 /// Adds the microseconds since `from` to `which`; now.
-pub(crate) fn spent(which: usize, from: std::time::Instant) -> std::time::Instant {
-    let now = std::time::Instant::now();
+pub(crate) fn spent(which: usize, from: crate::clock::Instant) -> crate::clock::Instant {
+    let now = crate::clock::Instant::now();
     count(which, (now - from).as_micros() as u64);
     now
 }
@@ -521,7 +521,7 @@ impl Notes {
         if self.pages.is_empty() {
             return;
         }
-        let noting = std::time::Instant::now();
+        let noting = crate::clock::Instant::now();
         let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
         TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
         if taken() {
@@ -609,7 +609,7 @@ unsafe fn piece_at(
         };
         let last = differing.iter().rposition(|&d| d).unwrap_or(first);
         let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
-        let opening = std::time::Instant::now();
+        let opening = crate::clock::Instant::now();
         crate::watch::landing(from, to - from);
         spent(stat::NOTES, opening);
     }

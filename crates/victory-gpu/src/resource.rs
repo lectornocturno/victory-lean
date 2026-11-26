@@ -1843,7 +1843,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     if WALKING.swap(true, Relaxed) {
         return;
     }
-    let began = std::time::Instant::now();
+    let began = crate::clock::Instant::now();
     // (The last: made level by level, its bytes are those of its tiles.)
     let mut copies: Vec<(usize, ResourceDesc, u64, bool)> = Vec::new();
     // Textures the title fills without a host copy: never one, one let go.
@@ -1877,7 +1877,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
         fn texels(m: &texture::Mip) -> u64 {
             u64::from(m.width) * u64::from(m.height) * u64::from(m.depth)
         }
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         // Copies; their bytes; the bytes of levels not mapped; copies with
         // a level not mapped; with the largest level not mapped; with no
         // level mapped; copies without a console layout (not asked).
@@ -2077,7 +2077,7 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
-    let began = std::time::Instant::now();
+    let began = crate::clock::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;

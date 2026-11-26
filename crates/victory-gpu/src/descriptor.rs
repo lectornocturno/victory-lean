@@ -229,7 +229,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 }
             }
             // Between the rounds asked for, while submissions come.
-            let mut last = std::time::Instant::now();
+            let mut last = crate::clock::Instant::now();
             loop {
                 let mut r = rounds();
                 let mut asked = r.0 != r.1;
@@ -248,7 +248,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 }
                 drop(r);
                 let _over = asked.then(|| {
-                    last = std::time::Instant::now();
+                    last = crate::clock::Instant::now();
                     Over
                 });
                 let _round =
@@ -276,7 +276,7 @@ impl Drop for SyncedHeaps {
         let Some(mine) = self.0 else {
             return;
         };
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
         while rounds.1 < mine {
             rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
@@ -301,11 +301,11 @@ pub(crate) fn sync_heaps() {
     if !sync_on() {
         return;
     }
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
     let mut spent = [0u64; 3];
-    let since = |at: std::time::Instant| at.elapsed().as_nanos() as u64;
+    let since = |at: crate::clock::Instant| at.elapsed().as_nanos() as u64;
     let mut kinds = [0u64; 5];
     let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
@@ -341,7 +341,7 @@ pub(crate) fn sync_heaps() {
         kinds[4] += before.len() as u64 - of_tables;
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         let taken = written.take(start as usize, end as usize);
         spent[0] += since(began);
         let mut parts: Vec<(usize, usize)> = Vec::new();
@@ -355,7 +355,7 @@ pub(crate) fn sync_heaps() {
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(SYNC_PAGES).map(|_| Default::default()).collect();
@@ -452,7 +452,7 @@ pub(crate) fn sync_heaps() {
             }
         }
         spent[1] += since(began);
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         crate::land::each_view(true, make.len().div_ceil(SYNC_AT_A_TIME), &|n| {
             for &index in make.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
                 host.mirror(index, start + u64::from(index) * step, false);

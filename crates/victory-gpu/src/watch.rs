@@ -173,7 +173,7 @@ static WAITS: [[std::sync::atomic::AtomicU64; 2]; 4] = [const { [const { std::sy
 #[cfg(feature = "diagnostics")]
 fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
     use std::sync::atomic::Ordering::Relaxed;
-    let began = std::time::Instant::now();
+    let began = crate::clock::Instant::now();
     let got = f();
     WAITS[what][0].fetch_add(1, Relaxed);
     WAITS[what][1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
@@ -256,7 +256,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         let mut granularity = 0;
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
@@ -475,7 +475,7 @@ fn ask_early(every: std::time::Duration) {
             most.sort_unstable_by(|a, b| b.cmp(a));
             most.into_iter().take(EARLY_MOST).map(|(_, p)| p).collect()
         };
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         let mut asked = 0;
         for piece in pieces {
             // (A submission's asking stands: what it holds is answered from
@@ -693,7 +693,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
                 return None;
             }
             #[cfg(feature = "diagnostics")]
-            let guarding = std::time::Instant::now();
+            let guarding = crate::clock::Instant::now();
             let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
             #[cfg(feature = "diagnostics")]
             {
@@ -1213,7 +1213,7 @@ pub(crate) fn asks() -> [u64; 13] {
 /// The guards' lock, the wait for it counted.
 fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let g = guards();
     #[cfg(feature = "diagnostics")]
     tally(7, started.elapsed().as_nanos() as u64);
@@ -1391,7 +1391,7 @@ struct Guards {
     /// these are looked up.)
     aliased: Blocks,
     /// Blocks opened by a write fault, and when ([`rest`]).
-    opened: std::collections::HashMap<usize, std::time::Instant, std::hash::BuildHasherDefault<PageHash>>,
+    opened: std::collections::HashMap<usize, crate::clock::Instant, std::hash::BuildHasherDefault<PageHash>>,
 }
 
 impl Guards {
@@ -1414,7 +1414,7 @@ impl Guards {
             }
         }
         put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
-        self.opened.insert(block, std::time::Instant::now());
+        self.opened.insert(block, crate::clock::Instant::now());
     }
 }
 
@@ -1866,7 +1866,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     PROTECTED.set(block);
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     // SAFETY: title view memory; only its protection changes.
     let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
     #[cfg(feature = "diagnostics")]
@@ -1896,7 +1896,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     let set = |from: usize, to: usize| {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         // SAFETY: title view memory; only its protection changes.
         let mut done = unsafe {
             VirtualProtect(
@@ -2011,7 +2011,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
     use crate::native::VirtualProtect;
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     // All of them before the first can be written: a write through one is a
     // write of the others' bytes.
     for &block in blocks {
@@ -2304,7 +2304,7 @@ pub(crate) fn change_over() {
     if now.is_multiple_of(2) {
         return;
     }
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     while changes() == now && started.elapsed().as_millis() < 2 {
         for _ in 0..50 {
             std::hint::spin_loop();
@@ -2326,7 +2326,7 @@ fn change_done() -> u64 {
             std::hint::spin_loop();
             continue;
         }
-        if started.get_or_insert_with(std::time::Instant::now).elapsed().as_secs() >= 1 {
+        if started.get_or_insert_with(crate::clock::Instant::now).elapsed().as_secs() >= 1 {
             return now;
         }
         // SAFETY: gives the processor to another thread.
@@ -2620,7 +2620,7 @@ pub(crate) fn install() {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             #[cfg(feature = "diagnostics")]
-            let began = std::time::Instant::now();
+            let began = crate::clock::Instant::now();
             // (Let go again before the next look: the runtime wants the
             // guards to end a change.)
             let mut g = guards();

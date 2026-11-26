@@ -47,7 +47,8 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use crate::clock::Instant;
 
 use super::This;
 
@@ -522,6 +523,8 @@ impl Work for Job {
     }
 
     fn go(self, forced: bool) {
+        // `VICTORY_SUBMIT_TRIM=alt`: the phase for this job's work.
+        crate::trim::tick();
         let began = Instant::now();
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
@@ -672,6 +675,8 @@ fn started() -> bool {
             return false;
         }
         let worker = || {
+            // (Names this thread as the submit thread for the processor-time line.)
+            crate::trim::tick();
             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
             // SAFETY: this thread's own priority.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
