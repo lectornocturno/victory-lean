@@ -55,6 +55,8 @@ pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use profile::profile_on_schedule;
 #[cfg(windows)]
+pub use console_insn::set_memory_query;
+#[cfg(windows)]
 pub use threads::disable_thread_calls;
 #[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};

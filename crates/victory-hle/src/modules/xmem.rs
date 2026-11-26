@@ -32,6 +32,11 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+/// Linux only, off by default: the native helper (`VICTORY_NATIVE_REMAP=1`).
+mod linux_helper;
+/// The title's own memory questions and frees, for native remapping.
+mod title_vm;
+
 const MIB: usize = 1 << 20;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
@@ -45,6 +50,48 @@ pub(crate) fn on_wine() -> bool {
         }
     });
     *WINE
+}
+
+/// `VICTORY_NATIVE_REMAP=1` (Linux, with the helper: `WINEDLLPATH` naming its
+/// folder): the title's physical-page views in its pool reservations are
+/// mapped by the helper (`mmap` of the section's file in place, about a
+/// microsecond) and not by Wine (a placeholder split, a view mapped and one
+/// unmapped, each through wineserver, whose cost grows with every view
+/// alive). Wine keeps seeing its placeholder there; `victory_gpu::native`
+/// answers questions about that memory and changes its protection. Off by
+/// default; set for the whole run (views mapped one way cannot be taken over
+/// by the other mid-run).
+fn native_remap() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        if !std::env::var_os("VICTORY_NATIVE_REMAP").is_some_and(|v| v == "1") {
+            return false;
+        }
+        if !on_wine() {
+            tracing::warn!("VICTORY_NATIVE_REMAP=1 needs Linux (Wine): off");
+            return false;
+        }
+        let ops = linux_helper::native_ops();
+        if ops.is_some()
+            && let Err(e) = linux_helper::fault_selftest()
+        {
+            tracing::warn!("VICTORY_NATIVE_REMAP=1 but guard faults on native pages would not reach our handler ({e}): remaps go through Wine");
+            return false;
+        }
+        match ops {
+            Some(ops) => {
+                tracing::info!("native remap: fault self-test passed (a write to a read-only native page reached our handler as a write and went on)");
+                victory_gpu::native::enable(ops);
+                victory_loader::set_memory_query(victory_gpu::native::query);
+                tracing::info!("native remap ON (VICTORY_NATIVE_REMAP=1): pool views are mapped by the Linux helper");
+                true
+            }
+            None => {
+                tracing::warn!("VICTORY_NATIVE_REMAP=1 but the Linux helper is not there (WINEDLLPATH): remaps go through Wine");
+                false
+            }
+        }
+    });
+    *ON
 }
 
 /// Standard memory the title has handed to the system.
@@ -180,6 +227,10 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    // A pool reservation: its views are mapped natively from now on.
+    if placeholder && constrained && !at.is_null() && native_remap() {
+        victory_gpu::native::reserve(at as usize, size);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
 }
@@ -229,7 +280,11 @@ pub extern "system" fn XMemVirtualQuery(
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
     unsafe {
-        if VirtualQueryEx(process, address, out.cast(), size) == 0 {
+        // Natively mapped pool memory: from our table (Wine sees its
+        // placeholder there).
+        if let Some(answer) = victory_gpu::native::query(address as usize) {
+            (*out).host = answer;
+        } else if VirtualQueryEx(process, address, out.cast(), size) == 0 {
             return 0;
         }
         let info = &mut *out;
@@ -392,6 +447,16 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Its unix file, for native remapping ([`native_remap`]), taken at the
+    /// first native map; `None` if the helper could not give it.
+    fd: std::sync::OnceLock<Option<i64>>,
+}
+
+impl Section {
+    /// The section's unix file ([`Section::fd`] field), taken once.
+    fn unix_fd(&self) -> Option<i64> {
+        *self.fd.get_or_init(|| linux_helper::section_fd(self.handle as usize))
+    }
 }
 
 impl Section {
@@ -489,6 +554,10 @@ impl Drop for Section {
             };
         }
         victory_gpu::title_memory_section_gone(self.handle as usize);
+        // Native views keep the file alive on their own.
+        if let Some(&Some(fd)) = self.fd.get() {
+            linux_helper::close(fd);
+        }
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
     }
@@ -678,11 +747,15 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    if linux_helper::enabled() {
+        linux_helper::probe_later();
+    }
     let section = Arc::new(Section {
         handle,
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        fd: std::sync::OnceLock::new(),
     });
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -1419,7 +1492,24 @@ impl Op {
 /// the pages goes, then the system calls, then what is there now is noted.
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
-fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+fn change(physical: &mut Physical, ops: Vec<Op>) -> bool {
+    // Pages in a pool reservation with [`native_remap`]: a helper call of a
+    // microsecond each, made here one after the other (no Wine call to wait
+    // for side by side).
+    let mut ok = true;
+    let mut ops: Vec<Op> = if victory_gpu::native::on() {
+        let (native, host): (Vec<Op>, Vec<Op>) =
+            ops.into_iter().partition(|op| victory_gpu::native::in_pool(op.at, PAGE));
+        for op in native {
+            unmap(physical, op.at, PAGE);
+            if let Some(slice) = op.slice {
+                ok &= map(physical, op.at, PAGE, slice);
+            }
+        }
+        host
+    } else {
+        ops
+    };
     for op in &mut ops {
         let there = physical
             .views
@@ -1455,7 +1545,6 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         }
     }
     let done = pool::all(ops);
-    let mut ok = true;
     for (op, done) in done {
         match op.slice {
             Some(slice) if done => {
@@ -1597,10 +1686,38 @@ mod pool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
-    let own = physical.holes.remove(&base) == Some(len) && lean();
-    if !show(base, len, &slice, own) {
-        return false;
+    if victory_gpu::native::in_pool(base, len) {
+        if !show_native(base, len, &slice) {
+            return false;
+        }
+    } else {
+        let own = physical.holes.remove(&base) == Some(len) && lean();
+        if !show(base, len, &slice, own) {
+            return false;
+        }
     }
+    note_view(physical, base, len, slice);
+    true
+}
+
+/// [`show`] in a pool reservation with [`native_remap`]: one `mmap` by the
+/// helper, no Wine call (Wine's placeholder stays as it is; it is never
+/// split there, which would take the native view away). The section's
+/// pages are committed whole under Wine.
+fn show_native(base: usize, len: usize, slice: &Slice) -> bool {
+    let Some(fd) = slice.section.unix_fd() else {
+        return false;
+    };
+    let ok = counted(Call::Map, || victory_gpu::native::map(base, len, fd, (slice.index * PAGE) as u64));
+    if !ok {
+        tracing::warn!(len, "mapping physical pages natively failed");
+    }
+    ok
+}
+
+/// What every mapped view is noted as: where its pages show, the GPU side
+/// told, our table.
+fn note_view(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
     // without notice at these addresses ([`pages_written`]), are there by
     // the time the copies of them go.
@@ -1610,7 +1727,6 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // What the range shows now, for the GPU side's in-place census.
     victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
     physical.views.insert(base, (len, slice));
-    true
 }
 
 /// Cuts `[base, base + len)` out of the placeholder it is in (which fails
@@ -1759,6 +1875,27 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             victory_gpu::title_memory_splitting(at, size);
         }
         victory_gpu::title_memory_unmapping(at, size);
+        // A native view ([`native_remap`]): only the part asked for becomes
+        // reserved again; what stays of it stays mapped, with no gap, and is
+        // noted again as views of its own.
+        if victory_gpu::native::is_native_view(at) {
+            let (from, to) = (at.max(base), (at + size).min(end));
+            let ok = counted(Call::Unmap, || victory_gpu::native::unmap(at, size, from, to));
+            if !ok {
+                // Still mapped as a whole: noted so again.
+                tracing::warn!(len = to - from, "unmapping physical pages natively failed");
+                note_view(physical, at, size, slice);
+                continue;
+            }
+            if at < base {
+                note_view(physical, at, base - at, slice.clone());
+            }
+            if at + size > end {
+                let index = slice.index + (end - at) / PAGE;
+                note_view(physical, end, at + size - end, Slice { index, ..slice });
+            }
+            continue;
+        }
         // SAFETY: a view we mapped; it becomes a placeholder again.
         let gone = counted(Call::Unmap, || unsafe {
             UnmapViewOfFile2(
@@ -1876,8 +2013,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
     }
-    // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    title_vm::virtual_free(address, size, kind)
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1886,6 +2022,10 @@ pub(crate) fn module() -> HleModule {
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
         exports: vec![
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
+            // Answered from our table in natively mapped pool memory
+            // ([`native_remap`]), by the host elsewhere.
+            crate::HleExport { name: "VirtualQuery", address: title_vm::VirtualQuery as *const () as usize },
+            crate::HleExport { name: "VirtualQueryEx", address: title_vm::VirtualQueryEx as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
             hle_export!(XMemAllocDefault),

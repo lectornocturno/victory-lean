@@ -299,12 +299,32 @@ mod sites {
     }
 }
 
+/// Memory the host does not know as it is (natively mapped title pages on
+/// Linux, `VICTORY_NATIVE_REMAP=1`): the runtime's own answer for an address
+/// there, `None` elsewhere. Set once by the runtime.
+static MEMORY_QUERY: std::sync::OnceLock<fn(usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION>> =
+    std::sync::OnceLock::new();
+
+/// Sets [`MEMORY_QUERY`].
+pub fn set_memory_query(query: fn(usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION>) {
+    let _ = MEMORY_QUERY.set(query);
+}
+
+/// `VirtualQuery`, or the runtime's answer where it has one ([`MEMORY_QUERY`]).
+fn query(va: usize, m: &mut windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION) -> bool {
+    if let Some(answer) = MEMORY_QUERY.get().and_then(|q| q(va)) {
+        *m = answer;
+        return true;
+    }
+    // SAFETY: a valid out pointer of the right size.
+    unsafe { windows_sys::Win32::System::Memory::VirtualQuery(va as *const _, m, size_of_val(m)) != 0 }
+}
+
 fn readable(va: usize, bytes: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS};
     // SAFETY: plain data filled in by the query.
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid out pointer of the right size.
-    let found = unsafe { VirtualQuery(va as *const _, &mut m, size_of_val(&m)) } != 0;
+    let found = query(va, &mut m);
     ASKED.fetch_add(1, Relaxed);
     found && m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && m.BaseAddress as usize + m.RegionSize >= va + bytes
 }
@@ -320,7 +340,7 @@ fn writable(va: usize, bytes: usize) -> bool {
 /// on view memory opens as it does any write, and which is a crash otherwise (as the
 /// unchecked single-line emulation behind this one already is).
 fn writable_to(va: usize, end: usize) -> Option<usize> {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
     let remember = remembers();
     if remember {
         let (regions, answers) = WRITABLE.with(Cell::get);
@@ -332,8 +352,7 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
     }
     // SAFETY: plain data filled in by the query.
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid out pointer of the right size.
-    let found = unsafe { VirtualQuery(va as *const _, &mut m, size_of_val(&m)) } != 0;
+    let found = query(va, &mut m);
     ASKED.fetch_add(1, Relaxed);
     if !found || m.State != MEM_COMMIT || m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) == 0 {
         return None;
