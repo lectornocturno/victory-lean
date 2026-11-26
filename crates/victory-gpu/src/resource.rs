@@ -3045,9 +3045,14 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
+    // The set behind it holds every (address, description) with filler ever
+    // asked for and was never let go (some 64 bytes and a tree node's share
+    // each, for a count in the log): it stops growing at `RAW_MOST`, and the
+    // count is then a floor.
+    const RAW_MOST: usize = 1 << 16;
     if raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.insert((address, raw)) {
+        if seen.len() < RAW_MOST && seen.insert((address, raw)) {
             let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
                 let mut blank = *r;
                 blank[1] = 0;
