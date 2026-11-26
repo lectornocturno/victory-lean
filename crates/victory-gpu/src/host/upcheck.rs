@@ -448,7 +448,7 @@ pub(super) fn at_rest(host: &Host) {
     if now < LAST.load(Ordering::Relaxed) + 4000 {
         return;
     }
-    let began = std::time::Instant::now();
+    let began = crate::clock::Instant::now();
     if look(host).is_none() {
         tracing::warn!("up-copy check: the look at rest could not be made");
     }

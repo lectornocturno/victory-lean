@@ -651,7 +651,7 @@ mod tests {
                 let time = |f: &dyn Fn(usize) -> bool| {
                     let mut best = f64::MAX;
                     for _ in 0..5 {
-                        let t = std::time::Instant::now();
+                        let t = crate::clock::Instant::now();
                         for i in 0..count {
                             assert!(f(at(i)));
                         }

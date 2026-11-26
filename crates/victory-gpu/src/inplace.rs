@@ -752,7 +752,7 @@ impl Rig {
         let to = to.ok_or_else(windows::core::Error::empty)?;
         let mut best = f64::MAX;
         for _ in 0..3 {
-            let started = std::time::Instant::now();
+            let started = crate::clock::Instant::now();
             // SAFETY: two live buffers of `bytes` bytes or more.
             self.run(|list| unsafe { list.CopyBufferRegion(&to, 0, from, 0, bytes) })?;
             best = best.min(started.elapsed().as_secs_f64() * 1000.0);
@@ -1010,7 +1010,7 @@ unsafe fn cost(p: &mut Probe, rig: &mut Rig, memory: &dyn Fn() -> Option<[u64; 4
     unsafe {
         let base = mem::VirtualAlloc(std::ptr::null(), bytes, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
         if !base.is_null() {
-            let (set, account, started) = (working_set_mb(), shared(), std::time::Instant::now());
+            let (set, account, started) = (working_set_mb(), shared(), crate::clock::Instant::now());
             let opened = open(&rig.device, From::Part(base as usize, bytes));
             let took = started.elapsed().as_secs_f64() * 1000.0;
             let placed = opened.as_ref().ok().and_then(|heap| place(&rig.device, heap, 0, bytes as u64).ok());
@@ -1029,7 +1029,7 @@ unsafe fn cost(p: &mut Probe, rig: &mut Rig, memory: &dyn Fn() -> Option<[u64; 4
         let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, (bytes as u64 >> 32) as u32, bytes as u32, std::ptr::null());
         if !handle.is_null() {
-            let (set, account, started) = (working_set_mb(), shared(), std::time::Instant::now());
+            let (set, account, started) = (working_set_mb(), shared(), crate::clock::Instant::now());
             let opened = open(&rig.device, From::Section(handle as usize));
             let took = started.elapsed().as_secs_f64() * 1000.0;
             let (set_opened, account_opened) = (working_set_mb(), shared());
@@ -1181,7 +1181,7 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
         return vec!["the title's memory: the buffer found holds no whole 64 KiB page that is still committed".to_owned()];
     }
     let mut lines = Vec::new();
-    let (set, started) = (working_set_mb(), std::time::Instant::now());
+    let (set, started) = (working_set_mb(), crate::clock::Instant::now());
     let opened = open(&host.device, From::Part(at, bytes));
     lines.push(format!(
         "the title's memory, {} KiB at {at:#x} (of the title buffer {start:#x}+{len:#x}): {}; in {:.1} ms; working set {set} -> {} MB",
@@ -1234,7 +1234,7 @@ pub(crate) fn tick() {
                 return;
             };
             let mb = std::env::var("VICTORY_INPLACE_PROBE_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64usize);
-            let took = std::time::Instant::now();
+            let took = crate::clock::Instant::now();
             let probe = probe(&host.device, &|| host.video_memory(), mb.min(1024));
             for line in &probe.lines {
                 tracing::info!("in place probe: {line}");

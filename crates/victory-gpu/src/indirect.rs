@@ -1007,7 +1007,7 @@ void main() {
                         }]);
                     }
                 }
-                let t = std::time::Instant::now();
+                let t = crate::clock::Instant::now();
                 gpu.submit_and_wait();
                 best = best.min(t.elapsed().as_secs_f64() * 1e3);
             }
@@ -1369,7 +1369,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                         writes.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
                     }
                 });
-                let started = std::time::Instant::now();
+                let started = crate::clock::Instant::now();
                 let mut odd = 0u32;
                 while started.elapsed().as_secs() < seconds {
                     // SAFETY: our open list, live objects.
@@ -1885,7 +1885,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let mut dispatches = 8;
         let ms = loop {
             let one = list(dispatches);
-            let began = std::time::Instant::now();
+            let began = crate::clock::Instant::now();
             // SAFETY: a closed list of ours; waited for.
             unsafe {
                 gpu.queue.ExecuteCommandLists(&[Some(one.1.cast().unwrap())]);
@@ -1908,7 +1908,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // Blocks; microseconds making a block, the longest; waiting, the longest.
         let counts: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
         let threads: usize = std::env::var("VICTORY_BENCH_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let lost = std::thread::scope(|scope| {
             for thread in 0..threads {
                 let (device, fence) = (gpu.device.clone(), gpu.fence.clone());
@@ -1933,7 +1933,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                                 Alignment: 0,
                                 Flags: flags,
                             };
-                            let began = std::time::Instant::now();
+                            let began = crate::clock::Instant::now();
                             if device.CreateHeap(&heap, &mut block).is_err() {
                                 break;
                             }
@@ -1942,7 +1942,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                             counts[2].fetch_max(us, SeqCst);
                             let block = block.unwrap();
                             let pageable: ID3D12Pageable = block.cast().unwrap();
-                            let began = std::time::Instant::now();
+                            let began = crate::clock::Instant::now();
                             if way == "waited" && device.MakeResident(&[Some(pageable.clone())]).is_err() {
                                 break;
                             }
@@ -3310,7 +3310,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         gpu.list.ExecuteIndirect(&sig, 1, &dst, at, None, 0);
                     }
                 }
-                let t = std::time::Instant::now();
+                let t = crate::clock::Instant::now();
                 gpu.submit_and_wait();
                 best = best.min(t.elapsed().as_secs_f64() * 1e3);
             }
@@ -3804,7 +3804,7 @@ void work() {
                 D3D12_RESOURCE_STATE_DEPTH_WRITE,
                 D3D12_RESOURCE_STATE_DEPTH_READ,
             );
-            let started = std::time::Instant::now();
+            let started = crate::clock::Instant::now();
             let mut drawn = 0u32;
             for part in 0..lists {
                 let l = &self.list;

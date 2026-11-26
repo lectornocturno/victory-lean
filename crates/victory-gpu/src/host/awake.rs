@@ -38,8 +38,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 const QUIET_MS: u64 = 250;
 
 fn now_ms() -> u64 {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    static START: OnceLock<crate::clock::Instant> = OnceLock::new();
+    START.get_or_init(crate::clock::Instant::now).elapsed().as_millis() as u64
 }
 
 /// When a submission was last sent ([`now_ms`] plus one; 0: never).

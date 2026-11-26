@@ -306,11 +306,11 @@ mod tests {
         const N: usize = 1000;
         let used = || host.video_memory().map_or(0, |m| m[1] >> 20);
         let before = used();
-        let t = std::time::Instant::now();
+        let t = crate::clock::Instant::now();
         let card: Vec<_> = (0..N).map(|_| host.uav_buffer(1 << 16)).collect();
         let card_us = t.elapsed().as_micros() as f64 / N as f64;
         let after = used();
-        let t = std::time::Instant::now();
+        let t = crate::clock::Instant::now();
         let pc: Vec<_> = (0..N).map(|_| host.shared_buffer(1 << 16)).collect();
         let pc_us = t.elapsed().as_micros() as f64 / N as f64;
         println!(

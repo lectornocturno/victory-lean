@@ -188,7 +188,7 @@ struct Memory {
 /// Since the last report.
 #[derive(Default)]
 struct Stats {
-    from: Option<(std::time::Instant, u64)>,
+    from: Option<(crate::clock::Instant, u64)>,
     uses: [u64; 2],
     faults: u64,
     unknown: u64,
@@ -507,7 +507,7 @@ impl Memory {
         if !(first..end).any(|page| self.pages.get(&page).is_some_and(|h| h.looked != frame)) {
             return;
         }
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
@@ -754,7 +754,7 @@ impl Memory {
 
     /// Every ten seconds or so, what was used.
     fn report(&mut self) {
-        let now = std::time::Instant::now();
+        let now = crate::clock::Instant::now();
         let (since, frame) = *self.stats.from.get_or_insert((now, self.frame));
         if now.duration_since(since).as_secs_f64() < 10.0 {
             return;

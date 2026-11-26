@@ -312,7 +312,7 @@ mod tests {
         for _ in 0..5 {
             let mut all = 0u32;
             let mut time = |f: &dyn Fn(&[u8], &[u8]) -> u32| {
-                let t = std::time::Instant::now();
+                let t = crate::clock::Instant::now();
                 for (a, b) in pieces() {
                     all ^= f(a, b);
                 }
