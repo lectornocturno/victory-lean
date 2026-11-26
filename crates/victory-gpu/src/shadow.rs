@@ -2794,17 +2794,19 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
-/// Windows held by nothing (no list, no slot) stay idle for as long as
-/// `crate::host::ram_idle_ms` says only up to so many bytes, those asked
-/// for last; the others go once idle for [`AGED_MS`]. That time was five
-/// minutes for all of them whenever the PC had 12 GiB free, which on a
-/// big machine is always: of sk-all's 11 GB of windows at 190 s, about 3 GB
-/// were shown by a slot or held by a list. `VICTORY_WINDOW_AGE=0`: all
-/// stay as long as `ram_idle_ms` says, as before.
+/// Windows held by nothing (no list, no slot) are a cache of at most so
+/// many bytes, those asked for last, kept for as long as
+/// `crate::host::ram_idle_ms` says; the others go once idle for
+/// [`BRIEF_MS`]. They were all kept five minutes whenever the PC had 12 GiB
+/// free, which on a big machine is always: of sk-all's 11 GB of windows at
+/// 190 s, about 3 GB were shown by a slot or held by a list. Let go after
+/// 30 s instead, a burst of new windows still piled up for those 30 s (the
+/// run's peak). `VICTORY_WINDOW_AGE=0`: all stay as long as `ram_idle_ms`
+/// says, as before.
 const KEPT_IDLE: u64 = 1 << 30;
-/// See [`KEPT_IDLE`]. Not seconds: a window given back is a page fault for
-/// a shader that still reads it past a view (`crate::host::keep_freed`).
-const AGED_MS: u64 = 30_000;
+/// See [`KEPT_IDLE`]: the shortest idle time the host's own rule ever
+/// uses (`crate::host::ram_idle_ms` with little memory free).
+const BRIEF_MS: u64 = 2_000;
 fn aged() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_AGE").is_none_or(|v| v != "0"))
@@ -2821,7 +2823,7 @@ fn aged() -> bool {
 ///   slot keeps the buffer it views, `HostHeap::kept`), so no draw can read
 ///   it through a slot made earlier;
 /// - nothing asked for it for `IDLE_FRAMES` frames and as long as
-///   `crate::host::ram_idle_ms` says, or for [`AGED_MS`] if it is not among
+///   `crate::host::ram_idle_ms` says, or for [`BRIEF_MS`] if it is not among
 ///   the [`KEPT_IDLE`] bytes of such windows asked for last.
 ///
 /// The next read of that memory makes a new copy and copies the window
@@ -2836,7 +2838,7 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let short_ms = if aged() { idle_ms.min(AGED_MS) } else { idle_ms };
+        let short_ms = if aged() { idle_ms.min(BRIEF_MS) } else { idle_ms };
         let mut idle: Vec<((u64, u64), u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
