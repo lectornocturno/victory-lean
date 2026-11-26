@@ -253,14 +253,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 }
 
 /// How long a worker may take over one pipeline before draws stop waiting
-/// for it (`VICTORY_PIPELINE_GIVE_UP_S`, 60 s; 0: never). On Wine a
+/// for it (`VICTORY_PIPELINE_GIVE_UP_S`, 20 s; 0: never). On Wine a
 /// pipeline whose compile ended the worker thread (vkd3d-proton's DXIL
 /// converter ran out of stack) stayed "being made" for the whole run, and
 /// every frame one draw waited the whole budget for it.
 fn give_up_after() -> u64 {
     static S: OnceLock<u64> = OnceLock::new();
     *S.get_or_init(|| {
-        std::env::var("VICTORY_PIPELINE_GIVE_UP_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(60)
+        std::env::var("VICTORY_PIPELINE_GIVE_UP_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20)
     }) * 1000
 }
 
