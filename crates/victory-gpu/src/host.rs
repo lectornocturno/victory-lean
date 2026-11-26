@@ -444,6 +444,7 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
+    trim_idle_spare(now);
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -1871,17 +1872,21 @@ fn scratch_pool() -> bool {
 struct Spare<T> {
     kept: Vec<(T, u64)>,
     bytes: u64,
+    /// The fewest bytes kept since [`trim_idle_spare`] last looked: kept
+    /// all that while and never taken.
+    low: u64,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0 }
+        Spare { kept: Vec::new(), bytes: 0, low: 0 }
     }
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
         let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
         self.bytes -= size;
+        self.low = self.low.min(self.bytes);
         Some(self.kept.remove(at).0)
     }
 
@@ -1958,6 +1963,60 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+/// Every [`SPARE_AGE_MS`]: the spare scratch chunks that stayed kept all
+/// that time (the fewest bytes kept since the last look) are let go, the
+/// oldest first, down to [`SPARE_FLOOR`]. With `keep_freed` the spare could
+/// hold 1 GiB of the PC's memory shared with the card for the whole run
+/// (785 of 1,023 MB of chunks spare after ten minutes of play, in a scene
+/// that needed some 240 MB). `VICTORY_SPARE_AGE=0`: kept, as before.
+const SPARE_AGE_MS: u64 = 20_000;
+/// What [`trim_idle_spare`] leaves kept however idle.
+const SPARE_FLOOR: u64 = 64 << 20;
+fn trim_idle_spare(now: u64) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SPARE_AGE").is_none_or(|v| v != "0")) {
+        return;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let last = LAST.load(Ordering::Relaxed);
+    if last == 0 {
+        LAST.store(now, Ordering::Relaxed);
+        return;
+    }
+    if now < last + SPARE_AGE_MS {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    let freed: Vec<(Chunk, u64)> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = spare.low.min(spare.bytes);
+        let mut excess = idle.saturating_sub(SPARE_FLOOR);
+        let mut cut = 0;
+        while cut < spare.kept.len() && excess > 0 {
+            excess = excess.saturating_sub(spare.kept[cut].1);
+            cut += 1;
+        }
+        let freed: Vec<_> = spare.kept.drain(..cut).collect();
+        spare.bytes -= freed.iter().map(|(_, s)| *s).sum::<u64>();
+        spare.low = spare.bytes;
+        freed
+    };
+    if freed.is_empty() {
+        return;
+    }
+    let count = freed.len() as u64;
+    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    SPARE_AGED.fetch_add(bytes, Ordering::Relaxed);
+    drop(freed);
+}
+
+/// Bytes of spare scratch chunks [`trim_idle_spare`] let go so far.
+pub(crate) static SPARE_AGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Drops spare scratch chunks kept idle when host memory is pressured.
 fn trim_spare_chunks() {
     let freed: Vec<(Chunk, u64)> = {
@@ -1966,6 +2025,7 @@ fn trim_spare_chunks() {
             return;
         }
         spare.bytes = 0;
+        spare.low = 0;
         std::mem::take(&mut spare.kept)
     };
     let count = freed.len() as u64;

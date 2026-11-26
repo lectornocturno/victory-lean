@@ -739,7 +739,7 @@ fn log_memory_summary(card: &[u64]) {
     tracing::info!(
         "memory summary (MB): title memory in memory: heaps {}, views {}, pool {}; windows {} over {}; title buffer copies {}; \
          shared with the card {}; card {} of {}; host textures {}; our heap {} ({} blocks under 4 KiB, {}); \
-         placed shapes {}; view table {}; list scratch {} ({} spare)",
+         placed shapes {}; view table {}; list scratch {} ({} spare, {} let go idle)",
         map[0], map[1], map[2],
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
@@ -755,6 +755,7 @@ fn log_memory_summary(card: &[u64]) {
         mb(views[2]),
         mb(alive[2]),
         mb(alive[4]),
+        mb(crate::host::SPARE_AGED.load(Relaxed)),
     );
 }
 
