@@ -942,13 +942,35 @@ fn constant_of(i: u32, generation: u32) -> View {
 
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
+    // Words 1 and 13 of the resource description are the filler of its
+    // layout: what the title's stack held (`crate::resource::texture_at`
+    // leaves them out of its key for the same reason). Kept in the shape,
+    // every placed view written from another stack was a shape of its own,
+    // and shapes are never let go: 2.4 million after ten minutes of play,
+    // some 700 MB of table and index, growing ~4,000 a second.
+    // `VICTORY_SHAPE_FILLER=1` (or `VICTORY_PLACED_FILLER=1`) keeps them.
+    let mut resource = *resource;
+    if !shape_filler() {
+        resource[1] = 0;
+        resource[13] = 0;
+    }
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, *resource, rest),
+        (unordered, resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
+}
+
+/// Whether placed views' shapes keep the resource description's filler
+/// words ([`shape_of`]): off unless `VICTORY_SHAPE_FILLER=1` or
+/// `VICTORY_PLACED_FILLER=1`.
+fn shape_filler() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        ["VICTORY_SHAPE_FILLER", "VICTORY_PLACED_FILLER"].iter().any(|k| std::env::var_os(k).is_some_and(|v| v == "1"))
+    })
 }
 
 /// The record words that name the view of placed memory at `address` with
@@ -1735,8 +1757,9 @@ mod tests {
         let null = std::ptr::null();
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
-        // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        // A resource description and a view no other test uses; words 1
+        // and 13 are filler and not kept in a shape (`shape_of`).
+        let resource: [u32; 14] = std::array::from_fn(|k| if k == 1 || k == 13 { 0 } else { 0x5ee0_0000 + k as u32 });
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
@@ -1756,6 +1779,14 @@ mod tests {
         }
         assert_eq!(entries(), 0, "no table entries");
         assert_eq!(shapes(), 1, "one shape for 20,000 placed views");
+        // Other filler words: the same shape.
+        if !shape_filler() {
+            let mut filled = resource;
+            (filled[1], filled[13]) = (0x0bad_f111, 0x0bad_f113);
+            create_placed_srv(null, &filled, &desc, at);
+            assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+            assert_eq!(shapes(), 1, "filler makes no shape of its own");
+        }
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
         assert_eq!(view(at), Some(View::Placed(true, resource, desc)));
