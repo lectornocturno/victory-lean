@@ -2794,6 +2794,22 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
+/// Windows held by nothing (no list, no slot) stay idle for as long as
+/// `crate::host::ram_idle_ms` says only up to so many bytes, those asked
+/// for last; the others go once idle for [`AGED_MS`]. That time was five
+/// minutes for all of them whenever the PC had 12 GiB free, which on a
+/// big machine is always: of sk-all's 11 GB of windows at 190 s, about 3 GB
+/// were shown by a slot or held by a list. `VICTORY_WINDOW_AGE=0`: all
+/// stay as long as `ram_idle_ms` says, as before.
+const KEPT_IDLE: u64 = 1 << 30;
+/// See [`KEPT_IDLE`]. Not seconds: a window given back is a page fault for
+/// a shader that still reads it past a view (`crate::host::keep_freed`).
+const AGED_MS: u64 = 30_000;
+fn aged() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_AGE").is_none_or(|v| v != "0"))
+}
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -2804,7 +2820,9 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// - only the copy holds its host buffer: no descriptor slot views it (a
 ///   slot keeps the buffer it views, `HostHeap::kept`), so no draw can read
 ///   it through a slot made earlier;
-/// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
+/// - nothing asked for it for `IDLE_FRAMES` frames and as long as
+///   `crate::host::ram_idle_ms` says, or for [`AGED_MS`] if it is not among
+///   the [`KEPT_IDLE`] bytes of such windows asked for last.
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
@@ -2818,16 +2836,25 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let idle: Vec<(u64, u64)> = map
+        let short_ms = if aged() { idle_ms.min(AGED_MS) } else { idle_ms };
+        let mut idle: Vec<((u64, u64), u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
                 Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), short_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
-            .map(|(key, _)| *key)
+            .map(|(key, s)| (*key, s.used.load(Ordering::Relaxed), s.len))
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        // Those asked for last stay, up to `KEPT_IDLE` bytes of them.
+        idle.sort_unstable_by_key(|&(_, used, _)| std::cmp::Reverse(used));
+        let mut kept = 0;
+        idle.retain(|&(_, used, len)| {
+            let stays = !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) && kept + len <= KEPT_IDLE;
+            kept += if stays { len } else { 0 };
+            !stays
+        });
+        idle.into_iter().filter_map(|(key, ..)| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
