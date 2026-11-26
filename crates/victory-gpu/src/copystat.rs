@@ -667,6 +667,9 @@ fn log_memory_map() {
     if !asked.is_empty() {
         in_memory(&mut asked, &mut stands, &mut present);
     }
+    for k in 0..3 {
+        MAP_PRESENT[k].store(present[k], std::sync::atomic::Ordering::Relaxed);
+    }
     let text: Vec<String> = (0..KINDS.len())
         .filter(|&k| committed[k] > 0)
         .map(|k| format!("{} {} MB ({} MB in memory)", KINDS[k], committed[k] >> 20, present[k] >> 20))
@@ -714,6 +717,44 @@ fn log_memory_map() {
         biggest.len(),
         groups.len(),
         biggest.join("; ")
+    );
+}
+
+/// Of the last memory map: the bytes in memory of the title's heaps, of the
+/// views of its pages and of its page pool.
+static MAP_PRESENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// One line by kind, for comparing runs (kept in the build): the title's
+/// memory, our copies of it, what is shared with the card and on it, and
+/// our own heap. (The physical figure is the run sampler's, not ours.)
+fn log_memory_summary(card: &[u64]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mb = |v: u64| v >> 20;
+    let map = MAP_PRESENT.each_ref().map(|p| p.load(Relaxed) >> 20);
+    let copies = crate::shadow::memory();
+    let own: Vec<u64> = (0..8).map(owned).collect();
+    let views = crate::descriptor::views_kept();
+    let alive: Vec<u64> = crate::host::ALIVE.iter().map(|a| a.load(Relaxed)).collect();
+    let textures = [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Relaxed));
+    tracing::info!(
+        "memory summary (MB): title memory in memory: heaps {}, views {}, pool {}; windows {} over {}; title buffer copies {}; \
+         shared with the card {}; card {} of {}; host textures {}; our heap {} ({} blocks under 4 KiB, {}); \
+         placed shapes {}; view table {}; list scratch {} ({} spare)",
+        map[0], map[1], map[2],
+        mb(copies[3]),
+        mb(crate::shadow::window_cover()),
+        mb(copies[1].saturating_sub(copies[3])),
+        mb(card.get(3).copied().unwrap_or(0)),
+        mb(card.get(1).copied().unwrap_or(0)),
+        mb(card.first().copied().unwrap_or(0)),
+        mb(textures[1]),
+        mb(own[..4].iter().sum()),
+        own[4],
+        mb(own[0]),
+        views[5],
+        mb(views[2]),
+        mb(alive[2]),
+        mb(alive[4]),
     );
 }
 
@@ -930,6 +971,7 @@ fn log_memory() {
         mb(crate::shadow::window_cover()),
         lists[3],
     );
+    log_memory_summary(&card);
 }
 
 /// Microseconds since the first call.
