@@ -1842,7 +1842,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
         }
         host.filled = fills(&r.desc);
-        if host.filled {
+        if host.filled && host.tiled.is_none() {
             own_count(&OWN_MADE, host.bytes, false);
         }
         if host.filled {
