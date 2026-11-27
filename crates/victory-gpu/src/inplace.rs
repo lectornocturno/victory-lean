@@ -59,7 +59,9 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// its own at the first sweep, and the census 30 and 150 seconds later;
 /// 2 also opens one part of the title's own memory for a moment at the
 /// first census; 3 also title view memory under native remap, at its
-/// address and through mirrors, at both censuses ([`native_part`]).
+/// address and through mirrors, at both censuses ([`native_part`]); 4
+/// levels 1-2 and a sampled count of what the asks for windows are
+/// ([`ask_seen`]).
 pub(crate) fn probe_level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE_PROBE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
@@ -2025,11 +2027,82 @@ fn native_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
     lines
 }
 
+/// With [`probe_level`] 4: what the asks for windows are, sampled one in
+/// 32 (count, bytes): sized asks that lie in one run of a section (and of
+/// those, within one 256 MiB stretch of it), scattered over runs, over holes,
+/// in a pool reservation with nothing mapped at the start, private memory
+/// committed read-write, other; asks without a size (by their 64 KiB page).
+static ASKS: [[AtomicU64; 2]; 8] = [const { [const { AtomicU64::new(0) }; 2] }; 8];
+const ASK_KINDS: [&str; 8] = [
+    "one run",
+    "one run within a 256 MiB stretch",
+    "scattered",
+    "with holes",
+    "pool, nothing mapped at the start",
+    "private, committed read-write",
+    "other",
+    "without a size (page in a view)",
+];
+
+/// An ask for title memory `[address, end)` outside buffers (`shadow::loose`).
+pub(crate) fn ask_seen(address: u64, end: u64, unsized_ask: bool) {
+    if probe_level() < 4 {
+        return;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    if !N.fetch_add(1, Ordering::Relaxed).is_multiple_of(32) {
+        return;
+    }
+    let (at, len) = (address as usize, (end - address).max(1) as usize);
+    let mut note = |k: usize, bytes: usize| {
+        ASKS[k][0].fetch_add(1, Ordering::Relaxed);
+        ASKS[k][1].fetch_add(bytes as u64, Ordering::Relaxed);
+    };
+    if unsized_ask {
+        if !matches!(cover(at, 1), Cover::None) {
+            note(7, 0);
+        } else {
+            note(6, 0);
+        }
+        return;
+    }
+    match cover(at, len) {
+        Cover::Run(_, offset) => {
+            note(0, len);
+            if offset >> 28 == (offset + len as u64 - 1) >> 28 {
+                note(1, len);
+            }
+        }
+        Cover::Scattered => note(2, len),
+        Cover::Holes => note(3, len),
+        Cover::None if crate::native::in_pool(at, len) => note(4, len),
+        Cover::None if private_ready(at & !(K64 - 1), (at + len).next_multiple_of(K64) - (at & !(K64 - 1)), true) => note(5, len),
+        Cover::None => note(6, len),
+    }
+}
+
+fn asks_line() -> String {
+    ASK_KINDS
+        .iter()
+        .zip(&ASKS)
+        .map(|(k, c)| format!("{k} {} ({} MB)", c[0].load(Ordering::Relaxed), c[1].load(Ordering::Relaxed) >> 20))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Called once a second by the thread that submits, before a submission
 /// (`host::sweep`): with [`probe_level`], the probe at the first call, the
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
+    if probe_level() >= 4 {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        if now >= LAST.load(Ordering::Relaxed) + 10_000 {
+            LAST.store(now, Ordering::Relaxed);
+            tracing::info!("in place asks (one in 32): {}", asks_line());
+        }
+    }
     if level() > 0 {
         if FACTS.get().is_none()
             && let Some(host) = crate::host::host()
@@ -2087,7 +2160,7 @@ pub(crate) fn tick() {
                     tracing::info!("in place probe: {line}");
                 }
             }
-            if probe_level() >= 3 {
+            if probe_level() == 3 {
                 for line in native_part(&spans) {
                     tracing::info!("in place probe: {line}");
                 }
