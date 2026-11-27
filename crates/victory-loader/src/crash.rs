@@ -657,9 +657,6 @@ pub(crate) struct Aligned16(pub(crate) CONTEXT);
 /// [`unwind`] for any thread of the process, its stack being `low..high`;
 /// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
 /// has that capacity (another thread may be suspended holding the heap).
-pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
-    unwind_within(context, low, high, frames, None);
-}
 
 /// The stack walk of the profiler with `VICTORY_PROFILE_THREADS`: no
 /// unwinder at all (under Wine `RtlVirtualUnwind` faulted on sampled
@@ -715,7 +712,7 @@ pub(crate) fn our_code() -> (usize, usize) {
     })
 }
 
-fn unwind_within(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>, only: Option<(usize, usize)>) {
+pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
     // the stack can land 8 bytes off and fault (seen in a debug build).
@@ -755,9 +752,6 @@ fn unwind_within(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64
             break;
         }
         frames.push(context.Rip);
-        if only.is_some_and(|(start, end)| (context.Rip as usize) < start || (context.Rip as usize) >= end) {
-            break;
-        }
     }
 }
 
