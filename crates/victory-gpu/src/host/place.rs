@@ -59,9 +59,18 @@ pub(super) struct Placed {
     pub(super) shadow: std::sync::Arc<Shadow>,
     /// Upload memory the list copies from, to be given the source's bytes.
     from: Option<usize>,
+    /// The source's host copy the list copies from, where shaders write the
+    /// source (`from` is then `None`).
+    pub(super) source: Option<std::sync::Arc<Shadow>>,
 }
 
 impl Placed {
+    /// Whether the list copies from upload memory given the source's bytes at
+    /// submission (else from the source's host copy, at its place).
+    pub(super) fn from_upload(&self) -> bool {
+        self.from.is_some()
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         let source = touches(written, self.src, self.src + self.len);
@@ -255,6 +264,7 @@ impl HostList {
             len,
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
+            source: own.clone(),
         }));
         deferred.title_written();
         self.changed_something();

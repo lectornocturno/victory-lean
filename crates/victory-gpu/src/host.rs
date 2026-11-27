@@ -5725,6 +5725,10 @@ impl Host {
             }
             lists.push(list.list.cast().ok());
         }
+        // (`VICTORY_FILLS_FORWARD_CHECK`: behind the lists, its own part.)
+        if let Some(after) = own.as_ref().and_then(card_steps::Taken::after) {
+            lists.push(Some(after));
+        }
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
