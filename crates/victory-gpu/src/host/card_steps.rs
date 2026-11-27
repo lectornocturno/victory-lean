@@ -463,7 +463,9 @@ fn does_forwarded(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>,
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
     let mut steps = Vec::new();
-    let forwarding = fills_forward();
+    // (Most submissions have no copy at its place: nothing to look at.)
+    let forwarding = fills_forward()
+        && runs.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))));
     for (k, list) in runs.iter().enumerate() {
         if forwarding {
             let deferred = list.deferred();
@@ -581,14 +583,26 @@ fn forward(
     let mut out = Vec::new();
     let add = |i: usize| FORWARD[i].fetch_add(1, Ordering::Relaxed);
     let picked = crate::picked::on();
+    // The copies at their place seen so far in the list being walked.
+    let (mut list, mut placed): (usize, Vec<usize>) = (usize::MAX, Vec::new());
     for (n, (k, _, what, at)) in order.iter().enumerate() {
+        if *k != list {
+            (list, placed) = (*k, Vec::new());
+        }
+        if matches!(what, Write::Placed(..)) {
+            placed.push(n);
+            continue;
+        }
         let (Write::Fill(a, b), Some(at)) = (what, at) else {
             continue;
         };
+        if placed.is_empty() {
+            continue;
+        }
         let (a, b, k, at) = (*a, *b, *k, *at);
         // The last copy at its place ahead of it in its list whose
         // destination holds any of it.
-        let Some(p) = (0..n).rev().take_while(|&m| order[m].0 == k).find(|&m| match &order[m].2 {
+        let Some(p) = placed.iter().rev().copied().find(|&m| match &order[m].2 {
             Write::Placed(dst, _, len, ..) => a < dst + len && *dst < b,
             _ => false,
         }) else {
