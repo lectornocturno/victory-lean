@@ -3,9 +3,12 @@
 //! and write the title's bytes themselves and no host copy stands between
 //! (the console's one memory).
 //!
-//! `VICTORY_INPLACE` (unset or 0: off, every window is a copy, the
-//! force-copies switch; 1: on; `views` or `private`: only that kind). What
-//! is opened in place, in [`place`]:
+//! `VICTORY_INPLACE`: unset, on where the platform's [`backing`] can
+//! mirror (Linux with native remapping on), copies elsewhere (one log line
+//! says so); 0: off, every window is a copy (the force-copies switch); 1:
+//! on; `views` or `private`: only that kind. On or not, nothing is opened
+//! until the start-up check ([`startup`]) has passed for it. What is
+//! opened in place, in [`place`]:
 //! - view memory (the page pool's views) by section offset: an ask that
 //!   lies in one run of a section is a buffer placed in a heap opened on a
 //!   stretch ("slab") of one mirror of the whole section. A remap changes
@@ -90,15 +93,52 @@ const K64: usize = 64 << 10;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
-/// What `VICTORY_INPLACE` turns on: (view memory, private memory).
-fn kinds() -> (bool, bool) {
-    static KINDS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-    *KINDS.get_or_init(|| match std::env::var("VICTORY_INPLACE").as_deref().map(str::trim) {
-        Ok("1") => (true, true),
-        Ok("views") => (true, false),
-        Ok("private") => (false, true),
-        _ => (false, false),
+/// What `VICTORY_INPLACE` asks for: (view memory, private memory), or
+/// `None` when unset (the default).
+fn asked() -> Option<(bool, bool)> {
+    static ASKED: std::sync::OnceLock<Option<(bool, bool)>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| match std::env::var("VICTORY_INPLACE").as_deref().map(str::trim) {
+        Err(_) | Ok("") => None,
+        Ok("1") => Some((true, true)),
+        Ok("views") => Some((true, false)),
+        Ok("private") => Some((false, true)),
+        Ok("0") => Some((false, false)),
+        Ok(other) => {
+            tracing::warn!("VICTORY_INPLACE={other:?} is not 0, 1, views or private: copies only");
+            Some((false, false))
+        }
     })
+}
+
+/// What is turned on: (view memory, private memory). Unset, both where the
+/// backing can mirror; native remapping is turned on once the title makes
+/// its page pool and stays on, so this is read again until it is (nothing
+/// is in place before: the start-up check has not begun).
+fn kinds() -> (bool, bool) {
+    asked().unwrap_or_else(|| {
+        let on = backing::backing().supported();
+        (on, on)
+    })
+}
+
+/// The log line for the default: once when the first tick finds it off
+/// (copies, and why), once when it comes on.
+fn say_default() {
+    use std::sync::atomic::AtomicU8;
+    static SAID: AtomicU8 = AtomicU8::new(0);
+    if asked().is_some() {
+        return;
+    }
+    let (said, now) = (SAID.load(Ordering::Relaxed), if on() { 2 } else { 1 });
+    if said == now || said == 2 {
+        return;
+    }
+    SAID.store(now, Ordering::Relaxed);
+    if now == 2 {
+        tracing::info!("title memory in place: on by default (VICTORY_INPLACE unset; native remapping is on; VICTORY_INPLACE=0 forces copies)");
+    } else {
+        tracing::info!("title memory in place: VICTORY_INPLACE unset and native remapping is not on (this platform cannot mirror title memory): copies");
+    }
 }
 
 /// Whether anything is opened in place this run.
@@ -149,6 +189,7 @@ pub(crate) mod limits {
 /// (`host::sweep`): the start-up check (on a thread of its own, once), idle
 /// slabs, the status line; with diagnostics, the probe.
 pub(crate) fn tick() {
+    say_default();
     if on() {
         startup::begin();
         place::slabs_idle();
