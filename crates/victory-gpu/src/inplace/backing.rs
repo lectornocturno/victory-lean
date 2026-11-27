@@ -68,7 +68,10 @@ pub(crate) struct Mirror {
 
 impl Drop for Mirror {
     fn drop(&mut self) {
+        let started = crate::clock::Instant::now();
         (self.release)(self.base, self.len);
+        super::RELEASED[0].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        super::RELEASED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

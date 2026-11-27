@@ -207,6 +207,11 @@ fn unsteady(start: u64, bytes: u64) -> bool {
 }
 /// Regions let go because their memory changed.
 static LET_GO: AtomicU64 = AtomicU64::new(0);
+/// View memory opened: microseconds making mirrors, opening heaps, placing
+/// buffers; pieces; regions (since the start).
+static COST: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Mirrors released: microseconds, and how many.
+pub(crate) static RELEASED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn turned_down(why: Why) -> Option<Placed> {
     TURNED_DOWN[why as usize].fetch_add(1, Ordering::Relaxed);
@@ -358,14 +363,23 @@ fn place_view(device: &ID3D12Device, start: u64, len: u64, since: u64) -> Result
     let at = start & !(K64 as u64 - 1);
     let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
     let pieces = view_pieces(at as usize, bytes as usize).ok_or(Why::NotViewOrPrivate)?;
+    let t0 = crate::clock::Instant::now();
     let mirror = backing::backing().mirror(&pieces).map_err(|e| match e {
         backing::NoMirror::Unsupported => Why::NoMirrors,
         backing::NoMirror::NoFile => Why::NoFile,
         backing::NoMirror::Refused => Why::MirrorRefused,
     })?;
+    let t1 = crate::clock::Instant::now();
     let heap = open(device, From::Part(mirror.base, bytes as usize)).map_err(|_| Why::HostRefused)?;
+    let t2 = crate::clock::Instant::now();
     let check = checked_pages(&pieces, at as usize);
     let placed = placed_over(device, heap, at, bytes, start - at, Class::View, Some(mirror)).map_err(|_| Why::HostRefused)?;
+    let us = |a: crate::clock::Instant, b: crate::clock::Instant| b.duration_since(a).as_micros() as u64;
+    let t3 = crate::clock::Instant::now();
+    for (i, v) in [us(t0, t1), us(t1, t2), us(t2, t3), pieces.len() as u64].into_iter().enumerate() {
+        COST[i].fetch_add(v, Ordering::Relaxed);
+    }
+    COST[4].fetch_add(1, Ordering::Relaxed);
     check::queue(&placed, at as usize, check, true, since);
     Ok(placed)
 }
@@ -530,10 +544,18 @@ fn say() {
         })
         .collect();
     tracing::info!(
-        "title memory in place: {}; copies instead, since the start: {}; {} let go because their memory changed; {}",
+        "title memory in place: {}; copies instead, since the start: {}; {} let go because their memory changed; \
+         view memory opened {} times, per time: mirror {:.0} us, heap {:.0} us, buffer {:.0} us, {:.1} pieces; mirrors released {} times, {:.0} us each; {}",
         classes.join(", "),
         if down.is_empty() { "none".to_owned() } else { down.join(", ") },
         LET_GO.load(Ordering::Relaxed),
+        COST[4].load(Ordering::Relaxed),
+        COST[0].load(Ordering::Relaxed) as f64 / COST[4].load(Ordering::Relaxed).max(1) as f64,
+        COST[1].load(Ordering::Relaxed) as f64 / COST[4].load(Ordering::Relaxed).max(1) as f64,
+        COST[2].load(Ordering::Relaxed) as f64 / COST[4].load(Ordering::Relaxed).max(1) as f64,
+        COST[3].load(Ordering::Relaxed) as f64 / COST[4].load(Ordering::Relaxed).max(1) as f64,
+        RELEASED[1].load(Ordering::Relaxed),
+        RELEASED[0].load(Ordering::Relaxed) as f64 / RELEASED[1].load(Ordering::Relaxed).max(1) as f64,
         check::line()
     );
 }
