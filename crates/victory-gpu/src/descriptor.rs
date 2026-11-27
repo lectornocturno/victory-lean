@@ -246,12 +246,40 @@ fn at_submit_on() -> bool {
     }
 }
 
+/// The phase [`at_submit_tick`] took last (with `alt`).
+#[cfg(windows)]
+static AT_SUBMIT_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Our thread, at each job of the line it begins (no lock held): takes the
+/// phase (with `alt`), so that [`ask_at_submit`], called under the line's
+/// lock, neither asks the clock nor writes to the log.
+#[cfg(windows)]
+pub(crate) fn at_submit_tick() {
+    if at_submit_mode() == 2 {
+        AT_SUBMIT_PHASE.store(at_submit_on(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn at_submit_tick() {}
+
+/// [`at_submit_on`] as last taken, without the clock or the log.
+#[cfg(windows)]
+fn at_submit_now() -> bool {
+    match at_submit_mode() {
+        0 => false,
+        1 => true,
+        _ => AT_SUBMIT_PHASE.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
 /// The title puts a submission in the line: asks for a round of the heaps'
 /// records now (with [`at_submit_mode`] on), and gives back its number to be
-/// waited for when the submission is prepared (0: none asked).
+/// waited for when the submission is prepared (0: none asked). Called under
+/// the line's lock: takes only the rounds' lock, writes nothing to the log.
 #[cfg(windows)]
 pub(crate) fn ask_at_submit() -> u64 {
-    if !at_submit_on() || !SYNC_THREAD.load(std::sync::atomic::Ordering::Acquire) {
+    if !at_submit_now() || !SYNC_THREAD.load(std::sync::atomic::Ordering::Acquire) {
         return 0;
     }
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -342,7 +370,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 }
                 let covers = r.0;
                 drop(r);
-                COVER.store(at_submit_mode() != 0 && at_submit_on(), std::sync::atomic::Ordering::Relaxed);
+                COVER.store(at_submit_now(), std::sync::atomic::Ordering::Relaxed);
                 let cover = COVER.load(std::sync::atomic::Ordering::Relaxed);
                 let _over = asked.then(|| {
                     last = crate::clock::Instant::now();

@@ -533,6 +533,8 @@ impl Work for Job {
     fn go(self, forced: bool) {
         // `VICTORY_SUBMIT_TRIM=alt`: the phase for this job's work.
         crate::trim::tick();
+        // `VICTORY_SYNC_AT_SUBMIT=alt`: the phase for the asks of what comes in.
+        crate::descriptor::at_submit_tick();
         let began = Instant::now();
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
