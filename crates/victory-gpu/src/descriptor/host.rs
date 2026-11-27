@@ -1562,7 +1562,7 @@ impl HostHeap {
         let (heap, count, size) = if pad {
             const SAMPLERS: u32 = 2048;
             match make(SAMPLERS) {
-                Ok(heap) => (heap, count.min(SAMPLERS - 1), SAMPLERS),
+                Ok(heap) => (heap, count.min(SAMPLERS), SAMPLERS),
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
                     return None;
