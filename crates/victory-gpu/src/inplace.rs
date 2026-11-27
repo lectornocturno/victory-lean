@@ -621,6 +621,45 @@ pub(crate) fn place_run(address: u64, end: u64, unsized_ask: bool) -> Option<(u6
     Some((at as u64, len as u64, placed))
 }
 
+/// Whether any of `[address, end)` is view memory (a view touches it, or it
+/// lies in a pool reservation).
+pub(crate) fn is_view(address: u64, end: u64) -> bool {
+    let (at, end) = (address as usize, end.max(address + 1) as usize);
+    views().views.range(..end).next_back().is_some_and(|(b, v)| *b + v.0 > at) || crate::native::in_pool(at, end - at)
+}
+
+/// The most bytes an ask that is not one run is mirrored for on its own
+/// ([`place_ask`]); longer ones take the window.
+const ASK_MOST: u64 = 1 << 20;
+
+/// An ask for view memory `[address, end)` that is not one run of a
+/// section (scattered pages, holes) mirrored on its own 64 KiB pages, not
+/// in a window: a remap elsewhere in the window does not touch it. `None`
+/// for asks without a size, longer than [`ASK_MOST`], memory that changes
+/// often, or anything that fails (counted).
+pub(crate) fn place_ask(address: u64, end: u64) -> Option<(u64, u64, Placed)> {
+    if !runs_wanted() {
+        return None;
+    }
+    let since = changes();
+    let at = address & !(K64 as u64 - 1);
+    let bytes = end.next_multiple_of(K64 as u64) - at;
+    if bytes > ASK_MOST || end <= address {
+        return None;
+    }
+    if unsteady(at, bytes) {
+        return turned_down(Why::Unsteady);
+    }
+    if pinned() + bytes > most() {
+        return turned_down(Why::OverMost);
+    }
+    let host = crate::host::host()?;
+    match place_view(&host.device, at, bytes, since) {
+        Ok(placed) => Some((at, bytes, placed)),
+        Err(why) => turned_down(why),
+    }
+}
+
 /// Whether title memory `[at, at + len)` changed within the log's memory
 /// (the last [`CHANGES_KEPT`] changes): a run placed there is one re-placed
 /// after a remap, which the check counts apart.

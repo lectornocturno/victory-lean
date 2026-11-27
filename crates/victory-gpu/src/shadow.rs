@@ -4923,6 +4923,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         let mut map = RUNS.write().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<(u64, u64)> =
             map.range((at.saturating_sub(RUN_MOST), 0)..(end, 0)).filter(|(key, _)| key.0 + key.1 > at).map(|(key, _)| *key).collect();
+        for key in &keys {
+            crate::inplace::let_go_changed(key.0, key.1);
+        }
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     {
@@ -5352,7 +5355,13 @@ fn run(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     let since = crate::inplace::changes();
-    let (start, len, placed) = crate::inplace::place_run(address, end, unsized_ask)?;
+    let (start, len, placed) = match crate::inplace::place_run(address, end, unsized_ask) {
+        Some(found) => found,
+        // Not one run: its own pages through a mirror (not for asks
+        // without a size, which read on to the end of what they get).
+        None if !unsized_ask && crate::inplace::is_view(address, end) => crate::inplace::place_ask(address, end)?,
+        None => return None,
+    };
     let mut map = RUNS.write().unwrap_or_else(|e| e.into_inner());
     if let Some(shadow) = holds(&map) {
         touch(&shadow);
