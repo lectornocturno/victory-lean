@@ -97,6 +97,36 @@ pub(crate) fn other_threads() -> Vec<u32> {
     ids
 }
 
+/// `VICTORY_STALL_WATCH=1`: when jobs wait in the submission line and our
+/// thread has begun none for 2 s, every thread's stack is printed (at most
+/// three times, 20 s apart). `progress`: (jobs put, jobs begun).
+pub fn stall_watch(progress: fn() -> (u64, u64)) {
+    if std::env::var_os("VICTORY_STALL_WATCH").is_none_or(|v| v != "1") {
+        return;
+    }
+    std::thread::spawn(move || {
+        let (mut last_begun, mut since, mut dumps, mut last_dump) =
+            (0u64, std::time::Instant::now(), 0, None::<std::time::Instant>);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let (put, begun) = progress();
+            if begun != last_begun || put <= begun {
+                (last_begun, since) = (begun, std::time::Instant::now());
+                continue;
+            }
+            if since.elapsed() >= std::time::Duration::from_secs(2)
+                && dumps < 3
+                && last_dump.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(20))
+            {
+                eprintln!("VIctory: stall watch: {} jobs waiting, none begun for {:?}", put - begun, since.elapsed());
+                dump_stacks();
+                dumps += 1;
+                last_dump = Some(std::time::Instant::now());
+            }
+        }
+    });
+}
+
 /// Prints every other thread's stack to stderr. Each thread is suspended
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).

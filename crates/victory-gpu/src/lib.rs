@@ -110,6 +110,13 @@ pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
 }
 
+/// Jobs put in the submission line and jobs begun by our thread, for the
+/// stall watch (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn submit_progress() -> (u64, u64) {
+    queue::submit_progress()
+}
+
 /// What the frame is at (`copystat::phase`), for the sampling profiler.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {

@@ -151,6 +151,7 @@ impl<W: Work> Lane<W> {
         state.runs += usize::from(what.runs());
         let number = state.next;
         state.next += 1;
+        JOBS_PUT.fetch_add(1, Relaxed);
         let round = if what.runs() { crate::descriptor::ask_at_submit() } else { 0 };
         state.items.push_back(Entry { number, queue, what, round });
     }
@@ -550,6 +551,7 @@ impl Work for Job {
     }
 
     fn go(self, forced: bool) {
+        JOBS_BEGUN.fetch_add(1, Relaxed);
         // `VICTORY_SUBMIT_TRIM=alt`: the phase for this job's work.
         crate::trim::tick();
         // `VICTORY_SYNC_AT_SUBMIT=alt`: the phase for the asks of what comes in.
@@ -634,6 +636,11 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// threads of the title waited, in microseconds, for room in the line, at a
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present.
+/// Jobs put in the line and jobs our thread began, for the stall watch
+/// (`crate::submit_progress`).
+pub(crate) static JOBS_PUT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static JOBS_BEGUN: AtomicU64 = AtomicU64::new(0);
+
 static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
