@@ -266,6 +266,9 @@ pub(crate) fn at_submit_tick() {}
 /// [`at_submit_on`] as last taken, without the clock or the log.
 #[cfg(windows)]
 fn at_submit_now() -> bool {
+    if AT_SUBMIT_GIVEN_UP.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     match at_submit_mode() {
         0 => false,
         1 => true,
@@ -378,7 +381,9 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 });
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
+                ROUND_SINCE_MS.store(now_ms().max(1), std::sync::atomic::Ordering::Relaxed);
                 let _ = std::panic::catch_unwind(sync_heaps);
+                ROUND_SINCE_MS.store(0, std::sync::atomic::Ordering::Relaxed);
             }
         });
         SYNC_THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
@@ -408,12 +413,85 @@ impl Drop for SyncedHeaps {
         };
         let began = crate::clock::Instant::now();
         let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-        while rounds.1 < mine {
-            rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
+        if at_submit_mode() == 0 {
+            while rounds.1 < mine {
+                rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
+            }
+        } else {
+            rounds = guarded_wait(rounds, mine);
         }
         drop(rounds);
         SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// When the heap-sync thread's current round began (ms on [`now_ms`]); 0:
+/// it is between rounds.
+#[cfg(windows)]
+static ROUND_SINCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// After a wait that made no progress (`VICTORY_SYNC_AT_SUBMIT`): no more
+/// asks at the title's submit, for the rest of the run.
+#[cfg(windows)]
+static AT_SUBMIT_GIVEN_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Waits without progress (`VICTORY_SYNC_AT_SUBMIT`): the thread was between
+/// rounds with rounds asked for and was woken again; it was in one round
+/// too long and the wait was given up.
+#[cfg(windows)]
+pub(crate) static SYNC_STALLS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+fn now_ms() -> u64 {
+    crate::clock::since_start().as_millis() as u64
+}
+
+/// The wait for round `mine` with `VICTORY_SYNC_AT_SUBMIT` set: never
+/// endless. After 250 ms without it, what the heap-sync thread is doing is
+/// looked at: between rounds with rounds asked for (a lost wake-up), it is
+/// woken again; in one round for more than 2 s, the wait is given up, this
+/// submission goes without the round, and asks at the title's submit end for
+/// the run. Each is counted and said in the log (at most every 10 s).
+#[cfg(windows)]
+fn guarded_wait<'a>(
+    mut rounds: std::sync::MutexGuard<'a, (u64, u64)>,
+    mine: u64,
+) -> std::sync::MutexGuard<'a, (u64, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    const STEP: std::time::Duration = std::time::Duration::from_millis(50);
+    let start = now_ms();
+    while rounds.1 < mine {
+        let (back, _) = SYNC_ROUNDS.1.wait_timeout(rounds, STEP).unwrap_or_else(|e| e.into_inner());
+        rounds = back;
+        if rounds.1 >= mine || now_ms() - start < 250 {
+            continue;
+        }
+        let since = ROUND_SINCE_MS.load(Relaxed);
+        let in_round = if since == 0 { 0 } else { now_ms().saturating_sub(since) };
+        let kind = if since == 0 { 0 } else if in_round > 2000 { 1 } else { continue };
+        SYNC_STALLS[kind].fetch_add(1, Relaxed);
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let said = SAID.load(Relaxed);
+        if said == 0 || now_ms() - said > 10_000 {
+            SAID.store(now_ms().max(1), Relaxed);
+            tracing::warn!(
+                asked = rounds.0,
+                done = rounds.1,
+                mine,
+                waited_ms = now_ms() - start,
+                in_round_ms = in_round,
+                "the heaps' records: a submission's round made no progress (VICTORY_SYNC_AT_SUBMIT); {}",
+                if kind == 0 { "the thread was between rounds: woken again" } else { "the thread is stuck in a round: not waited for, asks at the submit end" }
+            );
+        }
+        if kind == 0 {
+            SYNC_ROUNDS.1.notify_all();
+        } else {
+            AT_SUBMIT_GIVEN_UP.store(true, Relaxed);
+            break;
+        }
+    }
+    rounds
 }
 
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
@@ -693,6 +771,13 @@ pub(crate) fn sync_line(frames: f64) {
         split[3] / 1e6 / frames,
         split[4] / 1e6 / frames
     );
+    if at_submit_mode() != 0 {
+        let [woken, given] = [0, 1].map(|i| SYNC_STALLS[i].load(std::sync::atomic::Ordering::Relaxed));
+        tracing::info!(
+            "the heaps' records asked for at the title's submit (VICTORY_SYNC_AT_SUBMIT), since the start: {woken} waits \
+             without progress woken again, {given} given up"
+        );
+    }
 }
 
 /// Title descriptor slots in a changed byte range that have host counterparts.
