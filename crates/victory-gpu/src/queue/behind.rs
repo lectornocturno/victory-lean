@@ -91,6 +91,9 @@ struct Entry<W> {
     number: u64,
     queue: usize,
     what: W,
+    /// The heaps' records round asked for when it came in
+    /// (`VICTORY_SYNC_AT_SUBMIT`; 0: none).
+    round: u64,
 }
 
 struct State<W> {
@@ -145,7 +148,8 @@ impl<W: Work> Lane<W> {
         state.runs += usize::from(what.runs());
         let number = state.next;
         state.next += 1;
-        state.items.push_back(Entry { number, queue, what });
+        let round = if what.runs() { crate::descriptor::ask_at_submit() } else { 0 };
+        state.items.push_back(Entry { number, queue, what, round });
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -256,12 +260,12 @@ impl<W: Work> Lane<W> {
 
     /// The parts of `entry`, which stands for them, in place `at`.
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
-        let (number, queue, runs) = (entry.number, entry.queue, usize::from(entry.what.runs()));
+        let (number, queue, runs, round) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.round);
         let parts = entry.what.unfold();
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
-            state.items.insert(at + i, Entry { number, queue, what });
+            state.items.insert(at + i, Entry { number, queue, what, round });
         }
     }
 
@@ -352,16 +356,20 @@ impl<W: Work> Lane<W> {
                 state.items.insert(at, next);
                 break;
             }
-            let Entry { number, queue, what } = next;
+            let Entry { number, queue, what, round } = next;
             match entry.what.take_along(what) {
-                Ok(run) => runs += usize::from(run),
+                Ok(run) => {
+                    runs += usize::from(run);
+                    entry.round = entry.round.max(round);
+                }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what });
+                    self.lock().items.insert(at, Entry { number, queue, what, round });
                     break;
                 }
             }
         }
-        entry.what.go(forced);
+        let Entry { what, round, .. } = entry;
+        crate::descriptor::with_job_round(round, || what.go(forced));
         {
             let mut state = self.lock();
             state.running = None;

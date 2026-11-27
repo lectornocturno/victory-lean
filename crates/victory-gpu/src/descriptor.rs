@@ -199,6 +199,98 @@ fn sync_early() -> Option<std::time::Duration> {
     })
 }
 
+/// `VICTORY_SYNC_AT_SUBMIT=1|alt`: a submission's round of the heaps' records
+/// is asked for when the title submits it, not when our thread comes to
+/// prepare it ([`ask_at_submit`]). The title has written its records by then;
+/// the submission waits in the line (about ten deep in the house) while the
+/// heap-sync thread, idle most of the time, does the round, so the wait at
+/// the end of the preparing (5-6 ms a frame there, run fps-prof5) goes.
+/// A round counts for every ask made before it began.
+#[cfg(windows)]
+fn at_submit_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_SYNC_AT_SUBMIT").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("alt") => 2,
+            _ => 0,
+        };
+        if mode != 0 && sync_aside() {
+            tracing::info!(
+                mode = if mode == 1 { "1" } else { "alt" },
+                period_s = crate::alt::period("VICTORY_SYNC_AT_SUBMIT"),
+                "the heaps' records asked for at the title's submit (VICTORY_SYNC_AT_SUBMIT)"
+            );
+        }
+        if sync_aside() { mode } else { 0 }
+    })
+}
+
+/// Whether [`at_submit_mode`] is on now; with `alt` the phase changes are said.
+#[cfg(windows)]
+fn at_submit_on() -> bool {
+    match at_submit_mode() {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = crate::alt::on("VICTORY_SYNC_AT_SUBMIT");
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+            if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
+                tracing::info!(
+                    "the heaps' records asked for at the title's submit from now (VICTORY_SYNC_AT_SUBMIT=alt): {}",
+                    if on { "ON" } else { "off, as usual" }
+                );
+            }
+            on
+        }
+    }
+}
+
+/// The title puts a submission in the line: asks for a round of the heaps'
+/// records now (with [`at_submit_mode`] on), and gives back its number to be
+/// waited for when the submission is prepared (0: none asked).
+#[cfg(windows)]
+pub(crate) fn ask_at_submit() -> u64 {
+    if !at_submit_on() || !SYNC_THREAD.load(std::sync::atomic::Ordering::Acquire) {
+        return 0;
+    }
+    let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    rounds.0 += 1;
+    let mine = rounds.0;
+    drop(rounds);
+    SYNC_ROUNDS.1.notify_all();
+    mine
+}
+
+#[cfg(not(windows))]
+pub(crate) fn ask_at_submit() -> u64 {
+    0
+}
+
+/// Whether the rounds count for every ask before them (set at each round's
+/// start from [`at_submit_on`]).
+#[cfg(windows)]
+static COVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+std::thread_local! {
+    /// The round asked for at the title's submit of the job our thread is
+    /// doing (0: none); see [`with_job_round`].
+    static JOB_ROUND: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Does `job` with `round` (from [`ask_at_submit`]) as the round its
+/// preparing waits for.
+pub(crate) fn with_job_round<T>(round: u64, job: impl FnOnce() -> T) -> T {
+    JOB_ROUND.with(|r| r.set(round));
+    let out = job();
+    JOB_ROUND.with(|r| r.set(0));
+    out
+}
+
+/// Whether the heap-sync thread runs.
+#[cfg(windows)]
+static SYNC_THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The thread's work: rounds asked for, rounds done.
 #[cfg(windows)]
 static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
@@ -215,16 +307,18 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
         return SyncedHeaps(None);
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
-    static THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-heap-sync".into()).spawn(|| {
             crate::cores::keep_on_fast_cores("victory-heap-sync");
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-            /// A round is over, however it ends.
-            struct Over;
+            /// A round is over, however it ends: it counts for one ask, or
+            /// (with [`COVER`]) for every ask made before it began.
+            struct Over(u64);
             impl Drop for Over {
                 fn drop(&mut self) {
-                    SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+                    let mut r = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+                    r.1 = if self.0 != 0 { r.1.max(self.0) } else { r.1 + 1 };
+                    drop(r);
                     SYNC_ROUNDS.1.notify_all();
                 }
             }
@@ -246,21 +340,29 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                         break;
                     }
                 }
+                let covers = r.0;
                 drop(r);
+                COVER.store(at_submit_mode() != 0 && at_submit_on(), std::sync::atomic::Ordering::Relaxed);
+                let cover = COVER.load(std::sync::atomic::Ordering::Relaxed);
                 let _over = asked.then(|| {
                     last = crate::clock::Instant::now();
-                    Over
+                    Over(if cover { covers } else { 0 })
                 });
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
                 let _ = std::panic::catch_unwind(sync_heaps);
             }
         });
-        THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
+        SYNC_THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
     });
-    if !THREAD.load(std::sync::atomic::Ordering::Acquire) {
+    if !SYNC_THREAD.load(std::sync::atomic::Ordering::Acquire) {
         sync_heaps();
         return SyncedHeaps(None);
+    }
+    // Asked for already, when the title submitted it.
+    let asked = JOB_ROUND.with(std::cell::Cell::get);
+    if asked != 0 {
+        return SyncedHeaps(Some(asked));
     }
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
     rounds.0 += 1;
