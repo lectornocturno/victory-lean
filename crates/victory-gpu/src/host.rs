@@ -6471,6 +6471,15 @@ impl HostList {
             || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
+    /// Whether a title texture's host copy is in `wanted` (a host state) in
+    /// this list already (used in it, and nothing moved it since).
+    pub(crate) fn is_in(&self, resource: crate::object::This, wanted: u32) -> bool {
+        let Some(copy) = crate::resource::host_copy(resource) else { return false };
+        let wanted = legal_for(copy.flags(), wanted);
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        states.get(&(std::sync::Arc::as_ptr(&copy) as usize)).is_some_and(|s| s.1 == wanted)
+    }
+
     /// Moves a title texture's host copy to `wanted` (a host state) in this
     /// list: the host texture and the state it leaves, if that is a change.
     /// The list's first use of a texture records nothing: its prelude brings
