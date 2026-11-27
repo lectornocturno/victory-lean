@@ -1296,8 +1296,11 @@ pub(crate) fn holds_view(this: This, first: u32) -> bool {
     }
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else { return false };
-    // (A copy made smaller holds every view: views of it are rebased.)
-    host.reduced || !held_only() || !r.host.placed.load(Relaxed) || host.base == 0 || host.base <= base_level(&r.desc, first)
+    // (A copy made smaller holds every view: views of it are rebased.
+    // `VICTORY_ROOM_HOLD_REDUCED=0`: not, as the first version; for comparing.)
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let reduced = host.reduced && !*OFF.get_or_init(|| std::env::var_os("VICTORY_ROOM_HOLD_REDUCED").is_some_and(|v| v == "0"));
+    reduced || !held_only() || !r.host.placed.load(Relaxed) || host.base == 0 || host.base <= base_level(&r.desc, first)
 }
 
 /// Since the start: textures made smaller ([`room_on`]), the levels left
@@ -1407,7 +1410,12 @@ pub(crate) struct ReduceScope;
 #[cfg(windows)]
 impl Drop for ReduceScope {
     fn drop(&mut self) {
-        REDUCE.set((0, 0));
+        // (`VICTORY_ROOM_SCOPE=0`: kept to the next slot's room test, as the
+        // first version did; for comparing.)
+        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*KEEP.get_or_init(|| std::env::var_os("VICTORY_ROOM_SCOPE").is_some_and(|v| v == "0")) {
+            REDUCE.set((0, 0));
+        }
     }
 }
 
