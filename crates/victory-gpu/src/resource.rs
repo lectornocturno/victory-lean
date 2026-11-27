@@ -2516,20 +2516,39 @@ fn host_texture_as(
             )
         }
     } else {
-        // SAFETY: the description has the host layout (checked size, same
-        // fields); the out pointer is ours.
-        unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                crate::host::not_resident(),
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(
-                    crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
-                ),
-                // The same layout: format, then color or depth and stencil.
-                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                &mut texture,
-            )
+        let initial = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
+        // Castable to the formats views placed in its memory read it in
+        // (`crate::cast`); made as before if the driver refuses.
+        // SAFETY: as below.
+        let cast = crate::cast::makes(d.format, d.flags)
+            && unsafe {
+                crate::cast::create(
+                    &host.device,
+                    &heap,
+                    crate::host::not_resident(),
+                    (&raw const d).cast(),
+                    initial,
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    &mut texture,
+                )
+            }
+            .is_ok();
+        if cast {
+            Ok(())
+        } else {
+            // SAFETY: the description has the host layout (checked size, same
+            // fields); the out pointer is ours.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    crate::host::not_resident(),
+                    (&raw const d).cast(),
+                    initial,
+                    // The same layout: format, then color or depth and stencil.
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    &mut texture,
+                )
+            }
         }
     };
     if let Err(e) = &made {

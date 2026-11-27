@@ -26,14 +26,209 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, s};
 
-/// 0 off, 1 on, 2 in turn (`alt`).
+/// 0 off, 1 on, 2 in turn (`alt`: textures are made castable and slots read
+/// them for the whole run; the copies nobody reads then are still recorded in
+/// every second period, so the periods differ by the copies' cost alone), 3
+/// `make`: textures are made castable and nothing else changes (what castable
+/// creation costs the card, against a run without the switch).
 pub(crate) fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_CAST_VIEWS").as_deref().map(str::trim) {
         Ok("1") => 1,
         Ok("alt") => 2,
+        Ok("make") => 3,
         _ => 0,
     })
+}
+
+/// Counts since the last line: textures made castable, castable creations
+/// refused (made as before), slots made on the written texture, slots of
+/// such views made on their own texture (that view keeps its copies), reads
+/// with the copy left out, reads with it recorded; check: compared, differing,
+/// left out (too big).
+static COUNTS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+fn add(i: usize) {
+    COUNTS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Marks a host texture made castable (private data on the object: it goes
+/// with the texture).
+const CASTABLE: windows::core::GUID = windows::core::GUID::from_u128(0x5c7a_57a1_7e00_4b1e_9d1c_ca57_ab1e_0001);
+
+/// Whether a texture of this host format and these flags is made castable.
+pub(crate) fn makes(format: u32, flags: u32) -> bool {
+    const UNORDERED: u32 = 4;
+    mode() != 0 && flags & UNORDERED != 0 && PAIRS.iter().any(|p| p.0.0 as u32 == format) && ready()
+}
+
+/// The layout a texture made castable starts in, for the state the host
+/// would have made it in (None: one this does not map; made as before).
+fn layout_of(state: D3D12_RESOURCE_STATES) -> Option<D3D12_BARRIER_LAYOUT> {
+    const SHADER: i32 = 0x40 | 0x80;
+    Some(match state.0 {
+        0 => D3D12_BARRIER_LAYOUT_COMMON,
+        0x8 => D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        0x400 => D3D12_BARRIER_LAYOUT_COPY_DEST,
+        0x800 => D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+        0x4 => D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+        s if s & !SHADER == 0 => D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+        _ => return None,
+    })
+}
+
+/// Makes the committed texture `desc` castable to the read formats of its
+/// format's pairs, in `state`; `Err` if the driver refuses (the caller makes
+/// it as before).
+///
+/// # Safety
+/// `desc` points at a whole `D3D12_RESOURCE_DESC`; `clear`, if given, at a
+/// whole clear value.
+pub(crate) unsafe fn create(
+    device: &ID3D12Device,
+    heap: &D3D12_HEAP_PROPERTIES,
+    flags: D3D12_HEAP_FLAGS,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    clear: Option<*const D3D12_CLEAR_VALUE>,
+    out: &mut Option<ID3D12Resource>,
+) -> Result<(), ()> {
+    let (Some(layout), Ok(device10)) = (layout_of(state), device.cast::<ID3D12Device10>()) else {
+        add(1);
+        return Err(());
+    };
+    // SAFETY: the caller's description.
+    let d = unsafe { desc.read() };
+    let formats: Vec<DXGI_FORMAT> =
+        std::iter::once(d.Format).chain(PAIRS.iter().filter(|p| p.0 == d.Format).map(|p| p.1)).collect();
+    let d1 = D3D12_RESOURCE_DESC1 {
+        Dimension: d.Dimension,
+        Alignment: d.Alignment,
+        Width: d.Width,
+        Height: d.Height,
+        DepthOrArraySize: d.DepthOrArraySize,
+        MipLevels: d.MipLevels,
+        Format: d.Format,
+        SampleDesc: d.SampleDesc,
+        Layout: d.Layout,
+        Flags: d.Flags,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
+    // SAFETY: plain creation; the out pointer is the caller's.
+    let made = unsafe {
+        device10.CreateCommittedResource3(heap, flags, &d1, layout, clear, None::<&ID3D12ProtectedResourceSession>, Some(&formats), out)
+    };
+    match (made, out.as_ref()) {
+        (Ok(()), Some(t)) => {
+            let yes = 1u8;
+            // SAFETY: our own marker, one byte.
+            let _ = unsafe { t.SetPrivateData(&CASTABLE, 1, Some((&raw const yes).cast())) };
+            add(0);
+            Ok(())
+        }
+        _ => {
+            *out = None;
+            add(1);
+            Err(())
+        }
+    }
+}
+
+fn castable(texture: &ID3D12Resource) -> bool {
+    let mut byte = 0u8;
+    let mut size = 1u32;
+    // SAFETY: a live object; our marker, at most one byte back.
+    unsafe { texture.GetPrivateData(&CASTABLE, &mut size, Some((&raw mut byte).cast())) }.is_ok() && byte == 1
+}
+
+/// Placed views that have a slot made on their own texture (those keep
+/// their copies; title objects, by address).
+static UNCAST: std::sync::Mutex<Option<std::collections::HashSet<usize>>> = std::sync::Mutex::new(None);
+
+fn uncast(placed: usize) -> bool {
+    UNCAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(&placed))
+}
+
+/// For a slot of the title's view (`placed`, read in `format`) placed over
+/// the memory of `source`, which the host writes: the written texture, if the
+/// slot reads it through a view in `format` (castable, a pair's read format,
+/// the switch on). Otherwise the slot shows `placed` as before, and that view
+/// keeps its copies for the run.
+pub(crate) fn slot_texture(placed: usize, source: usize, format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+    if !matches!(mode(), 1 | 2) {
+        return None;
+    }
+    let found = crate::resource::host_resource(source as crate::object::This)
+        .filter(|t| castable(t) && PAIRS.iter().any(|p| p.1 == format))
+        .cloned();
+    if found.is_some() {
+        add(2);
+    } else {
+        add(3);
+        UNCAST.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(placed);
+    }
+    found
+}
+
+/// A slot of view `placed` made on its own texture, read in `format`
+/// (no written texture known for it then): if a pair reads in that format,
+/// the view keeps its copies for the run.
+pub(crate) fn own_slot(placed: usize, format: DXGI_FORMAT) {
+    if matches!(mode(), 1 | 2) && PAIRS.iter().any(|p| p.1 == format) {
+        add(3);
+        UNCAST.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(placed);
+    }
+}
+
+/// Whether a read of the title's view `placed` over the memory of `source`
+/// goes to the written texture through its slots (no slot of it shows
+/// `placed`), so its copy can be left out.
+pub(crate) fn reads_source(placed: usize, source: usize) -> bool {
+    matches!(mode(), 1 | 2)
+        && !uncast(placed)
+        && crate::resource::host_resource(source as crate::object::This).is_some_and(castable)
+}
+
+/// Whether the copy of a view that [`reads_source`] is still recorded: never
+/// with `1`; with `alt` in the periods that are off (logged when it turns).
+pub(crate) fn copies_too() -> bool {
+    match mode() {
+        1 => false,
+        2 => {
+            let on = crate::alt::on("VICTORY_CAST_VIEWS");
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+            if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
+                tracing::info!(
+                    "views placed in another format read the written texture with no copy from now (VICTORY_CAST_VIEWS=alt): {}",
+                    if on { "ON" } else { "off, as usual (the copies are made, nothing reads them)" }
+                );
+            }
+            !on
+        }
+        _ => true,
+    }
+}
+
+/// A read counted for the status line: copy left out or recorded.
+pub(crate) fn read(copied: bool) {
+    add(if copied { 5 } else { 4 });
+}
+
+/// For the frame-rate line.
+pub(crate) fn log(frames: f64) {
+    if mode() == 0 {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    compare_old();
+    let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+    let f = |i: usize| c[i] as f64 / frames;
+    tracing::info!(
+        "castable views (VICTORY_CAST_VIEWS), per frame: {:.2} textures made castable, {:.2} refused; slots {:.2} on the \
+         written texture, {:.2} on their own; reads {:.1} with no copy, {:.1} with the copy; check: {} compared, {} \
+         differ, {} too big (since the last line)",
+        f(0), f(1), f(2), f(3), f(4), f(5), c[6], c[7], c[8]
+    );
 }
 
 /// The pairs of formats a written texture is made castable for: the format
@@ -258,5 +453,180 @@ fn probe(device: &ID3D12Device) -> Result<(), &'static str> {
             return Err("the cast view reads other values than written");
         }
         Ok(())
+    }
+}
+
+/// `VICTORY_CAST_VIEWS_CHECK=<n>` (diagnostics; 0 or unset: off): every n-th
+/// read of a view that reads the written texture, the old copy is made into
+/// the view's own texture as well, and both that texture and the written one
+/// are copied into buffers the CPU reads; some seconds later (the list has
+/// long run) their bytes are compared. The buffers are filled with two other
+/// patterns before, so a copy that did not run shows as a difference.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn check_every() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_CAST_VIEWS_CHECK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn check_now() -> bool {
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let every = check_every();
+    every != 0 && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % every == 0
+}
+
+#[cfg(feature = "diagnostics")]
+struct Pending {
+    buffers: [ID3D12Resource; 2],
+    rows: u32,
+    pitch: u64,
+    row_bytes: u64,
+    at: std::time::Instant,
+}
+// SAFETY: buffers only the CPU maps after the card is done with them.
+#[cfg(feature = "diagnostics")]
+unsafe impl Send for Pending {}
+
+#[cfg(feature = "diagnostics")]
+static PENDING: std::sync::Mutex<Vec<Pending>> = std::sync::Mutex::new(Vec::new());
+#[cfg(feature = "diagnostics")]
+const CHECK_MOST: u64 = 16 << 20;
+
+/// Records the check's copies (after the old copy into `placed` was
+/// recorded): `placed` and `source` (title textures) into two buffers.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn check(list: &crate::host::HostList, placed: crate::object::This, source: crate::object::This) {
+    const COPY_SOURCE: u32 = 0x800;
+    let (Some(host), Some(to), Some(from)) = (
+        crate::host::host(),
+        crate::resource::host_resource(placed),
+        crate::resource::host_resource(source),
+    ) else {
+        return;
+    };
+    if PENDING.lock().unwrap_or_else(|e| e.into_inner()).len() >= 8 {
+        return;
+    }
+    // SAFETY: plain queries on live textures.
+    let desc = unsafe { from.GetDesc() };
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
+    // SAFETY: one subresource's layout into our own variables.
+    unsafe {
+        host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut footprint), Some(&mut rows), Some(&mut row_bytes), Some(&mut bytes))
+    };
+    if bytes == 0 || bytes > CHECK_MOST || desc.MipLevels != 1 || desc.DepthOrArraySize != 1 {
+        add(8);
+        return;
+    }
+    let make = |fill: u8| -> Option<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let mut b: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation; then our own mapping of the whole buffer.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: bytes,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut b,
+                )
+                .ok()?;
+            let b = b?;
+            let mut data = std::ptr::null_mut();
+            b.Map(0, None, Some(&mut data)).ok()?;
+            std::ptr::write_bytes(data.cast::<u8>(), fill, bytes as usize);
+            b.Unmap(0, None);
+            Some(b)
+        }
+    };
+    let (Some(a), Some(b)) = (make(0xaa), make(0x55)) else { return };
+    crate::list::ensure_state(list, placed, COPY_SOURCE);
+    crate::list::ensure_state(list, source, COPY_SOURCE);
+    let location = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    let into = |buffer: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: as above.
+        pResource: unsafe { std::mem::transmute_copy(buffer) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+    };
+    // The view's own texture holds the source's format in another name: the
+    // same footprint (`crate::texture::alias` makes the copy only then).
+    let mut placed_footprint = footprint;
+    // SAFETY: a live texture.
+    placed_footprint.Footprint.Format = unsafe { to.GetDesc() }.Format;
+    let into_placed = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: as above.
+        pResource: unsafe { std::mem::transmute_copy(&a) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed_footprint },
+    };
+    // SAFETY: an open list, live textures in the copy source state, our
+    // buffers in the copy destination state, as big as the footprint.
+    unsafe {
+        list.list.CopyTextureRegion(&into_placed, 0, 0, 0, &location(to), None);
+        list.list.CopyTextureRegion(&into(&b), 0, 0, 0, &location(from), None);
+    }
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(Pending {
+        buffers: [a, b],
+        rows,
+        pitch: u64::from(footprint.Footprint.RowPitch),
+        row_bytes,
+        at: std::time::Instant::now(),
+    });
+}
+
+/// Compares the check's buffers recorded more than three seconds ago.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn compare_old() {
+    let old: Vec<Pending> = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let (old, young) = pending.drain(..).partition(|p| p.at.elapsed().as_secs() >= 3);
+        *pending = young;
+        old
+    };
+    for p in old {
+        let read = |b: &ID3D12Resource| -> Option<Vec<u8>> {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: our own buffer, which the card has long been done with.
+            unsafe {
+                b.Map(0, None, Some(&mut data)).ok()?;
+                let len = (u64::from(p.rows.saturating_sub(1)) * p.pitch + p.row_bytes) as usize;
+                let v = std::slice::from_raw_parts(data.cast::<u8>(), len).to_vec();
+                b.Unmap(0, None);
+                Some(v)
+            }
+        };
+        let (Some(a), Some(b)) = (read(&p.buffers[0]), read(&p.buffers[1])) else { continue };
+        let same = (0..p.rows as usize).all(|r| {
+            let at = r * p.pitch as usize;
+            a[at..at + p.row_bytes as usize] == b[at..at + p.row_bytes as usize]
+        });
+        add(6);
+        if !same {
+            add(7);
+            tracing::warn!("VICTORY_CAST_VIEWS_CHECK: the view's own texture after its copy differs from the written texture");
+        }
     }
 }
