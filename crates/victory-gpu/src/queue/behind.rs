@@ -85,6 +85,9 @@ pub(super) trait Work: Send {
     }
     /// Does it. `forced`: its wait was not met.
     fn go(self, forced: bool);
+    /// Counts why an entry went without the next of its queue (0: none
+    /// behind it, 1: the next's parts not known yet).
+    fn stopped_by(_why: usize) {}
 }
 
 struct Entry<W> {
@@ -343,6 +346,7 @@ impl<W: Work> Lane<W> {
                 at.and_then(|at| Some((at, state.items.remove(at)?)))
             };
             let Some((at, next)) = next else {
+                W::stopped_by(0);
                 break;
             };
             // (Back where it was: parts of one submission share a number.)
@@ -354,6 +358,7 @@ impl<W: Work> Lane<W> {
                     continue;
                 }
                 state.items.insert(at, next);
+                W::stopped_by(1);
                 break;
             }
             let Entry { number, queue, what, round } = next;
@@ -471,6 +476,10 @@ impl Work for Job {
         matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
     }
 
+    fn stopped_by(why: usize) {
+        stopped(if why == 0 { STOP_NONE } else { STOP_LISTS });
+    }
+
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
         let (most, most_lists) = crate::host::joins();
         if most < 2 {
@@ -489,22 +498,32 @@ impl Work for Job {
                     || crate::host::late_met_known(wait) == Some(true)
                     || hosts().any(|list| crate::host::will_meet(list, wait));
                 if !met {
+                    stopped(STOP_WAIT);
                     return Err(next);
                 }
             }
             &Job::Wait(fence, value) => {
                 if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                    stopped(STOP_WAIT);
                     return Err(next);
                 }
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
+                if count >= most || lists.1.len() + runs.len() > most_lists {
+                    stopped(STOP_MOST);
+                    return Err(next);
+                }
+                if !crate::host::joinable(hosts(), &runs) {
+                    stopped(STOP_STEPS);
                     return Err(next);
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
+            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => {
+                stopped(STOP_KIND);
+                return Err(next);
+            }
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
@@ -628,6 +647,23 @@ const BUSY: usize = 8;
 const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
+
+/// Why a submission was prepared without the next one of its queue: nothing
+/// of the queue behind it in the line; the next not translated yet; the next
+/// a present or not a submission; a wait for a fence or a memory value not
+/// met; the most parts or lists; a step of the next's that reads what the
+/// ones before give their shaders (`crate::host::joinable`).
+static JOIN_STOPS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const STOP_NONE: usize = 0;
+const STOP_LISTS: usize = 1;
+const STOP_KIND: usize = 2;
+const STOP_WAIT: usize = 3;
+const STOP_MOST: usize = 4;
+const STOP_STEPS: usize = 5;
+
+fn stopped(why: usize) {
+    JOIN_STOPS[why].fetch_add(1, Relaxed);
+}
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -869,6 +905,18 @@ pub(super) fn line(frames: f64) {
         s[DRAINS] / frames,
         s[FORCED] / frames,
         s[JOINED] / frames
+    );
+    let j: Vec<f64> = JOIN_STOPS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "submissions prepared without the next of their queue, per frame: {:.1} none behind, {:.1} the next not translated, \
+         {:.1} the next not a submission, {:.1} a wait not met, {:.1} the most parts or lists, {:.1} a step reading what those \
+         before give their shaders",
+        j[STOP_NONE],
+        j[STOP_LISTS],
+        j[STOP_KIND],
+        j[STOP_WAIT],
+        j[STOP_MOST],
+        j[STOP_STEPS]
     );
 }
 
