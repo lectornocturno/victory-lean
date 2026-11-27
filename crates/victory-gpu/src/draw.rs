@@ -2557,7 +2557,7 @@ impl State {
         }
         let mut refused = 0;
         // The card's memory as last asked by `VICTORY_ROOM` (once a pass).
-        let mut room_memory: Option<Option<u64>> = None;
+        let mut room_memory: Option<Option<(u64, u64)>> = None;
         let mut room_smaller = 0u32;
         crate::resource::reduce_next(None);
         // Room again: the slots held back while the card was full are due
@@ -2809,7 +2809,7 @@ impl State {
                         // smaller: it takes the pool's lock and the system's
                         // memory query.)
                         let share = *room_memory.get_or_insert_with(|| {
-                            crate::resource::room_share(crate::host::host().and_then(|h| h.video_memory()))
+                            crate::resource::room_shares(crate::host::host().and_then(|h| h.video_memory()))
                         });
                         crate::resource::room_cut(resource, share).map(|cut| (resource, cut))
                     })

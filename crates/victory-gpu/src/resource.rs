@@ -1418,15 +1418,20 @@ fn reduce_asked(this: This) -> Option<u32> {
 }
 
 /// The level a texture of `desc` is made from while the card has no room
-/// ([`room_on`]): its largest side at most 1,024 under 95 % of the budget in
-/// use, 512 under 98 %, else 256; at least one level less than it has.
-/// `None` past 99 % (nothing more may be made at all) or for a texture that
-/// cannot be made smaller ([`reducible`]).
+/// ([`room_on`]): its largest side at most 1,024 under 95 % of the room
+/// counted as [`room`] counts it, 512 under 98 %, else 256; at least one
+/// level less than it has. `None` past 99 % of the budget really in use
+/// (nothing more may be made at all) or for a texture that cannot be made
+/// smaller ([`reducible`]).
 #[cfg(windows)]
-pub(crate) fn room_cut(this: This, share: Option<u64>) -> Option<u32> {
+pub(crate) fn room_cut(this: This, shares: Option<(u64, u64)>) -> Option<u32> {
     use std::sync::atomic::Ordering::Relaxed;
-    let share = share?;
-    if share >= 99 {
+    // How much smaller by the share the room rule counts (with what is kept
+    // for targets and buffer copies, so those keep most of their room: the
+    // smallest cut past 98 %); refused only past 99 % of what is really in
+    // use, as that is memory the card has not got.
+    let (share, raw) = shares?;
+    if raw >= 99 {
         ROOM[4].fetch_add(1, Relaxed);
         return None;
     }
@@ -2016,6 +2021,15 @@ pub(crate) fn targets_room_kept() -> u64 {
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
     most.saturating_sub(targets)
+}
+
+/// [`room_share`], and the plain share of the budget in use (with
+/// `VICTORY_TEXTURE_BUDGET_MB` set, its share stands for both).
+#[cfg(windows)]
+pub(crate) fn room_shares(memory: Option<[u64; 4]>) -> Option<(u64, u64)> {
+    let share = room_share(memory)?;
+    let raw = memory.map_or(share, |[budget, used, ..]| used * 100 / budget.max(1));
+    Some((share, raw))
 }
 
 /// The share of the room [`room`] measures, in percent: what is in use of
