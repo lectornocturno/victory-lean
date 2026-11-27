@@ -973,3 +973,30 @@ fn a_parked_pair_another_save_or_restore_shares_stays_two_scalars() {
         assert!(!instructions(&p, "s_mov_b32").is_empty(), "{name}");
     }
 }
+
+/// A loop whose latch is `s_cbranch_execnz` back to its head, with a far jump
+/// to the end of the program as its other way: not an early-out. Leaving the
+/// branch out would make the latch an unconditional jump back.
+#[test]
+fn a_loop_latch_before_a_far_end_is_kept() {
+    let words = [
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0x7E06_0281, // v_mov_b32 v3, 1 (the loop's body)
+        0xBF89_FFFE, // s_cbranch_execnz back to the body
+        0xBE8E_1F00, // s_getpc_b64 s[14:15]
+        0x800E_FF0E,
+        4 * 4,       // s_add_u32 s14, s14, the way to the end
+        0x820F_800F, // s_addc_u32 s15, s15, 0
+        0xBE80_200E, // s_setpc_b64 s[14:15]
+    ];
+    let native = native_of(&words, true, 128);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    assert_eq!(branches_named(&p, "s_cbranch_execnz"), 1);
+    if let Some(form) = ir::without_early_outs(&p) {
+        assert_eq!(branches_named(&form, "s_cbranch_execnz"), 1, "the latch was left out");
+    }
+    if let Some(form) = ir::without_skips(&p, true) {
+        assert_eq!(branches_named(&form, "s_cbranch_execnz"), 1, "the latch was left out");
+    }
+}

@@ -793,7 +793,15 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
     };
     match p.blocks[b].insts.last()?.name() {
         "s_cbranch_execz" if ends_program(p, taken) => Some(not_taken),
-        "s_cbranch_execnz" if far_exits() && far_jump_to_end(p, not_taken) => Some(taken),
+        // (Only forward over the jump: a loop's latch before a far end of the
+        // program would become an unconditional jump back.)
+        "s_cbranch_execnz"
+            if far_exits()
+                && far_jump_to_end(p, not_taken)
+                && p.blocks[taken].offset > p.blocks[not_taken].offset =>
+        {
+            Some(taken)
+        }
         _ => None,
     }
 }
