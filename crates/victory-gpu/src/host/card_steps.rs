@@ -444,6 +444,21 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
 /// copy the source must be found in (where the list copies from one).
 pub(super) struct Forwarded {
     source: Option<Arc<Shadow>>,
+    /// How the check can know the CPU path's bytes ([`Expect`]).
+    expect: Expect,
+}
+
+/// What the CPU path fills a moved fill with, for the check: the source as
+/// title memory holds it at preparing (nothing in the air writes it), or as
+/// it holds it once the submission has landed (flights in the air write it
+/// through the host copy the copy reads; the CPU path waits for them, and
+/// they land first; nothing of the submission writes it), or not knowable
+/// here (the submission's own card writes reach the source later).
+#[derive(Clone, Copy, PartialEq)]
+enum Expect {
+    AtPreparing,
+    AtLanding,
+    Unknown,
 }
 
 /// [`does_of`], and the fills moved onto a copy's source.
@@ -559,8 +574,10 @@ enum Write {
 ///
 /// - the fill lies wholly inside the copy's destination, and source and
 ///   destination do not overlap;
-/// - no flight in the air may write the source (what the card's host copy
-///   holds is then what title memory holds);
+/// - a flight in the air that writes the source does so through the host copy
+///   the copy reads it from (not for a copy from upload memory: that one
+///   waits for the flights anyway); the fill reads that host copy behind them,
+///   on the same queue;
 /// - nothing writes the source at preparing anywhere in the submission
 ///   (title copies done on the CPU, code of ours that may write title
 ///   memory, what a list writes outside its steps' order): the CPU path and
@@ -649,7 +666,14 @@ fn forward(
             continue;
         }
         let (s0, s1) = (src + (a - dst), src + (b - dst));
-        if touches(written, s0, s1) {
+        // Flights in the air that write the source: the copy that takes it
+        // from upload memory waits for them anyway; one that reads the
+        // source's host copy reads what they put there (they run on the same
+        // queue, ahead), and so does the fill, if it finds the source in that
+        // same host copy (`Host::take_steps`; a flight writing it any other way
+        // is refused there).
+        let flights = touches(written, s0, s1);
+        if flights && *from_upload {
             add(6);
             continue;
         }
@@ -671,7 +695,13 @@ fn forward(
             *fill_src = s0;
         }
         add(0);
-        out.insert(at, Forwarded { source: if *from_upload { None } else { source.clone() } });
+        let later = placed_writes.iter().any(|w| w.0 > p && meets((s0, s1), w.1, w.2));
+        let expect = match (flights, later) {
+            (false, _) => Expect::AtPreparing,
+            (true, false) => Expect::AtLanding,
+            (true, true) => Expect::Unknown,
+        };
+        out.insert(at, Forwarded { source: if *from_upload { None } else { source.clone() }, expect });
     }
     out
 }
@@ -681,8 +711,8 @@ fn forward(
 /// destination overlap; the source written on the card ahead of the copy;
 /// the fill's bytes written between; flights may write the source; found in
 /// another host copy; the source written at preparing; check: compared,
-/// differing.
-static FORWARD: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+/// differing, compared against title memory at landing, not knowable.
+static FORWARD: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
 
 /// 0 off, 1 on, 2 in turn ([`fills_forward`]).
 fn fills_forward_mode() -> u8 {
@@ -766,23 +796,35 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
 
 impl Check {
     fn compare(&self) {
-        let total: u64 = self.pairs.iter().map(|(at, bytes)| at + bytes.len() as u64).max().unwrap_or(0);
+        let total: u64 = self.pairs.iter().map(|&(at, _, len, _)| at + len as u64).max().unwrap_or(0);
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer the card wrote; the submission landed.
         if unsafe { self.back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: total as usize }), Some(&mut data)) }.is_err() {
             return;
         }
-        let mut differ = 0u64;
-        for (at, bytes) in &self.pairs {
+        let (mut differ, mut at_landing) = (0u64, 0u64);
+        for (at, src, len, bytes) in &self.pairs {
             // SAFETY: inside the mapping.
-            let card = unsafe { std::slice::from_raw_parts((data as *const u8).add(*at as usize), bytes.len()) };
-            if card != &bytes[..] {
+            let card = unsafe { std::slice::from_raw_parts((data as *const u8).add(*at as usize), *len) };
+            let now;
+            let expected = match bytes {
+                Some(bytes) => &bytes[..],
+                None => {
+                    at_landing += 1;
+                    let mut b = vec![0u8; *len];
+                    copy_mapped(b.as_mut_ptr(), *src as *const u8, *len, false);
+                    now = b;
+                    &now[..]
+                }
+            };
+            if card != expected {
                 differ += 1;
             }
         }
         // SAFETY: mapped above.
         unsafe { self.back.Unmap(0, None) };
         FORWARD[9].fetch_add(self.pairs.len() as u64, Ordering::Relaxed);
+        FORWARD[11].fetch_add(at_landing, Ordering::Relaxed);
         if differ > 0 {
             FORWARD[10].fetch_add(differ, Ordering::Relaxed);
             tracing::warn!(
@@ -810,17 +852,24 @@ fn forward_check_now() -> bool {
 impl Host {
     /// With [`fills_forward_check`]: a list that reads back every moved
     /// fill's bytes in `between`, and the CPU path's bytes taken now.
-    fn forward_check(&self, between: &ID3D12Resource, checks: Vec<(u64, usize, usize)>) -> Option<Check> {
+    fn forward_check(&self, between: &ID3D12Resource, checks: Vec<(u64, usize, usize, Expect)>) -> Option<Check> {
+        // (Those whose CPU bytes cannot be known here are counted and left.)
+        let unknown = checks.iter().filter(|c| c.3 == Expect::Unknown).count() as u64;
+        FORWARD[12].fetch_add(unknown, Ordering::Relaxed);
+        let checks: Vec<_> = checks.into_iter().filter(|c| c.3 != Expect::Unknown).collect();
         if checks.is_empty() {
             return None;
         }
         let mut pairs = Vec::new();
         let mut size = 0u64;
-        for &(_, src, len) in &checks {
-            let mut bytes = vec![0u8; len];
-            // (What is not there reads as zeros, as the CPU path's copy.)
-            copy_mapped(bytes.as_mut_ptr(), src as *const u8, len, false);
-            pairs.push((size, bytes));
+        for &(_, src, len, expect) in &checks {
+            let bytes = (expect == Expect::AtPreparing).then(|| {
+                let mut bytes = vec![0u8; len];
+                // (What is not there reads as zeros, as the CPU path's copy.)
+                copy_mapped(bytes.as_mut_ptr(), src as *const u8, len, false);
+                bytes
+            });
+            pairs.push((size, src, len, bytes));
             size = (size + len as u64).next_multiple_of(256);
         }
         let back = self.read_back_buffer(size.max(256))?;
@@ -832,7 +881,7 @@ impl Host {
             let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
             let list: ID3D12GraphicsCommandList =
                 self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).ok()?;
-            for (&(at, _, len), (off, _)) in checks.iter().zip(&pairs) {
+            for (&(at, _, len, _), (off, ..)) in checks.iter().zip(&pairs) {
                 list.CopyBufferRegion(&back, *off, between, at, len as u64);
             }
             list.Close().ok()?;
@@ -970,8 +1019,9 @@ pub(super) struct Check {
     _allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     back: ID3D12Resource,
-    /// Offset in `back`, and the CPU path's bytes.
-    pairs: Vec<(u64, Vec<u8>)>,
+    /// Offset in `back`, the source, and the CPU path's bytes if taken at
+    /// preparing (else read from title memory at landing).
+    pairs: Vec<(u64, usize, usize, Option<Vec<u8>>)>,
 }
 
 impl Taken {
@@ -1077,7 +1127,7 @@ impl Host {
         let mut end = 0u64;
         // Moved fills to check (in `between`, the source's address, bytes).
         let checking = forward_check_now();
-        let mut checks: Vec<(u64, usize, usize)> = Vec::new();
+        let mut checks: Vec<(u64, usize, usize, Expect)> = Vec::new();
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
@@ -1145,8 +1195,8 @@ impl Host {
                     None => continue,
                 },
             };
-            if moved.is_some() && checking {
-                checks.push((at, src, len));
+            if let Some(f) = moved.filter(|_| checking) {
+                checks.push((at, src, len, f.expect));
             }
             ops.push(Op {
                 from: (from, src),
@@ -1298,8 +1348,9 @@ pub(super) fn log(frames: f64) {
             "fills behind a copy at its place read its source instead (VICTORY_FILLS_FORWARD), per frame: {:.2} moved; left: \
              {:.2} picked views declared, {:.2} not inside its destination, {:.2} source and destination overlap, {:.2} source \
              written on the card ahead of the copy, {:.2} written between, {:.2} flights may write the source, {:.2} another \
-             host copy, {:.2} source written at preparing; check: {} compared, {} differ",
-            pf(0), pf(1), pf(2), pf(3), pf(4), pf(5), pf(6), pf(7), pf(8), f[9], f[10]
+             host copy, {:.2} source written at preparing; check: {} compared ({} against title memory at landing), {} differ, \
+             {} not knowable",
+            pf(0), pf(1), pf(2), pf(3), pf(4), pf(5), pf(6), pf(7), pf(8), f[9], f[11], f[10], f[12]
         );
     }
     let b: Vec<f64> = BEHIND.iter().map(|b| b.swap(0, Ordering::Relaxed) as f64 / frames).collect();
