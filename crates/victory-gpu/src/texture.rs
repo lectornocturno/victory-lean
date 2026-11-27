@@ -1126,7 +1126,7 @@ fn room_check_left() -> bool {
 /// on the queue ahead): a host copy made smaller, held whole from its first
 /// level, is read back once the list has run.
 pub(crate) fn room_check_slot(list: &HostList, resource: This) {
-    if !ROOM_CHECK_ON.load(std::sync::atomic::Ordering::Relaxed) {
+    if !crate::resource::room_on() || !ROOM_CHECK_ON.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let Some(copy) = crate::resource::made_copy(resource) else { return };
@@ -1206,6 +1206,9 @@ fn room_check_record(list: &HostList, resource: This, texture: &ID3D12Resource, 
     };
     // SAFETY: an open list; the texture is in the copy-source state.
     unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    // Back to where shaders read it.
+    const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+    crate::list::ensure_state(list, resource, SHADER_RESOURCE);
     ROOM_CHECKS[0].fetch_add(1, Relaxed);
     let uploaded = staging.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
     list.room_check(RoomCheck {
