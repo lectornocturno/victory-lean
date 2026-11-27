@@ -1110,11 +1110,23 @@ pub(crate) fn recorded(started: crate::clock::Instant) {
 
 /// A submission is called on this thread (before it waits for the
 /// submission lock).
+/// Whether each submission asks the system for its thread's processor times
+/// (`VICTORY_SUBMIT_TIMES=1`; off by default): the log's "thread .. submitted"
+/// lines. Two such asks a submission cost the submitting thread ~1.6 ms a frame
+/// under Wine (run fps-rc1), so a play build does without them.
+fn submit_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_TIMES").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn submission_begins() {
     let now = now_us();
     INSIDE.fetch_add(1, Relaxed);
     if !SUBMITTED_SINCE.load(Relaxed) && !SUBMITTED_SINCE.swap(true, Relaxed) {
         add(C::UntilSubmitUs, now.saturating_sub(PRESENTED_AT.load(Relaxed)));
+    }
+    if !submit_times() {
+        return;
     }
     let (user, kernel) = thread_times();
     ENTERED.with(|e| e.set((user, kernel)));
@@ -1135,6 +1147,9 @@ pub(crate) fn submission_ends(lock: u64) {
     let now = now_us();
     INSIDE.fetch_sub(1, Relaxed);
     SUBMITTED_AT.store(now, Relaxed);
+    if !submit_times() {
+        return;
+    }
     let (user, kernel) = thread_times();
     let (u, k) = ENTERED.with(|e| e.get());
     LEFT.with(|l| l.set(Some((now, user, kernel))));
