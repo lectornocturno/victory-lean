@@ -708,9 +708,16 @@ pub(crate) fn place_ask(address: u64, end: u64) -> Option<(u64, u64, Placed)> {
             return Err(Why::Unverified);
         }
         let host = crate::host::host().ok_or(Why::NotReady)?;
+        #[cfg(feature = "diagnostics")]
+        let opening = AskOpening(crate::clock::Instant::now(), std::cell::Cell::new(false));
         let mirror = backing::backing().mirror(&pieces).map_err(mirror_why)?;
         let heap = open(&host.device, From::Part(mirror.base, bytes as usize)).map_err(|_| Why::HostRefused)?;
         let buffer = place(&host.device, &heap, 0, bytes).map_err(|_| Why::HostRefused)?;
+        #[cfg(feature = "diagnostics")]
+        {
+            opening.1.set(true);
+            drop(opening);
+        }
         let pages = if bytes > K64 as u64 { vec![0, bytes as usize - K64] } else { vec![0] };
         let placed = placed(buffer, Held::new(Keep::Own { _heap: heap, _mirror: Some(mirror) }, Class::Ask, at, bytes, 0));
         check::queue(&placed, at as usize, pages, true, since, recently_changed(at, bytes));
@@ -723,6 +730,35 @@ pub(crate) fn place_ask(address: u64, end: u64) -> Option<(u64, u64, Placed)> {
             turned_down(why)
         }
     }
+}
+
+/// Diagnostics: the mirrors of asks' own pages opened (mirror, heap and
+/// buffer), those that failed on the way, and the microseconds all took.
+#[cfg(feature = "diagnostics")]
+static ASK_OPENS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Times one opening of an ask's own mirror, counted when dropped (also
+/// when it fails on the way).
+#[cfg(feature = "diagnostics")]
+struct AskOpening(crate::clock::Instant, std::cell::Cell<bool>);
+
+#[cfg(feature = "diagnostics")]
+impl Drop for AskOpening {
+    fn drop(&mut self) {
+        ASK_OPENS[if self.1.get() { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+        ASK_OPENS[2].fetch_add(self.0.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
+/// The ask mirrors' part of the status line (diagnostics builds).
+fn ask_opens_line() -> String {
+    #[cfg(feature = "diagnostics")]
+    {
+        let [ok, failed, us] = [0, 1, 2].map(|i| ASK_OPENS[i].load(Ordering::Relaxed));
+        format!("; own-ask mirrors opened {ok} ({failed} failed on the way), {:.1} ms in all", us as f64 / 1000.0)
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    String::new()
 }
 
 /// The line of what is in place, every ten seconds.
@@ -753,7 +789,7 @@ pub(super) fn say() {
     let v = |i: usize| VERIFY[i].load(Ordering::Relaxed);
     tracing::info!(
         "title memory in place: {}; slabs open {} ({} MB), opened {} times ({:.1} ms each), let go idle {}; slab read-backs: {} the title's bytes, \
-         {} only zeros, {} other bytes; pin budget {} MB; copies instead, since the start: {}; {} let go because their memory changed; {}",
+         {} only zeros, {} other bytes{}; pin budget {} MB; copies instead, since the start: {}; {} let go because their memory changed; {}",
         classes.join(", "),
         s(0),
         s(1) >> 20,
@@ -763,6 +799,7 @@ pub(super) fn say() {
         v(0),
         v(1),
         v(2),
+        ask_opens_line(),
         limits::most() >> 20,
         if down.is_empty() { "none".to_owned() } else { down.join(", ") },
         LET_GO.load(Ordering::Relaxed),
