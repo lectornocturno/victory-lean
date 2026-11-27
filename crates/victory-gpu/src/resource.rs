@@ -1436,6 +1436,10 @@ pub(crate) fn room_cut(this: This, shares: Option<(u64, u64)>) -> Option<u32> {
         return None;
     }
     let r = resource(this);
+    // (`VICTORY_ROOM_CAP_RAW=1`: the size by the plain share too, as the
+    // first version did; for comparing the two.)
+    static RAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let share = if *RAW.get_or_init(|| std::env::var_os("VICTORY_ROOM_CAP_RAW").is_some_and(|v| v == "1")) { raw } else { share };
     let cap = match share {
         0..95 => 1024,
         95..98 => 512,
