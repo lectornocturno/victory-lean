@@ -1114,8 +1114,38 @@ fn room_check_left() -> bool {
         None => 0,
     });
     static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    n > 0 && TAKEN.fetch_add(1, Relaxed) < n
+    let left = n > 0 && TAKEN.fetch_add(1, Relaxed) < n;
+    if !left {
+        ROOM_CHECK_ON.store(false, Relaxed);
+    }
+    left
 }
+
+/// [`room_check_record`] for the texture pass, after it made `resource`
+/// readable on `list` (its upload in the list's prelude or in the list, not
+/// on the queue ahead): a host copy made smaller, held whole from its first
+/// level, is read back once the list has run.
+pub(crate) fn room_check_slot(list: &HostList, resource: This) {
+    if !ROOM_CHECK_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Some(copy) = crate::resource::made_copy(resource) else { return };
+    if !copy.reduced {
+        return;
+    }
+    let staging = {
+        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        map.as_ref().and_then(|m| m.get(&(resource as usize)).cloned())
+    };
+    let Some(staging) = staging else { return };
+    if staging.first != staging.level0 || staging.serial != copy.serial || !room_check_left() {
+        return;
+    }
+    room_check_record(list, resource, &copy.texture, &staging);
+}
+
+/// Whether `VICTORY_ROOM_CHECK` still has checks to take (cheap to ask).
+static ROOM_CHECK_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Since the start ([`room_check_left`]): checks recorded, compared, alike,
 /// differing, and differing where the title memory read now is not what

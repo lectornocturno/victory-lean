@@ -2971,6 +2971,9 @@ impl State {
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
                 readable(list, sampled.kind, view);
                 crate::texture::PICKING.set(None);
+                // `VICTORY_ROOM_CHECK`: a copy made smaller is read back
+                // after this list's uploads (prelude or in the list).
+                crate::texture::room_check_slot(list, resource);
             }
             // A failed or deferred staging allocation leaves this slot due.
             // Publishing it or marking it served would lose the only retry for
