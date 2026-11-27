@@ -415,16 +415,17 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            // What the GPU side keeps of it goes first: the whole
-            // reservation, region by region.
-            victory_gpu::title_memory_freed(address as usize, reservation_bytes(address as usize));
+            // What the GPU side keeps in place there goes first: the
+            // whole reservation, region by region.
+            victory_gpu::title_memory_freeing(address as usize, reservation_bytes(address as usize));
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
-        // The block may be given out again at once.
-        victory_gpu::title_memory_freed(user as usize, size - align);
+        // The block may be given out again at once: nothing stays in
+        // place over it.
+        victory_gpu::title_memory_freeing(user as usize, size - align);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
