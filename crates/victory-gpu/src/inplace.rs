@@ -315,7 +315,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
 
 /// Opens view memory `[start, start + len)` through a mirror of its 64 KiB
 /// pages (holes filled) and places one buffer over them.
-fn place_view(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Why> {
+fn place_view(device: &ID3D12Device, start: u64, len: u64, since: u64) -> Result<Placed, Why> {
     let at = start & !(K64 as u64 - 1);
     let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
     let pieces = view_pieces(at as usize, bytes as usize).ok_or(Why::NotViewOrPrivate)?;
@@ -327,7 +327,7 @@ fn place_view(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Why
     let heap = open(device, From::Part(mirror.base, bytes as usize)).map_err(|_| Why::HostRefused)?;
     let check = checked_pages(&pieces, at as usize);
     let placed = placed_over(device, heap, at, bytes, start - at, Class::View, Some(mirror)).map_err(|_| Why::HostRefused)?;
-    check::queue(&placed, at as usize, check);
+    check::queue(&placed, at as usize, check, true, since);
     Ok(placed)
 }
 
@@ -364,6 +364,8 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if !wanted(window) {
         return None;
     }
+    // Changes from here on make the region's check skip it.
+    let since = changes();
     let Some(facts) = facts() else {
         return turned_down(Why::NotReady);
     };
@@ -382,7 +384,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         if !facts.mirrors {
             return turned_down(Why::NoMirrors);
         }
-        return match place_view(&host.device, start, len) {
+        return match place_view(&host.device, start, len, since) {
             Ok(placed) => Some(placed),
             Err(why) => turned_down(why),
         };
@@ -395,7 +397,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     }
     match place_part(&host.device, start, len) {
         Ok(placed) => {
-            check::queue(&placed, at, vec![0, bytes - K64]);
+            check::queue(&placed, at, vec![0, bytes - K64], false, since);
             Some(placed)
         }
         Err(None) => turned_down(Why::PrivateNotReadWrite),
@@ -616,6 +618,9 @@ mod check {
         pages: Vec<usize>,
         since: u64,
         written: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// What the title showed at each checked page when it was opened.
+        shown: Vec<Option<Vec<backing::Piece>>>,
+        view: bool,
     }
 
     // SAFETY: the buffer is a free-threaded COM object; the rest is data.
@@ -671,8 +676,8 @@ mod check {
             COUNTS[4].fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let (mut zeros, mut differ) = (0usize, 0usize);
-        for &page in &item.pages {
+        let (mut zeros, mut differ, mut cpu_zero, mut moved, mut bad) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        for (k, &page) in item.pages.iter().enumerate() {
             let title = item.at + page;
             let mut before = vec![0u8; K64];
             crate::host::copy_mapped(before.as_mut_ptr(), title as *const u8, K64, false);
@@ -682,9 +687,17 @@ mod check {
             };
             let mut after = vec![0u8; K64];
             crate::host::copy_mapped(after.as_mut_ptr(), title as *const u8, K64, false);
+            let was = (zeros, differ);
             for i in 0..K64 {
                 if got[i] != before[i] && got[i] != after[i] {
                     if got[i] == 0 { zeros += 1 } else { differ += 1 }
+                }
+            }
+            if (zeros, differ) != was {
+                bad += 1;
+                cpu_zero += before.iter().filter(|&&b| b == 0).count();
+                if item.view && view_pieces(title, K64) != item.shown.get(k).cloned().flatten() {
+                    moved += 1;
                 }
             }
         }
@@ -701,13 +714,13 @@ mod check {
             COUNTS[if written { 3 } else { 2 }].fetch_add(1, Ordering::Relaxed);
             static TOLD: AtomicU64 = AtomicU64::new(0);
             if TOLD.fetch_add(1, Ordering::Relaxed) < 16 {
-                tracing::warn!(zeros, differ, written, "title memory in place: the card read other bytes than the CPU");
+                tracing::warn!(zeros, differ, written, view = item.view, bad_pages = bad, cpu_zero, shows_other_pages_now = moved, "title memory in place: the card read other bytes than the CPU");
             }
         }
     }
 
     /// A region just opened: checked if it is the n-th.
-    pub(super) fn queue(placed: &Placed, at: usize, pages: Vec<usize>) {
+    pub(super) fn queue(placed: &Placed, at: usize, pages: Vec<usize>, view: bool, since: u64) {
         let n = every();
         if n == 0 || pages.is_empty() {
             return;
@@ -718,7 +731,8 @@ mod check {
         }
         // The buffer begins at `at` (a 64 KiB line): page offsets are the
         // same in it and in title memory.
-        let item = Item { buffer: placed.buffer.clone(), at, pages, since: changes(), written: placed.held.written.clone() };
+        let shown = pages.iter().map(|&page| if view { view_pieces(at + page, K64) } else { None }).collect();
+        let item = Item { buffer: placed.buffer.clone(), at, pages, since, written: placed.held.written.clone(), shown, view };
         if let Some(tx) = sender() {
             let _ = tx.send((0, item));
         }
