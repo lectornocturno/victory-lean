@@ -1502,6 +1502,19 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
+/// `VICTORY_SAMPLER_PAD=1`: host sampler heaps back all 2,048 slots (see
+/// [`HostHeap::new`]). Read once; heaps made earlier keep their size.
+fn sampler_pad() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_SAMPLER_PAD").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_SAMPLER_PAD=1: sampler heaps padded to 2048 null-filled slots");
+        }
+        on
+    })
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -1535,7 +1548,27 @@ impl HostHeap {
         };
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
         let extra = if sampler { 0 } else { dynamic_slots(count, null) };
-        let (heap, count, size) = if null == 0 {
+        // Shaders clamp sampler indices to 2,047 (`heap_handle_at`), not to
+        // the bound heap's count: with a smaller title heap an index past
+        // its count reads past the host heap (vkd3d-proton pads sampler
+        // heaps only under its robustness quirks). `VICTORY_SAMPLER_PAD=1`
+        // backs every sampler heap with all 2,048 slots, the ones past the
+        // title's count null point samplers (`fill_null` below).
+        let pad = sampler && sampler_pad();
+        #[cfg(feature = "diagnostics")]
+        if sampler {
+            tracing::info!(count, padded = pad, "host sampler heap");
+        }
+        let (heap, count, size) = if pad {
+            const SAMPLERS: u32 = 2048;
+            match make(SAMPLERS) {
+                Ok(heap) => (heap, count.min(SAMPLERS - 1), SAMPLERS),
+                Err(e) => {
+                    tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
+                    return None;
+                }
+            }
+        } else if null == 0 {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
                 Err(e) => {
