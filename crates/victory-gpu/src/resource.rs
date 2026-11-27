@@ -1413,6 +1413,18 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// all zeros from a first stage that held light (run 88).
 /// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
 /// of one level and one layer, as at first.
+/// Whether `this` is a texture the title placed in memory it fills (the
+/// kind [`alias_of`] looks at; `crate::cast`).
+#[cfg(windows)]
+pub(crate) fn placed_filled(this: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    r.host.placed.load(Relaxed) && fills(&r.desc)
+}
+
 #[cfg(windows)]
 pub(crate) fn alias_of(this: This) -> Option<This> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2725,6 +2737,7 @@ fn hand_out_resource(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(resource.data() as u64, at);
+            crate::cast::target_moved(resource.data() as u64);
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -2752,8 +2765,10 @@ impl Drop for Resource {
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
+                    crate::cast::target_moved(at);
                 }
             }
+            crate::cast::forget(address);
         }
         let made = self
             .host

@@ -46,7 +46,7 @@ pub(crate) fn mode() -> u8 {
 /// such views made on their own texture (that view keeps its copies), reads
 /// with the copy left out, reads with it recorded; check: compared, differing,
 /// left out (volumes, or more than 16 MB).
-static COUNTS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+static COUNTS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
 fn add(i: usize) {
     COUNTS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -141,52 +141,101 @@ fn castable(texture: &ID3D12Resource) -> bool {
     unsafe { texture.GetPrivateData(&CASTABLE, &mut size, Some((&raw mut byte).cast())) }.is_ok() && byte == 1
 }
 
-/// Placed views that have a slot made on their own texture (those keep
-/// their copies; title objects, by address).
-static UNCAST: std::sync::Mutex<Option<std::collections::HashSet<usize>>> = std::sync::Mutex::new(None);
+/// What the slots of a placed view were made on (title objects, by
+/// address; only views the title placed in memory it fills, the kind
+/// `crate::resource::alias_of` looks at): the written texture's host
+/// texture (its address), or its own texture (`None`: that view keeps its
+/// copies until it is gone). A view with no record has had no slot made
+/// with the switch on: its reads keep their copies too.
+static VIEWS: std::sync::Mutex<Option<std::collections::HashMap<usize, Option<usize>>>> = std::sync::Mutex::new(None);
 
-fn uncast(placed: usize) -> bool {
-    UNCAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(&placed))
+fn record(placed: usize) -> Option<Option<usize>> {
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&placed).copied())
+}
+
+fn note(placed: usize, on: Option<usize>) {
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(placed, on);
+}
+
+/// The title let go of `placed`: its record goes.
+pub(crate) fn forget(placed: usize) {
+    if mode() != 0
+        && let Some(m) = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        m.remove(&placed);
+    }
 }
 
 /// For a slot of the title's view (`placed`, read in `format`) placed over
 /// the memory of `source`, which the host writes: the written texture, if the
 /// slot reads it through a view in `format` (castable, a pair's read format,
-/// the switch on). Otherwise the slot shows `placed` as before, and that view
-/// keeps its copies for the run.
+/// the switch on, and no slot of the view was made on its own texture).
+/// Otherwise the slot shows `placed` as before, and the view keeps its
+/// copies.
 pub(crate) fn slot_texture(placed: usize, source: usize, format: DXGI_FORMAT) -> Option<ID3D12Resource> {
     if !matches!(mode(), 1 | 2) {
+        return None;
+    }
+    if record(placed) == Some(None) {
+        add(3);
         return None;
     }
     let found = crate::resource::host_resource(source as crate::object::This)
         .filter(|t| castable(t) && PAIRS.iter().any(|p| p.1 == format))
         .cloned();
-    if found.is_some() {
-        add(2);
-    } else {
-        add(3);
-        UNCAST.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(placed);
+    match &found {
+        Some(t) => {
+            add(2);
+            note(placed, Some(t.as_raw() as usize));
+        }
+        None => {
+            add(3);
+            note(placed, None);
+        }
     }
     found
 }
 
-/// A slot of view `placed` made on its own texture, read in `format`
-/// (no written texture known for it then): if a pair reads in that format,
-/// the view keeps its copies for the run.
+/// A slot of view `placed` made on its own texture, read in `format`: if
+/// it is a view of the kind cast slots are made for, it keeps its copies
+/// until it is gone.
 pub(crate) fn own_slot(placed: usize, format: DXGI_FORMAT) {
-    if matches!(mode(), 1 | 2) && PAIRS.iter().any(|p| p.1 == format) {
+    if matches!(mode(), 1 | 2)
+        && PAIRS.iter().any(|p| p.1 == format)
+        && crate::resource::placed_filled(placed as crate::object::This)
+    {
         add(3);
-        UNCAST.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(placed);
+        note(placed, None);
     }
 }
 
 /// Whether a read of the title's view `placed` over the memory of `source`
-/// goes to the written texture through its slots (no slot of it shows
-/// `placed`), so its copy can be left out.
+/// goes to the written texture through its slots, so its copy can be left
+/// out: every slot of the view was made on the written texture, and that is
+/// `source`'s host texture now. A view whose slots show an older written
+/// texture (the title made another one at that address since) is counted
+/// and keeps its copies until its slots are made again.
 pub(crate) fn reads_source(placed: usize, source: usize) -> bool {
-    matches!(mode(), 1 | 2)
-        && !uncast(placed)
-        && crate::resource::host_resource(source as crate::object::This).is_some_and(castable)
+    if !matches!(mode(), 1 | 2) {
+        return false;
+    }
+    let Some(Some(on)) = record(placed) else { return false };
+    match crate::resource::host_resource(source as crate::object::This) {
+        Some(t) if t.as_raw() as usize == on => castable(t),
+        _ => {
+            add(9);
+            false
+        }
+    }
+}
+
+/// With the switch on: a texture the host writes came or went at `address`;
+/// the slots of views placed there are made again (on the texture that is
+/// there now).
+pub(crate) fn target_moved(address: u64) {
+    if matches!(mode(), 1 | 2) {
+        crate::descriptor::host::levels_changed(address);
+    }
 }
 
 /// Whether the copy of a view that [`reads_source`] is still recorded: never
@@ -252,8 +301,8 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "castable views (VICTORY_CAST_VIEWS), per frame: {:.2} textures made castable, {:.2} refused; slots {:.2} on the \
          written texture, {:.2} on their own; reads {:.1} with no copy, {:.1} with the copy; check: {} compared, {} \
-         differ, {} too big (since the last line)",
-        f(0), f(1), f(2), f(3), f(4), f(5), c[6], c[7], c[8]
+         differ, {} too big (since the last line); {} reads of views whose slots show an older written texture",
+        f(0), f(1), f(2), f(3), f(4), f(5), c[6], c[7], c[8], c[9]
     );
 }
 
