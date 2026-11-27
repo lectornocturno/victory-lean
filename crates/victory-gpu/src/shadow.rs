@@ -4923,9 +4923,6 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         let mut map = RUNS.write().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<(u64, u64)> =
             map.range((at.saturating_sub(RUN_MOST), 0)..(end, 0)).filter(|(key, _)| key.0 + key.1 > at).map(|(key, _)| *key).collect();
-        for key in &keys {
-            crate::inplace::let_go_changed(key.0, key.1);
-        }
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     {
@@ -4935,9 +4932,6 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
-        for key in &keys {
-            crate::inplace::let_go_changed(key.0, key.1);
-        }
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     {
@@ -4945,10 +4939,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         let mut map = buffers();
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
-                if let Some(shadow) = entry.shadow.take() {
-                    crate::inplace::let_go_changed(shadow.start, shadow.len);
-                    gone.push(shadow);
-                }
+                gone.extend(entry.shadow.take());
             }
         }
     }
@@ -4962,6 +4953,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// For the in-place census (`crate::inplace`): the title buffers (start,
 /// bytes, false) and the windows outside buffers that have a copy (start,
 /// bytes, true).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
@@ -5048,24 +5040,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
         let size = len.next_multiple_of(1 << 16);
-        // In place, if asked for and the memory can be opened
-        // (`crate::inplace::place_for`): the buffer is the title's own
-        // memory. Not the big ones `cards` puts in the card's memory: those
-        // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
-        if !big && crate::inplace::wanted(false) {
-            let since = crate::inplace::changes();
-            if let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-                // (Under the buffers' lock: a change meanwhile cannot let
-                // it go, so it is not kept.)
-                if crate::inplace::changed_since(since, key.0, len) {
-                    crate::inplace::changed_meanwhile();
-                } else {
-                    entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-                    return entry.shadow.clone();
-                }
-            }
-        }
+        // (Title buffers are always copies here: opening them in place is a
+        // later stage, and must not open under this lock.)
         let (buffer, data) = host()?.shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
@@ -5327,8 +5303,8 @@ static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::
 /// exactly where the title remaps ([`in_place_let_go`]) and when idle.
 static RUNS: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
-/// The longest run (`crate::inplace`'s reach both ways).
-const RUN_MOST: u64 = 16 << 20;
+/// The longest run.
+const RUN_MOST: u64 = crate::inplace::RUN_MOST;
 
 /// The run in place that holds `[address, end)` (an ask without a size:
 /// `address`), placed now if none does and the ask lies in one run of a
@@ -5378,7 +5354,7 @@ fn run(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
-/// Runs held by nothing and idle for half a minute go (placed again in
+/// Runs held by nothing and idle for `inplace::limits::RUN_IDLE_MS` go (placed again in
 /// microseconds when asked for).
 fn let_go_idle_runs() {
     let gone: Vec<Arc<Shadow>> = {
@@ -5386,7 +5362,9 @@ fn let_go_idle_runs() {
         let keys: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
-                Arc::strong_count(s) == 1 && crate::host::long_ago(s.used.load(Ordering::Relaxed), 30_000, 4) && crate::host::references(&s.buffer) == 1
+                Arc::strong_count(s) == 1
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), crate::inplace::limits::RUN_IDLE_MS, 4)
+                    && crate::host::references(&s.buffer) == 1
             })
             .map(|(k, _)| *k)
             .collect();
@@ -5398,7 +5376,6 @@ fn let_go_idle_runs() {
 }
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
-    crate::inplace::ask_seen(address, end, unsized_ask);
     if let Some(shadow) = run(address, end, unsized_ask) {
         return Some(shadow);
     }

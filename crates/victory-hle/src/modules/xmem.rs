@@ -578,7 +578,6 @@ impl Drop for Section {
         victory_gpu::title_memory_section_gone(self.handle as usize);
         // Native views keep the file alive on their own.
         if let Some(&Some(fd)) = self.fd.get() {
-            victory_gpu::native::file_gone(self.handle as usize);
             linux_helper::close(fd);
         }
         // SAFETY: our handle; views keep the section alive on their own.

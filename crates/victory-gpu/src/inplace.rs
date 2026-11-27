@@ -1,10 +1,29 @@
 //! Title memory as the card's own memory: a host heap opened on memory
 //! the title already has, and a buffer placed in it, so that shaders read
 //! and write the title's bytes themselves and no host copy stands between
-//! (the console's one memory). This file holds the two openings Direct3D
-//! has, a probe that says what this PC's driver makes of them
-//! (`VICTORY_INPLACE_PROBE`), and a census of which title memory could be
-//! opened.
+//! (the console's one memory).
+//!
+//! `VICTORY_INPLACE` (unset or 0: off, every window is a copy, the
+//! force-copies switch; 1: on; `views` or `private`: only that kind). What
+//! is opened in place, in [`place`]:
+//! - view memory (the page pool's views) by section offset: an ask that
+//!   lies in one run of a section is a buffer placed in a heap opened on a
+//!   stretch ("slab") of one mirror of the whole section. A remap changes
+//!   only which offset an address answers to: the runs over it are let go,
+//!   the slabs stay (a section's page is the same page wherever the title
+//!   shows it, as on the console).
+//! - view memory that is not one run (scattered pages): a mirror of the
+//!   ask's own pages and a heap on it, up to [`limits::ASK_MOST`].
+//! - private memory (`XMemVirtualAlloc`'s) under a window: at the title's
+//!   own address, after a check of every region of it.
+//!
+//! Everything else, and every refusal, is the copy, with its reason
+//! counted. The platform part (where view memory is, mirrors) is
+//! [`backing`]; what the host and driver take is measured at the start
+//! ([`startup`]) and on every slab opened ([`place`]). The test compare
+//! (`VICTORY_INPLACE_CHECK`) is [`check`]; the probe and census of the
+//! openings (`VICTORY_INPLACE_PROBE`, diagnostics builds) are [`probe`].
+//! The pin budget is `VICTORY_INPLACE_MB` ([`limits::most`]).
 //!
 //! What the Direct3D runtime and the kernel answer, measured on this PC
 //! with the software adapter (the rules are theirs, not the adapter's;
@@ -34,6 +53,14 @@
 //!   decommit, release or protect the pages in it (`VirtualFree` and
 //!   `VirtualProtect` fail with error 87), nor unmap a view in it. Pages
 //!   outside the opened part are free to change.
+//!
+//! On Linux under Wine (vkd3d-proton, measured on the NVIDIA card): both
+//! address openings take any range whose every page is present and
+//! writable when it is opened (also across allocations, also a shared
+//! file mapping), and refuse otherwise by handing out other memory with no
+//! error; pages the title already has are not counted again; protecting,
+//! remapping or unmapping the pages afterwards leaves the card on the
+//! pages it was given.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -49,1079 +76,117 @@ use windows::core::{Interface, s};
 use windows_sys::Win32::System::Memory as mem;
 
 mod backing;
+mod check;
+mod place;
+#[cfg(feature = "diagnostics")]
+mod probe;
+mod startup;
+
+pub use place::title_memory_freeing;
+pub(crate) use place::{Held, Placed, RUN_MOST, changed_meanwhile, changed_since, changes, is_view, place_ask, place_for, place_run, runs_wanted, wanted};
 
 /// The unit heaps and placed buffers are cut on, and the console's page.
 const K64: usize = 64 << 10;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
-/// `VICTORY_INPLACE_PROBE`: 0 (unset) nothing; 1 the probe on memory of
-/// its own at the first sweep, and the census 30 and 150 seconds later;
-/// 2 also opens one part of the title's own memory for a moment at the
-/// first census; 3 also title view memory under native remap, at its
-/// address and through mirrors, at both censuses ([`native_part`]); 4
-/// levels 1-2 and a sampled count of what the asks for windows are
-/// ([`ask_seen`]).
-pub(crate) fn probe_level() -> u8 {
-    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE_PROBE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+/// What `VICTORY_INPLACE` turns on: (view memory, private memory).
+fn kinds() -> (bool, bool) {
+    static KINDS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *KINDS.get_or_init(|| match std::env::var("VICTORY_INPLACE").as_deref().map(str::trim) {
+        Ok("1") => (true, true),
+        Ok("views") => (true, false),
+        Ok("private") => (false, true),
+        _ => (false, false),
+    })
 }
 
-/// `VICTORY_INPLACE`: 0 (unset) off: every window and title buffer is a
-/// copy (the force-copies switch). 1: windows of title memory outside
-/// buffers are the title's memory in place where it can be opened
-/// ([`place_for`]); 2: title buffers too, except the big ones in the
-/// card's memory.
-///
-/// Two kinds of memory are opened, each with its own switch:
-/// - view memory (the page pool's views), `VICTORY_INPLACE_VIEWS=0` off:
-///   through a mirror ([`backing`]), the title's pages mapped again at an
-///   address of ours, holes filled; any mix of views, scattered or not.
-/// - private memory (`XMemVirtualAlloc`'s), `VICTORY_INPLACE_PRIVATE=0`
-///   off: at the title's own address, if every page of the range is
-///   committed read-write ([`private_ready`]), with the write watching's
-///   asking held and every page written once before the heap is opened, so
-///   that the driver finds each page writable ([`open_private`]).
-///
-/// What the driver takes is measured once at the start ([`Facts`]); until
-/// then, and if a check there fails, everything is a copy.
-///
-/// Where the card writes such memory the write is declared as a copy's
-/// is (`Shadow::gpu_writes`): submissions not yet run hold off what reads
-/// that memory on the CPU, as for copies (`host::late`), and when they are
-/// done the other copies of those bytes are told ([`crate::watch::landing`]).
-///
-/// shortcut: while private memory is in place the title can still free,
-/// decommit or protect it on this host (the probe shows it); the card then
-/// keeps the pages it had until the region is let go, which the title's
-/// free and the runtime's unmapping do ([`title_memory_freeing`]).
-pub(crate) fn level() -> u8 {
-    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+/// Whether anything is opened in place this run.
+pub(crate) fn on() -> bool {
+    let (views, private) = kinds();
+    views || private
 }
 
-fn switch_on(name: &str) -> bool {
-    std::env::var_os(name).is_none_or(|v| v != "0")
-}
-
-/// `VICTORY_INPLACE_VIEWS` (on with [`level`]): view memory through mirrors.
-fn views_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| switch_on("VICTORY_INPLACE_VIEWS"))
-}
-
-/// `VICTORY_INPLACE_PRIVATE` (on with [`level`]): private memory at its address.
-fn private_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| switch_on("VICTORY_INPLACE_PRIVATE"))
-}
-
-/// The most title memory in place at once, in bytes (`VICTORY_INPLACE_MB`,
-/// 8192). Opening locks the pages in the PC's memory, also those the title
-/// never touched (pages it touched are not counted twice: measured).
-fn most() -> u64 {
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| std::env::var("VICTORY_INPLACE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(8192) << 20)
-}
-
-/// The kinds of memory opened.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Class {
-    /// View memory, through a mirror.
-    View = 0,
-    /// Private memory, at the title's address.
-    Private = 1,
-    /// View memory in one run of a section, in a slab ([`place_run`]).
-    Run = 2,
-}
-
-const CLASSES: [&str; 3] = ["view memory through mirrors", "private memory", "view memory by section offset"];
-
-/// Per class: regions in place now, their bytes, regions the card wrote
-/// since they were opened (now).
-static NOW: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
-
-/// Why an ask took the copy, since the start, in the order of [`REASONS`].
-#[derive(Clone, Copy)]
-enum Why {
-    ClassOff,
-    NotReady,
-    NotViewOrPrivate,
-    PrivateNotReadWrite,
-    NoFile,
-    MirrorRefused,
-    HostRefused,
-    OverMost,
-    Changed,
-    NoMirrors,
-    Unsteady,
-}
-
-const REASONS: [&str; 11] = [
-    "class switched off",
-    "start-up check not passed (yet)",
-    "neither view memory nor private memory",
-    "private memory not committed read-write throughout",
-    "a section's file unknown",
-    "mirror refused",
-    "the host refused the open",
-    "over VICTORY_INPLACE_MB",
-    "the memory changed while it was opened",
-    "no mirrors on this platform",
-    "its memory changes often (a copy follows changes for less)",
-];
-
-static TURNED_DOWN: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
-
-/// Regions let go because their memory changed, by (start, bytes): (times
-/// in the current spell, when the spell began, copies until). Memory the
-/// title remaps again and again costs a new mirror and heap each time (a
-/// millisecond or more, on the thread that records), where a copy only
-/// copies the pages that changed: a region let go twice within ten seconds
-/// is a copy for the next `VICTORY_INPLACE_STEADY_S` seconds (60).
-static UNSTEADY: std::sync::Mutex<Option<std::collections::HashMap<(u64, u64), (u32, u64, u64)>>> = std::sync::Mutex::new(None);
-
-fn steady_ms() -> u64 {
-    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("VICTORY_INPLACE_STEADY_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60) * 1000)
-}
-
-/// The region `(start, bytes)` in place was let go because its memory changed.
-pub(crate) fn let_go_changed(start: u64, bytes: u64) {
-    let now = crate::host::now_ms();
-    let mut map = UNSTEADY.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(Default::default);
-    if map.len() > 65_536 {
-        map.retain(|_, e| e.2 > now || now < e.1 + 10_000);
-    }
-    let e = map.entry((start, bytes)).or_insert((0, now, 0));
-    if now >= e.1 + 10_000 {
-        *e = (0, now, e.2);
-    }
-    e.0 += 1;
-    if e.0 >= 2 {
-        e.2 = now + steady_ms();
-    }
-}
-
-/// Whether the region `(start, bytes)` is to stay a copy for now.
-fn unsteady(start: u64, bytes: u64) -> bool {
-    let map = UNSTEADY.lock().unwrap_or_else(|e| e.into_inner());
-    map.as_ref().and_then(|m| m.get(&(start, bytes))).is_some_and(|e| e.2 > crate::host::now_ms())
-}
-/// Regions let go because their memory changed.
-static LET_GO: AtomicU64 = AtomicU64::new(0);
-/// View memory opened: microseconds making mirrors, opening heaps, placing
-/// buffers; pieces; regions (since the start).
-static COST: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-/// Mirrors released: microseconds, and how many.
-pub(crate) static RELEASED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-fn turned_down<T>(why: Why) -> Option<T> {
-    TURNED_DOWN[why as usize].fetch_add(1, Ordering::Relaxed);
-    None
-}
-
-/// What keeps title memory in place: the heap, the bytes from the buffer's
-/// first byte to the title memory's first, and the mirror if the heap is
-/// opened on one (released after the heap).
-pub(crate) struct Held {
-    /// Kept alive (the card's memory is the title's while it stands).
-    _heap: ID3D12Heap,
-    pub(crate) bias: u64,
-    class: Class,
-    at: u64,
-    bytes: u64,
-    id: u64,
-    written: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Dropped after `heap` (field order).
-    _mirror: Option<backing::Mirror>,
-    /// The slab the heap is, for [`place_run`]'s buffers.
-    _slab: Option<std::sync::Arc<Slab>>,
-}
-
-impl Held {
-    /// The card writes this region (declared by a list): counted once.
-    pub(crate) fn written(&self) {
-        if !self.written.swap(true, Ordering::Relaxed) {
-            NOW[self.class as usize][2].fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        ranges_mut().0.remove(&(self.at, self.id));
-        let now = &NOW[self.class as usize];
-        now[0].fetch_sub(1, Ordering::Relaxed);
-        now[1].fetch_sub(self.bytes, Ordering::Relaxed);
-        if self.written.load(Ordering::Relaxed) {
-            now[2].fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-}
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-/// The title memory in place now, by (start, id): end; and the longest.
-type Ranges = (BTreeMap<(u64, u64), u64>, u64);
-static RANGES: std::sync::RwLock<Ranges> = std::sync::RwLock::new((BTreeMap::new(), 0));
-
-fn ranges_mut() -> std::sync::RwLockWriteGuard<'static, Ranges> {
-    RANGES.write().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Whether anything in place touches `[at, at + len)` (a quick look before
-/// the tables are taken: the title frees small blocks very often).
-fn in_place_over(at: u64, len: u64) -> bool {
-    let r = RANGES.read().unwrap_or_else(|e| e.into_inner());
-    let end = at.saturating_add(len);
-    r.0.range((at.saturating_sub(r.1), 0)..(end, 0)).any(|(_, &e)| e > at)
-}
-
-/// A buffer placed over title memory, and what keeps it.
-pub(crate) struct Placed {
-    pub(crate) buffer: ID3D12Resource,
-    pub(crate) held: Held,
-    /// The host GPU address of the title memory's first byte.
-    pub(crate) gpu: u64,
-}
-
-fn placed_over(device: &ID3D12Device, heap: ID3D12Heap, at: u64, bytes: u64, bias: u64, class: Class, mirror: Option<backing::Mirror>) -> windows::core::Result<Placed> {
-    let buffer = place(device, &heap, 0, bytes)?;
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    {
-        let mut r = ranges_mut();
-        r.0.insert((at, id), at + bytes);
-        r.1 = r.1.max(bytes);
-    }
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + bias;
-    let now = &NOW[class as usize];
-    now[0].fetch_add(1, Ordering::Relaxed);
-    now[1].fetch_add(bytes, Ordering::Relaxed);
-    let held = Held { _heap: heap, bias, class, at, bytes, id, written: Default::default(), _mirror: mirror, _slab: None };
-    Ok(Placed { buffer, held, gpu })
-}
-
-/// Whether every page of `[at, at + len)` is private memory, committed and
-/// read-write (nothing more, no guard), all in one allocation unless the
-/// host takes ranges across allocations ([`Facts::across`]). Asks Windows
-/// once per region of pages that share a state.
-pub(crate) fn private_ready(at: usize, len: usize, across: bool) -> bool {
-    let end = at.saturating_add(len);
-    let (mut q, mut first) = (at, None);
-    while q < end {
-        // SAFETY: plain data filled in by the query.
-        let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        let n = unsafe { crate::native::VirtualQuery(q as *const c_void, &mut info, size_of_val(&info)) };
-        if n == 0 || info.State != mem::MEM_COMMIT || info.Type != mem::MEM_PRIVATE || info.Protect != mem::PAGE_READWRITE || info.RegionSize == 0 {
-            return false;
-        }
-        let base = info.AllocationBase as usize;
-        if !across && *first.get_or_insert(base) != base {
-            return false;
-        }
-        q = (info.BaseAddress as usize).saturating_add(info.RegionSize);
-    }
-    true
-}
-
-/// Opens private memory `[at, at + len)` (64 KiB lines) at its own address.
-/// While the write watching's asking of those pages is held (an asking
-/// makes watched pages read-only again on this host), the range is checked
-/// ([`private_ready`]) and each 4 KiB page written once by an atomic add of
-/// zero (it changes no byte, also beside the title's own writes) so that
-/// the host makes it writable: the driver locks only writable pages, and
-/// in place of others the host may hand out other memory without a word.
-/// `Err(None)` if the range is not ready (nothing asked of the host).
-fn open_private(device: &ID3D12Device, at: usize, len: usize, across: bool) -> Result<ID3D12Heap, Option<windows::core::Error>> {
-    let _asking = crate::watch::hold_pages(at, at + len);
-    if !private_ready(at, len, across) {
-        return Err(None);
-    }
-    for page in (at..at + len).step_by(4096) {
-        // SAFETY: committed read-write memory (checked above, and the
-        // title's frees are held off by nothing: a free between the check
-        // and here faults like any title write to freed memory would, and
-        // is caught by the change log afterwards).
-        unsafe { std::sync::atomic::AtomicU8::from_ptr(page as *mut u8).fetch_add(0, Ordering::Relaxed) };
-    }
-    open(device, From::Part(at, len)).map_err(Some)
-}
-
-/// Opens the 64 KiB pages that hold private title memory `[start, start +
-/// len)` at its address and places one buffer over all of them. `Err` with
-/// nothing if the memory is not ready (nothing was asked of the host), with
-/// the host's error if it refused.
-pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
-    let at = start & !(K64 as u64 - 1);
-    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
-    let across = facts().is_some_and(|f| f.across);
-    let heap = open_private(device, at as usize, bytes as usize, across)?;
-    placed_over(device, heap, at, bytes, start - at, Class::Private, None).map_err(Some)
-}
-
-/// Opens view memory `[start, start + len)` through a mirror of its 64 KiB
-/// pages (holes filled) and places one buffer over them.
-fn place_view(device: &ID3D12Device, start: u64, len: u64, since: u64) -> Result<Placed, Why> {
-    let at = start & !(K64 as u64 - 1);
-    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
-    let pieces = view_pieces(at as usize, bytes as usize).ok_or(Why::NotViewOrPrivate)?;
-    let t0 = crate::clock::Instant::now();
-    let mirror = backing::backing().mirror(&pieces).map_err(|e| match e {
-        backing::NoMirror::Unsupported => Why::NoMirrors,
-        backing::NoMirror::NoFile => Why::NoFile,
-        backing::NoMirror::Refused => Why::MirrorRefused,
-    })?;
-    let t1 = crate::clock::Instant::now();
-    let heap = open(device, From::Part(mirror.base, bytes as usize)).map_err(|_| Why::HostRefused)?;
-    let t2 = crate::clock::Instant::now();
-    let check = checked_pages(&pieces, at as usize);
-    let placed = placed_over(device, heap, at, bytes, start - at, Class::View, Some(mirror)).map_err(|_| Why::HostRefused)?;
-    let us = |a: crate::clock::Instant, b: crate::clock::Instant| b.duration_since(a).as_micros() as u64;
-    let t3 = crate::clock::Instant::now();
-    for (i, v) in [us(t0, t1), us(t1, t2), us(t2, t3), pieces.len() as u64].into_iter().enumerate() {
-        COST[i].fetch_add(v, Ordering::Relaxed);
-    }
-    COST[4].fetch_add(1, Ordering::Relaxed);
-    check::queue(&placed, at as usize, check, true, since, false);
-    Ok(placed)
-}
-
-/// For the check: the first and the last 64 KiB page of the range that the
-/// title shows (offsets from `at`).
-fn checked_pages(pieces: &[backing::Piece], _at: usize) -> Vec<usize> {
-    let (mut offset, mut shown) = (0, Vec::new());
-    for piece in pieces {
-        if let backing::Piece::Section { bytes, .. } = *piece {
-            shown.push(offset);
-            shown.push(offset + bytes - K64);
-        }
-        offset += piece.bytes();
-    }
-    let (first, last) = (shown.first().copied(), shown.last().copied());
-    let mut out: Vec<usize> = first.into_iter().chain(last).collect();
-    out.dedup();
-    out
-}
-
-// View memory by section offset: the card reads a section's pages through
-// heaps opened on stretches ("slabs") of one mirror of the whole section,
-// which no remap changes (a page of a section is the same page whatever
-// address the title shows it at, as on the console). An ask that lies in
-// one run of a section is a buffer placed in the slab at the run's offset:
-// no mirror and no heap per ask. A remap changes only which offset an
-// address answers to: the runs over the remapped addresses are let go and
-// the next ask places a new buffer (microseconds); the slabs stay.
-
-/// The longest run made around an ask, each way from it.
-const RUN_REACH: usize = 8 << 20;
-
-/// A heap opened on a stretch of a section's mirror.
-pub(crate) struct Slab {
-    heap: ID3D12Heap,
-    bytes: u64,
-    /// `crate::host::moment` of the last buffer placed in it.
-    used: AtomicU64,
-}
-
-impl Drop for Slab {
-    fn drop(&mut self) {
-        SLABS[0].fetch_sub(1, Ordering::Relaxed);
-        SLABS[1].fetch_sub(self.bytes, Ordering::Relaxed);
-    }
-}
-
-/// Slabs open now and their bytes; slabs opened since the start and the
-/// microseconds that took; slabs let go idle.
-static SLABS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-
-/// A section's mirror (all of it) and its slabs by index.
-struct SectionMap {
-    mirror: backing::Mirror,
-    bytes: u64,
-    slabs: std::sync::Mutex<BTreeMap<u64, std::sync::Arc<Slab>>>,
-}
-
-static SECTION_MAPS: std::sync::RwLock<BTreeMap<usize, std::sync::Arc<SectionMap>>> = std::sync::RwLock::new(BTreeMap::new());
-
-/// Whether asks are placed by section offset ([`place_run`]).
-pub(crate) fn runs_wanted() -> bool {
-    level() >= 1 && views_on() && facts().is_some_and(|f| f.mirrors && f.slab > 0)
-}
-
-/// The mirror of all of section `section`, made at the first ask into it.
-fn section_map(section: usize) -> Result<std::sync::Arc<SectionMap>, Why> {
-    if let Some(map) = SECTION_MAPS.read().unwrap_or_else(|e| e.into_inner()).get(&section) {
-        return Ok(map.clone());
-    }
-    let bytes = views().sections.iter().find(|s| s.0 == section).map(|s| s.1).ok_or(Why::NotViewOrPrivate)?;
-    let bytes = bytes & !(K64 as u64 - 1);
-    let mut maps = SECTION_MAPS.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = maps.get(&section) {
-        return Ok(map.clone());
-    }
-    let mirror = backing::backing().mirror(&[backing::Piece::Section { section, offset: 0, bytes: bytes as usize }]).map_err(|e| match e {
-        backing::NoMirror::Unsupported => Why::NoMirrors,
-        backing::NoMirror::NoFile => Why::NoFile,
-        backing::NoMirror::Refused => Why::MirrorRefused,
-    })?;
-    let map = std::sync::Arc::new(SectionMap { mirror, bytes, slabs: Default::default() });
-    maps.insert(section, map.clone());
-    Ok(map)
-}
-
-/// The section is gone: its mirror and slabs are let go (what is placed in
-/// a slab keeps it until it goes itself).
-fn section_maps_gone(section: usize) {
-    SECTION_MAPS.write().unwrap_or_else(|e| e.into_inner()).remove(&section);
-}
-
-/// The slab of `map` that holds `offset`, opened if it is not.
-fn slab_of(device: &ID3D12Device, map: &SectionMap, offset: u64, size: u64) -> Result<(u64, std::sync::Arc<Slab>), Why> {
-    let index = offset / size;
-    let mut slabs = map.slabs.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(slab) = slabs.get(&index) {
-        slab.used.store(crate::host::moment(), Ordering::Relaxed);
-        return Ok((index * size, slab.clone()));
-    }
-    let start = index * size;
-    let bytes = size.min(map.bytes - start);
-    if pinned() + bytes > most() {
-        return Err(Why::OverMost);
-    }
-    let started = crate::clock::Instant::now();
-    // (Under the section's slab lock: one open per slab, a few a run.)
-    let heap = open(device, From::Part(map.mirror.base + start as usize, bytes as usize)).map_err(|_| Why::HostRefused)?;
-    SLABS[2].fetch_add(1, Ordering::Relaxed);
-    SLABS[3].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-    SLABS[0].fetch_add(1, Ordering::Relaxed);
-    SLABS[1].fetch_add(bytes, Ordering::Relaxed);
-    let slab = std::sync::Arc::new(Slab { heap, bytes, used: AtomicU64::new(crate::host::moment()) });
-    slabs.insert(index, slab.clone());
-    Ok((start, slab))
-}
-
-/// Slabs nothing is placed in, not used for `VICTORY_INPLACE_SLAB_IDLE_S`
-/// seconds (30), are let go (the pages the driver locked are free again).
-fn slabs_idle() {
-    static IDLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let idle = *IDLE.get_or_init(|| std::env::var("VICTORY_INPLACE_SLAB_IDLE_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(30) * 1000);
-    let maps: Vec<std::sync::Arc<SectionMap>> = SECTION_MAPS.read().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
-    for map in maps {
-        let mut slabs = map.slabs.lock().unwrap_or_else(|e| e.into_inner());
-        let before = slabs.len();
-        slabs.retain(|_, s| std::sync::Arc::strong_count(s) > 1 || !crate::host::long_ago(s.used.load(Ordering::Relaxed), idle, 4));
-        SLABS[4].fetch_add((before - slabs.len()) as u64, Ordering::Relaxed);
-    }
-}
-
-/// The bytes the driver holds locked for us: slabs, mirrors and private
-/// memory in place (runs lie in slabs).
-fn pinned() -> u64 {
-    SLABS[1].load(Ordering::Relaxed) + NOW[0][1].load(Ordering::Relaxed) + NOW[1][1].load(Ordering::Relaxed)
-}
-
-/// The run of one section around `[address, end)` (an ask without a size:
-/// from `address` on), cut to one slab and to [`RUN_REACH`] each way:
-/// (address, bytes, section, offset). `None` if the ask is not all in one
-/// run of a section within a slab.
-fn run_around(address: usize, end: usize, slab: u64) -> Option<(usize, usize, usize, u64)> {
-    let v = views();
-    let (&base, &(bytes, section, offset)) = v.views.range(..=address).next_back().filter(|(b, view)| **b + view.0 > address)?;
-    let at_offset = offset + (address - base) as u64;
-    let slab_start = at_offset - at_offset % slab;
-    let slab_end = slab_start + slab;
-    // Backwards: views that end where this run begins and continue it.
-    let (mut from, mut from_offset) = (base, offset);
-    let floor = address.saturating_sub(RUN_REACH) & !(K64 - 1);
-    while from > floor && from_offset > slab_start {
-        let Some((&b, &(n, s, o))) = v.views.range(..from).next_back() else { break };
-        if b + n != from || s != section || o + n as u64 != from_offset {
-            break;
-        }
-        (from, from_offset) = (b, o);
-    }
-    if from_offset < slab_start {
-        from += (slab_start - from_offset) as usize;
-        from_offset = slab_start;
-    }
-    if from < floor {
-        from_offset += (floor - from) as u64;
-        from = floor;
-    }
-    // Forwards.
-    let (mut to, mut to_offset) = (base + bytes, offset + bytes as u64);
-    let ceiling = (address + RUN_REACH).next_multiple_of(K64);
-    while to < ceiling && to_offset < slab_end {
-        let Some(&(n, s, o)) = v.views.get(&to) else { break };
-        if s != section || o != to_offset {
-            break;
-        }
-        (to, to_offset) = (to + n, to_offset + n as u64);
-    }
-    if to_offset > slab_end {
-        to -= (to_offset - slab_end) as usize;
-    }
-    to = to.min(ceiling);
-    (from <= address && end <= to && to > from).then_some((from, to - from, section, from_offset))
-}
-
-/// An ask for view memory `[address, end)` (without a size: `unsized`)
-/// placed by section offset: the run it lies in and a buffer over it in
-/// its slab. `None` if it is not one run within a slab (or anything fails:
-/// the reason is counted).
-pub(crate) fn place_run(address: u64, end: u64, unsized_ask: bool) -> Option<(u64, u64, Placed)> {
-    if !runs_wanted() {
-        return None;
-    }
-    let since = changes();
-    let facts = facts()?;
-    let host = crate::host::host()?;
-    let end = if unsized_ask { address + 1 } else { end.max(address + 1) };
-    let (at, len, section, offset) = run_around(address as usize, end as usize, facts.slab)?;
-    let map = match section_map(section) {
-        Ok(map) => map,
-        Err(why) => return turned_down(why),
-    };
-    let (slab_start, slab) = match slab_of(&host.device, &map, offset, facts.slab) {
-        Ok(found) => found,
-        Err(why) => return turned_down(why),
-    };
-    let Ok(buffer) = place(&host.device, &slab.heap, offset - slab_start, len as u64) else {
-        return turned_down(Why::HostRefused);
-    };
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let now = &NOW[Class::Run as usize];
-    now[0].fetch_add(1, Ordering::Relaxed);
-    now[1].fetch_add(len as u64, Ordering::Relaxed);
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    {
-        let mut r = ranges_mut();
-        r.0.insert((at as u64, id), (at + len) as u64);
-        r.1 = r.1.max(len as u64);
-    }
-    let held = Held {
-        _heap: slab.heap.clone(),
-        bias: 0,
-        class: Class::Run,
-        at: at as u64,
-        bytes: len as u64,
-        id,
-        written: Default::default(),
-        _mirror: None,
-        _slab: Some(slab),
-    };
-    let placed = Placed { buffer, held, gpu };
-    let after = recently_changed(at as u64, len as u64);
-    check::queue(&placed, at, if len > K64 { vec![0, len - K64] } else { vec![0] }, true, since, after);
-    Some((at as u64, len as u64, placed))
-}
-
-/// Whether any of `[address, end)` is view memory (a view touches it, or it
-/// lies in a pool reservation).
-pub(crate) fn is_view(address: u64, end: u64) -> bool {
-    let (at, end) = (address as usize, end.max(address + 1) as usize);
-    views().views.range(..end).next_back().is_some_and(|(b, v)| *b + v.0 > at) || crate::native::in_pool(at, end - at)
-}
-
-/// The most bytes an ask that is not one run is mirrored for on its own
-/// ([`place_ask`]); longer ones take the window.
-const ASK_MOST: u64 = 1 << 20;
-
-/// An ask for view memory `[address, end)` that is not one run of a
-/// section (scattered pages, holes) mirrored on its own 64 KiB pages, not
-/// in a window: a remap elsewhere in the window does not touch it. `None`
-/// for asks without a size, longer than [`ASK_MOST`], memory that changes
-/// often, or anything that fails (counted).
-pub(crate) fn place_ask(address: u64, end: u64) -> Option<(u64, u64, Placed)> {
-    if !runs_wanted() {
-        return None;
-    }
-    let since = changes();
-    let at = address & !(K64 as u64 - 1);
-    let bytes = end.next_multiple_of(K64 as u64) - at;
-    if bytes > ASK_MOST || end <= address {
-        return None;
-    }
-    if unsteady(at, bytes) {
-        return turned_down(Why::Unsteady);
-    }
-    if pinned() + bytes > most() {
-        return turned_down(Why::OverMost);
-    }
-    let host = crate::host::host()?;
-    match place_view(&host.device, at, bytes, since) {
-        Ok(placed) => Some((at, bytes, placed)),
-        Err(why) => turned_down(why),
-    }
-}
-
-/// Whether title memory `[at, at + len)` changed within the log's memory
-/// (the last [`CHANGES_KEPT`] changes): a run placed there is one re-placed
-/// after a remap, which the check counts apart.
-fn recently_changed(at: u64, len: u64) -> bool {
-    let c = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    let (at, end) = (at as usize, at.saturating_add(len) as usize);
-    c.last.iter().any(|&(_, a, n)| a < end && at < a.saturating_add(n))
-}
-
-/// Whether [`place_for`] could say yes for this kind of ask (a cheap look,
-/// so that callers drop their locks only when it is worth it).
-pub(crate) fn wanted(window: bool) -> bool {
-    level() >= if window { 1 } else { 2 } && (views_on() || private_on())
-}
-
-/// Title memory `[start, start + len)` in place, for a window outside
-/// buffers or a title buffer, if [`level`] asks for it and the memory can
-/// be opened; `None` leaves the caller to make a copy, as before. The
-/// caller holds none of the shadow tables' locks, and keeps the region
-/// only if the memory did not change meanwhile ([`changed_since`] with a
-/// number from [`changes`] taken before this call).
-pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
-    if !wanted(window) {
-        return None;
-    }
-    // Changes from here on make the region's check skip it.
-    let since = changes();
-    let Some(facts) = facts() else {
-        return turned_down(Why::NotReady);
-    };
-    if unsteady(start, len) {
-        return turned_down(Why::Unsteady);
-    }
-    if pinned() + len > most() {
-        return turned_down(Why::OverMost);
-    }
-    let host = crate::host::host()?;
-    let at = (start as usize) & !(K64 - 1);
-    let bytes = ((start + len.max(1)) as usize).next_multiple_of(K64) - at;
-    let view = views().views.range(..at + bytes).next_back().is_some_and(|(b, v)| *b + v.0 > at);
-    if view || crate::native::in_pool(at, bytes) {
-        if !views_on() {
-            return turned_down(Why::ClassOff);
-        }
-        if !facts.mirrors {
-            return turned_down(Why::NoMirrors);
-        }
-        return match place_view(&host.device, start, len, since) {
-            Ok(placed) => Some(placed),
-            Err(why) => turned_down(why),
-        };
-    }
-    if !private_on() {
-        return turned_down(Why::ClassOff);
-    }
-    if !facts.private {
-        return turned_down(Why::NotReady);
-    }
-    match place_part(&host.device, start, len) {
-        Ok(placed) => {
-            check::queue(&placed, at, vec![0, bytes - K64], false, since, false);
-            Some(placed)
-        }
-        Err(None) => turned_down(Why::PrivateNotReadWrite),
-        Err(Some(e)) => {
-            if TURNED_DOWN[Why::HostRefused as usize].load(Ordering::Relaxed) < 8 {
-                tracing::warn!(len, error = %e, "title memory not opened in place: a copy instead");
+/// The limits, in one place.
+pub(crate) mod limits {
+    /// The most bytes the driver holds locked for us at once (slabs,
+    /// mirrors, private memory in place): `VICTORY_INPLACE_MB`, by default
+    /// a third of the PC's memory (2 GiB at least). These pages are the
+    /// title's own: opening them does not add them, it makes them
+    /// unswappable, and brings in pages of a slab the title never touched.
+    pub(crate) fn most() -> u64 {
+        static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *MOST.get_or_init(|| {
+            if let Some(mb) = std::env::var("VICTORY_INPLACE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+                return mb << 20;
             }
-            turned_down(Why::HostRefused)
-        }
-    }
-}
-
-/// The caller dropped what [`place_for`] gave: its memory changed meanwhile.
-pub(crate) fn changed_meanwhile() {
-    TURNED_DOWN[Why::Changed as usize].fetch_add(1, Ordering::Relaxed);
-}
-
-/// The log of changes to title memory (remaps, unmaps, frees): a number per
-/// change and the last ones, so that a region opened while one of them
-/// happened is not kept.
-struct Changes {
-    next: u64,
-    last: std::collections::VecDeque<(u64, usize, usize)>,
-}
-
-static CHANGES: std::sync::Mutex<Changes> = std::sync::Mutex::new(Changes { next: 1, last: std::collections::VecDeque::new() });
-const CHANGES_KEPT: usize = 1024;
-
-/// The number the next change will have.
-pub(crate) fn changes() -> u64 {
-    CHANGES.lock().unwrap_or_else(|e| e.into_inner()).next
-}
-
-/// Whether title memory `[at, at + len)` changed since [`changes`] said
-/// `since` (true too if the log no longer reaches back that far).
-pub(crate) fn changed_since(since: u64, at: u64, len: u64) -> bool {
-    let c = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if c.next - since > c.last.len() as u64 {
-        return c.next != since;
-    }
-    let (at, end) = (at as usize, at.saturating_add(len) as usize);
-    c.last.iter().rev().take_while(|e| e.0 >= since).any(|&(_, a, n)| a < end && at < a.saturating_add(n))
-}
-
-/// Title memory `[at, at + len)` is about to show something else, or the
-/// title is about to decommit, free or protect it: noted in the log of
-/// changes, and what is in place there is let go (the tables forget it;
-/// its heap goes when the last list and slot that hold it do).
-pub fn title_memory_freeing(at: usize, len: usize) {
-    {
-        let mut c = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-        let n = c.next;
-        c.next += 1;
-        if c.last.len() == CHANGES_KEPT {
-            c.last.pop_front();
-        }
-        c.last.push_back((n, at, len));
-    }
-    if !in_place_over(at as u64, len as u64) {
-        return;
-    }
-    let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
-    LET_GO.fetch_add(gone, Ordering::Relaxed);
-}
-
-/// The line of what is in place, every ten seconds while [`level`] is on.
-fn say() {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = crate::host::now_ms();
-    let last = LAST.load(Ordering::Relaxed);
-    if now < last + 10_000 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
-        return;
-    }
-    let classes: Vec<String> = CLASSES
-        .iter()
-        .zip(&NOW)
-        .map(|(name, c)| {
-            let [n, bytes, written] = [0, 1, 2].map(|i| c[i].load(Ordering::Relaxed));
-            format!("{name} {n} regions {} MB ({written} written by the card)", bytes >> 20)
+            use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+            // SAFETY: a sized structure of ours.
+            let total = if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 { status.ullTotalPhys } else { 0 };
+            (total / 3).max(2 << 30)
         })
-        .collect();
-    let down: Vec<String> = REASONS
-        .iter()
-        .zip(&TURNED_DOWN)
-        .filter_map(|(why, n)| {
-            let n = n.load(Ordering::Relaxed);
-            (n > 0).then(|| format!("{n} {why}"))
-        })
-        .collect();
-    tracing::info!(
-        "title memory in place: {}; copies instead, since the start: {}; {} let go because their memory changed; \
-         view memory opened {} times, per time: mirror {:.0} us, heap {:.0} us, buffer {:.0} us, {:.1} pieces; mirrors released {} times, {:.0} us each; \
-         slabs open {} ({} MB), opened {} times ({:.1} ms each), let go idle {}; {}",
-        classes.join(", "),
-        if down.is_empty() { "none".to_owned() } else { down.join(", ") },
-        LET_GO.load(Ordering::Relaxed),
-        COST[4].load(Ordering::Relaxed),
-        COST[0].load(Ordering::Relaxed) as f64 / COST[4].load(Ordering::Relaxed).max(1) as f64,
-        COST[1].load(Ordering::Relaxed) as f64 / COST[4].load(Ordering::Relaxed).max(1) as f64,
-        COST[2].load(Ordering::Relaxed) as f64 / COST[4].load(Ordering::Relaxed).max(1) as f64,
-        COST[3].load(Ordering::Relaxed) as f64 / COST[4].load(Ordering::Relaxed).max(1) as f64,
-        RELEASED[1].load(Ordering::Relaxed),
-        RELEASED[0].load(Ordering::Relaxed) as f64 / RELEASED[1].load(Ordering::Relaxed).max(1) as f64,
-        SLABS[0].load(Ordering::Relaxed),
-        SLABS[1].load(Ordering::Relaxed) >> 20,
-        SLABS[2].load(Ordering::Relaxed),
-        SLABS[3].load(Ordering::Relaxed) as f64 / 1000.0 / SLABS[2].load(Ordering::Relaxed).max(1) as f64,
-        SLABS[4].load(Ordering::Relaxed),
-        check::line()
-    );
+    }
+    /// A slab is the largest power of two from 16 to 256 MiB that the start-up
+    /// check opened in under this many milliseconds (one open of a slab
+    /// should stay well under a frame).
+    pub(crate) const SLAB_OPEN_MS: f64 = 8.0;
+    /// A slab nothing is placed in goes after this long unused (ms).
+    pub(crate) const SLAB_IDLE_MS: u64 = 30_000;
+    /// A run reaches at most this far each way from the ask that made it.
+    pub(crate) const RUN_REACH: usize = 8 << 20;
+    /// An ask that is not one run is mirrored on its own up to this many
+    /// bytes; longer ones are copied.
+    pub(crate) const ASK_MOST: u64 = 1 << 20;
+    /// A run idle this long, held by nothing, goes (ms).
+    pub(crate) const RUN_IDLE_MS: u64 = 30_000;
+    /// An ask that failed is not tried again for this long unless its
+    /// memory changes (ms).
+    pub(crate) const FAILED_MS: u64 = 2_000;
 }
 
-/// What this PC's host and driver take, measured once at the start on
-/// memory of our own ([`self_check`]).
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Facts {
-    /// A mirror opened shows the card the bytes behind it.
-    pub(crate) mirrors: bool,
-    /// Private memory, written once per page and opened at its address,
-    /// shows the card its bytes.
-    pub(crate) private: bool,
-    /// A range across two allocations opens and reads right.
-    pub(crate) across: bool,
-    /// Private memory under write watching opened WITHOUT a write first
-    /// read right (false: the driver needs the write; [`open_private`]
-    /// writes always, this is for the log).
-    pub(crate) watched_reads: bool,
-    /// The bytes of a slab ([`place_run`]): the largest power of two from
-    /// 16 to 256 MiB that this host opens in under 8 ms (measured on 64 MiB
-    /// never touched, the worst case); 0 with no mirrors.
-    pub(crate) slab: u64,
-    /// Milliseconds that 64 MiB took.
-    pub(crate) slab_ms_64: f64,
+/// Called once a second by the thread that submits, before a submission
+/// (`host::sweep`): the start-up check (on a thread of its own, once), idle
+/// slabs, the status line; with diagnostics, the probe.
+pub(crate) fn tick() {
+    if on() {
+        startup::begin();
+        place::slabs_idle();
+        place::say();
+    }
+    #[cfg(feature = "diagnostics")]
+    probe::tick();
 }
 
-static FACTS: std::sync::OnceLock<Facts> = std::sync::OnceLock::new();
-
-fn facts() -> Option<Facts> {
-    FACTS.get().copied()
+/// The views that show `[at, at + len)` (64 KiB lines), joined where they
+/// continue each other in a section: what a mirror of it maps. `None` if
+/// the range is off the lines or a part of it shows nothing.
+fn view_pieces(at: usize, len: usize) -> Option<Vec<backing::Piece>> {
+    if len == 0 || !at.is_multiple_of(K64) || !len.is_multiple_of(K64) {
+        return None;
+    }
+    pieces_in(&views().views, at, len)
 }
 
-/// The start-up check: each way of opening tried on memory of our own with
-/// known bytes, and what the card reads compared. What fails is not used.
-fn self_check(device: &ID3D12Device) -> Facts {
-    let mut f = Facts::default();
-    let Ok(mut rig) = Rig::new(device) else {
-        tracing::warn!("title memory in place: no queue for the start-up check: copies only");
-        return f;
-    };
-    let pattern = |seed: u8| -> Vec<u8> { (0..K64).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) | 1).collect() };
-    let reads = |rig: &mut Rig, heap: &windows::core::Result<ID3D12Heap>, offset: u64, want: &[u8]| -> bool {
-        let Ok(heap) = heap else { return false };
-        let Ok(buffer) = place(device, heap, 0, offset + want.len() as u64) else { return false };
-        rig.fetch(&buffer, offset, want.len()).is_ok_and(|got| got == want)
-    };
-    // SAFETY (the whole block): memory and sections of our own, made and
-    // released here.
-    unsafe {
-        // A mirror of a section of ours: one page shown, one hole.
-        if backing::backing().name() != "none" {
-            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-            let section = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, (2 * K64) as u32, std::ptr::null());
-            if !section.is_null() {
-                let view = mem::MapViewOfFile(section, mem::FILE_MAP_WRITE, 0, 0, 2 * K64);
-                if !view.Value.is_null() {
-                    let want = pattern(5);
-                    std::ptr::copy_nonoverlapping(want.as_ptr(), view.Value.cast::<u8>().add(K64), K64);
-                    let pieces = [backing::Piece::Hole(K64), backing::Piece::Section { section: section as usize, offset: K64 as u64, bytes: K64 }];
-                    if let Ok(mirror) = backing::backing().mirror(&pieces) {
-                        let heap = open(device, From::Part(mirror.base, 2 * K64));
-                        f.mirrors = reads(&mut rig, &heap, K64 as u64, &want);
-                        drop(heap);
-                    }
-                    mem::UnmapViewOfFile(view);
-                }
-                crate::native::file_gone(section as usize);
-                windows_sys::Win32::Foundation::CloseHandle(section);
-            }
-            // What opening a stretch costs: 64 MiB of a section never touched.
-            let section = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, (64 << 20) as u32, std::ptr::null());
-            if f.mirrors && !section.is_null() {
-                if let Ok(mirror) = backing::backing().mirror(&[backing::Piece::Section { section: section as usize, offset: 0, bytes: 64 << 20 }]) {
-                    let started = crate::clock::Instant::now();
-                    let heap = open(device, From::Part(mirror.base, 64 << 20));
-                    let ms = started.elapsed().as_secs_f64() * 1000.0;
-                    if heap.is_ok() {
-                        f.slab_ms_64 = ms;
-                        let per_mb = (ms / 64.0).max(1e-3);
-                        let fits = (8.0 / per_mb) as u64;
-                        f.slab = (16u64..=256).rev().filter(|m| m.is_power_of_two()).find(|&m| m <= fits).unwrap_or(16) << 20;
-                    }
-                    drop(heap);
-                }
-                crate::native::file_gone(section as usize);
-            }
-            if !section.is_null() {
-                windows_sys::Win32::Foundation::CloseHandle(section);
-            }
+fn pieces_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize) -> Option<Vec<backing::Piece>> {
+    use backing::Piece;
+    let end = at + len;
+    let (mut reached, mut out) = (at, Vec::<Piece>::new());
+    while reached < end {
+        let (&base, &(bytes, section, offset)) = views.range(..=reached).next_back().filter(|(b, view)| **b + view.0 > reached)?;
+        let to = end.min(base + bytes);
+        let piece = Piece { section, offset: offset + (reached - base) as u64, bytes: to - reached };
+        match out.last_mut() {
+            Some(last) if last.section == piece.section && last.offset + last.bytes as u64 == piece.offset => last.bytes += piece.bytes,
+            _ => out.push(piece),
         }
-        // Private, write-watched memory as `xmem` makes the title's.
-        const SIZE: usize = 8 * K64;
-        let base = mem::VirtualAlloc(std::ptr::null(), SIZE, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
-        if !base.is_null() {
-            let want = pattern(9);
-            std::ptr::copy_nonoverlapping(want.as_ptr(), base, K64);
-            std::ptr::copy_nonoverlapping(want.as_ptr(), base.add(4 * K64), K64);
-            // As an asking leaves them.
-            mem::ResetWriteWatch(base.cast(), SIZE);
-            let heap = open(device, From::Part(base as usize, 4 * K64));
-            f.watched_reads = reads(&mut rig, &heap, 0, &want);
-            drop(heap);
-            let heap = open_private(device, base as usize + 4 * K64, 4 * K64, false).map_err(|e| e.unwrap_or_else(windows::core::Error::empty));
-            f.private = reads(&mut rig, &heap, 0, &want);
-            drop(heap);
-            mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
-        }
-        // Two allocations side by side (one placeholder split in two).
-        let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
-        let hole = mem::VirtualAlloc2(process, std::ptr::null(), 2 * SIZE, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0).cast::<u8>();
-        if !hole.is_null() {
-            mem::VirtualFree(hole.cast(), SIZE, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER);
-            let one = mem::VirtualAlloc2(process, hole.cast(), SIZE, mem::MEM_RESERVE | mem::MEM_COMMIT | mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
-            let two = mem::VirtualAlloc2(process, hole.add(SIZE).cast(), SIZE, mem::MEM_RESERVE | mem::MEM_COMMIT | mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
-            if !one.is_null() && !two.is_null() {
-                let want = pattern(13);
-                std::ptr::copy_nonoverlapping(want.as_ptr(), hole.add(SIZE - K64 / 2), K64);
-                if private_ready(hole as usize, 2 * SIZE, true) && !private_ready(hole as usize, 2 * SIZE, false) {
-                    let heap = open_private(device, hole as usize, 2 * SIZE, true).map_err(|e| e.unwrap_or_else(windows::core::Error::empty));
-                    f.across = reads(&mut rig, &heap, (SIZE - K64 / 2) as u64, &want);
-                    drop(heap);
-                }
-            }
-            for half in [hole, hole.add(SIZE)] {
-                mem::VirtualFree(half.cast(), 0, mem::MEM_RELEASE);
-            }
-        }
+        reached = to;
     }
-    f
+    Some(out)
 }
 
-/// The test-only compare (`VICTORY_INPLACE_CHECK=n`, 0 off): every n-th
-/// region opened is read by the card on a queue of its own, at its first
-/// and last page the title shows, right away and again two seconds later,
-/// and compared with what the CPU reads at the title's address just before
-/// and just after. A byte the card reads as zero where the CPU read
-/// something else both times is a "zero read" (memory that was not what was
-/// opened); any other difference a mismatch. Regions whose memory changed
-/// meanwhile are skipped; mismatches in regions the card writes are counted
-/// apart (the card's own writes race the compare).
-mod check {
-    use super::*;
-    use std::sync::Mutex;
-    use std::sync::mpsc::{Sender, channel};
-
-    pub(super) struct Item {
-        buffer: ID3D12Resource,
-        at: usize,
-        pages: Vec<usize>,
-        since: u64,
-        written: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        /// What the title showed at each checked page when it was opened.
-        shown: Vec<Option<Vec<backing::Piece>>>,
-        view: bool,
-        /// Placed again over memory remapped a moment before.
-        after: bool,
-    }
-
-    // SAFETY: the buffer is a free-threaded COM object; the rest is data.
-    unsafe impl Send for Item {}
-
-    /// Checked regions, zero reads, mismatches (read-only regions),
-    /// mismatches (regions the card writes), skipped.
-    static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
-
-    fn every() -> u64 {
-        static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *N.get_or_init(|| std::env::var("VICTORY_INPLACE_CHECK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
-    }
-
-    fn sender() -> Option<Sender<(u64, Item)>> {
-        static TX: Mutex<Option<Sender<(u64, Item)>>> = Mutex::new(None);
-        let mut tx = TX.lock().unwrap_or_else(|e| e.into_inner());
-        if tx.is_none() {
-            let (send, receive) = channel::<(u64, Item)>();
-            let device = crate::host::host()?.device.clone();
-            std::thread::Builder::new()
-                .name("victory-inplace-check".into())
-                .spawn(move || {
-                    let Ok(mut rig) = Rig::new(&device) else { return };
-                    let mut later: std::collections::VecDeque<(u64, Item)> = Default::default();
-                    loop {
-                        let next = match later.front() {
-                            Some(&(due, _)) => receive.recv_timeout(std::time::Duration::from_millis(due.saturating_sub(crate::host::now_ms()))),
-                            None => receive.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
-                        };
-                        let (round, item) = match next {
-                            Ok(got) => got,
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                let Some((_, item)) = later.pop_front() else { continue };
-                                (1, item)
-                            }
-                            Err(_) => return,
-                        };
-                        one(&mut rig, &item);
-                        if round == 0 {
-                            later.push_back((crate::host::now_ms() + 2000, item));
-                        }
-                    }
-                })
-                .ok()?;
-            *tx = Some(send);
-        }
-        tx.clone()
-    }
-
-    fn one(rig: &mut Rig, item: &Item) {
-        if changed_since(item.since, item.at as u64, (item.pages.last().copied().unwrap_or(0) + K64) as u64) {
-            COUNTS[4].fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let (mut zeros, mut differ, mut cpu_zero, mut moved, mut bad) = (0usize, 0usize, 0usize, 0usize, 0usize);
-        for (k, &page) in item.pages.iter().enumerate() {
-            let title = item.at + page;
-            let mut before = vec![0u8; K64];
-            crate::host::copy_mapped(before.as_mut_ptr(), title as *const u8, K64, false);
-            let Ok(got) = rig.fetch(&item.buffer, page as u64, K64) else {
-                COUNTS[4].fetch_add(1, Ordering::Relaxed);
-                return;
-            };
-            let mut after = vec![0u8; K64];
-            crate::host::copy_mapped(after.as_mut_ptr(), title as *const u8, K64, false);
-            let was = (zeros, differ);
-            for i in 0..K64 {
-                if got[i] != before[i] && got[i] != after[i] {
-                    if got[i] == 0 { zeros += 1 } else { differ += 1 }
-                }
-            }
-            if (zeros, differ) != was {
-                bad += 1;
-                cpu_zero += before.iter().filter(|&&b| b == 0).count();
-                if item.view && view_pieces(title, K64) != item.shown.get(k).cloned().flatten() {
-                    moved += 1;
-                }
-            }
-        }
-        if changed_since(item.since, item.at as u64, (item.pages.last().copied().unwrap_or(0) + K64) as u64) {
-            COUNTS[4].fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        COUNTS[0].fetch_add(1, Ordering::Relaxed);
-        if item.after {
-            COUNTS[5].fetch_add(1, Ordering::Relaxed);
-            if zeros + differ > 0 {
-                COUNTS[6].fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        if zeros > 0 {
-            COUNTS[1].fetch_add(1, Ordering::Relaxed);
-        }
-        if zeros + differ > 0 {
-            let written = item.written.load(Ordering::Relaxed);
-            COUNTS[if written { 3 } else { 2 }].fetch_add(1, Ordering::Relaxed);
-            static TOLD: AtomicU64 = AtomicU64::new(0);
-            if TOLD.fetch_add(1, Ordering::Relaxed) < 16 {
-                tracing::warn!(zeros, differ, written, view = item.view, bad_pages = bad, cpu_zero, shows_other_pages_now = moved, "title memory in place: the card read other bytes than the CPU");
-            }
-        }
-    }
-
-    /// A region just opened: checked if it is the n-th.
-    pub(super) fn queue(placed: &Placed, at: usize, pages: Vec<usize>, view: bool, since: u64, after: bool) {
-        let n = every();
-        if n == 0 || pages.is_empty() {
-            return;
-        }
-        static SEEN: AtomicU64 = AtomicU64::new(0);
-        if !SEEN.fetch_add(1, Ordering::Relaxed).is_multiple_of(n) {
-            return;
-        }
-        // The buffer begins at `at` (a 64 KiB line): page offsets are the
-        // same in it and in title memory.
-        let shown = pages.iter().map(|&page| if view { view_pieces(at + page, K64) } else { None }).collect();
-        let item = Item { buffer: placed.buffer.clone(), at, pages, since, written: placed.held.written.clone(), shown, view, after };
-        if let Some(tx) = sender() {
-            let _ = tx.send((0, item));
-        }
-    }
-
-    pub(super) fn line() -> String {
-        if every() == 0 {
-            return "check off".to_owned();
-        }
-        let [n, zeros, ro, rw, skipped, after, after_bad] = [0, 1, 2, 3, 4, 5, 6].map(|i| COUNTS[i].load(Ordering::Relaxed));
-        format!(
-            "check: {n} regions read back, {zeros} with zero reads, {ro} mismatched (read-only), {rw} mismatched (card-written), {skipped} skipped; \
-             of those read back {after} placed again right after a remap there, {after_bad} of them mismatched"
-        )
-    }
-}
-
-/// What a heap is opened on.
+/// What a heap is opened on (the probe tries all three).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) enum From {
     /// A whole `VirtualAlloc` allocation, by its base address.
     Region(usize),
@@ -1222,10 +287,10 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
-    // Its mirror and slabs go, and a fd of ours behind it is closed (the
-    // handle may be given out again).
-    section_maps_gone(section);
-    crate::native::file_gone(section);
+    // Its mirror and slabs go, and what the backing kept of it (the handle
+    // may be given out again).
+    place::section_gone(section);
+    backing::backing().section_gone(section);
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);
@@ -1252,6 +317,10 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             v.pages_twice += usize::from(twice);
         }
     }
+    // A change for what is opened in place, noted now that the table shows
+    // the new view: an opening that looked at the range before this is not
+    // kept (`place::changed_since`).
+    place::note_change(at, len);
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
@@ -1435,6 +504,7 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
 }
 
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
 }
@@ -1507,32 +577,20 @@ pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
     None
 }
 
-/// Whether `[at, at + len)` is private memory, all committed and
-/// read-write: what [`From::Part`] takes. One question to Windows (it
-/// walks the page tables to the end of the pages that share the first
-/// one's state: a millisecond in the title's big blocks, so ask when a
-/// copy is made, not when it is used).
-pub(crate) fn private_whole(at: usize, len: usize) -> bool {
-    // SAFETY: plain data filled in by the query.
-    let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid out pointer of the right size.
-    let n = unsafe { crate::native::VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
-    n != 0
-        && info.State == mem::MEM_COMMIT
-        && info.Type == mem::MEM_PRIVATE
-        && info.Protect == mem::PAGE_READWRITE
-        && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at.saturating_add(len)
-}
-
-fn hr<T>(result: &windows::core::Result<T>) -> String {
-    match result {
-        Ok(_) => "ok".to_owned(),
-        Err(e) => format!("REFUSED {:#010x} ({})", e.code().0, e.message().trim()),
+#[cfg(any(test, feature = "diagnostics"))]
+fn fill(at: *mut u8, len: usize, seed: u8) {
+    for i in 0..len {
+        // SAFETY: the caller's own committed memory of `len` bytes.
+        unsafe { at.add(i).write((i as u8).wrapping_mul(31).wrapping_add(seed)) };
     }
 }
 
-/// A queue, a list and a fence of the probe's own on `device`: nothing of
-/// the host's submissions is touched.
+#[cfg(any(test, feature = "diagnostics"))]
+fn same(at: *const u8, bytes: &[u8]) -> bool {
+    // SAFETY: the caller's own committed memory of that length.
+    unsafe { std::slice::from_raw_parts(at, bytes.len()) == bytes }
+}
+
 struct Rig {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
@@ -1612,6 +670,7 @@ impl Rig {
         }
     }
 
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     /// The GPU writes `bytes` at `offset` of `resource` (a copy).
     fn store(&mut self, resource: &ID3D12Resource, offset: u64, bytes: &[u8]) -> windows::core::Result<()> {
         let up = self.committed(D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, D3D12_RESOURCE_STATE_GENERIC_READ)?;
@@ -1626,6 +685,7 @@ impl Rig {
         self.run(|list| unsafe { list.CopyBufferRegion(resource, offset, &up, 0, bytes.len() as u64) })
     }
 
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     /// A compute shader stores, through a root unordered-access view at
     /// `gpu`, the sum of the buffer's first two words in its third.
     fn shade(&mut self, gpu: u64) -> windows::core::Result<()> {
@@ -1654,6 +714,7 @@ impl Rig {
         })
     }
 
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     /// Milliseconds the card takes to copy `bytes` of `from` into its own
     /// memory, the best of three.
     fn copy_ms(&mut self, from: &ID3D12Resource, bytes: u64) -> windows::core::Result<f64> {
@@ -1672,813 +733,6 @@ impl Rig {
             best = best.min(started.elapsed().as_secs_f64() * 1000.0);
         }
         Ok(best)
-    }
-}
-
-fn fill(at: *mut u8, len: usize, seed: u8) {
-    for i in 0..len {
-        // SAFETY: the caller's own committed memory of `len` bytes.
-        unsafe { at.add(i).write((i as u8).wrapping_mul(31).wrapping_add(seed)) };
-    }
-}
-
-fn same(at: *const u8, bytes: &[u8]) -> bool {
-    // SAFETY: the caller's own committed memory of that length.
-    unsafe { std::slice::from_raw_parts(at, bytes.len()) == bytes }
-}
-
-/// The process's working set in MB.
-fn working_set_mb() -> u64 {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    let mut counters = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(windows_sys::Win32::System::Threading::GetCurrentProcess(), &mut counters, counters.cb) };
-    counters.WorkingSetSize as u64 >> 20
-}
-
-/// What the probe found. The lines are the whole account; the flags are
-/// what the stages build on.
-#[derive(Default)]
-pub(crate) struct Probe {
-    pub(crate) lines: Vec<String>,
-    /// A part of private, write-watched memory opens, a buffer in it shows
-    /// the memory's bytes to the GPU, also those the CPU wrote afterwards.
-    pub(crate) part_reads: bool,
-    /// What the GPU writes there (a copy, and a shader through unordered
-    /// access) the CPU reads at the memory's address.
-    pub(crate) part_writes: bool,
-    /// The same two for a committed section, through a view of it.
-    pub(crate) section_reads: bool,
-    pub(crate) section_writes: bool,
-    /// The section's heap outlives the view: the GPU's write with no view
-    /// mapped shows in a view mapped afterwards.
-    pub(crate) section_outlives_views: bool,
-    /// A section made with `SEC_RESERVE` (as `xmem` makes the page pool)
-    /// was refused.
-    pub(crate) reserved_section_refused: bool,
-}
-
-/// Tries the openings on memory of the probe's own, made the way `xmem`
-/// makes title memory, with a queue of its own on `device`; `memory`
-/// gives the card's memory account (`Host::video_memory`) where there is
-/// one. Nothing of the title's is touched. `mb` is the size of the cost
-/// measurement (0 leaves it out).
-pub(crate) fn probe(device: &ID3D12Device, memory: &dyn Fn() -> Option<[u64; 4]>, mb: usize) -> Probe {
-    let mut p = Probe::default();
-    let mut rig = match Rig::new(device) {
-        Ok(rig) => rig,
-        Err(e) => {
-            p.lines.push(format!("no queue of its own: {e}"));
-            return p;
-        }
-    };
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-    // SAFETY: a plain query that fills our structure.
-    let _ = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32) };
-    p.lines.push(format!(
-        "the device: ID3D12Device3 {}, ID3D12Device13 {} (parts of an allocation); cross-adapter row-major textures {}; heap tier {}",
-        device.cast::<ID3D12Device3>().is_ok(),
-        device.cast::<ID3D12Device13>().is_ok(),
-        options.CrossAdapterRowMajorTextureSupported.as_bool(),
-        options.ResourceHeapTier.0
-    ));
-    // SAFETY: memory of the probe's own, made and released here; every
-    // address used lies inside it.
-    unsafe {
-        private(&mut p, &mut rig);
-        section(&mut p, &mut rig);
-        if mb > 0 {
-            cost(&mut p, &mut rig, memory, mb);
-        }
-    }
-    p.lines.push(format!(
-        "VERDICT: private memory in place: reads {}, writes {}; the page pool's section in place: reads {}, writes {}, whatever the views do {}; \
-         a reserved section is refused {} (the pool must be made committed to be opened)",
-        p.part_reads, p.part_writes, p.section_reads, p.section_writes, p.section_outlives_views, p.reserved_section_refused
-    ));
-    p
-}
-
-fn describe(heap: &ID3D12Heap) -> String {
-    // SAFETY: a plain query.
-    let d = unsafe { heap.GetDesc() };
-    format!(
-        "heap of {} KiB: type {} (4 = custom), CPU pages {} (3 = write-back), pool {} (1 = the PC's memory), alignment {}, flags {:#x} (0x1 shared, 0x20 cross-adapter, 0x200 write watch, 0x400 shader atomics)",
-        d.SizeInBytes >> 10,
-        d.Properties.Type.0,
-        d.Properties.CPUPageProperty.0,
-        d.Properties.MemoryPoolPreference.0,
-        d.Alignment,
-        d.Flags.0
-    )
-}
-
-/// Private memory, reserved as `xmem` reserves the title's heaps
-/// (committed, read-write, write-watched): a part of it opened.
-unsafe fn private(p: &mut Probe, rig: &mut Rig) {
-    const SIZE: usize = 64 * K64;
-    // SAFETY (the whole function): the allocation below, `SIZE` bytes.
-    unsafe {
-        let base = mem::VirtualAlloc(std::ptr::null(), SIZE, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
-        if base.is_null() {
-            p.lines.push("private memory: none to try with".to_owned());
-            return;
-        }
-        // The part: 16 pages from the 16th on.
-        let (at, bytes) = (base.add(16 * K64), 16 * K64);
-        let whole = open(&rig.device, From::Region(base as usize));
-        p.lines.push(format!("private memory, the whole allocation (OpenExistingHeapFromAddress): {}", hr(&whole)));
-        drop(whole);
-        let opened = open(&rig.device, From::Part(at as usize, bytes));
-        p.lines.push(format!("private memory, a part of it (OpenExistingHeapFromAddress1): {}", hr(&opened)));
-        if let Ok(heap) = &opened {
-            p.lines.push(format!("  {}", describe(heap)));
-            let placed = place(&rig.device, heap, K64 as u64, 4 * K64 as u64);
-            p.lines.push(format!("  a buffer placed in it (cross-adapter, unordered access): {}", hr(&placed)));
-            if let Ok(buffer) = &placed {
-                let memory = at.add(K64);
-                fill(memory, 4 * K64, 1);
-                let first = rig.fetch(buffer, 0, 4 * K64).is_ok_and(|got| same(memory, &got));
-                fill(memory, 4 * K64, 77);
-                let second = rig.fetch(buffer, 0, 4 * K64).is_ok_and(|got| same(memory, &got));
-                p.part_reads = first && second;
-                p.lines.push(format!("  the GPU reads the memory's bytes: {first}; and those the CPU wrote afterwards, with no call in between: {second}"));
-                mem::ResetWriteWatch(base.cast(), SIZE);
-                let new: Vec<u8> = (0..K64).map(|i| (i as u8) ^ 0x5a).collect();
-                let copied = rig.store(buffer, 4096, &new).is_ok() && same(memory.add(4096), &new);
-                let (mut found, mut count, mut granularity) = ([0usize; 64], 64usize, 0u32);
-                let watched = mem::GetWriteWatch(0, base.cast(), SIZE, found.as_mut_ptr().cast(), &mut count, &mut granularity) == 0;
-                memory.cast::<[u32; 3]>().write([40, 2, 0]);
-                let shaded = rig.shade(buffer.GetGPUVirtualAddress());
-                let shader = shaded.is_ok() && memory.cast::<[u32; 3]>().read()[2] == 42;
-                p.part_writes = copied && shader;
-                p.lines.push(format!(
-                    "  the CPU reads at the memory's address what the GPU wrote: by a copy {copied}; by a shader through unordered access {shader} ({}); \
-                     write watching saw {} of the copy's 16 pages{}",
-                    hr(&shaded),
-                    if watched { count } else { 0 },
-                    if watched { "" } else { " (the asking failed)" }
-                ));
-            }
-            // What the title can still do with the pages while the heap stands.
-            let mut old = 0;
-            let protect_in = mem::VirtualProtect(at.add(8 * K64).cast(), K64, mem::PAGE_READONLY, &mut old) != 0;
-            if protect_in {
-                mem::VirtualProtect(at.add(8 * K64).cast(), K64, mem::PAGE_READWRITE, &mut old);
-            }
-            let decommit_in = mem::VirtualFree(at.add(9 * K64).cast(), K64, mem::MEM_DECOMMIT) != 0;
-            let decommit_out = mem::VirtualFree(base.add(40 * K64).cast(), K64, mem::MEM_DECOMMIT) != 0;
-            p.lines.push(format!(
-                "  with the heap standing, the title's own calls: read-only inside the part {protect_in}, decommit inside {decommit_in}, decommit outside {decommit_out} \
-                 (false inside means the heap must go before the title frees or guards those pages)"
-            ));
-            drop(placed);
-        }
-        drop(opened);
-        let freed = mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE) != 0;
-        p.lines.push(format!("  released after the heap went: {freed}"));
-    }
-}
-
-/// A section and a view of it in a placeholder, as `xmem` maps physical
-/// pages: reserved (as it is made today) and committed.
-unsafe fn section(p: &mut Probe, rig: &mut Rig) {
-    const SIZE: usize = 32 * K64;
-    // SAFETY (the whole function): the sections, placeholder and views
-    // made below.
-    unsafe {
-        let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
-        let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        let reserved = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_RESERVE, 0, SIZE as u32, std::ptr::null());
-        if !reserved.is_null() {
-            let opened = open(&rig.device, From::Section(reserved as usize));
-            p.reserved_section_refused = opened.is_err();
-            p.lines.push(format!("a section made reserved, as the page pool is today (OpenExistingHeapFromFileMapping): {}", hr(&opened)));
-            drop(opened);
-            windows_sys::Win32::Foundation::CloseHandle(reserved);
-        }
-        let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, SIZE as u32, std::ptr::null());
-        let hole = mem::VirtualAlloc2(process, std::ptr::null(), SIZE, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0).cast::<u8>();
-        if handle.is_null() || hole.is_null() {
-            p.lines.push("a committed section: none to try with".to_owned());
-            return;
-        }
-        // Pages 4..12 of the section at the placeholder's start.
-        mem::VirtualFree(hole.cast(), 8 * K64, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER);
-        let view = mem::MapViewOfFile3(handle, process, hole.cast(), (4 * K64) as u64, 8 * K64, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
-        let opened = open(&rig.device, From::Section(handle as usize));
-        p.lines.push(format!("a section made committed (OpenExistingHeapFromFileMapping): {}", hr(&opened)));
-        let mut unmapped = false;
-        if let (Ok(heap), false) = (&opened, view.Value.is_null()) {
-            p.lines.push(format!("  {}", describe(heap)));
-            // The section's page 5 is the view's second page.
-            let placed = place(&rig.device, heap, 5 * K64 as u64, 2 * K64 as u64);
-            p.lines.push(format!("  a buffer placed at the section's offset of a view's pages: {}", hr(&placed)));
-            if let Ok(buffer) = &placed {
-                let memory = hole.add(K64);
-                fill(memory, 2 * K64, 3);
-                p.section_reads = rig.fetch(buffer, 0, 2 * K64).is_ok_and(|got| same(memory, &got));
-                let new: Vec<u8> = (0..K64).map(|i| (i as u8) ^ 0x33).collect();
-                p.section_writes = rig.store(buffer, 0, &new).is_ok() && same(memory, &new);
-                // The guard of `watch.rs`: the view read-only.
-                let mut old = 0;
-                let guarded = mem::VirtualProtect(memory.cast(), K64, mem::PAGE_READONLY, &mut old) != 0;
-                let new: Vec<u8> = (0..K64).map(|i| (i as u8) ^ 0x44).collect();
-                let through = rig.store(buffer, 0, &new).is_ok() && same(memory, &new);
-                // The view goes; the GPU writes; another view shows it.
-                unmapped = mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER) != 0;
-                let new: Vec<u8> = (0..K64).map(|i| (i as u8) ^ 0x55).collect();
-                let stored = rig.store(buffer, 0, &new).is_ok();
-                let other = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, (5 * K64) as u32, K64);
-                p.section_outlives_views = unmapped && stored && !other.Value.is_null() && same(other.Value.cast(), &new);
-                p.lines.push(format!(
-                    "  the GPU reads the view's bytes {}; the CPU reads through the view what the GPU wrote {}; the view made read-only under the heap {guarded}, \
-                     and the GPU writes it all the same {through}; the view unmapped under the heap {unmapped}, the GPU's write then shows in a view mapped afterwards {}",
-                    p.section_reads, p.section_writes, p.section_outlives_views
-                ));
-                if !other.Value.is_null() {
-                    mem::UnmapViewOfFile(other);
-                }
-            }
-        }
-        drop(opened);
-        if !unmapped && !view.Value.is_null() {
-            mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER);
-        }
-        windows_sys::Win32::Foundation::CloseHandle(handle);
-        // The placeholder was split in two: each half is released.
-        mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
-        mem::VirtualFree(hole.add(8 * K64).cast(), 0, mem::MEM_RELEASE);
-    }
-}
-
-/// What opening costs, on `mb` MB each of private memory never touched
-/// and of a committed section never touched: the time, the working set,
-/// the card's account of the PC's memory shared with it; and how fast the
-/// card copies out of such a heap against a shared buffer of today's kind.
-unsafe fn cost(p: &mut Probe, rig: &mut Rig, memory: &dyn Fn() -> Option<[u64; 4]>, mb: usize) {
-    let bytes = mb << 20;
-    let shared = || memory().map_or(0, |m| m[3] >> 20);
-    let ms = |speed: Option<f64>| speed.map_or("?".to_owned(), |ms| format!("{ms:.1}"));
-    // SAFETY (the whole function): the allocation and the section below.
-    unsafe {
-        let base = mem::VirtualAlloc(std::ptr::null(), bytes, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
-        if !base.is_null() {
-            let (set, account, started) = (working_set_mb(), shared(), crate::clock::Instant::now());
-            let opened = open(&rig.device, From::Part(base as usize, bytes));
-            let took = started.elapsed().as_secs_f64() * 1000.0;
-            let placed = opened.as_ref().ok().and_then(|heap| place(&rig.device, heap, 0, bytes as u64).ok());
-            let speed = placed.as_ref().and_then(|buffer| rig.copy_ms(buffer, bytes as u64).ok());
-            p.lines.push(format!(
-                "cost, {mb} MB of private memory never touched: {}; opened in {took:.1} ms; working set {set} -> {} MB; shared with the card {account} -> {} MB; \
-                 the card copies it out in {} ms",
-                hr(&opened),
-                working_set_mb(),
-                shared(),
-                ms(speed)
-            ));
-            drop((placed, opened));
-            mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
-        }
-        let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, (bytes as u64 >> 32) as u32, bytes as u32, std::ptr::null());
-        if !handle.is_null() {
-            let (set, account, started) = (working_set_mb(), shared(), crate::clock::Instant::now());
-            let opened = open(&rig.device, From::Section(handle as usize));
-            let took = started.elapsed().as_secs_f64() * 1000.0;
-            let (set_opened, account_opened) = (working_set_mb(), shared());
-            let placed = opened.as_ref().ok().and_then(|heap| place(&rig.device, heap, 0, bytes as u64).ok());
-            let speed = placed.as_ref().and_then(|buffer| rig.copy_ms(buffer, bytes as u64).ok());
-            p.lines.push(format!(
-                "cost, {mb} MB of a committed section never touched: {}; opened in {took:.1} ms; working set {set} -> {set_opened} -> after the card read all of it {} MB; \
-                 shared with the card {account} -> {account_opened} -> {} MB; the card copies it out in {} ms",
-                hr(&opened),
-                working_set_mb(),
-                shared(),
-                ms(speed)
-            ));
-            drop((placed, opened));
-            windows_sys::Win32::Foundation::CloseHandle(handle);
-        }
-        // Today's kind of host copy, for the comparison.
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_CUSTOM,
-            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-            ..Default::default()
-        };
-        let mut buffer: Option<ID3D12Resource> = None;
-        let made = rig.device.CreateCommittedResource(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            &buffer_desc(bytes as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
-            D3D12_RESOURCE_STATE_COMMON,
-            None,
-            &mut buffer,
-        );
-        if let (Ok(()), Some(buffer)) = (made, buffer) {
-            let speed = rig.copy_ms(&buffer, bytes as u64).ok();
-            p.lines.push(format!("cost, for comparison: the card copies {mb} MB out of a shared buffer of today's kind in {} ms", ms(speed)));
-        }
-    }
-}
-
-// The census: which of the title memory that has host copies today could
-// be opened, and by which opening.
-
-/// Counts and bytes by kind, in the order of [`KINDS`].
-#[derive(Default, Clone, Copy)]
-struct Tally([(u64, u64); 6]);
-
-const KINDS: [&str; 6] = [
-    "private, committed whole (a part can be opened)",
-    "view memory, one run of a section (one placed buffer)",
-    "view memory, scattered pages",
-    "view memory with unmapped pages",
-    "private but not committed whole, or guarded",
-    "other",
-];
-
-fn kind_of(at: usize, len: usize, known: &mut Vec<(usize, usize)>) -> usize {
-    match cover(at, len) {
-        Cover::Run(..) => return 1,
-        Cover::Scattered => return 2,
-        Cover::Holes => return 3,
-        Cover::None => {}
-    }
-    let end = at + len;
-    if known.iter().any(|&(from, to)| from <= at && end <= to) {
-        return 0;
-    }
-    // SAFETY: plain data filled in by the query.
-    let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid out pointer of the right size.
-    let n = unsafe { crate::native::VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
-    if n == 0 {
-        return 5;
-    }
-    let reach = (info.BaseAddress as usize).saturating_add(info.RegionSize);
-    if info.Type == mem::MEM_PRIVATE && info.State == mem::MEM_COMMIT && info.Protect == mem::PAGE_READWRITE {
-        known.push((info.BaseAddress as usize, reach));
-        return if reach >= end { 0 } else { 4 };
-    }
-    match info.Type {
-        mem::MEM_PRIVATE => 4,
-        mem::MEM_MAPPED => 3,
-        _ => 5,
-    }
-}
-
-/// The census lines for `spans` (start, bytes, whether a window outside
-/// buffers).
-fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
-    let mut known = Vec::new();
-    let (mut buffers, mut windows) = (Tally::default(), Tally::default());
-    for &(start, len, window) in spans {
-        let kind = kind_of(start as usize, len as usize, &mut known);
-        let tally = if window { &mut windows } else { &mut buffers };
-        tally.0[kind].0 += 1;
-        tally.0[kind].1 += len;
-    }
-    let mut lines = Vec::new();
-    for (name, tally) in [("title buffers", buffers), ("windows outside buffers", windows)] {
-        let all = tally.0.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-        lines.push(format!("census, {name}: {} of {} MB", all.0, all.1 >> 20));
-        for (kind, &(n, bytes)) in KINDS.iter().zip(&tally.0) {
-            if n > 0 {
-                lines.push(format!("census,   {kind}: {n} of {} MB", bytes >> 20));
-            }
-        }
-    }
-    let v = views();
-    let (count, bytes) = (v.views.len(), v.views.values().map(|view| view.0 as u64).sum::<u64>());
-    let pages = v.views.values().filter(|view| view.0 == K64).count();
-    let big = v.views.values().map(|view| view.0).max().unwrap_or(0);
-    lines.push(format!(
-        "census, the title's views of physical pages: {count} of {} MB; {pages} of them one 64 KiB page; the longest {} MB",
-        bytes >> 20,
-        big >> 20
-    ));
-    for &(_, bytes, committed) in &v.sections {
-        lines.push(format!(
-            "census, a section of {} MB, {}",
-            bytes >> 20,
-            if committed { "committed: it can be opened as one heap" } else { "reserved: refused as a heap until it is made with SEC_COMMIT" }
-        ));
-    }
-    lines
-}
-
-/// With [`probe_level`] 2: one part of the title's own private memory
-/// (the start of the biggest such title buffer, 4 MiB at most) is opened
-/// for a moment, a buffer placed, 64 KiB read by the GPU and compared
-/// with what the CPU reads there (the title may be writing it meanwhile:
-/// the count of equal bytes is given), and all of it released. While the
-/// heap stands (milliseconds) a `VirtualFree` of the title's on those
-/// pages would fail.
-fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
-    let Some(host) = crate::host::host() else {
-        return Vec::new();
-    };
-    let mut known = Vec::new();
-    let found = spans
-        .iter()
-        .filter(|s| !s.2 && s.1 >= 2 * K64 as u64)
-        .filter(|s| kind_of(s.0 as usize, s.1 as usize, &mut known) == 0)
-        .max_by_key(|s| s.1);
-    let Some(&(start, len, _)) = found else {
-        return vec!["the title's memory: no title buffer in private, committed memory to try".to_owned()];
-    };
-    let at = (start as usize).next_multiple_of(K64);
-    let bytes = ((start + len) as usize).saturating_sub(at).min(4 << 20) & !(K64 - 1);
-    if bytes == 0 || !private_whole(at, bytes) {
-        return vec!["the title's memory: the buffer found holds no whole 64 KiB page that is still committed".to_owned()];
-    }
-    let mut lines = Vec::new();
-    let (set, started) = (working_set_mb(), crate::clock::Instant::now());
-    let opened = open(&host.device, From::Part(at, bytes));
-    lines.push(format!(
-        "the title's memory, {} KiB at {at:#x} (of the title buffer {start:#x}+{len:#x}): {}; in {:.1} ms; working set {set} -> {} MB",
-        bytes >> 10,
-        hr(&opened),
-        started.elapsed().as_secs_f64() * 1000.0,
-        working_set_mb()
-    ));
-    if let Ok(heap) = &opened {
-        let placed = place(&host.device, heap, 0, bytes as u64);
-        lines.push(format!("  a buffer placed over it: {}", hr(&placed)));
-        if let (Ok(buffer), Ok(mut rig)) = (&placed, Rig::new(&host.device)) {
-            let mut before = vec![0u8; K64];
-            crate::host::copy_mapped(before.as_mut_ptr(), at as *const u8, K64, false);
-            let got = rig.fetch(buffer, 0, K64);
-            let mut after = vec![0u8; K64];
-            crate::host::copy_mapped(after.as_mut_ptr(), at as *const u8, K64, false);
-            match got {
-                Ok(got) => {
-                    let equal = (0..K64).filter(|&i| got[i] == before[i] || got[i] == after[i]).count();
-                    let zeros = got.iter().filter(|&&b| b == 0).count();
-                    lines.push(format!(
-                        "  the GPU read 64 KiB of the title's own bytes: {equal} of {K64} equal to what the CPU read just before or just after ({zeros} of them zero)"
-                    ));
-                }
-                Err(e) => lines.push(format!("  the GPU's read failed: {e}")),
-            }
-        }
-    }
-    lines
-}
-
-/// What a mirror of `[at, at + len)` (64 KiB lines) shows: the title's
-/// views cut to it, joined where they continue each other in a section,
-/// and holes where it shows nothing. `None` if the range is off the lines or
-/// no view touches it.
-fn view_pieces(at: usize, len: usize) -> Option<Vec<backing::Piece>> {
-    if len == 0 || !at.is_multiple_of(K64) || !len.is_multiple_of(K64) {
-        return None;
-    }
-    let v = views();
-    pieces_in(&v.views, at, len)
-}
-
-fn pieces_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize) -> Option<Vec<backing::Piece>> {
-    use backing::Piece;
-    let end = at + len;
-    let (mut reached, mut out, mut any) = (at, Vec::<Piece>::new(), false);
-    let push = |piece: Piece, out: &mut Vec<Piece>| {
-        match (out.last_mut(), piece) {
-            (Some(Piece::Hole(a)), Piece::Hole(b)) => *a += b,
-            (Some(Piece::Section { section, offset, bytes }), Piece::Section { section: s, offset: o, bytes: b })
-                if *section == s && *offset + *bytes as u64 == o =>
-            {
-                *bytes += b
-            }
-            _ => out.push(piece),
-        }
-    };
-    while reached < end {
-        let here = views.range(..=reached).next_back().filter(|(b, view)| **b + view.0 > reached);
-        match here {
-            Some((&base, &(bytes, section, offset))) => {
-                let to = end.min(base + bytes);
-                // Views are whole 64 KiB pages.
-                if !(to - reached).is_multiple_of(K64) {
-                    return None;
-                }
-                push(Piece::Section { section, offset: offset + (reached - base) as u64, bytes: to - reached }, &mut out);
-                any = true;
-                reached = to;
-            }
-            None => {
-                let next = views.range(reached..end).next().map_or(end, |(&b, _)| b);
-                if !(next - reached).is_multiple_of(K64) {
-                    return None;
-                }
-                push(Piece::Hole(next - reached), &mut out);
-                reached = next;
-            }
-        }
-    }
-    any.then_some(out)
-}
-
-/// The machine's memory in use (MemTotal - MemAvailable), MiB; 0 if unread.
-fn machine_used_mb() -> i64 {
-    let Ok(text) = std::fs::read_to_string("Z:\\proc\\meminfo") else { return 0 };
-    let field = |name: &str| {
-        text.lines().find(|l| l.starts_with(name)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0)
-    };
-    (field("MemTotal:") - field("MemAvailable:")) >> 10
-}
-
-/// A mirror of the title memory `[at, at + len)` (64 KiB lines, holes
-/// filled), for the probe.
-fn mirror_of(at: usize, len: usize) -> Result<backing::Mirror, &'static str> {
-    let pieces = view_pieces(at, len).ok_or("a part of it is no view memory")?;
-    backing::backing().mirror(&pieces).map_err(|e| match e {
-        backing::NoMirror::Unsupported => "no mirrors on this platform",
-        backing::NoMirror::NoFile => "a section's file is unknown",
-        backing::NoMirror::Refused => "refused",
-    })
-}
-
-/// With [`probe_level`] 3 and native remap: title view memory opened in
-/// place on this stack, read only by the GPU (nothing of the title's is
-/// written). For the biggest window or buffer that is one run of a section
-/// and the biggest that is scattered pages (16 MiB at most each): opened at
-/// the title's own address (only if no block of it is guarded) and through
-/// a mirror; 64 KiB at its start and end read by the GPU and compared with
-/// what the CPU reads just before and after. Then every view-memory span
-/// with no holes, up to 1 GiB, mirrored and opened at once: time, and the
-/// machine's memory before, while held and after (a second count of the
-/// pages would show as about the bytes opened).
-fn native_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
-    let mut lines = Vec::new();
-    if !crate::native::on() {
-        lines.push("view memory: native remap is off, nothing tried".to_owned());
-        return lines;
-    }
-    let Some(host) = crate::host::host() else {
-        return lines;
-    };
-    let Ok(mut rig) = Rig::new(&host.device) else {
-        lines.push("view memory: no queue of its own".to_owned());
-        return lines;
-    };
-    let lined = |s: &(u64, u64, bool)| {
-        let at = (s.0 as usize) & !(K64 - 1);
-        let end = ((s.0 + s.1) as usize).next_multiple_of(K64);
-        (at, end - at)
-    };
-    let mut best: [Option<(usize, usize)>; 2] = [None, None];
-    for s in spans.iter().filter(|s| s.1 >= K64 as u64) {
-        let (at, len) = lined(s);
-        let kind = match cover(at, len) {
-            Cover::Run(..) => 0,
-            Cover::Scattered => 1,
-            _ => continue,
-        };
-        if best[kind].is_none_or(|b| b.1 < len) {
-            best[kind] = Some((at, len));
-        }
-    }
-    let check = |rig: &mut Rig, buffer: &ID3D12Resource, title: usize, len: usize| -> String {
-        let mut out = Vec::new();
-        for within in [0, len - K64] {
-            let mut before = vec![0u8; K64];
-            crate::host::copy_mapped(before.as_mut_ptr(), (title + within) as *const u8, K64, false);
-            let got = rig.fetch(buffer, within as u64, K64);
-            let mut after = vec![0u8; K64];
-            crate::host::copy_mapped(after.as_mut_ptr(), (title + within) as *const u8, K64, false);
-            out.push(match got {
-                Ok(got) => {
-                    let equal = (0..K64).filter(|&i| got[i] == before[i] || got[i] == after[i]).count();
-                    let zeros = before.iter().filter(|&&b| b == 0).count();
-                    format!("{equal} of {K64} equal ({zeros} zero on the CPU side)")
-                }
-                Err(e) => format!("the GPU's read failed: {e}"),
-            });
-        }
-        out.join("; ")
-    };
-    for (kind, found) in ["one run of a section", "scattered pages"].iter().zip(best) {
-        let Some((at, len)) = found else {
-            lines.push(format!("view memory, {kind}: none among the copies"));
-            continue;
-        };
-        let len = len.min(16 << 20);
-        let guarded = crate::native::readonly_blocks(at, at + len);
-        lines.push(format!("view memory, {kind}: {} KiB, {guarded} of {} blocks guarded", len >> 10, len / K64));
-        if guarded == 0 {
-            let started = crate::clock::Instant::now();
-            let opened = open(&host.device, From::Part(at, len));
-            let took = started.elapsed().as_secs_f64() * 1000.0;
-            let placed = opened.as_ref().ok().map(|heap| place(&host.device, heap, 0, len as u64));
-            let read = match &placed {
-                Some(Ok(buffer)) => check(&mut rig, buffer, at, len),
-                Some(Err(e)) => format!("no buffer placed: {e}"),
-                None => String::new(),
-            };
-            lines.push(format!("  at the title's address: {} in {took:.1} ms; {read}", hr(&opened)));
-        }
-        match mirror_of(at, len) {
-            Err(why) => lines.push(format!("  mirror: not made: {why}")),
-            Ok(mirror) => {
-                let started = crate::clock::Instant::now();
-                let opened = open(&host.device, From::Part(mirror.base, len));
-                let took = started.elapsed().as_secs_f64() * 1000.0;
-                let placed = opened.as_ref().ok().map(|heap| place(&host.device, heap, 0, len as u64));
-                let read = match &placed {
-                    Some(Ok(buffer)) => check(&mut rig, buffer, at, len),
-                    Some(Err(e)) => format!("no buffer placed: {e}"),
-                    None => String::new(),
-                };
-                lines.push(format!("  through a mirror: {} in {took:.1} ms; {read}", hr(&opened)));
-                drop((placed, opened));
-            }
-        }
-    }
-    // Everything at once, for the cost.
-    let mut all: Vec<(usize, usize)> = spans.iter().filter(|s| s.1 >= K64 as u64).map(lined).filter(|&(at, len)| !matches!(cover(at, len), Cover::None | Cover::Holes)).collect();
-    all.sort_unstable();
-    all.dedup();
-    let (mut held, mut total, mut refused, mut failed) = (Vec::new(), 0usize, 0usize, 0usize);
-    let before = machine_used_mb();
-    let started = crate::clock::Instant::now();
-    for (at, len) in all {
-        if total + len > 1 << 30 {
-            break;
-        }
-        let Ok(mirror) = mirror_of(at, len) else {
-            failed += 1;
-            continue;
-        };
-        match open(&host.device, From::Part(mirror.base, len)) {
-            Ok(heap) => {
-                total += len;
-                held.push((heap, mirror));
-            }
-            Err(_) => refused += 1,
-        }
-    }
-    let took = started.elapsed().as_secs_f64() * 1000.0;
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    let during = machine_used_mb();
-    let n = held.len();
-    let started = crate::clock::Instant::now();
-    drop(held);
-    let freed = started.elapsed().as_secs_f64() * 1000.0;
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    let after = machine_used_mb();
-    lines.push(format!(
-        "view memory, all at once: {n} spans, {} MiB opened through mirrors in {took:.0} ms ({refused} refused, {failed} mirrors not made), let go in {freed:.0} ms; \
-         machine memory in use {before} -> {during} -> {after} MiB",
-        total >> 20
-    ));
-    lines
-}
-
-/// With [`probe_level`] 4: what the asks for windows are, sampled one in
-/// 32 (count, bytes): sized asks that lie in one run of a section (and of
-/// those, within one 256 MiB stretch of it), scattered over runs, over holes,
-/// in a pool reservation with nothing mapped at the start, private memory
-/// committed read-write, other; asks without a size (by their 64 KiB page).
-static ASKS: [[AtomicU64; 2]; 8] = [const { [const { AtomicU64::new(0) }; 2] }; 8];
-const ASK_KINDS: [&str; 8] = [
-    "one run",
-    "one run within a 256 MiB stretch",
-    "scattered",
-    "with holes",
-    "pool, nothing mapped at the start",
-    "private, committed read-write",
-    "other",
-    "without a size (page in a view)",
-];
-
-/// An ask for title memory `[address, end)` outside buffers (`shadow::loose`).
-pub(crate) fn ask_seen(address: u64, end: u64, unsized_ask: bool) {
-    if probe_level() < 4 {
-        return;
-    }
-    static N: AtomicU64 = AtomicU64::new(0);
-    if !N.fetch_add(1, Ordering::Relaxed).is_multiple_of(32) {
-        return;
-    }
-    let (at, len) = (address as usize, (end - address).max(1) as usize);
-    let note = |k: usize, bytes: usize| {
-        ASKS[k][0].fetch_add(1, Ordering::Relaxed);
-        ASKS[k][1].fetch_add(bytes as u64, Ordering::Relaxed);
-    };
-    if unsized_ask {
-        if !matches!(cover(at, 1), Cover::None) {
-            note(7, 0);
-        } else {
-            note(6, 0);
-        }
-        return;
-    }
-    match cover(at, len) {
-        Cover::Run(_, offset) => {
-            note(0, len);
-            if offset >> 28 == (offset + len as u64 - 1) >> 28 {
-                note(1, len);
-            }
-        }
-        Cover::Scattered => note(2, len),
-        Cover::Holes => note(3, len),
-        Cover::None if crate::native::in_pool(at, len) => note(4, len),
-        Cover::None if private_ready(at & !(K64 - 1), (at + len).next_multiple_of(K64) - (at & !(K64 - 1)), true) => note(5, len),
-        Cover::None => note(6, len),
-    }
-}
-
-fn asks_line() -> String {
-    ASK_KINDS
-        .iter()
-        .zip(&ASKS)
-        .map(|(k, c)| format!("{k} {} ({} MB)", c[0].load(Ordering::Relaxed), c[1].load(Ordering::Relaxed) >> 20))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Called once a second by the thread that submits, before a submission
-/// (`host::sweep`): with [`probe_level`], the probe at the first call, the
-/// census (on a thread of its own: it asks Windows about every copy) 30
-/// and 150 seconds later.
-pub(crate) fn tick() {
-    if probe_level() >= 4 {
-        static LAST: AtomicU64 = AtomicU64::new(0);
-        let now = crate::host::now_ms();
-        if now >= LAST.load(Ordering::Relaxed) + 10_000 {
-            LAST.store(now, Ordering::Relaxed);
-            tracing::info!("in place asks (one in 32): {}", asks_line());
-        }
-    }
-    if level() > 0 {
-        if FACTS.get().is_none()
-            && let Some(host) = crate::host::host()
-        {
-            let facts = self_check(&host.device);
-            tracing::info!(
-                backing = backing::backing().name(),
-                "title memory in place, start-up check: mirrors read right {}, private memory written once and opened reads right {}, \
-                 a range across two allocations {}, watched memory opened without that write reads right {}; 64 MiB opened in {:.1} ms: slabs of {} MiB",
-                facts.mirrors,
-                facts.private,
-                facts.across,
-                facts.watched_reads,
-                facts.slab_ms_64,
-                facts.slab >> 20
-            );
-            let _ = FACTS.set(facts);
-        }
-        slabs_idle();
-        say();
-    }
-    if probe_level() == 0 {
-        return;
-    }
-    static STARTED: AtomicU64 = AtomicU64::new(0);
-    static DONE: AtomicU64 = AtomicU64::new(0);
-    let now = crate::host::now_ms().max(1);
-    let started = match STARTED.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed) {
-        Ok(_) => {
-            let Some(host) = crate::host::host() else {
-                return;
-            };
-            let mb = std::env::var("VICTORY_INPLACE_PROBE_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64usize);
-            let took = crate::clock::Instant::now();
-            let probe = probe(&host.device, &|| host.video_memory(), mb.min(1024));
-            for line in &probe.lines {
-                tracing::info!("in place probe: {line}");
-            }
-            tracing::info!("in place probe: took {:.0} ms", took.elapsed().as_secs_f64() * 1000.0);
-            now
-        }
-        Err(started) => started,
-    };
-    let due = match DONE.load(Ordering::Relaxed) {
-        0 => now >= started + 30_000,
-        1 => now >= started + 150_000,
-        _ => false,
-    };
-    if due {
-        let which = DONE.fetch_add(1, Ordering::Relaxed);
-        std::thread::spawn(move || {
-            let spans = crate::shadow::spans();
-            for line in census_of(&spans) {
-                tracing::info!("in place {line}");
-            }
-            if which == 0 && probe_level() >= 2 {
-                for line in real_part(&spans) {
-                    tracing::info!("in place probe: {line}");
-                }
-            }
-            if probe_level() == 3 {
-                for line in native_part(&spans) {
-                    tracing::info!("in place probe: {line}");
-                }
-            }
-        });
     }
 }
 
@@ -2518,26 +772,43 @@ mod tests {
     }
 
     /// A mirror's pieces: views joined where they continue each other in
-    /// a section, holes where nothing is shown, nothing if no view touches.
+    /// a section; nothing if a part of the range shows nothing.
     #[test]
-    fn mirror_pieces_join_runs_and_fill_holes() {
+    fn mirror_pieces_join_runs_and_refuse_holes() {
         use backing::Piece;
         let mut views = BTreeMap::new();
         let at = 0x7_0000_0000usize;
         views.insert(at, (2 * K64, 9, 16 * K64 as u64));
         views.insert(at + 2 * K64, (K64, 9, 18 * K64 as u64));
-        views.insert(at + 4 * K64, (K64, 3, 0));
+        views.insert(at + 3 * K64, (K64, 3, 0));
+        views.insert(at + 5 * K64, (K64, 3, K64 as u64));
         assert_eq!(
-            pieces_in(&views, at, 6 * K64),
-            Some(vec![
-                Piece::Section { section: 9, offset: 16 * K64 as u64, bytes: 3 * K64 },
-                Piece::Hole(K64),
-                Piece::Section { section: 3, offset: 0, bytes: K64 },
-                Piece::Hole(K64),
-            ])
+            pieces_in(&views, at, 4 * K64),
+            Some(vec![Piece { section: 9, offset: 16 * K64 as u64, bytes: 3 * K64 }, Piece { section: 3, offset: 0, bytes: K64 }])
         );
-        assert_eq!(pieces_in(&views, at + K64, K64), Some(vec![Piece::Section { section: 9, offset: 17 * K64 as u64, bytes: K64 }]));
+        assert_eq!(pieces_in(&views, at + K64, K64), Some(vec![Piece { section: 9, offset: 17 * K64 as u64, bytes: K64 }]));
+        assert_eq!(pieces_in(&views, at + 3 * K64, 3 * K64), None, "a page between shows nothing");
         assert_eq!(pieces_in(&views, at + 8 * K64, 2 * K64), None);
+    }
+
+    /// Only private memory committed read-write throughout is opened.
+    #[test]
+    fn only_private_memory_committed_read_write_is_ready() {
+        // SAFETY: an allocation of the test's own.
+        unsafe {
+            let base = mem::VirtualAlloc(std::ptr::null(), 8 * K64, mem::MEM_RESERVE, mem::PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            let ready = |at: usize, len: usize| place::private_ready(at, len, false);
+            assert!(!ready(base as usize, K64), "reserved only");
+            mem::VirtualAlloc(base.cast(), 4 * K64, mem::MEM_COMMIT, mem::PAGE_READWRITE);
+            assert!(ready(base as usize, 4 * K64));
+            assert!(ready(base as usize + K64, 2 * K64));
+            assert!(!ready(base as usize, 5 * K64), "reaches into the reserved half");
+            let mut old = 0;
+            mem::VirtualProtect(base.cast(), K64, mem::PAGE_READONLY, &mut old);
+            assert!(!ready(base as usize, 2 * K64), "a guarded page");
+            mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
+        }
     }
 
     #[test]
@@ -2575,65 +846,6 @@ mod tests {
         assert_eq!(cover(at + 4 * K64, K64), Cover::None);
     }
 
-    /// Only private memory committed whole, read-write, is taken for a part.
-    #[test]
-    fn only_private_memory_committed_whole_is_a_part() {
-        // SAFETY: an allocation of the test's own.
-        unsafe {
-            let base = mem::VirtualAlloc(std::ptr::null(), 8 * K64, mem::MEM_RESERVE, mem::PAGE_NOACCESS).cast::<u8>();
-            assert!(!base.is_null());
-            assert!(!private_whole(base as usize, K64), "reserved only");
-            mem::VirtualAlloc(base.cast(), 4 * K64, mem::MEM_COMMIT, mem::PAGE_READWRITE);
-            assert!(private_whole(base as usize, 4 * K64));
-            assert!(private_whole(base as usize + K64, 2 * K64));
-            assert!(!private_whole(base as usize, 5 * K64), "reaches into the reserved half");
-            let mut old = 0;
-            mem::VirtualProtect(base.cast(), K64, mem::PAGE_READONLY, &mut old);
-            assert!(!private_whole(base as usize, 2 * K64), "a guarded page");
-            mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
-        }
-    }
-
-    pub(crate) fn warp() -> Option<ID3D12Device> {
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-        use windows::Win32::Graphics::Dxgi::*;
-        // SAFETY: plain DXGI queries and device creation on the software
-        // adapter; a card is never opened.
-        unsafe {
-            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
-            let desc = adapter.cast::<IDXGIAdapter1>().ok()?.GetDesc1().ok()?;
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
-                return None;
-            }
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
-            device
-        }
-    }
-
-    /// The probe, whole, on the software adapter: the same calls the card
-    /// gets. The runtime's and the kernel's rules hold there; the card's
-    /// driver is what a run with `VICTORY_INPLACE_PROBE=1` adds.
-    #[test]
-    fn warp_probe_opens_title_like_memory_and_the_gpu_sees_its_bytes() {
-        let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = warp() else { return };
-        if device.cast::<ID3D12Device13>().is_err() {
-            eprintln!("no ID3D12Device13 here: parts of an allocation cannot be opened");
-            return;
-        }
-        let probe = probe(&device, &|| None, 4);
-        for line in &probe.lines {
-            eprintln!("in place probe: {line}");
-        }
-        assert!(probe.part_reads, "the GPU reads private memory in place");
-        assert!(probe.part_writes, "GPU writes land in private memory");
-        assert!(probe.section_reads && probe.section_writes, "a committed section in place");
-        assert!(probe.section_outlives_views, "the section's heap does not depend on views");
-        assert!(probe.reserved_section_refused, "a reserved section is refused");
-    }
-
     /// Stage 1's own call on the software adapter: a title buffer that
     /// begins and ends off the 64 KiB lines is placed over its pages, the
     /// GPU reads the buffer's bytes at the offset the views use, and its
@@ -2650,7 +862,7 @@ mod tests {
         unsafe {
             let base = mem::VirtualAlloc(std::ptr::null(), 8 * K64, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
             let (start, len) = (base as u64 + K64 as u64 + 0x1230, 2 * K64 as u64 + 5);
-            let placed = place_part(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            let placed = place::place_part(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
             assert_eq!(placed.held.bias, 0x1230);
             assert_eq!(placed.gpu, placed.buffer.GetGPUVirtualAddress() + 0x1230);
             assert_eq!(placed.buffer.GetDesc().Width, 3 * K64 as u64, "the pages that hold the buffer");
@@ -2672,28 +884,8 @@ mod tests {
                 done
             });
             assert!(gone, "the heap keeps the pages");
-            assert!(matches!(place_part(&device, start, len), Err(None)));
+            assert!(matches!(place::place_part(&device, start, len), Err(None)));
             mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
-        }
-    }
-
-    /// The census names each kind of memory.
-    #[test]
-    fn census_tells_private_memory_from_views() {
-        // SAFETY: an allocation of the test's own.
-        unsafe {
-            let base = mem::VirtualAlloc(std::ptr::null(), 8 * K64, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as u64;
-            let view = 0x7_8000_0000u64;
-            title_memory_view(view as usize, 2 * K64, 5, 0);
-            title_memory_view(view as usize + 2 * K64, K64, 5, 9 * K64 as u64);
-            let lines = census_of(&[(base, 2 * K64 as u64, false), (base + 4 * K64 as u64, K64 as u64, true), (view, K64 as u64, true), (view, 3 * K64 as u64, false)]);
-            let text = lines.join("\n");
-            assert!(text.contains("census, title buffers: 2 of"), "{text}");
-            assert!(text.contains("census,   private, committed whole (a part can be opened): 1 of"), "{text}");
-            assert!(text.contains("census,   view memory, scattered pages: 1 of"), "{text}");
-            assert!(text.contains("census,   view memory, one run of a section (one placed buffer): 1 of"), "{text}");
-            views_gone(view as usize, 3 * K64);
-            mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
     }
 }

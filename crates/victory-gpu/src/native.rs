@@ -145,14 +145,6 @@ pub(crate) fn unmap_mirror(at: usize, len: usize) -> bool {
     (ops.reserve)(at, len) == 0
 }
 
-/// How many 64 KiB blocks of `[from, to)` are read-only by our hand.
-pub(crate) fn readonly_blocks(from: usize, to: usize) -> usize {
-    if !on() || from >= to {
-        return 0;
-    }
-    table().readonly.range(from / BLOCK..to.div_ceil(BLOCK)).count()
-}
-
 /// Turns native remapping on for the rest of the run (it cannot be turned
 /// off again: views mapped natively stay so).
 pub fn enable(ops: Ops) {
