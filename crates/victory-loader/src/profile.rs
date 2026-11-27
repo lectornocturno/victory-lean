@@ -111,6 +111,13 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
 }
 
 /// Opens the threads that are new, and chooses the ones to sample.
+/// `VICTORY_PROFILE_THREADS=<prefix>`: sample only the threads whose name
+/// starts with it (e.g. `victory-`). Under Wine the unwinder can fault on
+/// some title threads' stacks; our own threads unwind through our tables.
+fn only_threads() -> Option<String> {
+    std::env::var("VICTORY_PROFILE_THREADS").ok().filter(|p| !p.is_empty())
+}
+
 fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
     for id in other_threads() {
         threads.entry(id).or_insert_with(|| {
@@ -131,7 +138,16 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
         });
     }
     let mut ran: Vec<(u64, u32)> = Vec::new();
+    let only = only_threads();
     for (&id, t) in threads.iter_mut().filter(|(_, t)| !t.handle.is_null()) {
+        if let Some(prefix) = &only {
+            if t.name.is_empty() {
+                t.name = name_of(t.handle);
+            }
+            if !t.name.starts_with(prefix.as_str()) {
+                continue;
+            }
+        }
         t.now = cpu(t.handle);
         ran.push((t.now - t.last, id));
         t.last = t.now;
