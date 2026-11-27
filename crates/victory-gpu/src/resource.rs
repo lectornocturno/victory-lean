@@ -1257,22 +1257,54 @@ pub(crate) fn held_only() -> bool {
 /// wrong level) are not expected of block-compressed ones.
 #[cfg(windows)]
 pub(crate) fn room_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_ROOM").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("VICTORY_ROOM=1: textures the card has no room for are made without their largest levels");
+    room_mode() >= 1
+}
+
+/// `VICTORY_ROOM`'s value: 0 off, 1 made smaller ([`room_on`]), 2 that and
+/// a slot whose texture has a host copy that holds the levels its view shows
+/// is made without room ([`holds_view`]: it takes none of the card's memory).
+#[cfg(windows)]
+pub(crate) fn room_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_ROOM").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        if mode > 0 {
+            tracing::info!(mode, "VICTORY_ROOM: textures the card has no room for are made without their largest levels (2: and slots of textures with a host copy that holds their view are made)");
         }
-        on
+        mode
     })
+}
+
+/// Whether `this` has a host copy already that holds the levels a view
+/// from level `first` shows: making a slot of it takes no card memory (a
+/// copy that would have to grow does: [`want_level`]).
+#[cfg(windows)]
+pub(crate) fn holds_view(this: This, first: u32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return false;
+    }
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((host, _)) = made.as_ref() else { return false };
+    !held_only() || !r.host.placed.load(Relaxed) || host.base == 0 || host.base <= base_level(&r.desc, first)
 }
 
 /// Since the start: textures made smaller ([`room_on`]), the levels left
 /// out, the bytes that saved; refused all the same (not reducible, past the
 /// hard line); copies made smaller kept from growing while the card has no
-/// room; and every texture the room rule refused (with the switch off too).
+/// room; every texture the room rule refused (with the switch off too); and
+/// slots made without room as their texture's host copy holds the view
+/// (`VICTORY_ROOM=2`).
 #[cfg(windows)]
-pub(crate) static ROOM: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+pub(crate) static ROOM: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// Host copies the host renders to or writes (targets, twins: not filled
 /// from title memory), made and let go since the start, by size: under 1 MB,

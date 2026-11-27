@@ -2802,10 +2802,30 @@ impl State {
                         crate::resource::room_cut(resource, memory).map(|cut| (resource, cut))
                     })
                     .flatten();
-                if !has_its_texture && smaller.is_none() {
+                // `VICTORY_ROOM=2`: a texture whose host copy holds what the
+                // view shows takes no more of the card: made as one already
+                // made from this view is.
+                let holds = !has_its_texture
+                    && smaller.is_none()
+                    && crate::resource::room_mode() == 2
+                    && heap.handle(index).and_then(crate::descriptor::view).is_some_and(|view| {
+                        let placed = crate::descriptor::host::placed_texture(&view);
+                        match placed.as_ref().unwrap_or(&view) {
+                            &View::Shader(resource, desc) => crate::resource::holds_view(
+                                resource as This,
+                                desc.map_or(0, |d| crate::resource::first_mip(&d)),
+                            ),
+                            _ => false,
+                        }
+                    });
+                if holds {
+                    crate::resource::ROOM[7].fetch_add(1, Ordering::Relaxed);
+                }
+                if !has_its_texture && smaller.is_none() && !holds {
                     crate::resource::ROOM[6].fetch_add(1, Ordering::Relaxed);
                 }
-                if smaller.is_some() {
+                if holds {
+                } else if smaller.is_some() {
                     crate::resource::reduce_next(smaller);
                     // (Asked again every 32 made smaller: each takes room.)
                     room_smaller += 1;
