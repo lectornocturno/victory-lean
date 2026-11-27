@@ -570,6 +570,14 @@ fn slab_of(device: &ID3D12Device, map: &SectionMap, offset: u64, size: u64) -> R
             return Err(Why::Substituted);
         }
     }
+    // Diagnostics: the card addresses the slab covers, so that a card fault
+    // that decodes as a real address can be placed inside or outside one.
+    #[cfg(feature = "diagnostics")]
+    if let Ok(whole) = place(device, &heap, 0, bytes) {
+        // SAFETY: a live buffer, dropped at once.
+        let gpu = unsafe { whole.GetGPUVirtualAddress() };
+        tracing::info!(index, card = format_args!("{gpu:#x}..{:#x}", gpu + bytes), "title memory in place: slab opened");
+    }
     SLABS[0].fetch_add(1, Ordering::Relaxed);
     SLABS[1].fetch_add(bytes, Ordering::Relaxed);
     let slab = Arc::new(Slab { heap, bytes, used: AtomicU64::new(crate::host::moment()), _mirror: map.mirror.clone() });
