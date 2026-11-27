@@ -45,7 +45,7 @@ pub(crate) fn mode() -> u8 {
 /// refused (made as before), slots made on the written texture, slots of
 /// such views made on their own texture (that view keeps its copies), reads
 /// with the copy left out, reads with it recorded; check: compared, differing,
-/// left out (too big).
+/// left out (volumes, or more than 16 MB).
 static COUNTS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 
 fn add(i: usize) {
@@ -478,9 +478,8 @@ pub(crate) fn check_now() -> bool {
 #[cfg(feature = "diagnostics")]
 struct Pending {
     buffers: [ID3D12Resource; 2],
-    rows: u32,
-    pitch: u64,
-    row_bytes: u64,
+    /// Every level and layer: offset, rows, row pitch, bytes of a row.
+    parts: Vec<(u64, u32, u64, u64)>,
     at: std::time::Instant,
 }
 // SAFETY: buffers only the CPU maps after the card is done with them.
@@ -509,13 +508,27 @@ pub(crate) fn check(list: &crate::host::HostList, placed: crate::object::This, s
     }
     // SAFETY: plain queries on live textures.
     let desc = unsafe { from.GetDesc() };
-    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-    let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
-    // SAFETY: one subresource's layout into our own variables.
+    let layers = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+    let count = u32::from(desc.MipLevels) * layers;
+    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
+    let mut rows = vec![0u32; count as usize];
+    let mut row_bytes = vec![0u64; count as usize];
+    let mut bytes = 0u64;
+    // SAFETY: every subresource's layout into our own vectors of that length.
     unsafe {
-        host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut footprint), Some(&mut rows), Some(&mut row_bytes), Some(&mut bytes))
+        host.device.GetCopyableFootprints(
+            &desc,
+            0,
+            count,
+            0,
+            Some(footprints.as_mut_ptr()),
+            Some(rows.as_mut_ptr()),
+            Some(row_bytes.as_mut_ptr()),
+            Some(&mut bytes),
+        )
     };
-    if bytes == 0 || bytes > CHECK_MOST || desc.MipLevels != 1 || desc.DepthOrArraySize != 1 {
+    // (Volumes: their slices are rows of rows; left out.)
+    if count == 0 || bytes == 0 || bytes > CHECK_MOST || footprints.iter().any(|f| f.Footprint.Depth != 1) {
         add(8);
         return;
     }
@@ -559,40 +572,38 @@ pub(crate) fn check(list: &crate::host::HostList, placed: crate::object::This, s
     let (Some(a), Some(b)) = (make(0xaa), make(0x55)) else { return };
     crate::list::ensure_state(list, placed, COPY_SOURCE);
     crate::list::ensure_state(list, source, COPY_SOURCE);
-    let location = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+    let location = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
     };
-    let into = |buffer: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+    let into = |buffer: &ID3D12Resource, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
         pResource: unsafe { std::mem::transmute_copy(buffer) },
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
     };
-    // The view's own texture holds the source's format in another name: the
-    // same footprint (`crate::texture::alias` makes the copy only then).
-    let mut placed_footprint = footprint;
+    // The view's own texture holds the source's texels under another format
+    // of their width: the same footprints (`crate::texture::alias` makes the
+    // copy only then).
     // SAFETY: a live texture.
-    placed_footprint.Footprint.Format = unsafe { to.GetDesc() }.Format;
-    let into_placed = D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&a) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed_footprint },
-    };
-    // SAFETY: an open list, live textures in the copy source state, our
-    // buffers in the copy destination state, as big as the footprint.
-    unsafe {
-        list.list.CopyTextureRegion(&into_placed, 0, 0, 0, &location(to), None);
-        list.list.CopyTextureRegion(&into(&b), 0, 0, 0, &location(from), None);
+    let placed_format = unsafe { to.GetDesc() }.Format;
+    for (index, footprint) in footprints.iter().enumerate() {
+        let mut placed_footprint = *footprint;
+        placed_footprint.Footprint.Format = placed_format;
+        // SAFETY: an open list, live textures in the copy source state, our
+        // buffers in the copy destination state, as big as the footprints.
+        unsafe {
+            list.list.CopyTextureRegion(&into(&a, placed_footprint), 0, 0, 0, &location(to, index as u32), None);
+            list.list.CopyTextureRegion(&into(&b, *footprint), 0, 0, 0, &location(from, index as u32), None);
+        }
     }
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(Pending {
         buffers: [a, b],
-        rows,
-        pitch: u64::from(footprint.Footprint.RowPitch),
-        row_bytes,
+        parts: (0..footprints.len())
+            .map(|i| (footprints[i].Offset, rows[i], u64::from(footprints[i].Footprint.RowPitch), row_bytes[i]))
+            .collect(),
         at: std::time::Instant::now(),
     });
 }
@@ -607,21 +618,23 @@ pub(crate) fn compare_old() {
         old
     };
     for p in old {
+        let len = p.parts.iter().map(|&(o, r, pitch, rb)| o + u64::from(r.saturating_sub(1)) * pitch + rb).max().unwrap_or(0) as usize;
         let read = |b: &ID3D12Resource| -> Option<Vec<u8>> {
             let mut data = std::ptr::null_mut();
             // SAFETY: our own buffer, which the card has long been done with.
             unsafe {
                 b.Map(0, None, Some(&mut data)).ok()?;
-                let len = (u64::from(p.rows.saturating_sub(1)) * p.pitch + p.row_bytes) as usize;
                 let v = std::slice::from_raw_parts(data.cast::<u8>(), len).to_vec();
                 b.Unmap(0, None);
                 Some(v)
             }
         };
         let (Some(a), Some(b)) = (read(&p.buffers[0]), read(&p.buffers[1])) else { continue };
-        let same = (0..p.rows as usize).all(|r| {
-            let at = r * p.pitch as usize;
-            a[at..at + p.row_bytes as usize] == b[at..at + p.row_bytes as usize]
+        let same = p.parts.iter().all(|&(offset, rows, pitch, row)| {
+            (0..u64::from(rows)).all(|r| {
+                let at = (offset + r * pitch) as usize;
+                a[at..at + row as usize] == b[at..at + row as usize]
+            })
         });
         add(6);
         if !same {
