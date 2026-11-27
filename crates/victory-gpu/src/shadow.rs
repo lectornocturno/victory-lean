@@ -4916,6 +4916,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
+        for key in &keys {
+            crate::inplace::let_go_changed(key.0, key.1);
+        }
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     {
@@ -4923,7 +4926,10 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         let mut map = buffers();
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
-                gone.extend(entry.shadow.take());
+                if let Some(shadow) = entry.shadow.take() {
+                    crate::inplace::let_go_changed(shadow.start, shadow.len);
+                    gone.push(shadow);
+                }
             }
         }
     }

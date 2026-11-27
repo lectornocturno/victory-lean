@@ -150,9 +150,10 @@ enum Why {
     OverMost,
     Changed,
     NoMirrors,
+    Unsteady,
 }
 
-const REASONS: [&str; 10] = [
+const REASONS: [&str; 11] = [
     "class switched off",
     "start-up check not passed (yet)",
     "neither view memory nor private memory",
@@ -163,9 +164,47 @@ const REASONS: [&str; 10] = [
     "over VICTORY_INPLACE_MB",
     "the memory changed while it was opened",
     "no mirrors on this platform",
+    "its memory changes often (a copy follows changes for less)",
 ];
 
-static TURNED_DOWN: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static TURNED_DOWN: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+/// Regions let go because their memory changed, by (start, bytes): (times
+/// in the current spell, when the spell began, copies until). Memory the
+/// title remaps again and again costs a new mirror and heap each time (a
+/// millisecond or more, on the thread that records), where a copy only
+/// copies the pages that changed: a region let go twice within ten seconds
+/// is a copy for the next `VICTORY_INPLACE_STEADY_S` seconds (60).
+static UNSTEADY: std::sync::Mutex<Option<std::collections::HashMap<(u64, u64), (u32, u64, u64)>>> = std::sync::Mutex::new(None);
+
+fn steady_ms() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("VICTORY_INPLACE_STEADY_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60) * 1000)
+}
+
+/// The region `(start, bytes)` in place was let go because its memory changed.
+pub(crate) fn let_go_changed(start: u64, bytes: u64) {
+    let now = crate::host::now_ms();
+    let mut map = UNSTEADY.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(Default::default);
+    if map.len() > 65_536 {
+        map.retain(|_, e| e.2 > now || now < e.1 + 10_000);
+    }
+    let e = map.entry((start, bytes)).or_insert((0, now, 0));
+    if now >= e.1 + 10_000 {
+        *e = (0, now, e.2);
+    }
+    e.0 += 1;
+    if e.0 >= 2 {
+        e.2 = now + steady_ms();
+    }
+}
+
+/// Whether the region `(start, bytes)` is to stay a copy for now.
+fn unsteady(start: u64, bytes: u64) -> bool {
+    let map = UNSTEADY.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref().and_then(|m| m.get(&(start, bytes))).is_some_and(|e| e.2 > crate::host::now_ms())
+}
 /// Regions let go because their memory changed.
 static LET_GO: AtomicU64 = AtomicU64::new(0);
 
@@ -369,6 +408,9 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     let Some(facts) = facts() else {
         return turned_down(Why::NotReady);
     };
+    if unsteady(start, len) {
+        return turned_down(Why::Unsteady);
+    }
     let total: u64 = NOW.iter().map(|c| c[1].load(Ordering::Relaxed)).sum();
     if total + len > most() {
         return turned_down(Why::OverMost);
