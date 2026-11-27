@@ -1446,24 +1446,26 @@ pub(crate) fn room_cut(this: This, shares: Option<(u64, u64)>) -> Option<u32> {
     while cut + 1 < u32::from(r.desc.mip_levels) && side >> cut > cap {
         cut += 1;
     }
-    if !reducible(this, cut) {
+    // A cut into the levels the console packs together has no whole level
+    // to begin at: the largest cut up to it that has one.
+    let Some(cut) = reducible(this, cut) else {
         ROOM[3].fetch_add(1, Relaxed);
         return None;
-    }
+    };
     Some(cut)
 }
 
 /// Whether `this` may be made from level `cut` on ([`room_on`]): a placed
 /// 2D texture the title fills, block-compressed, one slice, more than one
-/// level, not made yet, not an alias, and with a whole level at `cut` or
-/// above it.
+/// level, not made yet, not an alias: the largest cut up to `cut` that has
+/// a whole level to begin at.
 #[cfg(windows)]
-fn reducible(this: This, cut: u32) -> bool {
+fn reducible(this: This, cut: u32) -> Option<u32> {
     use std::sync::atomic::Ordering::Relaxed;
     const TEXTURE_2D: u32 = 3;
     let why = |n: usize| {
         ROOM_WHY[n].fetch_add(1, Relaxed);
-        false
+        None
     };
     if this.is_null() || !held_only() {
         return why(0);
@@ -1489,13 +1491,13 @@ fn reducible(this: This, cut: u32) -> bool {
     if !block {
         return why(4);
     }
-    if base_level(&r.desc, cut) == 0 {
+    let Some(cut) = (1..=cut).rev().find(|&c| base_level(&r.desc, c) > 0) else {
         return why(5);
-    }
+    };
     if r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
         return why(6);
     }
-    true
+    Some(cut)
 }
 
 /// Why [`reducible`] said no, since the start: no held levels, shape (not
