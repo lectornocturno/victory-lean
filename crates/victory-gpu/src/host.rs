@@ -4464,6 +4464,11 @@ impl Host {
                         }
                     }
                     list.Close()?;
+                    #[cfg(feature = "diagnostics")]
+                    if let Some([front, behind]) = self.stamp_lists(spans::Kind::Send) {
+                        self.queue.ExecuteCommandLists(&[Some(front), Some(list.cast()?), Some(behind)]);
+                        return Ok(());
+                    }
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -4830,7 +4835,14 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-                self.queue.ExecuteCommandLists(&lists);
+                #[cfg(feature = "diagnostics")]
+                let stamped = self.stamp_lists(spans::Kind::Fetch);
+                #[cfg(not(feature = "diagnostics"))]
+                let stamped: Option<[ID3D12CommandList; 2]> = None;
+                match stamped {
+                    Some([front, behind]) => self.queue.ExecuteCommandLists(&[Some(front), lists[0].clone(), Some(behind)]),
+                    None => self.queue.ExecuteCommandLists(&lists),
+                }
                 let after = *order;
                 drop(order);
                 self.card_sent();
@@ -5756,7 +5768,14 @@ impl Host {
             shadow.placed_copy(at, &bytes);
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            lists.push(Some(check));
+            #[cfg(feature = "diagnostics")]
+            let stamps = self.stamp_lists(spans::Kind::Compare);
+            #[cfg(not(feature = "diagnostics"))]
+            let stamps: Option<[ID3D12CommandList; 2]> = None;
+            match stamps {
+                Some([front, behind]) => lists.extend([Some(front), Some(check), Some(behind)]),
+                None => lists.push(Some(check)),
+            }
         }
         #[cfg(feature = "diagnostics")]
         split.part(4);

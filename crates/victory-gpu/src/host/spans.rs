@@ -69,16 +69,35 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_SPANS").is_some_and(|v| v == "1"))
 }
 
-static SPANS_MADE: Mutex<Option<Option<Spans>>> = Mutex::new(None);
+/// What is stamped: a whole submission, or one of our own lists in it
+/// (the sends to copies in the card's memory with their hashes, the compare
+/// after a submission's lists, the fetch of what shaders wrote there).
+#[derive(Clone, Copy)]
+pub(super) enum Kind {
+    Submission = 0,
+    Send = 1,
+    Compare = 2,
+    Fetch = 3,
+}
+
+const KINDS: usize = 4;
+
+static SPANS_MADE: [Mutex<Option<Option<Spans>>>; KINDS] = [const { Mutex::new(None) }; KINDS];
 
 impl Host {
     /// The lists that go in front of and behind a submission about to be
     /// sent to the drawing queue, if stamps are asked for.
     pub(super) fn span_lists(&self) -> Option<[ID3D12CommandList; 2]> {
+        self.stamp_lists(Kind::Submission)
+    }
+
+    /// The lists that go in front of and behind something of `kind` sent to
+    /// the drawing queue, if stamps are asked for (`VICTORY_CARD_SPANS=1`).
+    pub(super) fn stamp_lists(&self, kind: Kind) -> Option<[ID3D12CommandList; 2]> {
         if !on() {
             return None;
         }
-        let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = SPANS_MADE[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
         let spans = made
             .get_or_insert_with(|| {
                 self.make_spans()
@@ -194,19 +213,37 @@ pub(super) fn line(frames: f64) {
         }
         (s.0, s.1) = (0, 0);
     }
-    let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Some(spans)) = made.as_mut() else {
+    let mut taken = [None; KINDS];
+    for (kind, made) in SPANS_MADE.iter().enumerate() {
+        let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(spans)) = made.as_mut() {
+            let last = spans.sums.last;
+            let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
+            taken[kind] = Some((s, spans.ticks_per_ms));
+        }
+    }
+    let Some((s, ticks_per_ms)) = taken[0] else {
         return;
     };
-    let last = spans.sums.last;
-    let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
-    let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
+    let ms = |ticks: u64| ticks as f64 / ticks_per_ms / frames;
     tracing::info!(
         "the card's own stamps per frame: {:.1} submissions, working {:.1} ms, idle between them {:.1} ms, the longest {:.1} ms",
         s.count as f64 / frames,
         ms(s.busy),
         ms(s.between),
-        s.longest as f64 / spans.ticks_per_ms
+        s.longest as f64 / ticks_per_ms
+    );
+    let own = |kind: usize| taken[kind].map_or((0.0, 0.0), |(s, t)| (s.count as f64 / frames, s.busy as f64 / t / frames));
+    let [send, compare, fetch] = [1, 2, 3].map(own);
+    tracing::info!(
+        "the card's own stamps of our lists per frame: sends to copies in the card's memory with their hashes {:.1} ms in {:.1}, \
+         compares after submissions {:.1} ms in {:.1}, fetches of what shaders wrote there {:.1} ms in {:.1} (on the drawing queue)",
+        send.1,
+        send.0,
+        compare.1,
+        compare.0,
+        fetch.1,
+        fetch.0
     );
 }
 
