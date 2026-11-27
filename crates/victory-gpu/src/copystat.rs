@@ -865,6 +865,15 @@ fn log_memory() {
             mb(made[4..8].iter().sum()),
             mb(gone[4..8].iter().sum()),
         );
+        let why: Vec<u64> = crate::resource::ROOM_WHY.iter().map(|k| k.load(Relaxed)).collect();
+        let checks: Vec<u64> = crate::texture::ROOM_CHECKS.iter().map(|k| k.load(Relaxed)).collect();
+        tracing::info!(
+            "room, not reducible since the start: no held levels {}, shape {}, not placed {}, alias {}, not block-compressed {}, \
+             no whole level {}, host copy made already {}; room checks (VICTORY_ROOM_CHECK): {} recorded, {} compared, {} alike, \
+             {} differ, {} differ with the title's memory changed since",
+            why[0], why[1], why[2], why[3], why[4], why[5], why[6],
+            checks[0], checks[1], checks[2], checks[3], checks[4],
+        );
     }
     {
         let [textures, staging] = crate::pool::memory();

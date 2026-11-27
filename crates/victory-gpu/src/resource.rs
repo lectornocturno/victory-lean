@@ -1360,8 +1360,12 @@ pub(crate) fn room_cut(this: This, memory: Option<[u64; 4]>) -> Option<u32> {
 fn reducible(this: This, cut: u32) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const TEXTURE_2D: u32 = 3;
+    let why = |n: usize| {
+        ROOM_WHY[n].fetch_add(1, Relaxed);
+        false
+    };
     if this.is_null() || !held_only() {
-        return false;
+        return why(0);
     }
     let r = resource(this);
     if r.desc.dimension != TEXTURE_2D
@@ -1369,16 +1373,36 @@ fn reducible(this: This, cut: u32) -> bool {
         || r.desc.depth_or_array_size != 1
         || r.desc.mip_levels <= 1
         || r.desc.sample_count > 1
-        || !r.host.placed.load(Relaxed)
-        || alias_of(this).is_some()
     {
-        return false;
+        return why(1);
+    }
+    if !r.host.placed.load(Relaxed) {
+        return why(2);
+    }
+    if alias_of(this).is_some() {
+        return why(3);
     }
     let block = texture_layout(&r.desc)
         .filter(|t| t.planes.len() == 1)
         .is_some_and(|t| t.planes[0].layout.desc.block > 1);
-    block && base_level(&r.desc, cut) > 0 && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    if !block {
+        return why(4);
+    }
+    if base_level(&r.desc, cut) == 0 {
+        return why(5);
+    }
+    if r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return why(6);
+    }
+    true
 }
+
+/// Why [`reducible`] said no, since the start: no held levels, shape (not
+/// a plain 2D texture the title fills with levels), not placed, an alias,
+/// not block-compressed, no whole level to begin at, a host copy made
+/// already.
+#[cfg(windows)]
+pub(crate) static ROOM_WHY: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// The first level a placed texture's view shows: of views of one 2D
 /// texture (the others show whole textures). After victory-amd 4436f8f1.
