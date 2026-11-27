@@ -2667,6 +2667,10 @@ impl State {
         }
         let mut served = true;
         for (index, write) in due {
+            // What `VICTORY_ROOM` lets be made smaller holds for this slot's
+            // texture only, to the end of this iteration whichever way it
+            // ends (`resource::reduce_next`).
+            let _reduce = crate::resource::ReduceScope;
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
                 break;

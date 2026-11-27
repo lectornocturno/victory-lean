@@ -1347,6 +1347,17 @@ pub(crate) fn reduce_next(this: Option<(This, u32)>) {
     REDUCE.set(this.map_or((0, 0), |(t, cut)| (t as usize, cut)));
 }
 
+/// Clears [`reduce_next`] when it goes out of scope.
+#[cfg(windows)]
+pub(crate) struct ReduceScope;
+
+#[cfg(windows)]
+impl Drop for ReduceScope {
+    fn drop(&mut self) {
+        REDUCE.set((0, 0));
+    }
+}
+
 #[cfg(windows)]
 fn reduce_asked(this: This) -> Option<u32> {
     let (at, cut) = REDUCE.get();
