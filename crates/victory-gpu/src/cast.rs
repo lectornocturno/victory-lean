@@ -209,6 +209,32 @@ pub(crate) fn copies_too() -> bool {
     }
 }
 
+thread_local! {
+    /// Title textures given unordered access in the draw being bound.
+    static DRAW_WRITES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A draw or dispatch begins to be bound.
+#[inline]
+pub(crate) fn draw_begins() {
+    if mode() != 0 {
+        DRAW_WRITES.with(|w| w.borrow_mut().clear());
+    }
+}
+
+/// Title texture `resource` gets unordered access in the draw being bound.
+#[inline]
+pub(crate) fn written(resource: usize) {
+    if mode() != 0 {
+        DRAW_WRITES.with(|w| w.borrow_mut().push(resource));
+    }
+}
+
+/// Whether the draw being bound gives `resource` unordered access (so far).
+pub(crate) fn written_in_draw(resource: usize) -> bool {
+    DRAW_WRITES.with(|w| w.borrow().contains(&resource))
+}
+
 /// A read counted for the status line: copy left out or recorded.
 pub(crate) fn read(copied: bool) {
     add(if copied { 5 } else { 4 });

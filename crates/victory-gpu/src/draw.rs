@@ -1553,6 +1553,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        crate::cast::draw_begins();
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -4631,7 +4632,12 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                         }
                     }
                     crate::cast::read(copy);
-                    crate::list::ensure_state(list, source, SHADER_RESOURCE);
+                    // A draw that also writes it (a view of it with unordered
+                    // access, before or after this one) keeps it in that
+                    // state: no flip back and forth within the draw.
+                    if !crate::cast::written_in_draw(source as usize) {
+                        crate::list::ensure_state(list, source, SHADER_RESOURCE);
+                    }
                     true
                 } else {
                     crate::texture::alias(list, *resource as This, source)
@@ -4682,6 +4688,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             crate::capture::note_target(*resource as This);
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
+            crate::cast::written(*resource);
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
