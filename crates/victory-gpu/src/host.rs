@@ -5562,6 +5562,9 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        if crate::cast::mode() != 0 {
+            crate::cast::ready();
+        }
         #[cfg(feature = "diagnostics")]
         let called = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
