@@ -46,7 +46,7 @@ pub(crate) fn mode() -> u8 {
 /// such views made on their own texture (that view keeps its copies), reads
 /// with the copy left out, reads with it recorded; check: compared, differing,
 /// left out (volumes, or more than 16 MB).
-static COUNTS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+static COUNTS: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
 
 fn add(i: usize) {
     COUNTS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -93,7 +93,12 @@ pub(crate) unsafe fn create(
     clear: Option<*const D3D12_CLEAR_VALUE>,
     out: &mut Option<ID3D12Resource>,
 ) -> Result<(), ()> {
-    let (Some(layout), Ok(device10)) = (layout_of(state), device.cast::<ID3D12Device10>()) else {
+    let Some(layout) = layout_of(state) else {
+        // (A first state this does not map: made as before, counted apart.)
+        add(13);
+        return Err(());
+    };
+    let Ok(device10) = device.cast::<ID3D12Device10>() else {
         add(1);
         return Err(());
     };
@@ -299,12 +304,13 @@ pub(crate) fn log(frames: f64) {
     let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
     let f = |i: usize| c[i] as f64 / frames;
     tracing::info!(
-        "castable views (VICTORY_CAST_VIEWS), per frame: {:.2} textures made castable, {:.2} refused; slots {:.2} on the \
+        "castable views (VICTORY_CAST_VIEWS), per frame: {:.2} textures made castable, {:.2} refused, {:.2} made as before \
+         for a first state not mapped; slots {:.2} on the \
          written texture, {:.2} on their own; reads {:.1} with no copy, {:.1} with the copy; check: {} compared, {} \
          differ, {} too big, {} not checked as the written texture was read already in the list, {} not checked as \
          {} were pending, {} whose copies never ran (since the last line); {} reads of views whose slots show an older \
          written texture",
-        f(0), f(1), f(2), f(3), f(4), f(5), c[6], c[7], c[8], c[10], c[11], CHECK_PENDING, c[12], c[9]
+        f(0), f(1), f(13), f(2), f(3), f(4), f(5), c[6], c[7], c[8], c[10], c[11], CHECK_PENDING, c[12], c[9]
     );
 }
 
@@ -507,10 +513,12 @@ fn probe(device: &ID3D12Device) -> Result<(), &'static str> {
         queue.ExecuteCommandLists(&[Some(list.cast().map_err(|_| "no list")?)]);
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|_| "no fence")?;
         let event: HANDLE = CreateEventW(None, false, false, None).map_err(|_| "no event")?;
-        queue.Signal(&fence, 1).map_err(|_| "no signal")?;
-        fence.SetEventOnCompletion(1, event).map_err(|_| "no wait")?;
-        let waited = WaitForSingleObject(event, 10_000).0;
+        let waited = queue
+            .Signal(&fence, 1)
+            .and_then(|()| fence.SetEventOnCompletion(1, event))
+            .map(|()| WaitForSingleObject(event, 10_000).0);
         let _ = windows::Win32::Foundation::CloseHandle(event);
+        let waited = waited.map_err(|_| "no signal or wait")?;
         if waited != 0 {
             return Err("the probe's list did not finish");
         }

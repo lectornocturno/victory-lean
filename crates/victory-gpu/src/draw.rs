@@ -4614,6 +4614,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
+            let mut cast_read = false;
             let aliased = crate::resource::alias_of(*resource as This).is_some_and(|source| {
                 // Read through the written texture (`crate::cast`): its
                 // copy only when asked for, it in a state shaders read.
@@ -4643,11 +4644,18 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     if !crate::cast::written_in_draw(source as usize) {
                         crate::list::ensure_state(list, source, SHADER_RESOURCE);
                     }
+                    cast_read = !copy;
                     true
                 } else {
                     crate::texture::alias(list, *resource as This, source)
                 }
             });
+            // Read through the written texture with no copy: the view's own
+            // host texture is neither made nor moved (it holds nothing
+            // anyone reads).
+            if cast_read {
+                return;
+            }
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0
