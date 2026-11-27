@@ -661,33 +661,26 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     unwind_within(context, low, high, frames, None);
 }
 
-/// [`unwind_into`] that trusts the unwinder only inside our own image
-/// (`VICTORY_PROFILE_THREADS`): under Wine `RtlVirtualUnwind` can fault on a
-/// sampled thread's frames in its own ntdll. Outside our image the first
-/// return address into our code is looked for on the stack (a word right
-/// after a call instruction), and the walk ends when it leaves our code
-/// again. Frames: the innermost address as it was, then ours.
+/// The stack walk of the profiler with `VICTORY_PROFILE_THREADS`: no
+/// unwinder at all (under Wine `RtlVirtualUnwind` faulted on sampled
+/// threads' frames, ntdll's and ours). The innermost address as it was, then
+/// every word on the stack above the thread's pointer that is a return
+/// address into our image (right after a call instruction), innermost first.
+/// A scan: the innermost of ours are right, a stale word may come between
+/// the outer ones.
 pub(crate) fn unwind_ours_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
     let (start, end) = our_code();
     let ours = |a: u64| (a as usize) >= start && (a as usize) < end;
-    if ours(context.Rip) {
-        unwind_within(context, low, high, frames, Some((start, end)));
-        return;
-    }
     frames.push(context.Rip);
-    /// How far up the stack a return address into our code is looked for.
-    const SCAN: usize = 64 * 1024;
+    /// How far up the stack return addresses are looked for.
+    const SCAN: usize = 256 * 1024;
     let limit = high.min((context.Rsp as usize).saturating_add(SCAN));
     let mut at = context.Rsp as usize;
-    while at >= low && at + 8 <= limit {
+    while at >= low && at + 8 <= limit && frames.len() < MAX_FRAMES {
         // SAFETY: inside this thread's committed stack (above its pointer).
         let word = unsafe { (at as *const u64).read() };
         if ours(word) && after_call(word as usize, start) {
-            let mut caller = context;
-            caller.Rip = word;
-            caller.Rsp = (at + 8) as u64;
-            unwind_within(caller, low, high, frames, Some((start, end)));
-            return;
+            frames.push(word);
         }
         at += 8;
     }
