@@ -949,10 +949,25 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
     // and shapes are never let go: 2.4 million after ten minutes of play,
     // some 700 MB of table and index, growing ~4,000 a second.
     // `VICTORY_SHAPE_FILLER=1` (or `VICTORY_PLACED_FILLER=1`) keeps them.
+    //
+    // The view description's first ten words are D3D12's view description,
+    // and of a buffer's view two of them are filler too: word 3 of a shader
+    // view (the union after the component mapping begins on 8 bytes) and
+    // word 9 of both kinds (the buffer member ends before the union does).
+    // They were the larger part of the new shapes left after the above,
+    // most of them buffer views: still ~2,600 a second.
+    const BUFFER: u32 = 1;
     let mut resource = *resource;
+    let mut desc = *desc;
     if !shape_filler() {
         resource[1] = 0;
         resource[13] = 0;
+        if resource[0] == BUFFER && desc[1] == BUFFER {
+            if !unordered {
+                desc[3] = 0;
+            }
+            desc[9] = 0;
+        }
     }
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
@@ -964,8 +979,8 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
 }
 
 /// Whether placed views' shapes keep the resource description's filler
-/// words ([`shape_of`]): off unless `VICTORY_SHAPE_FILLER=1` or
-/// `VICTORY_PLACED_FILLER=1`.
+/// words, and those of a buffer view's description ([`shape_of`]): off
+/// unless `VICTORY_SHAPE_FILLER=1` or `VICTORY_PLACED_FILLER=1`.
 fn shape_filler() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1786,6 +1801,25 @@ mod tests {
             create_placed_srv(null, &filled, &desc, at);
             assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
             assert_eq!(shapes(), 1, "filler makes no shape of its own");
+            // A buffer's views: words 3 (shader view) and 9 are filler too.
+            let mut buffer = resource;
+            buffer[0] = 1;
+            let mut view_desc = desc;
+            (view_desc[1], view_desc[3], view_desc[9]) = (1, 0, 0);
+            let buffers = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == buffer).count();
+            for unordered in [false, true] {
+                let make: extern "system" fn(This, *const [u32; 14], *const [u32; 16], u64) =
+                    if unordered { create_placed_uav } else { create_placed_srv };
+                make(null, &buffer, &view_desc, at);
+                let mut filled = view_desc;
+                filled[9] = 0x0bad_f109;
+                if !unordered {
+                    filled[3] = 0x0bad_f103;
+                }
+                make(null, &buffer, &filled, at);
+                assert_eq!(view(at), Some(View::Placed(unordered, buffer, view_desc)));
+            }
+            assert_eq!(buffers(), 2, "a buffer view's filler makes no shape of its own");
         }
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
