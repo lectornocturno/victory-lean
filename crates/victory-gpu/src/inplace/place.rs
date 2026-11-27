@@ -174,9 +174,12 @@ fn placed(buffer: ID3D12Resource, held: Held) -> Placed {
 struct Changes {
     next: u64,
     blocks: BTreeMap<u64, (u64, u64)>,
+    /// The highest number of a change no longer kept: an opening older
+    /// than it is taken as changed.
+    forgotten: u64,
 }
 
-static CHANGES: std::sync::Mutex<Changes> = std::sync::Mutex::new(Changes { next: 1, blocks: BTreeMap::new() });
+static CHANGES: std::sync::Mutex<Changes> = std::sync::Mutex::new(Changes { next: 1, blocks: BTreeMap::new(), forgotten: 0 });
 
 /// The number the next change will have.
 pub(crate) fn changes() -> u64 {
@@ -199,7 +202,15 @@ pub(super) fn note_change(at: usize, len: usize) {
     }
     // What is older than any opening still under way goes.
     if c.blocks.len() > 1 << 18 {
-        c.blocks.retain(|_, e| now < e.1 + 10_000);
+        let mut forgotten = c.forgotten;
+        c.blocks.retain(|_, e| {
+            let keep = now < e.1 + 10_000;
+            if !keep {
+                forgotten = forgotten.max(e.0);
+            }
+            keep
+        });
+        c.forgotten = forgotten;
     }
 }
 
@@ -207,6 +218,9 @@ pub(super) fn note_change(at: usize, len: usize) {
 /// `since`.
 pub(crate) fn changed_since(since: u64, at: u64, len: u64) -> bool {
     let c = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    if since <= c.forgotten {
+        return true;
+    }
     let (first, last) = (at / K64 as u64, (at + len.max(1) - 1) / K64 as u64);
     c.blocks.range(first..=last).any(|(_, e)| e.0 >= since)
 }

@@ -5354,6 +5354,22 @@ fn run(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
+/// Title memory `[address, address + len)` in place, for a caller that
+/// wants the title's own bytes on the card with no host copy (a copy on the
+/// card's side, say): the in-place region that holds all of it and the
+/// offset of `address` in its `buffer`, or `None` (the caller copies as
+/// before). Only view memory (runs and own mirrors). Lifetime as for any
+/// shadow: valid for the list the caller records it into while the caller
+/// keeps the `Arc` with that list (`HostList` holds shadows it is given);
+/// a remap lets it go from the tables, and it goes through `host::retire`.
+// (No caller on this branch yet: the card-side copy work builds on it.)
+#[allow(dead_code)]
+pub(crate) fn in_place_at(address: u64, len: u64) -> Option<(Arc<Shadow>, u64)> {
+    let shadow = run(address, address.saturating_add(len.max(1)), false)?;
+    let offset = shadow.offset(address);
+    Some((shadow, offset))
+}
+
 /// Runs held by nothing and idle for `inplace::limits::RUN_IDLE_MS` go (placed again in
 /// microseconds when asked for).
 fn let_go_idle_runs() {
