@@ -869,10 +869,11 @@ fn log_memory() {
         let checks: Vec<u64> = crate::texture::ROOM_CHECKS.iter().map(|k| k.load(Relaxed)).collect();
         tracing::info!(
             "room, not reducible since the start: no held levels {}, shape {}, not placed {}, alias {}, not block-compressed {}, \
-             no whole level {}, host copy made already {}; slots made as their host copy holds the view (VICTORY_ROOM=2) {}; room checks (VICTORY_ROOM_CHECK): {} recorded, {} compared, {} alike, \
+             no whole level {}, host copy made already {}; slots made as their host copy holds the view (VICTORY_ROOM=2) {}; copies made smaller grown back {}; room checks (VICTORY_ROOM_CHECK): {} recorded, {} compared, {} alike, \
              {} differ, {} differ with the title's memory changed since",
             why[0], why[1], why[2], why[3], why[4], why[5], why[6],
             room[7],
+            room[8],
             checks[0], checks[1], checks[2], checks[3], checks[4],
         );
     }

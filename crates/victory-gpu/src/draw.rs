@@ -2564,6 +2564,9 @@ impl State {
         // now (`full_card_pass`).
         if room {
             host.texture_slots_room(frame);
+            // Copies made smaller for want of room grow back
+            // (`VICTORY_ROOM`).
+            crate::resource::grow_reduced(memory);
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.

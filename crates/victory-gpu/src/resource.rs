@@ -1173,6 +1173,8 @@ pub(crate) struct HostTexture {
     /// Made from a later level than its views ask for, for want of room
     /// (`VICTORY_ROOM=1`): not grown again while the card has none.
     pub(crate) reduced: bool,
+    /// For such a copy: the level its views asked it to begin at.
+    pub(crate) reduced_from: u32,
     /// Tells host copies apart that one texture had one after the other.
     pub(crate) serial: u64,
     /// Made in place of one with fewer levels: the slots that show that one
@@ -1305,7 +1307,58 @@ pub(crate) fn holds_view(this: This, first: u32) -> bool {
 /// slots made without room as their texture's host copy holds the view
 /// (`VICTORY_ROOM=2`).
 #[cfg(windows)]
-pub(crate) static ROOM: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+pub(crate) static ROOM: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// Title textures whose host copy was made smaller ([`room_on`]), oldest
+/// first, for [`grow_reduced`]. A texture that went or was made anew is
+/// passed over there.
+#[cfg(windows)]
+static REDUCED: std::sync::Mutex<std::collections::VecDeque<usize>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// With room again ([`room_share`] under 80 %, well below the room rule's
+/// line, so that growing does not refuse the next texture at once): up to
+/// 32 copies made smaller are let go for ones from the level their views
+/// ask for, as [`want_level`] does (the old one stays shown until the new
+/// one's upload has run), and their slots are made due again
+/// (`descriptor::host::levels_waiting`): a slot of a texture picked by index
+/// is otherwise not looked at again.
+#[cfg(windows)]
+pub(crate) fn grow_reduced(memory: Option<[u64; 4]>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !room_on() || room_share(memory).is_none_or(|share| share >= 80) {
+        return;
+    }
+    let mut reduced = REDUCED.lock().unwrap_or_else(|e| e.into_inner());
+    if reduced.is_empty() {
+        return;
+    }
+    let all = textures();
+    let mut grown = 0;
+    while grown < 32
+        && let Some(at) = reduced.pop_front()
+    {
+        if !all.contains(&at) {
+            continue;
+        }
+        let r = resource(at as This);
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, _)) = made.as_ref() else { continue };
+        if !host.reduced {
+            continue;
+        }
+        r.host.wanted.store(host.reduced_from, Relaxed);
+        // Under the lock, as in `let_go_idle`.
+        crate::texture::unstage(at as This);
+        r.host.grown.store(true, Relaxed);
+        if let Some(old) = made.take() {
+            REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+        }
+        drop(made);
+        crate::descriptor::host::levels_waiting(r.data() as u64);
+        ROOM[8].fetch_add(1, Relaxed);
+        grown += 1;
+    }
+}
 
 /// Host copies the host renders to or writes (targets, twins: not filled
 /// from title memory), made and let go since the start, by size: under 1 MB,
@@ -1831,6 +1884,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if let Some(from) = reduced_from {
             host.reduced = true;
+            host.reduced_from = from;
+            REDUCED.lock().unwrap_or_else(|e| e.into_inner()).push_back(this as usize);
             ROOM[0].fetch_add(1, Relaxed);
             ROOM[1].fetch_add(u64::from(base - from), Relaxed);
             let full = footprint(&r.desc.from_level(from)).map_or(0, |f| f.size);
@@ -2544,6 +2599,7 @@ impl HostTexture {
             tiled: None,
             base: 0,
             reduced: false,
+            reduced_from: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
@@ -2570,6 +2626,7 @@ impl HostTexture {
             tiled: Some(tiled),
             base: 0,
             reduced: false,
+            reduced_from: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
