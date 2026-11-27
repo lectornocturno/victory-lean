@@ -40,6 +40,11 @@ pub struct Ops {
     pub reserve: fn(addr: usize, len: usize) -> i64,
     /// `mprotect(addr, len, prot)`.
     pub protect: fn(addr: usize, len: usize, prot: i64) -> i64,
+    /// A unix fd of the section behind a Windows handle (owned by the
+    /// caller, closed with `close`), if the helper can give it.
+    pub section_fd: fn(handle: usize) -> Option<i64>,
+    /// Closes an fd from `section_fd`.
+    pub close: fn(fd: i64),
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -71,22 +76,54 @@ fn table_mut() -> std::sync::RwLockWriteGuard<'static, Table> {
 
 /// The unix file behind each page section with native views, by the
 /// section's handle (the runtime owns the fd and tells when it goes).
-static FILES: RwLock<BTreeMap<usize, i64>> = RwLock::new(BTreeMap::new());
+/// The fd, and whether it is ours to close (taken by [`file_of`]) or the
+/// runtime's.
+static FILES: RwLock<BTreeMap<usize, (i64, bool)>> = RwLock::new(BTreeMap::new());
 
 /// The runtime's section `handle` is the unix file `fd` (owned by the
 /// runtime until [`file_gone`]).
 pub fn note_file(handle: usize, fd: i64) {
-    FILES.write().unwrap_or_else(|e| e.into_inner()).insert(handle, fd);
+    let old = FILES.write().unwrap_or_else(|e| e.into_inner()).insert(handle, (fd, false));
+    if let Some((old, true)) = old
+        && old != fd
+        && let Some(ops) = table().ops
+    {
+        (ops.close)(old);
+    }
 }
 
-/// The section `handle` and its fd are gone.
+/// The section `handle` is gone (its handle may be given out again): its
+/// fd is forgotten, and closed if it was ours.
 pub fn file_gone(handle: usize) {
-    FILES.write().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    let gone = FILES.write().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    if let Some((fd, true)) = gone
+        && let Some(ops) = table().ops
+    {
+        (ops.close)(fd);
+    }
 }
 
-/// The unix file of section `handle`, if noted.
+/// The unix file of section `handle`: noted by the runtime, or asked of
+/// the helper once and kept until [`file_gone`]. The caller holds the
+/// handle open (a title view of the section, or a section of its own).
 pub(crate) fn file_of(handle: usize) -> Option<i64> {
-    FILES.read().unwrap_or_else(|e| e.into_inner()).get(&handle).copied()
+    if let Some(&(fd, _)) = FILES.read().unwrap_or_else(|e| e.into_inner()).get(&handle) {
+        return Some(fd);
+    }
+    let ops = table().ops?;
+    let fd = (ops.section_fd)(handle)?;
+    let mut files = FILES.write().unwrap_or_else(|e| e.into_inner());
+    match files.get(&handle) {
+        // Noted meanwhile: that one stays.
+        Some(&(there, _)) => {
+            (ops.close)(fd);
+            Some(there)
+        }
+        None => {
+            files.insert(handle, (fd, true));
+            Some(fd)
+        }
+    }
 }
 
 /// Maps `len` bytes of `fd` from `offset` at `at`, an address of ours

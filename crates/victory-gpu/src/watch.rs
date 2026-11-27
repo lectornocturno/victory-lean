@@ -202,7 +202,14 @@ pub(crate) fn lock_waits(frames: f64) -> String {
 static ASKING: (Mutex<Vec<(usize, usize)>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
 
 /// Pages `[first, last)` held in [`ASKING`] until dropped.
-struct Asking(usize, usize);
+pub(crate) struct Asking(usize, usize);
+
+/// Holds off every asking about the 64 KiB pages of `[from, to)` (byte
+/// addresses) until dropped: until then the host does not make written
+/// write-watched pages there read-only again (`crate::inplace`).
+pub(crate) fn hold_pages(from: usize, to: usize) -> Asking {
+    Asking::hold(from / PAGE, to.div_ceil(PAGE))
+}
 
 impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
@@ -2479,6 +2486,9 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // Nothing stays in place over it (the address may be other memory's
+    // the moment it is free).
+    crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];

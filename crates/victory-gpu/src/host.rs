@@ -3557,6 +3557,12 @@ fn relay_hand_back(back: &[Declared]) -> RelayBack {
         if shadow.carded() {
             continue;
         }
+        // In place: the card wrote title memory itself; the other copies
+        // of those bytes are told now, the flight being landed.
+        if shadow.in_place() {
+            shadow.landed_in_place(declared);
+            continue;
+        }
         let mut spans: Vec<(usize, usize)> = Vec::new();
         join_ranges(&mut spans, declared.iter().copied());
         for &(from, to) in &spans {
@@ -3955,6 +3961,10 @@ fn hand_back(back: &[Declared]) {
             if shadow.carded() {
                 continue;
             }
+            if shadow.in_place() {
+                shadow.landed_in_place(declared);
+                continue;
+            }
             let mut sorted = declared.clone();
             sorted.sort_unstable();
             let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -3986,6 +3996,10 @@ fn hand_back(back: &[Declared]) {
         if shadow.carded() {
             // Done before (`Host::card_back`).
             shadow.copy_back_done(declared);
+            continue;
+        }
+        if shadow.in_place() {
+            shadow.landed_in_place(declared);
             continue;
         }
         // Each byte compared once: the world declares dozens of views

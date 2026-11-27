@@ -415,15 +415,36 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            // What the GPU side keeps of it goes first: the whole
+            // reservation, region by region.
+            victory_gpu::title_memory_freed(address as usize, reservation_bytes(address as usize));
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        // The block may be given out again at once.
+        victory_gpu::title_memory_freed(user as usize, size - align);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
         );
+    }
+}
+
+/// The bytes of the reservation that begins at `base` (its regions).
+fn reservation_bytes(base: usize) -> usize {
+    use windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION;
+    let mut at = base;
+    loop {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of_val(&info)) };
+        if n == 0 || info.AllocationBase as usize != base || info.RegionSize == 0 {
+            return at - base;
+        }
+        at = info.BaseAddress as usize + info.RegionSize;
     }
 }
 

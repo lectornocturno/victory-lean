@@ -101,7 +101,7 @@ pub(crate) struct Shadow {
     /// the title's own bytes and nothing is copied either way. The heap,
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
-    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    place: Option<crate::inplace::Held>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2482,8 +2482,8 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
-            // Never counted with the copies (`Shadow::placed`).
-            crate::inplace::gone(self.window, self.len);
+            // Never counted with the copies (`Shadow::placed`); the held
+            // heap counts itself out.
             return;
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -2954,9 +2954,28 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// In place: a list that may have written `ranges` (declared, start
+    /// and end) has run. Other copies of those bytes, here and at other
+    /// addresses of the same pages, are told, as a copy-back tells them
+    /// ([`crate::watch::landing`]).
+    pub(crate) fn landed_in_place(&self, ranges: &[(usize, usize)]) {
+        let mut spans: Vec<(usize, usize)> = ranges.to_vec();
+        spans.sort_unstable();
+        let mut joined: Vec<(usize, usize)> = Vec::new();
+        for (from, to) in spans {
+            match joined.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => joined.push((from, to)),
+            }
+        }
+        for (from, to) in joined {
+            crate::watch::landing(from, to - from);
+        }
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start + self.place.as_ref().map_or(0, |place| place.1)
+        address - self.start + self.place.as_ref().map_or(0, |place| place.bias)
     }
 
     /// Title memory `[start, start + len)` in place: `placed` is a buffer
@@ -2965,14 +2984,15 @@ impl Shadow {
     /// copies does nothing ([`Shadow::update`], [`Shadow::gpu_writes`]).
     fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
         crate::host::name(&placed.buffer, || format!("title memory {start:#x}+{len:#x} in place"));
-        let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
+        let crate::inplace::Placed { buffer, held, gpu } = placed;
+        let mut shadow = Shadow::new(buffer, start as *mut u8, gpu, start, len);
         // Not a copy: not counted with them, and nothing asks what the
         // title wrote there.
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
-        shadow.place = Some((placed.heap, placed.bias));
+        shadow.place = Some(held);
         shadow
     }
 
@@ -3044,11 +3064,14 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // In place the shaders write title memory itself: no snapshot, no
-        // compare, nothing to copy back, and no wait on its account.
-        // shortcut: another host copy of the same bytes (a title buffer
-        // inside this one with a copy of its own, a texture in it) is not
-        // told: the card's writes are not seen by write watching.
-        if self.place.is_some() {
+        // compare, nothing to copy back. The write is declared all the same:
+        // submissions not yet run hold off what reads this memory on the
+        // CPU, as for a copy (`host::late`), and once the list has run the
+        // other copies of these bytes are told ([`Shadow::landed_in_place`]).
+        if let Some(held) = &self.place {
+            held.written();
+            let len = len.min(self.left(address));
+            list.defer_gpu_write(self, address as usize, len as usize);
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -5005,9 +5028,18 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
+        if !big && crate::inplace::wanted(false) {
+            let since = crate::inplace::changes();
+            if let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+                // (Under the buffers' lock: a change meanwhile cannot let
+                // it go, so it is not kept.)
+                if crate::inplace::changed_since(since, key.0, len) {
+                    crate::inplace::changed_meanwhile();
+                } else {
+                    entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+                    return entry.shadow.clone();
+                }
+            }
         }
         let (buffer, data) = host()?.shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
@@ -5311,12 +5343,30 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         return Some(shadow.clone());
     }
     // In place, if asked for and the window's memory can be opened: the
-    // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::inplace::place_for(start, len, true) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
+    // window is the title's own memory, with nothing to copy. Opened
+    // without the lock (it may wait for the write watching's askings and
+    // takes a millisecond); kept only if no one made the window meanwhile
+    // and the memory did not change while it was opened (a change after the
+    // insert finds it in the table: `in_place_let_go` waits for the lock).
+    if crate::inplace::wanted(true) {
+        drop(map);
+        let since = crate::inplace::changes();
+        let placed = crate::inplace::place_for(start, len, true);
+        map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = map.get(&(start, len)) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+        if let Some(placed) = placed {
+            if crate::inplace::changed_since(since, start, len) {
+                crate::inplace::changed_meanwhile();
+            } else {
+                let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+                note(&shadow);
+                map.insert((start, len), shadow.clone());
+                return Some(shadow);
+            }
+        }
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
