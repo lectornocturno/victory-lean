@@ -556,6 +556,7 @@ impl Drop for Section {
         victory_gpu::title_memory_section_gone(self.handle as usize);
         // Native views keep the file alive on their own.
         if let Some(&Some(fd)) = self.fd.get() {
+            victory_gpu::native::file_gone(self.handle as usize);
             linux_helper::close(fd);
         }
         // SAFETY: our handle; views keep the section alive on their own.
@@ -1708,6 +1709,7 @@ fn show_native(base: usize, len: usize, slice: &Slice) -> bool {
     let Some(fd) = slice.section.unix_fd() else {
         return false;
     };
+    victory_gpu::native::note_file(slice.section.handle as usize, fd);
     let ok = counted(Call::Map, || victory_gpu::native::map(base, len, fd, (slice.index * PAGE) as u64));
     if !ok {
         tracing::warn!(len, "mapping physical pages natively failed");

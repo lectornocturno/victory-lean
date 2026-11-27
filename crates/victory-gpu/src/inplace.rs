@@ -56,7 +56,8 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// `VICTORY_INPLACE_PROBE`: 0 (unset) nothing; 1 the probe on memory of
 /// its own at the first sweep, and the census 30 and 150 seconds later;
 /// 2 also opens one part of the title's own memory for a moment at the
-/// first census.
+/// first census; 3 also title view memory under native remap, at its
+/// address and through mirrors, at both censuses ([`native_part`]).
 pub(crate) fn probe_level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE_PROBE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
@@ -1214,6 +1215,202 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
     lines
 }
 
+/// The views that show `[at, at + len)`, cut to it, in address order:
+/// (address, bytes, section, offset in the section); `None` if a byte of it
+/// is in no view.
+fn pieces(at: usize, len: usize) -> Option<Vec<(usize, usize, usize, u64)>> {
+    let v = views();
+    let end = at + len;
+    let (mut reached, mut out) = (at, Vec::new());
+    while reached < end {
+        let (&base, &(bytes, section, offset)) = v.views.range(..=reached).next_back().filter(|(b, view)| **b + view.0 > reached)?;
+        let to = end.min(base + bytes);
+        out.push((reached, to - reached, section, offset + (reached - base) as u64));
+        reached = to;
+    }
+    Some(out)
+}
+
+/// The machine's memory in use (MemTotal - MemAvailable), MiB; 0 if unread.
+fn machine_used_mb() -> i64 {
+    let Ok(text) = std::fs::read_to_string("Z:\\proc\\meminfo") else { return 0 };
+    let field = |name: &str| {
+        text.lines().find(|l| l.starts_with(name)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0)
+    };
+    (field("MemTotal:") - field("MemAvailable:")) >> 10
+}
+
+/// A mirror: the pages the title shows at `[at, at + len)` (64 KiB lines),
+/// mapped again by the native helper at a reservation of ours, read-write
+/// and never guarded. `None` if a part is in no view or a file is unknown.
+struct Mirror {
+    base: usize,
+    len: usize,
+}
+
+impl Mirror {
+    fn of(at: usize, len: usize) -> Result<Mirror, &'static str> {
+        let pieces = pieces(at, len).ok_or("a part of it is in no view")?;
+        // SAFETY: a reservation of our own.
+        let base = unsafe { mem::VirtualAlloc(std::ptr::null(), len, mem::MEM_RESERVE, mem::PAGE_NOACCESS) } as usize;
+        if base == 0 {
+            return Err("no reservation");
+        }
+        let mirror = Mirror { base, len };
+        for (from, bytes, section, offset) in pieces {
+            let fd = crate::native::file_of(section).ok_or("the section's file is unknown")?;
+            if !crate::native::map_mirror(base + (from - at), bytes, fd, offset) {
+                return Err("the helper refused a map");
+            }
+        }
+        Ok(mirror)
+    }
+}
+
+impl Drop for Mirror {
+    fn drop(&mut self) {
+        crate::native::unmap_mirror(self.base, self.len);
+        // SAFETY: our reservation, inaccessible again.
+        unsafe { mem::VirtualFree(self.base as *mut c_void, 0, mem::MEM_RELEASE) };
+    }
+}
+
+/// With [`probe_level`] 3 and native remap: title view memory opened in
+/// place on this stack, read only by the GPU (nothing of the title's is
+/// written). For the biggest window or buffer that is one run of a section
+/// and the biggest that is scattered pages (16 MiB at most each): opened at
+/// the title's own address (only if no block of it is guarded) and through
+/// a mirror; 64 KiB at its start and end read by the GPU and compared with
+/// what the CPU reads just before and after. Then every view-memory span
+/// with no holes, up to 1 GiB, mirrored and opened at once: time, and the
+/// machine's memory before, while held and after (a second count of the
+/// pages would show as about the bytes opened).
+fn native_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !crate::native::on() {
+        lines.push("view memory: native remap is off, nothing tried".to_owned());
+        return lines;
+    }
+    let Some(host) = crate::host::host() else {
+        return lines;
+    };
+    let Ok(mut rig) = Rig::new(&host.device) else {
+        lines.push("view memory: no queue of its own".to_owned());
+        return lines;
+    };
+    let lined = |s: &(u64, u64, bool)| {
+        let at = (s.0 as usize) & !(K64 - 1);
+        let end = ((s.0 + s.1) as usize).next_multiple_of(K64);
+        (at, end - at)
+    };
+    let mut best: [Option<(usize, usize)>; 2] = [None, None];
+    for s in spans.iter().filter(|s| s.1 >= K64 as u64) {
+        let (at, len) = lined(s);
+        let kind = match cover(at, len) {
+            Cover::Run(..) => 0,
+            Cover::Scattered => 1,
+            _ => continue,
+        };
+        if best[kind].is_none_or(|b| b.1 < len) {
+            best[kind] = Some((at, len));
+        }
+    }
+    let check = |rig: &mut Rig, buffer: &ID3D12Resource, title: usize, len: usize| -> String {
+        let mut out = Vec::new();
+        for within in [0, len - K64] {
+            let mut before = vec![0u8; K64];
+            crate::host::copy_mapped(before.as_mut_ptr(), (title + within) as *const u8, K64, false);
+            let got = rig.fetch(buffer, within as u64, K64);
+            let mut after = vec![0u8; K64];
+            crate::host::copy_mapped(after.as_mut_ptr(), (title + within) as *const u8, K64, false);
+            out.push(match got {
+                Ok(got) => {
+                    let equal = (0..K64).filter(|&i| got[i] == before[i] || got[i] == after[i]).count();
+                    let zeros = before.iter().filter(|&&b| b == 0).count();
+                    format!("{equal} of {K64} equal ({zeros} zero on the CPU side)")
+                }
+                Err(e) => format!("the GPU's read failed: {e}"),
+            });
+        }
+        out.join("; ")
+    };
+    for (kind, found) in ["one run of a section", "scattered pages"].iter().zip(best) {
+        let Some((at, len)) = found else {
+            lines.push(format!("view memory, {kind}: none among the copies"));
+            continue;
+        };
+        let len = len.min(16 << 20);
+        let guarded = crate::native::readonly_blocks(at, at + len);
+        lines.push(format!("view memory, {kind}: {} KiB, {guarded} of {} blocks guarded", len >> 10, len / K64));
+        if guarded == 0 {
+            let started = crate::clock::Instant::now();
+            let opened = open(&host.device, From::Part(at, len));
+            let took = started.elapsed().as_secs_f64() * 1000.0;
+            let placed = opened.as_ref().ok().map(|heap| place(&host.device, heap, 0, len as u64));
+            let read = match &placed {
+                Some(Ok(buffer)) => check(&mut rig, buffer, at, len),
+                Some(Err(e)) => format!("no buffer placed: {e}"),
+                None => String::new(),
+            };
+            lines.push(format!("  at the title's address: {} in {took:.1} ms; {read}", hr(&opened)));
+        }
+        match Mirror::of(at, len) {
+            Err(why) => lines.push(format!("  mirror: not made: {why}")),
+            Ok(mirror) => {
+                let started = crate::clock::Instant::now();
+                let opened = open(&host.device, From::Part(mirror.base, len));
+                let took = started.elapsed().as_secs_f64() * 1000.0;
+                let placed = opened.as_ref().ok().map(|heap| place(&host.device, heap, 0, len as u64));
+                let read = match &placed {
+                    Some(Ok(buffer)) => check(&mut rig, buffer, at, len),
+                    Some(Err(e)) => format!("no buffer placed: {e}"),
+                    None => String::new(),
+                };
+                lines.push(format!("  through a mirror: {} in {took:.1} ms; {read}", hr(&opened)));
+                drop((placed, opened));
+            }
+        }
+    }
+    // Everything at once, for the cost.
+    let mut all: Vec<(usize, usize)> = spans.iter().filter(|s| s.1 >= K64 as u64).map(lined).filter(|&(at, len)| !matches!(cover(at, len), Cover::None | Cover::Holes)).collect();
+    all.sort_unstable();
+    all.dedup();
+    let (mut held, mut total, mut refused, mut failed) = (Vec::new(), 0usize, 0usize, 0usize);
+    let before = machine_used_mb();
+    let started = crate::clock::Instant::now();
+    for (at, len) in all {
+        if total + len > 1 << 30 {
+            break;
+        }
+        let Ok(mirror) = Mirror::of(at, len) else {
+            failed += 1;
+            continue;
+        };
+        match open(&host.device, From::Part(mirror.base, len)) {
+            Ok(heap) => {
+                total += len;
+                held.push((heap, mirror));
+            }
+            Err(_) => refused += 1,
+        }
+    }
+    let took = started.elapsed().as_secs_f64() * 1000.0;
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let during = machine_used_mb();
+    let n = held.len();
+    let started = crate::clock::Instant::now();
+    drop(held);
+    let freed = started.elapsed().as_secs_f64() * 1000.0;
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let after = machine_used_mb();
+    lines.push(format!(
+        "view memory, all at once: {n} spans, {} MiB opened through mirrors in {took:.0} ms ({refused} refused, {failed} mirrors not made), let go in {freed:.0} ms; \
+         machine memory in use {before} -> {during} -> {after} MiB",
+        total >> 20
+    ));
+    lines
+}
+
 /// Called once a second by the thread that submits, before a submission
 /// (`host::sweep`): with [`probe_level`], the probe at the first call, the
 /// census (on a thread of its own: it asks Windows about every copy) 30
@@ -1258,6 +1455,11 @@ pub(crate) fn tick() {
             }
             if which == 0 && probe_level() >= 2 {
                 for line in real_part(&spans) {
+                    tracing::info!("in place probe: {line}");
+                }
+            }
+            if probe_level() >= 3 {
+                for line in native_part(&spans) {
                     tracing::info!("in place probe: {line}");
                 }
             }

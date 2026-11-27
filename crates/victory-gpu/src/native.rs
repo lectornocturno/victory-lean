@@ -69,6 +69,53 @@ fn table_mut() -> std::sync::RwLockWriteGuard<'static, Table> {
     TABLE.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The unix file behind each page section with native views, by the
+/// section's handle (the runtime owns the fd and tells when it goes).
+static FILES: RwLock<BTreeMap<usize, i64>> = RwLock::new(BTreeMap::new());
+
+/// The runtime's section `handle` is the unix file `fd` (owned by the
+/// runtime until [`file_gone`]).
+pub fn note_file(handle: usize, fd: i64) {
+    FILES.write().unwrap_or_else(|e| e.into_inner()).insert(handle, fd);
+}
+
+/// The section `handle` and its fd are gone.
+pub fn file_gone(handle: usize) {
+    FILES.write().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+}
+
+/// The unix file of section `handle`, if noted.
+pub(crate) fn file_of(handle: usize) -> Option<i64> {
+    FILES.read().unwrap_or_else(|e| e.into_inner()).get(&handle).copied()
+}
+
+/// Maps `len` bytes of `fd` from `offset` at `at`, an address of ours
+/// outside the pool (a mirror: the table does not know it, guards never
+/// touch it). False if native remapping is off or the helper refuses.
+pub(crate) fn map_mirror(at: usize, len: usize, fd: i64, offset: u64) -> bool {
+    let Some(ops) = table().ops else { return false };
+    let err = (ops.map)(at, len, fd, offset);
+    if err != 0 {
+        tracing::warn!(err, len, "native mirror: mmap refused");
+    }
+    err == 0
+}
+
+/// `[at, at + len)` of a mirror back to an inaccessible reservation (what
+/// Wine left there before [`map_mirror`]).
+pub(crate) fn unmap_mirror(at: usize, len: usize) -> bool {
+    let Some(ops) = table().ops else { return false };
+    (ops.reserve)(at, len) == 0
+}
+
+/// How many 64 KiB blocks of `[from, to)` are read-only by our hand.
+pub(crate) fn readonly_blocks(from: usize, to: usize) -> usize {
+    if !on() || from >= to {
+        return 0;
+    }
+    table().readonly.range(from / BLOCK..to.div_ceil(BLOCK)).count()
+}
+
 /// Turns native remapping on for the rest of the run (it cannot be turned
 /// off again: views mapped natively stay so).
 pub fn enable(ops: Ops) {
