@@ -151,7 +151,6 @@ impl<W: Work> Lane<W> {
         state.runs += usize::from(what.runs());
         let number = state.next;
         state.next += 1;
-        JOBS_PUT.fetch_add(1, Relaxed);
         let round = if what.runs() { crate::descriptor::ask_at_submit() } else { 0 };
         state.items.push_back(Entry { number, queue, what, round });
     }
@@ -551,6 +550,7 @@ impl Work for Job {
     }
 
     fn go(self, forced: bool) {
+        #[cfg(feature = "diagnostics")]
         JOBS_BEGUN.fetch_add(1, Relaxed);
         // `VICTORY_SUBMIT_TRIM=alt`: the phase for this job's work.
         crate::trim::tick();
@@ -636,10 +636,15 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// threads of the title waited, in microseconds, for room in the line, at a
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present.
-/// Jobs put in the line and jobs our thread began, for the stall watch
-/// (`crate::submit_progress`).
-pub(crate) static JOBS_PUT: AtomicU64 = AtomicU64::new(0);
+/// Jobs our thread began, for the stall watch (`crate::submit_progress`).
 pub(crate) static JOBS_BEGUN: AtomicU64 = AtomicU64::new(0);
+
+/// What waits in the line or is being done, by the line's own count (not
+/// known if its lock is held now), for the stall watch.
+pub(crate) fn pending() -> Option<u64> {
+    let state = LANE.state.try_lock().ok()?;
+    Some(state.items.len() as u64 + u64::from(state.running.is_some()))
+}
 
 static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 const RUNS: usize = 0;
@@ -669,7 +674,10 @@ const STOP_MOST: usize = 4;
 const STOP_STEPS: usize = 5;
 
 fn stopped(why: usize) {
+    #[cfg(feature = "diagnostics")]
     JOIN_STOPS[why].fetch_add(1, Relaxed);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = why;
 }
 
 /// How many submissions may be in the line when a submit call returns
@@ -913,18 +921,21 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
-    let j: Vec<f64> = JOIN_STOPS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
-    tracing::info!(
-        "submissions prepared without the next of their queue, per frame: {:.1} none behind, {:.1} the next not translated, \
-         {:.1} the next not a submission, {:.1} a wait not met, {:.1} the most parts or lists, {:.1} a step reading what those \
-         before give their shaders",
-        j[STOP_NONE],
-        j[STOP_LISTS],
-        j[STOP_KIND],
-        j[STOP_WAIT],
-        j[STOP_MOST],
-        j[STOP_STEPS]
-    );
+    #[cfg(feature = "diagnostics")]
+    {
+        let j: Vec<f64> = JOIN_STOPS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "submissions prepared without the next of their queue, per frame: {:.1} none behind, {:.1} the next not translated, \
+             {:.1} the next not a submission, {:.1} a wait not met, {:.1} the most parts or lists, {:.1} a step reading what those \
+             before give their shaders",
+            j[STOP_NONE],
+            j[STOP_LISTS],
+            j[STOP_KIND],
+            j[STOP_WAIT],
+            j[STOP_MOST],
+            j[STOP_STEPS]
+        );
+    }
 }
 
 #[cfg(test)]

@@ -266,9 +266,6 @@ pub(crate) fn at_submit_tick() {}
 /// [`at_submit_on`] as last taken, without the clock or the log.
 #[cfg(windows)]
 fn at_submit_now() -> bool {
-    if AT_SUBMIT_GIVEN_UP.load(std::sync::atomic::Ordering::Relaxed) {
-        return false;
-    }
     match at_submit_mode() {
         0 => false,
         1 => true,
@@ -312,10 +309,16 @@ std::thread_local! {
 /// Does `job` with `round` (from [`ask_at_submit`]) as the round its
 /// preparing waits for.
 pub(crate) fn with_job_round<T>(round: u64, job: impl FnOnce() -> T) -> T {
+    /// Back to none however the job ends.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            JOB_ROUND.with(|r| r.set(0));
+        }
+    }
     JOB_ROUND.with(|r| r.set(round));
-    let out = job();
-    JOB_ROUND.with(|r| r.set(0));
-    out
+    let _reset = Reset;
+    job()
 }
 
 /// Whether the heap-sync thread runs.
@@ -430,14 +433,9 @@ impl Drop for SyncedHeaps {
 #[cfg(windows)]
 static ROUND_SINCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// After a wait that made no progress (`VICTORY_SYNC_AT_SUBMIT`): no more
-/// asks at the title's submit, for the rest of the run.
-#[cfg(windows)]
-static AT_SUBMIT_GIVEN_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Waits without progress (`VICTORY_SYNC_AT_SUBMIT`): the thread was between
-/// rounds with rounds asked for and was woken again; it was in one round
-/// too long and the wait was given up.
+/// rounds with rounds asked for and was woken again; it was in one round for
+/// more than 2 s (said, and waited for).
 #[cfg(windows)]
 pub(crate) static SYNC_STALLS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -446,12 +444,14 @@ fn now_ms() -> u64 {
     crate::clock::since_start().as_millis() as u64
 }
 
-/// The wait for round `mine` with `VICTORY_SYNC_AT_SUBMIT` set: never
-/// endless. After 250 ms without it, what the heap-sync thread is doing is
-/// looked at: between rounds with rounds asked for (a lost wake-up), it is
-/// woken again; in one round for more than 2 s, the wait is given up, this
-/// submission goes without the round, and asks at the title's submit end for
-/// the run. Each is counted and said in the log (at most every 10 s).
+/// The wait for round `mine` with `VICTORY_SYNC_AT_SUBMIT` set: as the old
+/// path's wait, it waits until the round is done - a submission never goes
+/// without its records. What it adds: after 250 ms without the round, a
+/// heap-sync thread found between rounds with rounds asked for (a lost
+/// wake-up) is woken again; one in a round for more than 2 s is said once
+/// (with the counters; `VICTORY_STALL_WATCH=1` prints every thread's stack
+/// then, the submission line standing still), and the wait goes on. Both are
+/// counted for the descriptor line: a stall stays loud, never wrong slots.
 #[cfg(windows)]
 fn guarded_wait<'a>(
     mut rounds: std::sync::MutexGuard<'a, (u64, u64)>,
@@ -460,6 +460,7 @@ fn guarded_wait<'a>(
     use std::sync::atomic::Ordering::Relaxed;
     const STEP: std::time::Duration = std::time::Duration::from_millis(50);
     let start = now_ms();
+    let mut said = false;
     while rounds.1 < mine {
         let (back, _) = SYNC_ROUNDS.1.wait_timeout(rounds, STEP).unwrap_or_else(|e| e.into_inner());
         rounds = back;
@@ -467,28 +468,24 @@ fn guarded_wait<'a>(
             continue;
         }
         let since = ROUND_SINCE_MS.load(Relaxed);
-        let in_round = if since == 0 { 0 } else { now_ms().saturating_sub(since) };
-        let kind = if since == 0 { 0 } else if in_round > 2000 { 1 } else { continue };
-        SYNC_STALLS[kind].fetch_add(1, Relaxed);
-        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let said = SAID.load(Relaxed);
-        if said == 0 || now_ms() - said > 10_000 {
-            SAID.store(now_ms().max(1), Relaxed);
+        if since == 0 {
+            SYNC_STALLS[0].fetch_add(1, Relaxed);
+            SYNC_ROUNDS.1.notify_all();
+            continue;
+        }
+        let in_round = now_ms().saturating_sub(since);
+        if in_round > 2000 && !said {
+            said = true;
+            SYNC_STALLS[1].fetch_add(1, Relaxed);
             tracing::warn!(
                 asked = rounds.0,
                 done = rounds.1,
                 mine,
                 waited_ms = now_ms() - start,
                 in_round_ms = in_round,
-                "the heaps' records: a submission's round made no progress (VICTORY_SYNC_AT_SUBMIT); {}",
-                if kind == 0 { "the thread was between rounds: woken again" } else { "the thread is stuck in a round: not waited for, asks at the submit end" }
+                "the heaps' records: a round has run for more than 2 s; the submission goes on waiting for it \
+                 (VICTORY_SYNC_AT_SUBMIT; VICTORY_STALL_WATCH=1 prints the stacks)"
             );
-        }
-        if kind == 0 {
-            SYNC_ROUNDS.1.notify_all();
-        } else {
-            AT_SUBMIT_GIVEN_UP.store(true, Relaxed);
-            break;
         }
     }
     rounds
@@ -517,9 +514,28 @@ pub(crate) fn sync_heaps() {
     let mut kinds = [0u64; 5];
     let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    for &(start, end, at) in heaps.iter() {
-        // SAFETY: registered heaps are live (removed when dropped).
+    // The heaps as they are now, each held by a reference of ours, and the
+    // list's lock let go at once: a round reads pages and may make host
+    // textures, and while it held the lock a heap made or dropped by the
+    // title waited for it, and every other reader queued behind that.
+    let heaps: Vec<(u64, u64, usize)> = {
+        let all = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        // (A heap whose count is zero is being freed: its drop waits for this
+        // lock, so its memory is there to look at, and it is left out.)
+        all.iter().copied().filter(|&(_, _, at)| object::try_add_ref(at as object::This)).collect()
+    };
+    /// Our references, given back however the round ends.
+    struct Held(Vec<(u64, u64, usize)>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            for &(_, _, at) in &self.0 {
+                object::release_boxed::<Heap>(at as object::This);
+            }
+        }
+    }
+    let heaps = Held(heaps);
+    for &(start, end, at) in heaps.0.iter() {
+        // SAFETY: held by our reference until `heaps` is dropped.
         let heap = unsafe { &*(at as *const Heap) };
         let (Some(Some(host)), Some(written), Some(step)) =
             (heap.host.get(), &heap.written, increment(heap.desc.kind))
@@ -775,7 +791,7 @@ pub(crate) fn sync_line(frames: f64) {
         let [woken, given] = [0, 1].map(|i| SYNC_STALLS[i].load(std::sync::atomic::Ordering::Relaxed));
         tracing::info!(
             "the heaps' records asked for at the title's submit (VICTORY_SYNC_AT_SUBMIT), since the start: {woken} waits \
-             without progress woken again, {given} given up"
+             without progress woken again, {given} rounds of more than 2 s waited out"
         );
     }
 }

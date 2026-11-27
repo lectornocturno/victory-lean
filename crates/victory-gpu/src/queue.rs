@@ -12,7 +12,7 @@ mod behind;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn submit_progress() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (behind::JOBS_PUT.load(Relaxed), behind::JOBS_BEGUN.load(Relaxed))
+    (behind::pending().unwrap_or(0), behind::JOBS_BEGUN.load(Relaxed))
 }
 
 const QUEUE_IIDS: [Iid; 4] = [

@@ -27,6 +27,10 @@ pub(super) struct Spans {
     ticks_per_ms: f64,
     next: usize,
     sums: Sums,
+    /// Slots sent at least once, and stamps left out because a slot's last
+    /// use had not ended.
+    used: Vec<bool>,
+    skipped: u64,
 }
 
 // SAFETY: free-threaded objects and a mapping only read behind a lock.
@@ -106,17 +110,27 @@ impl Host {
             })
             .as_mut()?;
         let i = spans.next;
-        spans.next = (i + 1) % SPANS;
         // The stamps of the submission that had these lists, that many
-        // submissions ago: long done.
+        // submissions ago: done, unless the card is that far behind. A slot
+        // whose end stamp is not written yet may still be running: no stamps
+        // for this submission rather than its lists sent again while they run.
         // SAFETY: inside the mapping; written by the card at whole words.
         let (start, end) = unsafe {
             let at = (spans.data as *mut u64).add(2 * i);
-            let read = (at.read_volatile(), at.add(1).read_volatile());
+            (at.read_volatile(), at.add(1).read_volatile())
+        };
+        if spans.used[i] && end == 0 {
+            spans.skipped += 1;
+            return None;
+        }
+        spans.used[i] = true;
+        spans.next = (i + 1) % SPANS;
+        // SAFETY: as above.
+        unsafe {
+            let at = (spans.data as *mut u64).add(2 * i);
             at.write_volatile(0);
             at.add(1).write_volatile(0);
-            read
-        };
+        }
         spans.sums.add(start, end);
         Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
     }
@@ -159,6 +173,8 @@ impl Host {
                 ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
                 next: 0,
                 sums: Sums::default(),
+                used: vec![false; SPANS],
+                skipped: 0,
             })
         }
     }
@@ -214,12 +230,14 @@ pub(super) fn line(frames: f64) {
         (s.0, s.1) = (0, 0);
     }
     let mut taken = [None; KINDS];
+    let mut skipped = 0u64;
     for (kind, made) in SPANS_MADE.iter().enumerate() {
         let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(Some(spans)) = made.as_mut() {
             let last = spans.sums.last;
             let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
             taken[kind] = Some((s, spans.ticks_per_ms));
+            skipped += std::mem::take(&mut spans.skipped);
         }
     }
     let Some((s, ticks_per_ms)) = taken[0] else {
@@ -227,7 +245,8 @@ pub(super) fn line(frames: f64) {
     };
     let ms = |ticks: u64| ticks as f64 / ticks_per_ms / frames;
     tracing::info!(
-        "the card's own stamps per frame: {:.1} submissions, working {:.1} ms, idle between them {:.1} ms, the longest {:.1} ms",
+        "the card's own stamps per frame: {:.1} submissions, working {:.1} ms, idle between them {:.1} ms, the longest {:.1} ms; \
+         {skipped} left unstamped (a slot still running)",
         s.count as f64 / frames,
         ms(s.busy),
         ms(s.between),

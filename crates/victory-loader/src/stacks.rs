@@ -98,8 +98,9 @@ pub(crate) fn other_threads() -> Vec<u32> {
 }
 
 /// `VICTORY_STALL_WATCH=1`: when jobs wait in the submission line and our
-/// thread has begun none for 2 s, every thread's stack is printed (at most
-/// three times, 20 s apart). `progress`: (jobs put, jobs begun).
+/// thread has begun none for 2 s, every thread's stack is printed by the
+/// stack scan (at most three times, 20 s apart). `progress`: (jobs in the
+/// line or being done, by the line's own count; jobs begun).
 pub fn stall_watch(progress: fn() -> (u64, u64)) {
     if std::env::var_os("VICTORY_STALL_WATCH").is_none_or(|v| v != "1") {
         return;
@@ -109,8 +110,8 @@ pub fn stall_watch(progress: fn() -> (u64, u64)) {
             (0u64, std::time::Instant::now(), 0, None::<std::time::Instant>);
         loop {
             std::thread::sleep(std::time::Duration::from_millis(200));
-            let (put, begun) = progress();
-            if begun != last_begun || put <= begun {
+            let (pending, begun) = progress();
+            if begun != last_begun || pending == 0 {
                 (last_begun, since) = (begun, std::time::Instant::now());
                 continue;
             }
@@ -118,8 +119,8 @@ pub fn stall_watch(progress: fn() -> (u64, u64)) {
                 && dumps < 3
                 && last_dump.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(20))
             {
-                eprintln!("VIctory: stall watch: {} jobs waiting, none begun for {:?}", put - begun, since.elapsed());
-                dump_stacks();
+                eprintln!("VIctory: stall watch: {pending} jobs in the line, none begun for {:?}", since.elapsed());
+                dump_stacks_with(true);
                 dumps += 1;
                 last_dump = Some(std::time::Instant::now());
             }
@@ -131,6 +132,13 @@ pub fn stall_watch(progress: fn() -> (u64, u64)) {
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
+    dump_stacks_with(ours_only());
+}
+
+/// [`dump_stacks`]; `scan`: walk each stack by the scan for return addresses
+/// into our image ([`crate::crash::unwind_ours_into`]) instead of the
+/// unwinder, which can fault on frames in Wine's ntdll.
+fn dump_stacks_with(scan: bool) {
     let ids = other_threads();
     eprintln!("VIctory: stacks of {} threads", ids.len());
     for id in ids {
@@ -145,7 +153,7 @@ pub fn dump_stacks() {
         if thread.is_null() {
             continue;
         }
-        let (frames, (priority, base, affinity)) = frames_of(thread);
+        let (frames, (priority, base, affinity)) = frames_walked(thread, scan);
         eprintln!(
             "  thread {id} \"{}\" start {} priority {priority} (base {base}) affinity {affinity:#x}",
             name_of(thread),
@@ -161,6 +169,11 @@ pub fn dump_stacks() {
 
 /// The thread's frames and its current and base scheduling priority (0-31).
 pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
+    frames_walked(thread, ours_only())
+}
+
+/// [`frames_of`], with the walk chosen by the caller.
+fn frames_walked(thread: HANDLE, scan: bool) -> (Vec<u64>, (i32, i32, usize)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     let mut info: BasicInfo = BasicInfo {
         exit_status: 0,
@@ -202,7 +215,7 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     // the unwinder's own.
     unsafe {
         if GetThreadContext(thread, &mut context.0) != 0 {
-            if ours_only() {
+            if scan {
                 unwind_ours_into(context.0, low, high, &mut frames);
             } else {
                 unwind_into(context.0, low, high, &mut frames);
@@ -213,8 +226,8 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     (frames, (info.priority, info.base_priority, info.affinity))
 }
 
-/// With `VICTORY_PROFILE_THREADS` set, the walk trusts the unwinder only in
-/// our own image ([`unwind_ours_into`]).
+/// With `VICTORY_PROFILE_THREADS` set, the profiler's and `dump_stacks`'s walk
+/// is the stack scan ([`unwind_ours_into`]) instead of the unwinder.
 pub(crate) fn ours_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PROFILE_THREADS").is_some_and(|v| !v.is_empty()))

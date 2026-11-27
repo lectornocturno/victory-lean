@@ -71,6 +71,14 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// A reference of ours to an object that is not being freed: `false` if its
+/// count is already zero (its last release is under way).
+pub(crate) fn try_add_ref(this: This) -> bool {
+    // SAFETY: `this` is one of our objects, its memory still there (the
+    // caller holds what keeps a freed one from going away meanwhile).
+    unsafe { &*this }.refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then(|| n + 1)).is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;

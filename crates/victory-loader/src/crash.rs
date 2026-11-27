@@ -654,12 +654,8 @@ fn unwind(context: CONTEXT) -> Vec<u64> {
 #[repr(C, align(16))]
 pub(crate) struct Aligned16(pub(crate) CONTEXT);
 
-/// [`unwind`] for any thread of the process, its stack being `low..high`;
-/// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
-/// has that capacity (another thread may be suspended holding the heap).
-
-/// The stack walk of the profiler with `VICTORY_PROFILE_THREADS`: no
-/// unwinder at all (under Wine `RtlVirtualUnwind` faulted on sampled
+/// The stack walk of the profiler with `VICTORY_PROFILE_THREADS`, and of the
+/// stall watch: no unwinder at all (under Wine `RtlVirtualUnwind` faulted on sampled
 /// threads' frames, ntdll's and ours). The innermost address as it was, then
 /// every word on the stack above the thread's pointer that is a return
 /// address into our image (right after a call instruction), innermost first.
@@ -712,6 +708,9 @@ pub(crate) fn our_code() -> (usize, usize) {
     })
 }
 
+/// [`unwind`] for any thread of the process, its stack being `low..high`;
+/// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
+/// has that capacity (another thread may be suspended holding the heap).
 pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on

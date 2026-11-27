@@ -46,6 +46,7 @@ struct Thread {
     last: u64,
     now: u64,
     samples: u64,
+    named_again: bool,
 }
 
 fn cpu(thread: HANDLE) -> u64 {
@@ -137,6 +138,7 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
                 last: first,
                 now: first,
                 samples: 0,
+                named_again: false,
             }
         });
     }
@@ -144,8 +146,10 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
     let only = only_threads();
     for (&id, t) in threads.iter_mut().filter(|(_, t)| !t.handle.is_null()) {
         if let Some(prefix) = &only {
-            if t.name.is_empty() {
+            // (A thread named after it was first seen: asked again once.)
+            if t.name.is_empty() && !t.named_again {
                 t.name = name_of(t.handle);
+                t.named_again = true;
             }
             if !t.name.starts_with(prefix.as_str()) {
                 continue;
