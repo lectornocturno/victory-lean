@@ -852,7 +852,12 @@ fn forward_check_now() -> bool {
 impl Host {
     /// With [`fills_forward_check`]: a list that reads back every moved
     /// fill's bytes in `between`, and the CPU path's bytes taken now.
-    fn forward_check(&self, between: &ID3D12Resource, checks: Vec<(u64, usize, usize, Expect)>) -> Option<Check> {
+    fn forward_check(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        between: &ID3D12Resource,
+        checks: Vec<(u64, usize, usize, Expect)>,
+    ) -> Option<Check> {
         // (Those whose CPU bytes cannot be known here are counted and left.)
         let unknown = checks.iter().filter(|c| c.3 == Expect::Unknown).count() as u64;
         FORWARD[12].fetch_add(unknown, Ordering::Relaxed);
@@ -873,20 +878,15 @@ impl Host {
             size = (size + len as u64).next_multiple_of(256);
         }
         let back = self.read_back_buffer(size.max(256))?;
-        // SAFETY: plain object creation and recording into a new list; our own
-        // buffer (in a copy-readable state after our list: its constants state
-        // includes copy source, and buffers decay to common between calls),
-        // ranges inside it.
+        // SAFETY: an open list of ours; `between` is in a state copies may
+        // read after the steps (`record`), the read-back buffer in the copy
+        // destination state it is made in; ranges inside both.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
-            let list: ID3D12GraphicsCommandList =
-                self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).ok()?;
             for (&(at, _, len, _), (off, ..)) in checks.iter().zip(&pairs) {
                 list.CopyBufferRegion(&back, *off, between, at, len as u64);
             }
-            list.Close().ok()?;
-            Some(Check { _allocator: allocator, list, back, pairs })
         }
+        Some(Check { back, pairs })
     }
 }
 
@@ -1010,14 +1010,12 @@ pub(super) struct Taken {
     check: Option<Check>,
 }
 
-/// [`fills_forward_check`]: what moved fills put in `between`, read back by
-/// a list behind the submission's, against what the CPU path fills them with:
+/// [`fills_forward_check`]: what moved fills put in `between`, read back at
+/// the end of our list of steps, against what the CPU path fills them with:
 /// the source as title memory holds it at preparing (the rule moves a fill
 /// only where no flight and nothing at preparing writes the source, so the
 /// copy done in title memory after the wait reads those bytes).
 pub(super) struct Check {
-    _allocator: ID3D12CommandAllocator,
-    list: ID3D12GraphicsCommandList,
     back: ID3D12Resource,
     /// Offset in `back`, the source, and the CPU path's bytes if taken at
     /// preparing (else read from title memory at landing).
@@ -1041,11 +1039,6 @@ impl Taken {
             to: *to,
             copy: true,
         })
-    }
-
-    /// The check's list, to run behind the submission's lists.
-    pub(super) fn after(&self) -> Option<ID3D12CommandList> {
-        self.check.as_ref().and_then(|c| c.list.cast().ok())
     }
 
     /// The submission has run and landed: the list and its buffer are free.
@@ -1256,6 +1249,9 @@ impl Host {
             }
             record(level == 0, &own.list.list, &own.between, &reads, &writes);
         }
+        // (`VICTORY_FILLS_FORWARD_CHECK`: the moved fills read back, last in
+        // our list: `between` is copy-readable after the steps.)
+        let check = self.forward_check(&own.list.list, &own.between, checks);
         own.list.close();
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
@@ -1281,7 +1277,6 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
-        let check = self.forward_check(&own.between, checks);
         Ok(Some(Taken {
             own,
             steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
