@@ -739,6 +739,20 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
 }
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
+/// `VICTORY_CARDED_WRITES=1` (off by default): of copies in the card's
+/// memory, the bytes refreshes found written since they were last taken
+/// (the pages the write watch names, as the copy takes them) and the pages
+/// named, for the frame-rate line. Beside the bytes sent up (those that
+/// differed), it says what a send of whole written pages from title memory
+/// would move over the bus. Off, it costs one load per refresh.
+pub(crate) fn carded_writes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARDED_WRITES").is_some_and(|v| v == "1"))
+}
+
+/// See [`carded_writes_on`]: bytes, pages.
+pub(crate) static CARDED_WRITES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
 }
@@ -3823,6 +3837,10 @@ impl Shadow {
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 let copied = self.copy_stale(from, to, now, &written);
+                if self.card.is_some() && carded_writes_on() {
+                    CARDED_WRITES[0].fetch_add(copied as u64, Ordering::Relaxed);
+                    CARDED_WRITES[1].fetch_add(written.len() as u64, Ordering::Relaxed);
+                }
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {

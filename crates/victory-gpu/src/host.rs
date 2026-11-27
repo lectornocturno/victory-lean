@@ -9057,6 +9057,16 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
+                if crate::shadow::carded_writes_on() {
+                    let [bytes, pages] = [0, 1].map(|i| crate::shadow::CARDED_WRITES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                    tracing::info!(
+                        "copies in the card's memory, per frame (VICTORY_CARDED_WRITES): {:.1} MB found written by refreshes \
+                         in {:.0} written pages named; {:.1} MB of it differed and went up",
+                        bytes / 1e6,
+                        pages,
+                        per_frame(0) / 1e6
+                    );
+                }
             }
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
