@@ -56,6 +56,8 @@ pub(crate) struct Staging {
     first: u32,
     level0: u32,
     read: usize,
+    /// The host copy was made smaller for want of room (`VICTORY_ROOM=1`).
+    reduced: bool,
     /// Which host copy it uploads into, and what that is told to hold.
     serial: u64,
     holds: Arc<crate::resource::Holds>,
@@ -1094,6 +1096,148 @@ fn record_upload(
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    if staging.reduced && staging.first == staging.level0 && room_check_left() {
+        room_check_record(list, resource, texture, staging);
+    }
+}
+
+/// `VICTORY_ROOM_CHECK=<n>` (`=1`: 200): the first `n` uploads into host
+/// copies made smaller for want of room are read back from the card once
+/// their list has run, and their level 0 is compared with the title's
+/// level it stands for, detiled anew from title memory ([`RoomCheck`]).
+fn room_check_left() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let n = *N.get_or_init(|| match std::env::var("VICTORY_ROOM_CHECK").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(1) => 200,
+        Some(n) => n,
+        None => 0,
+    });
+    static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    n > 0 && TAKEN.fetch_add(1, Relaxed) < n
+}
+
+/// Since the start ([`room_check_left`]): checks recorded, compared, alike,
+/// differing, and differing where the title memory read now is not what
+/// was uploaded (the title changed it in between: not counted as a fault).
+pub(crate) static ROOM_CHECKS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// A read-back of level 0 of a host copy made smaller ([`room_check_left`]).
+pub(crate) struct RoomCheck {
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+    row_bytes: u64,
+    memory: *const u8,
+    read: usize,
+    layout: victory_formats::texture::Layout,
+    level: u32,
+    uploaded: Option<Digest>,
+}
+
+// SAFETY: the title memory pointer is only read through the kernel's copy.
+unsafe impl Send for RoomCheck {}
+
+fn room_check_record(list: &HostList, resource: This, texture: &ID3D12Resource, staging: &Staging) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const COPY_SOURCE: u32 = 0x800;
+    let Some(host) = host() else { return };
+    // SAFETY: a live texture.
+    let d = unsafe { texture.GetDesc() };
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let (mut rows, mut row_bytes, mut total) = (0u32, 0u64, 0u64);
+    // SAFETY: outputs for one subresource.
+    unsafe {
+        host.device.GetCopyableFootprints(
+            &d,
+            0,
+            1,
+            0,
+            Some(&mut footprint),
+            Some(&mut rows),
+            Some(&mut row_bytes),
+            Some(&mut total),
+        );
+    }
+    let total = total.max(u64::from(footprint.Footprint.RowPitch) * u64::from(rows));
+    let Some(buffer) = host.read_back_buffer(total) else { return };
+    crate::list::ensure_state(list, resource, COPY_SOURCE);
+    let to = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(&buffer) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+    };
+    let from = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: as above.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    // SAFETY: an open list; the texture is in the copy-source state.
+    unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    ROOM_CHECKS[0].fetch_add(1, Relaxed);
+    let uploaded = staging.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
+    list.room_check(RoomCheck {
+        buffer,
+        footprint,
+        rows,
+        row_bytes,
+        memory: staging.memory,
+        read: staging.read,
+        layout: staging.layout.clone(),
+        level: staging.level0,
+        uploaded,
+    });
+}
+
+/// Once the list that read `c` back has run: its rows against the title's
+/// level, detiled from title memory now.
+pub(crate) fn room_check_land(c: &RoomCheck) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let pitch = c.footprint.Footprint.RowPitch as usize;
+    let len = pitch * c.rows as usize;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: a read-back buffer of ours the list has written.
+    let card = unsafe {
+        if c.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+            return;
+        }
+        let bytes = std::slice::from_raw_parts(data.cast::<u8>().cast_const(), len).to_vec();
+        c.buffer.Unmap(0, None);
+        bytes
+    };
+    let mut linear = vec![0u8; len];
+    let (detiled, now) = with_title(c.memory, c.read, |tiled| {
+        (c.layout.detile(tiled, c.level, 0, &mut linear, pitch, len).is_ok(), digest(tiled))
+    });
+    if !detiled {
+        return;
+    }
+    ROOM_CHECKS[1].fetch_add(1, Relaxed);
+    let row = (c.row_bytes as usize).min(pitch);
+    let differ = (0..c.rows as usize).position(|r| card[r * pitch..r * pitch + row] != linear[r * pitch..r * pitch + row]);
+    match differ {
+        None => {
+            ROOM_CHECKS[2].fetch_add(1, Relaxed);
+        }
+        Some(_) if c.uploaded.is_some_and(|u| u != now) => {
+            ROOM_CHECKS[4].fetch_add(1, Relaxed);
+        }
+        Some(r) => {
+            let n = ROOM_CHECKS[3].fetch_add(1, Relaxed) + 1;
+            if n <= 20 {
+                tracing::warn!(
+                    level = c.level,
+                    row = r,
+                    rows = c.rows,
+                    width = c.footprint.Footprint.Width,
+                    height = c.footprint.Footprint.Height,
+                    "VICTORY_ROOM_CHECK: a host copy made smaller differs from the title's level it stands for"
+                );
+            }
+        }
+    }
 }
 
 fn fill_plane(
@@ -2060,6 +2204,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         first,
         level0,
         read,
+        reduced: copy.reduced,
         serial: copy.serial,
         holds: copy.holds.clone(),
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),

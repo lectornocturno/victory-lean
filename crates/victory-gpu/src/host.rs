@@ -2350,6 +2350,9 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
+    /// Read-backs of host copies made smaller (`VICTORY_ROOM_CHECK`),
+    /// compared once the list has run.
+    room_checks: Vec<crate::texture::RoomCheck>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -3919,6 +3922,9 @@ fn read_backs(list: &HostList) {
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
         crate::texback::land(back);
+    }
+    for check in std::mem::take(&mut list.deferred().room_checks) {
+        crate::texture::room_check_land(&check);
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
@@ -6923,7 +6929,8 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
-                && deferred.texture_backs.is_empty())
+                && deferred.texture_backs.is_empty()
+                && deferred.room_checks.is_empty())
             {
                 return false;
             }
@@ -7398,6 +7405,12 @@ impl HostList {
         deferred.title_written();
         drop(deferred);
         self.changed_something();
+    }
+
+    /// A read-back of a host copy made smaller, compared once the list has
+    /// run (`crate::texture::room_check_land`).
+    pub(crate) fn room_check(&self, check: crate::texture::RoomCheck) {
+        self.deferred().room_checks.push(check);
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
@@ -9561,6 +9574,19 @@ impl Host {
     /// PC's memory shared with the card (where the system moves what does
     /// not fit on the card).
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
+        fn card_budget_cap() -> u64 {
+            static CAP: OnceLock<u64> = OnceLock::new();
+            *CAP.get_or_init(|| {
+                std::env::var("VICTORY_CARD_BUDGET_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|&mb| mb > 0)
+                    .map_or(u64::MAX, |mb| {
+                        tracing::info!(mb, "VICTORY_CARD_BUDGET_MB: the card's budget is read as at most this");
+                        mb << 20
+                    })
+            })
+        }
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -9573,6 +9599,10 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        // `VICTORY_CARD_BUDGET_MB`: every rule that reads the budget sees at
+        // most this much (room recovery proofs: the limit binds without the
+        // city). The use stays the system's.
+        own.Budget = own.Budget.min(card_budget_cap());
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with

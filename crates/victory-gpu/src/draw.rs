@@ -2556,6 +2556,10 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        // The card's memory as last asked by `VICTORY_ROOM` (once a pass).
+        let mut room_memory: Option<Option<[u64; 4]>> = None;
+        let mut room_smaller = 0u32;
+        crate::resource::reduce_next(None);
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`).
         if room {
@@ -2780,10 +2784,35 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            crate::resource::reduce_next(None);
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
-                if !has_its_texture {
+                // `VICTORY_ROOM=1`: made without its largest levels instead
+                // (`resource::room_cut`), when it can be.
+                let smaller = (!has_its_texture && crate::resource::room_on())
+                    .then(|| {
+                        let view = heap.handle(index).and_then(crate::descriptor::view)?;
+                        let placed = crate::descriptor::host::placed_texture(&view);
+                        let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view)) else {
+                            return None;
+                        };
+                        let resource = resource as This;
+                        let memory = *room_memory.get_or_insert_with(|| crate::host::host().and_then(|h| h.video_memory()));
+                        crate::resource::room_cut(resource, memory).map(|cut| (resource, cut))
+                    })
+                    .flatten();
+                if !has_its_texture && smaller.is_none() {
+                    crate::resource::ROOM[6].fetch_add(1, Ordering::Relaxed);
+                }
+                if smaller.is_some() {
+                    crate::resource::reduce_next(smaller);
+                    // (Asked again every 32 made smaller: each takes room.)
+                    room_smaller += 1;
+                    if room_smaller.is_multiple_of(32) {
+                        room_memory = None;
+                    }
+                } else if !has_its_texture {
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
@@ -2798,8 +2827,8 @@ impl State {
                     }
                     continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
+                let n = if has_its_texture { HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
+                if n == 1 || (n > 0 && n.is_multiple_of(500)) {
                     tracing::info!(
                         so_far = n,
                         slot = index,
