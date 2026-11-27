@@ -103,6 +103,27 @@ fn placed_order() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_ORDER"))
 }
 
+/// Refusals for [`BEHIND_PLACED`], split: the step in the way in the same
+/// list as the copy, in a later list, the submission of one list, none found
+/// behind the copy; and what the step in the way is: a fill whose memory the
+/// card can be given, another fill, a copy, something else.
+static BEHIND: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+fn behind_placed(does: &[Does], steps: &[(usize, usize)], lists: usize, found: Option<(usize, usize)>) {
+    let add = |i: usize| BEHIND[i].fetch_add(1, Ordering::Relaxed);
+    let Some((placed, reader)) = found else {
+        add(3);
+        return;
+    };
+    add(if lists == 1 { 2 } else if steps[placed].0 == steps[reader].0 { 0 } else { 1 });
+    add(match does[reader] {
+        Does::Fill { to: true, .. } => 4,
+        Does::Fill { .. } => 5,
+        Does::Copy { .. } => 6,
+        _ => 7,
+    });
+}
+
 /// Why [`plan`] refuses for [`place`].
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
 
@@ -689,7 +710,12 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let mut behind = None;
+        let chosen = plan(&does, stage(), placed_order(), &mut behind);
+        if chosen == Err(BEHIND_PLACED) {
+            behind_placed(&does, &steps, runs.len(), behind);
+        }
+        let chosen = chosen?;
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -913,6 +939,15 @@ pub(super) fn log(frames: f64) {
         d[2] / 1024.0,
         d[3],
     );
+    let b: Vec<f64> = BEHIND.iter().map(|b| b.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if b.iter().any(|&v| v > 0.0) {
+        tracing::info!(
+            "refused for a copy at its place in a list, per frame: the step in its way {:.2} in the same list, {:.2} in a \
+             later list, {:.2} in a submission of one list, {:.2} none found behind it; that step {:.2} a fill the card can \
+             be given the bytes of, {:.2} another fill, {:.2} a copy, {:.2} something else",
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
