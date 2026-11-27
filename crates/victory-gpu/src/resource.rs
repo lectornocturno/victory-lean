@@ -1423,9 +1423,9 @@ fn reduce_asked(this: This) -> Option<u32> {
 /// `None` past 99 % (nothing more may be made at all) or for a texture that
 /// cannot be made smaller ([`reducible`]).
 #[cfg(windows)]
-pub(crate) fn room_cut(this: This, memory: Option<[u64; 4]>) -> Option<u32> {
+pub(crate) fn room_cut(this: This, share: Option<u64>) -> Option<u32> {
     use std::sync::atomic::Ordering::Relaxed;
-    let share = room_share(memory)?;
+    let share = share?;
     if share >= 99 {
         ROOM[4].fetch_add(1, Relaxed);
         return None;
