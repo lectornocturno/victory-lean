@@ -1360,8 +1360,7 @@ fn reduce_asked(this: This) -> Option<u32> {
 #[cfg(windows)]
 pub(crate) fn room_cut(this: This, memory: Option<[u64; 4]>) -> Option<u32> {
     use std::sync::atomic::Ordering::Relaxed;
-    let [budget, used, ..] = memory?;
-    let share = used * 100 / budget.max(1);
+    let share = room_share(memory)?;
     if share >= 99 {
         ROOM[4].fetch_add(1, Relaxed);
         return None;
@@ -1950,6 +1949,27 @@ pub(crate) fn targets_room_kept() -> u64 {
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
     most.saturating_sub(targets)
+}
+
+/// The share of the room [`room`] measures, in percent: what is in use of
+/// the card's budget counted as `room` counts it (less what our own blocks
+/// have free, with the room kept for targets and title buffer copies not
+/// made yet), or the bytes of the copies against `VICTORY_TEXTURE_BUDGET_MB`
+/// when that is set. `None` without a budget.
+#[cfg(windows)]
+pub(crate) fn room_share(memory: Option<[u64; 4]>) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok().and_then(|mb| mb.trim().parse::<u64>().ok()).map(|mb| mb << 20)
+    });
+    if let Some(limit) = limit {
+        let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+        return Some(filled * 100 / limit.max(1));
+    }
+    let [budget, used, ..] = memory?;
+    let used = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
+    Some(used * 100 / budget.max(1))
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
