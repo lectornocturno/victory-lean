@@ -658,6 +658,71 @@ pub(crate) struct Aligned16(pub(crate) CONTEXT);
 /// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
 /// has that capacity (another thread may be suspended holding the heap).
 pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
+    unwind_within(context, low, high, frames, None);
+}
+
+/// [`unwind_into`] that trusts the unwinder only inside our own image
+/// (`VICTORY_PROFILE_THREADS`): under Wine `RtlVirtualUnwind` can fault on a
+/// sampled thread's frames in its own ntdll. Outside our image the first
+/// return address into our code is looked for on the stack (a word right
+/// after a call instruction), and the walk ends when it leaves our code
+/// again. Frames: the innermost address as it was, then ours.
+pub(crate) fn unwind_ours_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
+    let (start, end) = our_code();
+    let ours = |a: u64| (a as usize) >= start && (a as usize) < end;
+    if ours(context.Rip) {
+        unwind_within(context, low, high, frames, Some((start, end)));
+        return;
+    }
+    frames.push(context.Rip);
+    /// How far up the stack a return address into our code is looked for.
+    const SCAN: usize = 64 * 1024;
+    let limit = high.min((context.Rsp as usize).saturating_add(SCAN));
+    let mut at = context.Rsp as usize;
+    while at >= low && at + 8 <= limit {
+        // SAFETY: inside this thread's committed stack (above its pointer).
+        let word = unsafe { (at as *const u64).read() };
+        if ours(word) && after_call(word as usize, start) {
+            let mut caller = context;
+            caller.Rip = word;
+            caller.Rsp = (at + 8) as u64;
+            unwind_within(caller, low, high, frames, Some((start, end)));
+            return;
+        }
+        at += 8;
+    }
+}
+
+/// Whether the bytes before `at` (in our image, from `start`) end in a call.
+fn after_call(at: usize, start: usize) -> bool {
+    if at < start + 7 {
+        return false;
+    }
+    // SAFETY: inside our mapped image.
+    let b = |back: usize| unsafe { ((at - back) as *const u8).read() };
+    b(5) == 0xE8
+        || (b(2) == 0xFF && b(1) & 0x38 == 0x10)
+        || (b(3) == 0xFF && b(2) & 0x38 == 0x10)
+        || (b(6) == 0xFF && b(5) & 0x38 == 0x10)
+        || (b(7) == 0xFF && b(6) & 0x38 == 0x10)
+}
+
+/// Our image's range (from its headers), read once.
+pub(crate) fn our_code() -> (usize, usize) {
+    static RANGE: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *RANGE.get_or_init(|| {
+        // SAFETY: our own image's headers, mapped for the process's life.
+        unsafe {
+            let base = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as usize;
+            let pe = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+            // SizeOfImage: optional header (+24) at +56.
+            let size = ((pe + 24 + 56) as *const u32).read_unaligned() as usize;
+            (base, base + size)
+        }
+    })
+}
+
+fn unwind_within(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>, only: Option<(usize, usize)>) {
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
     // the stack can land 8 bytes off and fault (seen in a debug build).
@@ -697,6 +762,9 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             break;
         }
         frames.push(context.Rip);
+        if only.is_some_and(|(start, end)| (context.Rip as usize) < start || (context.Rip as usize) >= end) {
+            break;
+        }
     }
 }
 

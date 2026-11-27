@@ -19,7 +19,7 @@ use windows_sys::Win32::System::Threading::{
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use crate::crash::{MAX_FRAMES, locate, unwind_into};
+use crate::crash::{MAX_FRAMES, locate, unwind_into, unwind_ours_into};
 
 /// Reads `VICTORY_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
@@ -172,11 +172,22 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     // the unwinder's own.
     unsafe {
         if GetThreadContext(thread, &mut context.0) != 0 {
-            unwind_into(context.0, low, high, &mut frames);
+            if ours_only() {
+                unwind_ours_into(context.0, low, high, &mut frames);
+            } else {
+                unwind_into(context.0, low, high, &mut frames);
+            }
         }
         ResumeThread(thread);
     }
     (frames, (info.priority, info.base_priority, info.affinity))
+}
+
+/// With `VICTORY_PROFILE_THREADS` set, the walk trusts the unwinder only in
+/// our own image ([`unwind_ours_into`]).
+pub(crate) fn ours_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PROFILE_THREADS").is_some_and(|v| !v.is_empty()))
 }
 
 pub(crate) fn start_of(thread: HANDLE) -> usize {
