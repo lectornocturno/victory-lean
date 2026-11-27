@@ -270,14 +270,29 @@ pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
 /// command runs without its two such waits; its state changes stay), both
 /// bits for `both`. For timing only: without the waits a shader may read
 /// what another has not finished writing.
+/// `alt`: both, in every second period (`crate::alt`), the changes said.
 pub(crate) fn barrier_test() -> u8 {
     static TEST: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *TEST.get_or_init(|| match std::env::var("VICTORY_BARRIER_TEST").as_deref() {
+    let test = *TEST.get_or_init(|| match std::env::var("VICTORY_BARRIER_TEST").as_deref() {
         Ok("groups") => 1,
         Ok("indirect") => 2,
         Ok("both") => 3,
+        Ok("alt") => 4,
         _ => 0,
-    })
+    });
+    if test != 4 {
+        return test;
+    }
+    let on = crate::alt::on("VICTORY_BARRIER_TEST");
+    static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+    if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
+        tracing::info!(
+            "the waits for every earlier shader write of the title's barrier groups and of the clamps from now \
+             (VICTORY_BARRIER_TEST=alt): {}",
+            if on { "ON (left out)" } else { "off, as usual" }
+        );
+    }
+    if on { 3 } else { 0 }
 }
 
 /// Per range compared after a submission (start, length): times, and the
