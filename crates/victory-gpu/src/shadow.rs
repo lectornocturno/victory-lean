@@ -2830,6 +2830,15 @@ fn aged() -> bool {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    {
+        // Once a second is enough for the runs.
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        if now >= LAST.load(Ordering::Relaxed) + 1000 {
+            LAST.store(now, Ordering::Relaxed);
+            let_go_idle_runs();
+        }
+    }
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -4910,6 +4919,13 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
+        // Runs: exactly those over the remapped addresses.
+        let mut map = RUNS.write().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> =
+            map.range((at.saturating_sub(RUN_MOST), 0)..(end, 0)).filter(|(key, _)| key.0 + key.1 > at).map(|(key, _)| *key).collect();
+        gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+    }
+    {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<(u64, u64)> = map
             .range((at.saturating_sub(WINDOW), 0)..(end, 0))
@@ -5303,8 +5319,80 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// View memory in place by section offset (`crate::inplace::place_run`):
+/// a buffer over one run of a section, by (start, bytes). Runs are let go
+/// exactly where the title remaps ([`in_place_let_go`]) and when idle.
+static RUNS: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+
+/// The longest run (`crate::inplace`'s reach both ways).
+const RUN_MOST: u64 = 16 << 20;
+
+/// The run in place that holds `[address, end)` (an ask without a size:
+/// `address`), placed now if none does and the ask lies in one run of a
+/// section.
+fn run(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
+    if !crate::inplace::runs_wanted() {
+        return None;
+    }
+    let holds = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| {
+        map.range(..=(address, u64::MAX))
+            .rev()
+            .take_while(|(key, _)| key.0 + RUN_MOST > address)
+            .find(|(key, _)| key.0 + key.1 > address && (unsized_ask || key.0 + key.1 >= end))
+            .map(|(_, shadow)| shadow.clone())
+    };
+    let touch = |shadow: &Shadow| {
+        let now = crate::host::moment();
+        if shadow.used.load(Ordering::Relaxed) != now {
+            shadow.used.store(now, Ordering::Relaxed);
+        }
+    };
+    if let Some(shadow) = holds(&RUNS.read().unwrap_or_else(|e| e.into_inner())) {
+        touch(&shadow);
+        return Some(shadow);
+    }
+    let since = crate::inplace::changes();
+    let (start, len, placed) = crate::inplace::place_run(address, end, unsized_ask)?;
+    let mut map = RUNS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(shadow) = holds(&map) {
+        touch(&shadow);
+        return Some(shadow);
+    }
+    // A remap meanwhile: what was placed may show the old offset.
+    if crate::inplace::changed_since(since, start, len) {
+        crate::inplace::changed_meanwhile();
+        return None;
+    }
+    let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+    touch(&shadow);
+    map.insert((start, len), shadow.clone());
+    Some(shadow)
+}
+
+/// Runs held by nothing and idle for half a minute go (placed again in
+/// microseconds when asked for).
+fn let_go_idle_runs() {
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = RUNS.write().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|(_, s)| {
+                Arc::strong_count(s) == 1 && crate::host::long_ago(s.used.load(Ordering::Relaxed), 30_000, 4) && crate::host::references(&s.buffer) == 1
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+    };
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     crate::inplace::ask_seen(address, end, unsized_ask);
+    if let Some(shadow) = run(address, end, unsized_ask) {
+        return Some(shadow);
+    }
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.

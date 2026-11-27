@@ -131,13 +131,15 @@ pub(crate) enum Class {
     View = 0,
     /// Private memory, at the title's address.
     Private = 1,
+    /// View memory in one run of a section, in a slab ([`place_run`]).
+    Run = 2,
 }
 
-const CLASSES: [&str; 2] = ["view memory", "private memory"];
+const CLASSES: [&str; 3] = ["view memory through mirrors", "private memory", "view memory by section offset"];
 
 /// Per class: regions in place now, their bytes, regions the card wrote
 /// since they were opened (now).
-static NOW: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+static NOW: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
 
 /// Why an ask took the copy, since the start, in the order of [`REASONS`].
 #[derive(Clone, Copy)]
@@ -215,7 +217,7 @@ static COST: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Mirrors released: microseconds, and how many.
 pub(crate) static RELEASED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn turned_down(why: Why) -> Option<Placed> {
+fn turned_down<T>(why: Why) -> Option<T> {
     TURNED_DOWN[why as usize].fetch_add(1, Ordering::Relaxed);
     None
 }
@@ -234,6 +236,8 @@ pub(crate) struct Held {
     written: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Dropped after `heap` (field order).
     _mirror: Option<backing::Mirror>,
+    /// The slab the heap is, for [`place_run`]'s buffers.
+    _slab: Option<std::sync::Arc<Slab>>,
 }
 
 impl Held {
@@ -296,7 +300,7 @@ fn placed_over(device: &ID3D12Device, heap: ID3D12Heap, at: u64, bytes: u64, bia
     let now = &NOW[class as usize];
     now[0].fetch_add(1, Ordering::Relaxed);
     now[1].fetch_add(bytes, Ordering::Relaxed);
-    let held = Held { _heap: heap, bias, class, at, bytes, id, written: Default::default(), _mirror: mirror };
+    let held = Held { _heap: heap, bias, class, at, bytes, id, written: Default::default(), _mirror: mirror, _slab: None };
     Ok(Placed { buffer, held, gpu })
 }
 
@@ -382,7 +386,7 @@ fn place_view(device: &ID3D12Device, start: u64, len: u64, since: u64) -> Result
         COST[i].fetch_add(v, Ordering::Relaxed);
     }
     COST[4].fetch_add(1, Ordering::Relaxed);
-    check::queue(&placed, at as usize, check, true, since);
+    check::queue(&placed, at as usize, check, true, since, false);
     Ok(placed)
 }
 
@@ -401,6 +405,229 @@ fn checked_pages(pieces: &[backing::Piece], _at: usize) -> Vec<usize> {
     let mut out: Vec<usize> = first.into_iter().chain(last).collect();
     out.dedup();
     out
+}
+
+// View memory by section offset: the card reads a section's pages through
+// heaps opened on stretches ("slabs") of one mirror of the whole section,
+// which no remap changes (a page of a section is the same page whatever
+// address the title shows it at, as on the console). An ask that lies in
+// one run of a section is a buffer placed in the slab at the run's offset:
+// no mirror and no heap per ask. A remap changes only which offset an
+// address answers to: the runs over the remapped addresses are let go and
+// the next ask places a new buffer (microseconds); the slabs stay.
+
+/// The longest run made around an ask, each way from it.
+const RUN_REACH: usize = 8 << 20;
+
+/// A heap opened on a stretch of a section's mirror.
+pub(crate) struct Slab {
+    heap: ID3D12Heap,
+    bytes: u64,
+    /// `crate::host::moment` of the last buffer placed in it.
+    used: AtomicU64,
+}
+
+impl Drop for Slab {
+    fn drop(&mut self) {
+        SLABS[0].fetch_sub(1, Ordering::Relaxed);
+        SLABS[1].fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// Slabs open now and their bytes; slabs opened since the start and the
+/// microseconds that took; slabs let go idle.
+static SLABS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A section's mirror (all of it) and its slabs by index.
+struct SectionMap {
+    mirror: backing::Mirror,
+    bytes: u64,
+    slabs: std::sync::Mutex<BTreeMap<u64, std::sync::Arc<Slab>>>,
+}
+
+static SECTION_MAPS: std::sync::RwLock<BTreeMap<usize, std::sync::Arc<SectionMap>>> = std::sync::RwLock::new(BTreeMap::new());
+
+/// Whether asks are placed by section offset ([`place_run`]).
+pub(crate) fn runs_wanted() -> bool {
+    level() >= 1 && views_on() && facts().is_some_and(|f| f.mirrors && f.slab > 0)
+}
+
+/// The mirror of all of section `section`, made at the first ask into it.
+fn section_map(section: usize) -> Result<std::sync::Arc<SectionMap>, Why> {
+    if let Some(map) = SECTION_MAPS.read().unwrap_or_else(|e| e.into_inner()).get(&section) {
+        return Ok(map.clone());
+    }
+    let bytes = views().sections.iter().find(|s| s.0 == section).map(|s| s.1).ok_or(Why::NotViewOrPrivate)?;
+    let bytes = bytes & !(K64 as u64 - 1);
+    let mut maps = SECTION_MAPS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = maps.get(&section) {
+        return Ok(map.clone());
+    }
+    let mirror = backing::backing().mirror(&[backing::Piece::Section { section, offset: 0, bytes: bytes as usize }]).map_err(|e| match e {
+        backing::NoMirror::Unsupported => Why::NoMirrors,
+        backing::NoMirror::NoFile => Why::NoFile,
+        backing::NoMirror::Refused => Why::MirrorRefused,
+    })?;
+    let map = std::sync::Arc::new(SectionMap { mirror, bytes, slabs: Default::default() });
+    maps.insert(section, map.clone());
+    Ok(map)
+}
+
+/// The section is gone: its mirror and slabs are let go (what is placed in
+/// a slab keeps it until it goes itself).
+fn section_maps_gone(section: usize) {
+    SECTION_MAPS.write().unwrap_or_else(|e| e.into_inner()).remove(&section);
+}
+
+/// The slab of `map` that holds `offset`, opened if it is not.
+fn slab_of(device: &ID3D12Device, map: &SectionMap, offset: u64, size: u64) -> Result<(u64, std::sync::Arc<Slab>), Why> {
+    let index = offset / size;
+    let mut slabs = map.slabs.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slab) = slabs.get(&index) {
+        slab.used.store(crate::host::moment(), Ordering::Relaxed);
+        return Ok((index * size, slab.clone()));
+    }
+    let start = index * size;
+    let bytes = size.min(map.bytes - start);
+    if pinned() + bytes > most() {
+        return Err(Why::OverMost);
+    }
+    let started = crate::clock::Instant::now();
+    // (Under the section's slab lock: one open per slab, a few a run.)
+    let heap = open(device, From::Part(map.mirror.base + start as usize, bytes as usize)).map_err(|_| Why::HostRefused)?;
+    SLABS[2].fetch_add(1, Ordering::Relaxed);
+    SLABS[3].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    SLABS[0].fetch_add(1, Ordering::Relaxed);
+    SLABS[1].fetch_add(bytes, Ordering::Relaxed);
+    let slab = std::sync::Arc::new(Slab { heap, bytes, used: AtomicU64::new(crate::host::moment()) });
+    slabs.insert(index, slab.clone());
+    Ok((start, slab))
+}
+
+/// Slabs nothing is placed in, not used for `VICTORY_INPLACE_SLAB_IDLE_S`
+/// seconds (30), are let go (the pages the driver locked are free again).
+fn slabs_idle() {
+    static IDLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let idle = *IDLE.get_or_init(|| std::env::var("VICTORY_INPLACE_SLAB_IDLE_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(30) * 1000);
+    let maps: Vec<std::sync::Arc<SectionMap>> = SECTION_MAPS.read().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    for map in maps {
+        let mut slabs = map.slabs.lock().unwrap_or_else(|e| e.into_inner());
+        let before = slabs.len();
+        slabs.retain(|_, s| std::sync::Arc::strong_count(s) > 1 || !crate::host::long_ago(s.used.load(Ordering::Relaxed), idle, 4));
+        SLABS[4].fetch_add((before - slabs.len()) as u64, Ordering::Relaxed);
+    }
+}
+
+/// The bytes the driver holds locked for us: slabs, mirrors and private
+/// memory in place (runs lie in slabs).
+fn pinned() -> u64 {
+    SLABS[1].load(Ordering::Relaxed) + NOW[0][1].load(Ordering::Relaxed) + NOW[1][1].load(Ordering::Relaxed)
+}
+
+/// The run of one section around `[address, end)` (an ask without a size:
+/// from `address` on), cut to one slab and to [`RUN_REACH`] each way:
+/// (address, bytes, section, offset). `None` if the ask is not all in one
+/// run of a section within a slab.
+fn run_around(address: usize, end: usize, slab: u64) -> Option<(usize, usize, usize, u64)> {
+    let v = views();
+    let (&base, &(bytes, section, offset)) = v.views.range(..=address).next_back().filter(|(b, view)| **b + view.0 > address)?;
+    let at_offset = offset + (address - base) as u64;
+    let slab_start = at_offset - at_offset % slab;
+    let slab_end = slab_start + slab;
+    // Backwards: views that end where this run begins and continue it.
+    let (mut from, mut from_offset) = (base, offset);
+    let floor = address.saturating_sub(RUN_REACH) & !(K64 - 1);
+    while from > floor && from_offset > slab_start {
+        let Some((&b, &(n, s, o))) = v.views.range(..from).next_back() else { break };
+        if b + n != from || s != section || o + n as u64 != from_offset {
+            break;
+        }
+        (from, from_offset) = (b, o);
+    }
+    if from_offset < slab_start {
+        from += (slab_start - from_offset) as usize;
+        from_offset = slab_start;
+    }
+    if from < floor {
+        from_offset += (floor - from) as u64;
+        from = floor;
+    }
+    // Forwards.
+    let (mut to, mut to_offset) = (base + bytes, offset + bytes as u64);
+    let ceiling = (address + RUN_REACH).next_multiple_of(K64);
+    while to < ceiling && to_offset < slab_end {
+        let Some(&(n, s, o)) = v.views.get(&to) else { break };
+        if s != section || o != to_offset {
+            break;
+        }
+        (to, to_offset) = (to + n, to_offset + n as u64);
+    }
+    if to_offset > slab_end {
+        to -= (to_offset - slab_end) as usize;
+    }
+    to = to.min(ceiling);
+    (from <= address && end <= to && to > from).then_some((from, to - from, section, from_offset))
+}
+
+/// An ask for view memory `[address, end)` (without a size: `unsized`)
+/// placed by section offset: the run it lies in and a buffer over it in
+/// its slab. `None` if it is not one run within a slab (or anything fails:
+/// the reason is counted).
+pub(crate) fn place_run(address: u64, end: u64, unsized_ask: bool) -> Option<(u64, u64, Placed)> {
+    if !runs_wanted() {
+        return None;
+    }
+    let since = changes();
+    let facts = facts()?;
+    let host = crate::host::host()?;
+    let end = if unsized_ask { address + 1 } else { end.max(address + 1) };
+    let (at, len, section, offset) = run_around(address as usize, end as usize, facts.slab)?;
+    let map = match section_map(section) {
+        Ok(map) => map,
+        Err(why) => return turned_down(why),
+    };
+    let (slab_start, slab) = match slab_of(&host.device, &map, offset, facts.slab) {
+        Ok(found) => found,
+        Err(why) => return turned_down(why),
+    };
+    let Ok(buffer) = place(&host.device, &slab.heap, offset - slab_start, len as u64) else {
+        return turned_down(Why::HostRefused);
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let now = &NOW[Class::Run as usize];
+    now[0].fetch_add(1, Ordering::Relaxed);
+    now[1].fetch_add(len as u64, Ordering::Relaxed);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut r = ranges_mut();
+        r.0.insert((at as u64, id), (at + len) as u64);
+        r.1 = r.1.max(len as u64);
+    }
+    let held = Held {
+        _heap: slab.heap.clone(),
+        bias: 0,
+        class: Class::Run,
+        at: at as u64,
+        bytes: len as u64,
+        id,
+        written: Default::default(),
+        _mirror: None,
+        _slab: Some(slab),
+    };
+    let placed = Placed { buffer, held, gpu };
+    let after = recently_changed(at as u64, len as u64);
+    check::queue(&placed, at, if len > K64 { vec![0, len - K64] } else { vec![0] }, true, since, after);
+    Some((at as u64, len as u64, placed))
+}
+
+/// Whether title memory `[at, at + len)` changed within the log's memory
+/// (the last [`CHANGES_KEPT`] changes): a run placed there is one re-placed
+/// after a remap, which the check counts apart.
+fn recently_changed(at: u64, len: u64) -> bool {
+    let c = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let (at, end) = (at as usize, at.saturating_add(len) as usize);
+    c.last.iter().any(|&(_, a, n)| a < end && at < a.saturating_add(n))
 }
 
 /// Whether [`place_for`] could say yes for this kind of ask (a cheap look,
@@ -427,8 +654,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if unsteady(start, len) {
         return turned_down(Why::Unsteady);
     }
-    let total: u64 = NOW.iter().map(|c| c[1].load(Ordering::Relaxed)).sum();
-    if total + len > most() {
+    if pinned() + len > most() {
         return turned_down(Why::OverMost);
     }
     let host = crate::host::host()?;
@@ -455,7 +681,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     }
     match place_part(&host.device, start, len) {
         Ok(placed) => {
-            check::queue(&placed, at, vec![0, bytes - K64], false, since);
+            check::queue(&placed, at, vec![0, bytes - K64], false, since, false);
             Some(placed)
         }
         Err(None) => turned_down(Why::PrivateNotReadWrite),
@@ -547,7 +773,8 @@ fn say() {
         .collect();
     tracing::info!(
         "title memory in place: {}; copies instead, since the start: {}; {} let go because their memory changed; \
-         view memory opened {} times, per time: mirror {:.0} us, heap {:.0} us, buffer {:.0} us, {:.1} pieces; mirrors released {} times, {:.0} us each; {}",
+         view memory opened {} times, per time: mirror {:.0} us, heap {:.0} us, buffer {:.0} us, {:.1} pieces; mirrors released {} times, {:.0} us each; \
+         slabs open {} ({} MB), opened {} times ({:.1} ms each), let go idle {}; {}",
         classes.join(", "),
         if down.is_empty() { "none".to_owned() } else { down.join(", ") },
         LET_GO.load(Ordering::Relaxed),
@@ -558,6 +785,11 @@ fn say() {
         COST[3].load(Ordering::Relaxed) as f64 / COST[4].load(Ordering::Relaxed).max(1) as f64,
         RELEASED[1].load(Ordering::Relaxed),
         RELEASED[0].load(Ordering::Relaxed) as f64 / RELEASED[1].load(Ordering::Relaxed).max(1) as f64,
+        SLABS[0].load(Ordering::Relaxed),
+        SLABS[1].load(Ordering::Relaxed) >> 20,
+        SLABS[2].load(Ordering::Relaxed),
+        SLABS[3].load(Ordering::Relaxed) as f64 / 1000.0 / SLABS[2].load(Ordering::Relaxed).max(1) as f64,
+        SLABS[4].load(Ordering::Relaxed),
         check::line()
     );
 }
@@ -577,6 +809,12 @@ pub(crate) struct Facts {
     /// read right (false: the driver needs the write; [`open_private`]
     /// writes always, this is for the log).
     pub(crate) watched_reads: bool,
+    /// The bytes of a slab ([`place_run`]): the largest power of two from
+    /// 16 to 256 MiB that this host opens in under 8 ms (measured on 64 MiB
+    /// never touched, the worst case); 0 with no mirrors.
+    pub(crate) slab: u64,
+    /// Milliseconds that 64 MiB took.
+    pub(crate) slab_ms_64: f64,
 }
 
 static FACTS: std::sync::OnceLock<Facts> = std::sync::OnceLock::new();
@@ -620,6 +858,26 @@ fn self_check(device: &ID3D12Device) -> Facts {
                     mem::UnmapViewOfFile(view);
                 }
                 crate::native::file_gone(section as usize);
+                windows_sys::Win32::Foundation::CloseHandle(section);
+            }
+            // What opening a stretch costs: 64 MiB of a section never touched.
+            let section = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, (64 << 20) as u32, std::ptr::null());
+            if f.mirrors && !section.is_null() {
+                if let Ok(mirror) = backing::backing().mirror(&[backing::Piece::Section { section: section as usize, offset: 0, bytes: 64 << 20 }]) {
+                    let started = crate::clock::Instant::now();
+                    let heap = open(device, From::Part(mirror.base, 64 << 20));
+                    let ms = started.elapsed().as_secs_f64() * 1000.0;
+                    if heap.is_ok() {
+                        f.slab_ms_64 = ms;
+                        let per_mb = (ms / 64.0).max(1e-3);
+                        let fits = (8.0 / per_mb) as u64;
+                        f.slab = (16u64..=256).rev().filter(|m| m.is_power_of_two()).find(|&m| m <= fits).unwrap_or(16) << 20;
+                    }
+                    drop(heap);
+                }
+                crate::native::file_gone(section as usize);
+            }
+            if !section.is_null() {
                 windows_sys::Win32::Foundation::CloseHandle(section);
             }
         }
@@ -687,6 +945,8 @@ mod check {
         /// What the title showed at each checked page when it was opened.
         shown: Vec<Option<Vec<backing::Piece>>>,
         view: bool,
+        /// Placed again over memory remapped a moment before.
+        after: bool,
     }
 
     // SAFETY: the buffer is a free-threaded COM object; the rest is data.
@@ -694,7 +954,7 @@ mod check {
 
     /// Checked regions, zero reads, mismatches (read-only regions),
     /// mismatches (regions the card writes), skipped.
-    static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
     fn every() -> u64 {
         static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -772,6 +1032,12 @@ mod check {
             return;
         }
         COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        if item.after {
+            COUNTS[5].fetch_add(1, Ordering::Relaxed);
+            if zeros + differ > 0 {
+                COUNTS[6].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if zeros > 0 {
             COUNTS[1].fetch_add(1, Ordering::Relaxed);
         }
@@ -786,7 +1052,7 @@ mod check {
     }
 
     /// A region just opened: checked if it is the n-th.
-    pub(super) fn queue(placed: &Placed, at: usize, pages: Vec<usize>, view: bool, since: u64) {
+    pub(super) fn queue(placed: &Placed, at: usize, pages: Vec<usize>, view: bool, since: u64, after: bool) {
         let n = every();
         if n == 0 || pages.is_empty() {
             return;
@@ -798,7 +1064,7 @@ mod check {
         // The buffer begins at `at` (a 64 KiB line): page offsets are the
         // same in it and in title memory.
         let shown = pages.iter().map(|&page| if view { view_pieces(at + page, K64) } else { None }).collect();
-        let item = Item { buffer: placed.buffer.clone(), at, pages, since, written: placed.held.written.clone(), shown, view };
+        let item = Item { buffer: placed.buffer.clone(), at, pages, since, written: placed.held.written.clone(), shown, view, after };
         if let Some(tx) = sender() {
             let _ = tx.send((0, item));
         }
@@ -808,8 +1074,11 @@ mod check {
         if every() == 0 {
             return "check off".to_owned();
         }
-        let [n, zeros, ro, rw, skipped] = [0, 1, 2, 3, 4].map(|i| COUNTS[i].load(Ordering::Relaxed));
-        format!("check: {n} regions read back, {zeros} with zero reads, {ro} mismatched (read-only), {rw} mismatched (card-written), {skipped} skipped")
+        let [n, zeros, ro, rw, skipped, after, after_bad] = [0, 1, 2, 3, 4, 5, 6].map(|i| COUNTS[i].load(Ordering::Relaxed));
+        format!(
+            "check: {n} regions read back, {zeros} with zero reads, {ro} mismatched (read-only), {rw} mismatched (card-written), {skipped} skipped; \
+             of those read back {after} placed again right after a remap there, {after_bad} of them mismatched"
+        )
     }
 }
 
@@ -914,7 +1183,9 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
-    // A fd of ours behind it is closed (the handle may be given out again).
+    // Its mirror and slabs go, and a fd of ours behind it is closed (the
+    // handle may be given out again).
+    section_maps_gone(section);
     crate::native::file_gone(section);
     let whole = {
         let mut v = views_mut();
@@ -2054,7 +2325,7 @@ pub(crate) fn ask_seen(address: u64, end: u64, unsized_ask: bool) {
         return;
     }
     let (at, len) = (address as usize, (end - address).max(1) as usize);
-    let mut note = |k: usize, bytes: usize| {
+    let note = |k: usize, bytes: usize| {
         ASKS[k][0].fetch_add(1, Ordering::Relaxed);
         ASKS[k][1].fetch_add(bytes as u64, Ordering::Relaxed);
     };
@@ -2111,14 +2382,17 @@ pub(crate) fn tick() {
             tracing::info!(
                 backing = backing::backing().name(),
                 "title memory in place, start-up check: mirrors read right {}, private memory written once and opened reads right {}, \
-                 a range across two allocations {}, watched memory opened without that write reads right {}",
+                 a range across two allocations {}, watched memory opened without that write reads right {}; 64 MiB opened in {:.1} ms: slabs of {} MiB",
                 facts.mirrors,
                 facts.private,
                 facts.across,
-                facts.watched_reads
+                facts.watched_reads,
+                facts.slab_ms_64,
+                facts.slab >> 20
             );
             let _ = FACTS.set(facts);
         }
+        slabs_idle();
         say();
     }
     if probe_level() == 0 {
