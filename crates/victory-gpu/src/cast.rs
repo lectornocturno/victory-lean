@@ -46,7 +46,7 @@ pub(crate) fn mode() -> u8 {
 /// such views made on their own texture (that view keeps its copies), reads
 /// with the copy left out, reads with it recorded; check: compared, differing,
 /// left out (volumes, or more than 16 MB).
-static COUNTS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+static COUNTS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
 
 fn add(i: usize) {
     COUNTS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -301,8 +301,10 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "castable views (VICTORY_CAST_VIEWS), per frame: {:.2} textures made castable, {:.2} refused; slots {:.2} on the \
          written texture, {:.2} on their own; reads {:.1} with no copy, {:.1} with the copy; check: {} compared, {} \
-         differ, {} too big (since the last line); {} reads of views whose slots show an older written texture",
-        f(0), f(1), f(2), f(3), f(4), f(5), c[6], c[7], c[8], c[9]
+         differ, {} too big, {} not checked as the written texture was read already in the list, {} not checked as \
+         {} were pending, {} whose copies never ran (since the last line); {} reads of views whose slots show an older \
+         written texture",
+        f(0), f(1), f(2), f(3), f(4), f(5), c[6], c[7], c[8], c[10], c[11], CHECK_PENDING, c[12], c[9]
     );
 }
 
@@ -565,6 +567,15 @@ unsafe impl Send for Pending {}
 static PENDING: std::sync::Mutex<Vec<Pending>> = std::sync::Mutex::new(Vec::new());
 #[cfg(feature = "diagnostics")]
 const CHECK_MOST: u64 = 16 << 20;
+/// The most checks waiting for their copies to run.
+const CHECK_PENDING: usize = 32;
+
+/// A check skipped: the written texture was read in the list already (the
+/// copy is made only at a list's first read, as the old path made it).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn check_skipped() {
+    add(10);
+}
 
 /// Records the check's copies (after the old copy into `placed` was
 /// recorded): `placed` and `source` (title textures) into two buffers.
@@ -578,7 +589,8 @@ pub(crate) fn check(list: &crate::host::HostList, placed: crate::object::This, s
     ) else {
         return;
     };
-    if PENDING.lock().unwrap_or_else(|e| e.into_inner()).len() >= 8 {
+    if PENDING.lock().unwrap_or_else(|e| e.into_inner()).len() >= CHECK_PENDING {
+        add(11);
         return;
     }
     // SAFETY: plain queries on live textures.
@@ -645,6 +657,9 @@ pub(crate) fn check(list: &crate::host::HostList, placed: crate::object::This, s
         }
     };
     let (Some(a), Some(b)) = (make(0xaa), make(0x55)) else { return };
+    // The list holds them until it has run.
+    list.keep(&a);
+    list.keep(&b);
     crate::list::ensure_state(list, placed, COPY_SOURCE);
     crate::list::ensure_state(list, source, COPY_SOURCE);
     let location = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
@@ -688,7 +703,7 @@ pub(crate) fn check(list: &crate::host::HostList, placed: crate::object::This, s
 pub(crate) fn compare_old() {
     let old: Vec<Pending> = {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        let (old, young) = pending.drain(..).partition(|p| p.at.elapsed().as_secs() >= 3);
+        let (old, young) = pending.drain(..).partition(|p| p.at.elapsed().as_secs() >= 1);
         *pending = young;
         old
     };
@@ -705,6 +720,25 @@ pub(crate) fn compare_old() {
             }
         };
         let (Some(a), Some(b)) = (read(&p.buffers[0]), read(&p.buffers[1])) else { continue };
+        // Not run yet while either still holds its fill in every row (no
+        // texture holds 0xaa or 0x55 in every byte of every row): looked at
+        // again later, given up after 30 s.
+        let filled = |v: &[u8], fill: u8| {
+            p.parts.iter().all(|&(offset, rows, pitch, row)| {
+                (0..u64::from(rows)).all(|r| {
+                    let at = (offset + r * pitch) as usize;
+                    v[at..at + row as usize].iter().all(|&x| x == fill)
+                })
+            })
+        };
+        if filled(&a, 0xaa) || filled(&b, 0x55) {
+            if p.at.elapsed().as_secs() < 30 {
+                PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+            } else {
+                add(12);
+            }
+            continue;
+        }
         let same = p.parts.iter().all(|&(offset, rows, pitch, row)| {
             (0..u64::from(rows)).all(|r| {
                 let at = (offset + r * pitch) as usize;

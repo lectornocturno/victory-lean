@@ -4624,7 +4624,12 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     let check = false;
                     // (As the copy alone was made: at the list's first read
                     // and after the written texture was used in another way.)
-                    let copy = (crate::cast::copies_too() || check) && !list.is_in(source, SHADER_RESOURCE);
+                    let read_already = list.is_in(source, SHADER_RESOURCE);
+                    #[cfg(feature = "diagnostics")]
+                    if check && read_already {
+                        crate::cast::check_skipped();
+                    }
+                    let copy = (crate::cast::copies_too() || check) && !read_already;
                     if copy && crate::texture::alias(list, *resource as This, source) {
                         #[cfg(feature = "diagnostics")]
                         if check {
