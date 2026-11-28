@@ -4036,7 +4036,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
-            self.native_census(count, instances);
+            self.native_census(if count == 3 && instances == 1 { "triangle" } else { "draw" });
             let frontend = if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None };
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
@@ -4066,9 +4066,9 @@ impl State {
     }
 
     /// With a 1440p output: every different draw without a depth target said
-    /// once, by pipeline, viewport, scissor and the scale of a projection in
-    /// its first table's constants (diagnostics for the frontend's layout).
-    fn native_census(&self, count: u32, instances: u32) {
+    /// once, by pipeline, viewport, scissor and the screen sizes found in the
+    /// constants of its roots (diagnostics for the frontend's layout).
+    fn native_census(&self, kind: &str) {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1")) || self.depth != 0 {
             return;
@@ -4076,22 +4076,41 @@ impl State {
         let Some(pipeline) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return;
         };
-        let mut scale = String::from("none");
-        if let Some(Root::Table(table)) = self.roots_ref(false).first()
-            && let Some(View::Constant(address, size)) = crate::descriptor::view(table.wrapping_add(64))
-        {
-            let mut matrix = [0u8; 64];
-            if size >= 128 && crate::host::read_into(address.wrapping_add(64) as *const u8, &mut matrix) {
-                let w: Vec<f32> = matrix.as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect();
-                scale = format!("{size} bytes, canvas {:.0}x{:.0}", 2.0 / w[0], -2.0 / w[5]);
+        const SIZES: [(f32, &str); 10] = [
+            (3840.0, "3840"), (2160.0, "2160"), (2560.0, "2560"), (1440.0, "1440"), (1920.0, "1920"), (1080.0, "1080"),
+            (2.0 / 3840.0, "2/3840"), (2.0 / 2160.0, "2/2160"), (2.0 / 2560.0, "2/2560"), (2.0 / 1440.0, "2/1440"),
+        ];
+        let mut found = std::collections::BTreeSet::new();
+        let mut scan = |words: &mut dyn Iterator<Item = f32>, place: String| {
+            for (at, word) in words.enumerate() {
+                if let Some((_, name)) = SIZES.iter().find(|(v, _)| *v == word.abs()) {
+                    found.insert(format!("{place}+{}:{name}", at * 4));
+                }
+            }
+        };
+        for (slot, root) in self.roots_ref(false).iter().enumerate() {
+            match root {
+                Root::Constants(words) => scan(&mut words.iter().map(|w| f32::from_bits(*w)), format!("root{slot}")),
+                Root::Table(table) => {
+                    for view in 0..4u64 {
+                        if let Some(View::Constant(address, size)) = crate::descriptor::view(table.wrapping_add(view * 32)) {
+                            let mut bytes = vec![0u8; (size as usize).min(1024) & !3];
+                            if crate::host::read_into(address as *const u8, &mut bytes) {
+                                scan(&mut bytes.as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)), format!("root{slot}.view{view}"));
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
         let views: Vec<String> = self.viewports.iter().map(|v| format!("{}+{} {}x{}", v.TopLeftX, v.TopLeftY, v.Width, v.Height)).collect();
-        let text = format!("{hashes:?} viewports {views:?} targets {} triangle {} constants {scale}", self.targets.len(), count == 3 && instances == 1);
+        let cuts: Vec<String> = self.scissors.iter().map(|r| format!("{},{}-{},{}", r.left, r.top, r.right, r.bottom)).collect();
+        let text = format!("{kind} {hashes:?} viewports {views:?} scissors {cuts:?} sizes {found:?}");
         static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
         let mut said = SAID.lock().unwrap();
-        if said.len() < 2000 && said.insert(text.clone()) {
+        if said.len() < 4000 && said.insert(text.clone()) {
             tracing::info!("1440p census: {text}");
         }
     }
@@ -4250,6 +4269,7 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            self.native_census("indexed");
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
