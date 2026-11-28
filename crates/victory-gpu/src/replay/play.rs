@@ -3251,10 +3251,13 @@ impl Player {
                 for &j in &plan.waits[i] {
                     queues[h].Wait(&fences[plan.host[j]], at[j])?;
                 }
-                let mut all = Vec::new();
+                // (The copies alone first, as `send` sends them: each call
+                // costs the card a wait of its own under vkd3d-proton.)
                 if let Some(d) = delta {
-                    all.push(cast(&d.list)?);
+                    queues[h].ExecuteCommandLists(&[cast(&d.list)?]);
+                    used[h] = true;
                 }
+                let mut all = Vec::new();
                 for l in lists {
                     all.push(cast(&l.list)?);
                 }
