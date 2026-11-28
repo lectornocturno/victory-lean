@@ -3,7 +3,8 @@
 //! each time a file `trigger` appears in the folder `VICTORY_PAIR_SCAN_DIR`
 //! names (gamelab writes it on a note starting with `scan`; the file's text
 //! is the pass's label, it is removed when taken, and the next presented
-//! frame is captured with it), one pass over the title's
+//! frame is captured with it; a label starting `poke` also writes each float
+//! 3840x2160 pair outside the image as 2560x1440), one pass over the title's
 //! writable memory for adjacent width/height pairs of the 4K output
 //! (3840, 2160) and of the 1440p one (2560, 1440), as two 32-bit integers or
 //! two 32-bit floats. Each hit is logged with where it is (an offset in the
@@ -106,6 +107,18 @@ fn read(at: usize, out: &mut [u8]) -> bool {
         ReadProcessMemory(GetCurrentProcess(), at as *const _, out.as_mut_ptr().cast(), out.len(), &mut done)
     };
     ok != 0 && done == out.len()
+}
+
+/// Writes `bytes` at `at`; false where it cannot be written.
+#[cfg(windows)]
+fn write(at: usize, bytes: &[u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: `bytes.len()` bytes of read-write memory the scan just read;
+    // the kernel fails where nothing is mapped.
+    unsafe {
+        WriteProcessMemory(GetCurrentProcess(), at as *const _, bytes.as_ptr().cast(), bytes.len(), std::ptr::null_mut()) != 0
+    }
 }
 
 /// A range to scan: start, length, and whether it is the title's image.
@@ -233,10 +246,19 @@ fn take_trigger(folder: &std::path::Path) -> Option<String> {
 /// One pass, logged with `label`.
 #[cfg(windows)]
 fn run_pass(base: usize, label: &str) {
+    // `poke`: float 3840x2160 pairs outside the image are written 2560x1440
+    // (a test of whether the interface follows them; diagnostics only).
+    let poke = label.starts_with("poke");
+    let mut poked = 0usize;
     let t = Instant::now();
     let all = std::env::var("VICTORY_PAIR_SCAN_ALL").as_deref() == Ok("1");
     let (ranges, total, skipped) = ranges(base, all);
     let counts = pass(base, &ranges, |range, address, pair, words| {
+        if poke && !range.image && pair == Pair::Float4k {
+            let wrote = write(address, &Pair::Float1440.bytes());
+            poked += usize::from(wrote);
+            tracing::info!("pair scan {label}: float 3840x2160 at {address:#x} written 2560x1440: {wrote}");
+        }
         if range.image {
             tracing::info!("pair scan {label}: {} in the image at +{:#x}: {words}", pair.name(), address - base);
         } else {
@@ -249,6 +271,9 @@ fn run_pass(base: usize, label: &str) {
             );
         }
     });
+    if poke {
+        tracing::info!("pair scan {label}: {poked} float 3840x2160 pairs written 2560x1440");
+    }
     tracing::info!(
         "pair scan {label}: {} ranges, {} MB private read-write scanned, {} MB left out; \
          {} {}, {} {}, {} {}, {} {}; {:.1} s",
@@ -365,6 +390,8 @@ mod tests {
         let mut seen = Vec::new();
         let counts = pass(0, std::slice::from_ref(&range), |_, address, pair, _| seen.push((address - start, pair)));
         assert_eq!(seen, [(8, Pair::Float4k), (seam, Pair::Int1440)]);
+        assert!(write(buf.as_mut_ptr() as usize + 8, &Pair::Float1440.bytes()));
+        assert_eq!(buf[8..16], Pair::Float1440.bytes());
         assert_eq!(counts, [0, 1, 1, 0]);
         // The region walk lists the heap block that holds `buf`.
         let (all, _, _) = ranges(0, false);
