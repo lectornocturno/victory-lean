@@ -695,29 +695,59 @@ pub(crate) enum WaitWhy {
     /// Its copy is made and uploaded; the slot shows it when that
     /// submission has finished (show-after).
     Upload = 3,
+    /// The texture pass dropped the slot without making anything: a view
+    /// of a texture object the host renders to or writes (render target,
+    /// depth, unordered access), whose copy and slots are made when
+    /// something first uses it (`descriptor::make_waiting`).
+    Dropped = 4,
 }
 
-const WAIT_WHYS: usize = 4;
+const WAIT_WHYS: usize = 5;
 const WAIT_WHY_NAMES: [&str; WAIT_WHYS] = [
     "waiting for the texture pass",
     "memory not mapped",
     "refused for room",
     "upload pending (show-after)",
+    "dropped by the pass, made on first use",
 ];
 const PRESENT: u64 = 1 << 63;
 
-/// Slots that got a texture again in the period: count and bytes (of the
-/// host copy they hold, when it is one of ours), by frames and by ms, by
-/// what the wait was last spent on (with its ms summed), by history.
-static DONE: Pair = Pair::new();
-static DONE_FRAMES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-static DONE_MS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-static DONE_WHY: [Pair; WAIT_WHYS] = [const { Pair::new() }; WAIT_WHYS];
-static DONE_WHY_MS: [AtomicU64; WAIT_WHYS] = [const { AtomicU64::new(0) }; WAIT_WHYS];
-static DONE_HISTORY: [Pair; 3] = [const { Pair::new() }; 3];
-/// Waits ended by the title (the slot written with a view that is not of a
-/// texture it fills, or released).
-static WAIT_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// One lateness histogram: slots that got a texture again in the period,
+/// count and bytes (of the host copy they hold, when it is one of ours),
+/// by frames and by ms, by what the wait was last spent on (with its ms
+/// summed), by history; and waits ended by the title (the slot written
+/// with a view that is not of a texture it fills, or released).
+struct Lateness {
+    done: Pair,
+    frames: [AtomicU64; 5],
+    ms: [AtomicU64; 5],
+    why: [Pair; WAIT_WHYS],
+    why_ms: [AtomicU64; WAIT_WHYS],
+    history: [Pair; 3],
+    dropped: AtomicU64,
+}
+
+impl Lateness {
+    const fn new() -> Lateness {
+        Lateness {
+            done: Pair::new(),
+            frames: [const { AtomicU64::new(0) }; 5],
+            ms: [const { AtomicU64::new(0) }; 5],
+            why: [const { Pair::new() }; WAIT_WHYS],
+            why_ms: [const { AtomicU64::new(0) }; WAIT_WHYS],
+            history: [const { Pair::new() }; 3],
+            dropped: AtomicU64::new(0),
+        }
+    }
+}
+
+/// The first histogram: waits started where a slot is found showing
+/// nothing (a texture object's view written before its copy exists, the
+/// texture pass's refusals and unmapped memory, show-after).
+static LATE_OBJECT: Lateness = Lateness::new();
+/// The second: waits of slots written with a placed texture's view while
+/// that texture had no card copy, from the write ([`placed_wait_start`]).
+static LATE_PLACED: Lateness = Lateness::new();
 
 /// Slot word `cell` shows nothing for want of a card copy, for `why`; a
 /// wait begins (`history`: 0 never had a copy, 1 had one let go, 2 no
@@ -747,9 +777,40 @@ pub(crate) fn wait_start(cell: &AtomicU64, why: WaitWhy, history: u8) {
     }
 }
 
+/// The wait under way in slot word `cell`, if any, now says `why` (none
+/// begins). Returns whether one was under way.
+pub(crate) fn wait_relabel(cell: &AtomicU64, why: WaitWhy) -> bool {
+    if !on() {
+        return false;
+    }
+    let mut v = cell.load(Ordering::Relaxed);
+    loop {
+        if v & PRESENT == 0 {
+            return false;
+        }
+        let new = (v & !(0xf << 56)) | (why as u64) << 56;
+        if new == v {
+            return true;
+        }
+        match cell.compare_exchange_weak(v, new, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(now) => v = now,
+        }
+    }
+}
+
 /// The slot of word `cell` holds the resource at `raw` now: a wait under
 /// way ends (not for the gray stand-in).
 pub(crate) fn wait_end(cell: &AtomicU64, raw: usize) {
+    wait_end_in(&LATE_OBJECT, cell, raw);
+}
+
+/// [`wait_end`] of a placed slot's word ([`placed_wait_start`]).
+pub(crate) fn placed_wait_end(cell: &AtomicU64, raw: usize) {
+    wait_end_in(&LATE_PLACED, cell, raw);
+}
+
+fn wait_end_in(to: &Lateness, cell: &AtomicU64, raw: usize) {
     if !on() || cell.load(Ordering::Relaxed) == 0 || raw == GRAY.load(Ordering::Relaxed) as usize {
         return;
     }
@@ -759,7 +820,7 @@ pub(crate) fn wait_end(cell: &AtomicU64, raw: usize) {
     }
     let ms = (crate::host::now_ms() as u32).wrapping_sub(v as u32) as u64;
     let frames = (frame() & 0xff_ffff).wrapping_sub((v >> 32) & 0xff_ffff) & 0xff_ffff;
-    let why = ((v >> 56) & 0xf) as usize;
+    let why = ((v >> 56) & 0x7) as usize;
     let history = ((v >> 60) & 0x3) as usize;
     let bytes = SIZES
         .lock()
@@ -767,7 +828,7 @@ pub(crate) fn wait_end(cell: &AtomicU64, raw: usize) {
         .as_ref()
         .and_then(|s| s.get(&raw).copied())
         .unwrap_or(0);
-    DONE.add(bytes);
+    to.done.add(bytes);
     let f = match frames {
         0..2 => 0,
         2..8 => 1,
@@ -782,13 +843,13 @@ pub(crate) fn wait_end(cell: &AtomicU64, raw: usize) {
         2000..8000 => 3,
         _ => 4,
     };
-    DONE_FRAMES[f].fetch_add(1, Ordering::Relaxed);
-    DONE_MS[m].fetch_add(1, Ordering::Relaxed);
-    if let Some(p) = DONE_WHY.get(why) {
+    to.frames[f].fetch_add(1, Ordering::Relaxed);
+    to.ms[m].fetch_add(1, Ordering::Relaxed);
+    if let Some(p) = to.why.get(why) {
         p.add(bytes);
-        DONE_WHY_MS[why].fetch_add(ms, Ordering::Relaxed);
+        to.why_ms[why].fetch_add(ms, Ordering::Relaxed);
     }
-    if let Some(p) = DONE_HISTORY.get(history) {
+    if let Some(p) = to.history.get(history) {
         p.add(bytes);
     }
 }
@@ -797,9 +858,30 @@ pub(crate) fn wait_end(cell: &AtomicU64, raw: usize) {
 /// texture it fills (or released it): a wait under way is dropped.
 pub(crate) fn wait_clear(cell: &AtomicU64) {
     if on() && cell.load(Ordering::Relaxed) != 0 && cell.swap(0, Ordering::Relaxed) & PRESENT != 0 {
-        WAIT_DROPPED.fetch_add(1, Ordering::Relaxed);
+        LATE_OBJECT.dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
+
+/// [`wait_clear`] of a placed slot's word.
+pub(crate) fn placed_wait_clear(cell: &AtomicU64) {
+    if on() && cell.load(Ordering::Relaxed) != 0 && cell.swap(0, Ordering::Relaxed) & PRESENT != 0 {
+        LATE_PLACED.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A slot was written with a placed texture's view while that texture had
+/// no card copy (`history` as for [`wait_start`]): its placed wait begins
+/// (`HostHeap::mirror`), and lasts until the slot holds a texture again,
+/// as the first histogram's.
+pub(crate) fn placed_wait_start(cell: &AtomicU64, history: u8) {
+    if on() {
+        PLACED_WRITES.fetch_add(1, Ordering::Relaxed);
+        wait_start(cell, WaitWhy::Pass, history);
+    }
+}
+
+/// Placed-texture writes into a slot while the texture had no card copy.
+static PLACED_WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// Waits under way in `cells`: how many, by what they were last spent on,
 /// and the oldest (ms, frames).
@@ -811,11 +893,29 @@ pub(crate) fn wait_walk(cells: &[AtomicU64]) -> ([u64; WAIT_WHYS], u64, u64) {
         if v & PRESENT == 0 {
             continue;
         }
-        by[((v >> 56) & 0x3) as usize] += 1;
+        by[(((v >> 56) & 0x7) as usize).min(WAIT_WHYS - 1)] += 1;
         oldest = oldest.max(now.wrapping_sub(v as u32) as u64);
         oldest_frames = oldest_frames.max(f.wrapping_sub((v >> 32) & 0xff_ffff) & 0xff_ffff);
     }
     (by, oldest, oldest_frames)
+}
+
+/// Whether slot word `v` holds a wait last spent waiting for the pass, and
+/// its age (ms).
+pub(crate) fn wait_for_pass(v: u64) -> Option<u64> {
+    (v & PRESENT != 0 && (v >> 56) & 0x7 == WaitWhy::Pass as u64)
+        .then(|| (crate::host::now_ms() as u32).wrapping_sub(v as u32) as u64)
+}
+
+/// Slots the texture pass dropped while their wait said "waiting for the
+/// pass" (relabelled [`WaitWhy::Dropped`]), in the period.
+static PASS_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The texture pass dropped a slot whose wait was under way.
+pub(crate) fn pass_dropped() {
+    if on() {
+        PASS_DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Whether slot stamp `cell` is stamped for the first time in this period.
@@ -880,16 +980,17 @@ pub(crate) fn swept_dropped(bytes: u64) {
     }
 }
 
-/// The lateness line (a third line beside the two of [`more_lines`]).
-fn lateness_line(secs: f64) -> String {
+/// The histogram part of a lateness line: got one, by frames and ms, by
+/// what the wait was last spent on, by history (each taken).
+fn lateness_part(from: &Lateness, out: &mut String) {
     use std::fmt::Write;
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
-    let done = DONE.take();
-    let frames = DONE_FRAMES.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    let ms = DONE_MS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    let mut out = format!(
-        "memory count, lateness over the last {secs:.1} s (texture slots that showed nothing for want of a card copy, to the moment \
-         they hold a texture again): got one {} ({:.0} MB of our copies); frames under 2 / 2-8 / 8-30 / 30-120 / over 120: \
+    let done = from.done.take();
+    let frames = from.frames.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let ms = from.ms.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let _ = write!(
+        out,
+        "got one {} ({:.0} MB of our copies); frames under 2 / 2-8 / 8-30 / 30-120 / over 120: \
          {}/{}/{}/{}/{}; ms under 100 / 100-500 / 500-2000 / 2000-8000 / over 8000: {}/{}/{}/{}/{}; by what the wait was last \
          spent on (count, MB, mean ms):",
         done[0],
@@ -906,17 +1007,11 @@ fn lateness_line(secs: f64) -> String {
         ms[4],
     );
     for (i, name) in WAIT_WHY_NAMES.iter().enumerate() {
-        let p = DONE_WHY[i].take();
-        let sum = DONE_WHY_MS[i].swap(0, Ordering::Relaxed);
-        let _ = write!(
-            out,
-            " {name} {} {:.0} MB {:.0} ms;",
-            p[0],
-            mb(p[1]),
-            sum as f64 / p[0].max(1) as f64
-        );
+        let p = from.why[i].take();
+        let sum = from.why_ms[i].swap(0, Ordering::Relaxed);
+        let _ = write!(out, " {name} {} {:.0} MB {:.0} ms;", p[0], mb(p[1]), sum as f64 / p[0].max(1) as f64);
     }
-    let h = DONE_HISTORY.each_ref().map(Pair::take);
+    let h = from.history.each_ref().map(Pair::take);
     let _ = write!(
         out,
         " by history: never had a copy {} ({:.0} MB), had one let go {} ({:.0} MB), no texture object yet {} ({:.0} MB);",
@@ -927,29 +1022,38 @@ fn lateness_line(secs: f64) -> String {
         h[2][0],
         mb(h[2][1]),
     );
+}
+
+/// "still waiting now" from a walk of wait words.
+fn still_waiting(out: &mut String, by: [u64; WAIT_WHYS], oldest: u64, oldest_frames: u64) {
+    use std::fmt::Write;
+    let _ = write!(out, " still waiting now {} (", by.iter().sum::<u64>());
+    for (i, name) in WAIT_WHY_NAMES.iter().enumerate() {
+        let _ = write!(out, "{}{name} {}", if i == 0 { "" } else { " / " }, by[i]);
+    }
+    let _ = write!(out, "), the oldest {:.1} s ({oldest_frames} frames);", oldest as f64 / 1e3);
+}
+
+/// The lateness line (a third line beside the two of [`more_lines`]).
+fn lateness_line(secs: f64) -> String {
+    use std::fmt::Write;
+    let mut out = format!(
+        "memory count, lateness over the last {secs:.1} s (texture slots that showed nothing for want of a card copy, to the moment \
+         they hold a texture again): "
+    );
+    let mb = |v: u64| v as f64 / (1 << 20) as f64;
+    lateness_part(&LATE_OBJECT, &mut out);
     match crate::descriptor::with_view_heap(|heap| heap.memwait_walk()) {
         Some((by, oldest, oldest_frames)) => {
-            let _ = write!(
-                out,
-                " still waiting now {} ({} {} / {} {} / {} {} / {} {}), the oldest {:.1} s ({oldest_frames} frames);",
-                by.iter().sum::<u64>(),
-                WAIT_WHY_NAMES[0],
-                by[0],
-                WAIT_WHY_NAMES[1],
-                by[1],
-                WAIT_WHY_NAMES[2],
-                by[2],
-                WAIT_WHY_NAMES[3],
-                by[3],
-                oldest as f64 / 1e3,
-            );
+            still_waiting(&mut out, by, oldest, oldest_frames);
         }
         None => out.push_str(" still waiting now: no view heap;"),
     }
     let _ = write!(
         out,
-        " waits the title ended {}. Texture passes stopped by:",
-        WAIT_DROPPED.swap(0, Ordering::Relaxed)
+        " waits the title ended {}; waiting for the pass relabelled dropped by the pass {}. Texture passes stopped by:",
+        LATE_OBJECT.dropped.swap(0, Ordering::Relaxed),
+        PASS_DROPPED.swap(0, Ordering::Relaxed)
     );
     let stops = STOPPED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let _ = write!(out, " {} passes:", stops.iter().sum::<u64>());
@@ -989,7 +1093,7 @@ fn lateness_line(secs: f64) -> String {
 /// each count and bytes; `alive_other` the bytes of host copies alive of
 /// textures the title does not fill.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn more_lines(used: [[u64; 2]; 3], alive_other: u64, idle: [[u64; 2]; 3]) -> Option<[String; 3]> {
+pub(crate) fn more_lines(used: [[u64; 2]; 3], alive_other: u64, idle: [[u64; 2]; 3]) -> Option<Vec<String>> {
     use std::fmt::Write;
     if !on() {
         return None;
@@ -1091,10 +1195,503 @@ pub(crate) fn more_lines(used: [[u64; 2]; 3], alive_other: u64, idle: [[u64; 2];
         GRAY_NOW.load(Ordering::Relaxed),
         GRAY_MOST.swap(GRAY_NOW.load(Ordering::Relaxed), Ordering::Relaxed),
     );
-    Some([out, blank, lateness_line(secs)])
+    Some(vec![out, blank, lateness_line(secs), placed_line(secs), pass_line(secs), legs_line(secs)])
 }
 
 /// Where the current period began ([`crate::host::moment`]'s tenths).
 pub(crate) fn period_from() -> u64 {
     PERIOD_FROM.load(Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
+// Time inside the texture pass by stage, per pass kind (the same switch).
+// The pass's own thread reads the processor's cycle counter between its
+// stages (`PassTimer::lap`, two reads a stage at most); the counter is
+// turned into ms against the system clock at each line. What the host
+// copy's creation (`resource.rs` `hosted`) and the staging buffer's making
+// (`texture.rs` `staging`) cost is taken out of the stage they ran in
+// (`inner_begin` / `inner_end`, a thread-local, only while a pass of this
+// thread is timed).
+
+/// The pass kinds: the main pass (with the heap pass of a draw), the early
+/// pass (`VICTORY_EARLY_TEXTURES_MS`) and the bake pass.
+pub(crate) const PASS_KINDS: usize = 3;
+const PASS_KIND_NAMES: [&str; PASS_KINDS] = ["main", "early", "bake"];
+
+/// The stages.
+pub(crate) mod stage {
+    /// The queue's upkeep before the walk (room, remapped, short, remade, flips, waiting).
+    pub(crate) const UPKEEP: usize = 0;
+    /// `due()`: the queue's walk and sort.
+    pub(crate) const DUE: usize = 1;
+    /// View and handle lookups, the slot's queue entry, making the slot (`mirror`).
+    pub(crate) const LOOKUP: usize = 2;
+    /// The look at a slot uploaded before: its memory's fingerprint.
+    pub(crate) const RECHECK: usize = 3;
+    /// The mapped-memory query.
+    pub(crate) const MAPPED: usize = 4;
+    /// The card-full branch (room cuts, holds, refusals).
+    pub(crate) const ROOM: usize = 5;
+    /// Creating a card copy never made before (vkd3d).
+    pub(crate) const CREATE_FIRST: usize = 6;
+    /// Creating a card copy again after one was let go.
+    pub(crate) const CREATE_AGAIN: usize = 7;
+    /// Whether the copy holds these bytes already (a digest of title memory).
+    pub(crate) const SAME: usize = 8;
+    /// Making the staging buffer (layout, footprints, pool or vkd3d upload buffer).
+    pub(crate) const STAGING: usize = 9;
+    /// Recording the upload (the rest of `readable`: the prelude upload, states).
+    pub(crate) const RECORD: usize = 10;
+    /// The fingerprint after the upload (for the later looks).
+    pub(crate) const PRINT: usize = 11;
+    /// Show-after bookkeeping (stand-in, flips, the upload-ahead hand-off).
+    pub(crate) const SHOW_AFTER: usize = 12;
+    /// Everything else.
+    pub(crate) const OTHER: usize = 13;
+}
+const PASS_STAGES: usize = 14;
+const PASS_STAGE_NAMES: [&str; PASS_STAGES] = [
+    "queue upkeep",
+    "due walk and sort",
+    "view and handle lookups",
+    "recheck fingerprint",
+    "mapped-memory query",
+    "card-full branch",
+    "card copy created (first)",
+    "card copy created (again)",
+    "same-bytes digest",
+    "staging buffer made",
+    "upload recorded",
+    "fingerprint after upload",
+    "show-after bookkeeping",
+    "everything else",
+];
+
+/// Per kind: ticks by stage; passes, slots handed, slots looked at, slots
+/// uploaded, bytes uploaded, clock reads; stops by reason.
+static PASS_TICKS: [[AtomicU64; PASS_STAGES]; PASS_KINDS] =
+    [const { [const { AtomicU64::new(0) }; PASS_STAGES] }; PASS_KINDS];
+static PASS_COUNTS: [[AtomicU64; 6]; PASS_KINDS] = [const { [const { AtomicU64::new(0) }; 6] }; PASS_KINDS];
+static PASS_STOPS: [[AtomicU64; STOPS]; PASS_KINDS] = [const { [const { AtomicU64::new(0) }; STOPS] }; PASS_KINDS];
+/// The longest pass of each kind in the period (ticks).
+static PASS_LONGEST: [AtomicU64; PASS_KINDS] = [const { AtomicU64::new(0) }; PASS_KINDS];
+/// Detiling at submission of staging buffers the texture pass made
+/// (another thread: not in the pass's time): refreshes, µs, bytes read.
+static PASS_DETILE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[inline]
+fn ticks() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: reads the time-stamp counter; no memory is touched.
+    unsafe {
+        core::arch::x86_64::_rdtsc()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    0
+}
+
+thread_local! {
+    /// While a pass of this thread is timed: ticks spent creating card
+    /// copies (first, again) and making staging buffers, since its last lap.
+    static INNER: std::cell::Cell<(bool, [u64; 3])> = const { std::cell::Cell::new((false, [0; 3])) };
+}
+
+/// What [`inner_end`] counts: a first card copy, one made again, a staging buffer.
+pub(crate) const INNER_FIRST: usize = 0;
+pub(crate) const INNER_AGAIN: usize = 1;
+pub(crate) const INNER_STAGING: usize = 2;
+
+/// Start of a timed piece inside a timed pass (0: none is timed).
+#[inline]
+pub(crate) fn inner_begin() -> u64 {
+    if !on() || !INNER.with(|c| c.get().0) {
+        return 0;
+    }
+    ticks().max(1)
+}
+
+/// End of a timed piece begun at `began` ([`inner_begin`]), as `which`.
+#[inline]
+pub(crate) fn inner_end(began: u64, which: usize) {
+    if began == 0 {
+        return;
+    }
+    let spent = ticks().saturating_sub(began);
+    INNER.with(|c| {
+        let (on, mut sums) = c.get();
+        if on && which < 3 {
+            sums[which] += spent;
+            c.set((on, sums));
+        }
+    });
+}
+
+/// The timer of one texture pass (inert with the switch off).
+pub(crate) struct PassTimer {
+    on: bool,
+    kind: usize,
+    began: u64,
+    last: u64,
+    reads: u64,
+    sums: [u64; PASS_STAGES],
+    counts: [u64; 5],
+}
+
+impl PassTimer {
+    /// A pass of `kind` (0 main, 1 early, 2 bake) begins.
+    #[inline]
+    pub(crate) fn new(kind: usize) -> PassTimer {
+        let on = on();
+        let now = if on { ticks() } else { 0 };
+        if on {
+            INNER.with(|c| c.set((true, [0; 3])));
+        }
+        PassTimer { on, kind: kind.min(PASS_KINDS - 1), began: now, last: now, reads: 1, sums: [0; PASS_STAGES], counts: [0; 5] }
+    }
+
+    /// The time since the last lap was spent on `stage` (less what was
+    /// spent creating copies or staging buffers inside it).
+    #[inline]
+    pub(crate) fn lap(&mut self, stage: usize) {
+        if !self.on {
+            return;
+        }
+        let now = ticks();
+        self.reads += 1;
+        let mut spent = now.saturating_sub(self.last);
+        self.last = now;
+        let inner = INNER.with(|c| {
+            let (on, sums) = c.get();
+            if sums != [0; 3] {
+                c.set((on, [0; 3]));
+            }
+            sums
+        });
+        for (i, s) in [stage::CREATE_FIRST, stage::CREATE_AGAIN, stage::STAGING].into_iter().zip(inner) {
+            let s_ = s.min(spent);
+            spent -= s_;
+            self.sums[i] += s_;
+        }
+        if let Some(s) = self.sums.get_mut(stage) {
+            *s += spent;
+        }
+    }
+
+    /// Slots handed to the pass.
+    #[inline]
+    pub(crate) fn handed(&mut self, n: usize) {
+        self.counts[0] += n as u64;
+    }
+
+    /// A slot looked at.
+    #[inline]
+    pub(crate) fn looked(&mut self) {
+        self.counts[1] += 1;
+    }
+
+    /// A slot uploaded, of `bytes`.
+    #[inline]
+    pub(crate) fn uploaded(&mut self, bytes: u64) {
+        self.counts[2] += 1;
+        self.counts[3] += bytes;
+    }
+
+    /// The pass ended for `why`.
+    pub(crate) fn finish(mut self, why: Stop) {
+        if !self.on {
+            return;
+        }
+        self.lap(stage::OTHER);
+        INNER.with(|c| c.set((false, [0; 3])));
+        let k = self.kind;
+        for (to, v) in PASS_TICKS[k].iter().zip(self.sums) {
+            to.fetch_add(v, Ordering::Relaxed);
+        }
+        PASS_COUNTS[k][0].fetch_add(1, Ordering::Relaxed);
+        for i in 0..4 {
+            PASS_COUNTS[k][i + 1].fetch_add(self.counts[i], Ordering::Relaxed);
+        }
+        PASS_COUNTS[k][5].fetch_add(self.reads, Ordering::Relaxed);
+        PASS_STOPS[k][why as usize].fetch_add(1, Ordering::Relaxed);
+        PASS_LONGEST[k].fetch_max(self.last.saturating_sub(self.began), Ordering::Relaxed);
+    }
+}
+
+/// A staging buffer the texture pass made was detiled at submission: `us`
+/// µs, `read` bytes of title memory read.
+pub(crate) fn pass_detiled(us: u64, read: u64) {
+    if on() {
+        PASS_DETILE[0].fetch_add(1, Ordering::Relaxed);
+        PASS_DETILE[1].fetch_add(us, Ordering::Relaxed);
+        PASS_DETILE[2].fetch_add(read, Ordering::Relaxed);
+    }
+}
+
+/// The cycle counter and the system clock at the last line (to turn ticks
+/// into ms), and the cost of one counter read (ns, measured once).
+static CALIBRATION: std::sync::Mutex<Option<(u64, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+/// Ticks per ms over the period now ending (0 at the first line).
+fn ticks_per_ms() -> f64 {
+    let mut c = CALIBRATION.lock().unwrap_or_else(|e| e.into_inner());
+    let (t, i) = (ticks(), std::time::Instant::now());
+    let rate = match *c {
+        Some((t0, i0)) => {
+            let ms = i.duration_since(i0).as_secs_f64() * 1e3;
+            if ms > 0.0 { t.saturating_sub(t0) as f64 / ms } else { 0.0 }
+        }
+        None => 0.0,
+    };
+    *c = Some((t, i));
+    rate
+}
+
+/// The ns one counter read takes on this thread (1,000 reads timed).
+fn read_cost_ns(per_ms: f64) -> f64 {
+    if per_ms <= 0.0 {
+        return 0.0;
+    }
+    let t0 = ticks();
+    let mut x = 0u64;
+    for _ in 0..1000 {
+        x = x.wrapping_add(ticks());
+    }
+    std::hint::black_box(x);
+    ticks().saturating_sub(t0) as f64 / per_ms * 1e6 / 1000.0
+}
+
+/// The texture pass line.
+fn pass_line(secs: f64) -> String {
+    use std::fmt::Write;
+    let per_ms = ticks_per_ms();
+    let cost = read_cost_ns(per_ms);
+    let ms = |t: u64| if per_ms > 0.0 { t as f64 / per_ms } else { 0.0 };
+    let mb = |v: u64| v as f64 / (1 << 20) as f64;
+    let mut out = format!(
+        "memory count, texture pass time over the last {secs:.1} s by pass kind (ms summed over the period, on the recording thread):"
+    );
+    let mut reads_all = 0u64;
+    for (k, kind) in PASS_KIND_NAMES.iter().enumerate() {
+        let t = PASS_TICKS[k].each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        let c = PASS_COUNTS[k].each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        let stops = PASS_STOPS[k].each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        let longest = PASS_LONGEST[k].swap(0, Ordering::Relaxed);
+        reads_all += c[5];
+        let total: u64 = t.iter().sum();
+        let _ = write!(
+            out,
+            " [{kind}] passes {}, total {:.1} ms (longest pass {:.1} ms), slots handed {}, looked at {}, uploaded {} ({:.0} MB);",
+            c[0],
+            ms(total),
+            ms(longest),
+            c[1],
+            c[2],
+            c[3],
+            mb(c[4]),
+        );
+        for (name, v) in PASS_STAGE_NAMES.iter().zip(t) {
+            let _ = write!(out, " {name} {:.1};", ms(v));
+        }
+        let _ = write!(out, " stops:");
+        for (name, n) in STOP_NAMES.iter().zip(stops) {
+            if n > 0 {
+                let _ = write!(out, " {name} {n};");
+            }
+        }
+    }
+    let d = PASS_DETILE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let _ = write!(
+        out,
+        " Detiling at submission of the pass's staging buffers (submitting threads, not in the pass time): {} refreshes, {:.1} ms, \
+         {:.0} MB read. Timer: {} clock reads, {:.1} ns each, about {:.2} ms in all.",
+        d[0],
+        d[1] as f64 / 1e3,
+        mb(d[2]),
+        reads_all,
+        cost,
+        reads_all as f64 * cost / 1e6,
+    );
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The upload-pending wait's legs (the same switch): a slot shown after its
+// texture's upload (show-after) is stamped when the upload is recorded
+// (`HostHeap::flip`), when its list is submitted (the list's host step),
+// and flipped when the pass after the submission's end finds it ready
+// (`HostHeap::texture_slots_flip`). The submission's end is the moment the
+// host noted it finished (`host.rs` `FINISHED`), kept per submission in a
+// ring of 4,096.
+
+/// Microseconds since the first stamp, as 32 bits (wraps in 71 minutes;
+/// legs are differences); never 0 with the switch on.
+pub(crate) fn stamp() -> u32 {
+    if !on() {
+        return 0;
+    }
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u32).max(1)
+}
+
+static FINISHED_AT: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
+static FINISHED_LAST: AtomicU64 = AtomicU64::new(0);
+
+/// The host noted submissions up to `last` finished.
+pub(crate) fn finished(last: u64) {
+    if !on() {
+        return;
+    }
+    let now = u64::from(stamp());
+    let before = FINISHED_LAST.swap(last, Ordering::Relaxed);
+    let from = before.saturating_add(1).max(last.saturating_sub(4095));
+    for n in from..=last {
+        FINISHED_AT[(n & 4095) as usize].store((n & 0xffff_ffff) << 32 | now, Ordering::Relaxed);
+    }
+}
+
+/// Count and µs summed: record to submit, submit to finished, finished to
+/// flip; for slots shown after an upload on the upload-ahead queue: record
+/// to its job's end, then to the flip; flips whose submission's end was not
+/// in the ring.
+static LEGS: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+static LEGS_UNKNOWN: AtomicU64 = AtomicU64::new(0);
+
+/// A slot shown after its upload was flipped: stamps (record, submit or
+/// job end, ahead), the submission it went in (`after`).
+pub(crate) fn upload_flipped(stamps: (u32, u32, bool), after: u64) {
+    if !on() || stamps.0 == 0 || stamps.1 == 0 {
+        return;
+    }
+    let now = stamp();
+    let leg = |i: usize, us: u32| {
+        LEGS[i][0].fetch_add(1, Ordering::Relaxed);
+        LEGS[i][1].fetch_add(u64::from(us), Ordering::Relaxed);
+    };
+    if stamps.2 {
+        leg(3, stamps.1.wrapping_sub(stamps.0));
+        leg(4, now.wrapping_sub(stamps.1));
+        return;
+    }
+    let v = FINISHED_AT[(after & 4095) as usize].load(Ordering::Relaxed);
+    if v >> 32 != after & 0xffff_ffff || v as u32 == 0 {
+        LEGS_UNKNOWN.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let done = v as u32;
+    leg(0, stamps.1.wrapping_sub(stamps.0));
+    leg(1, done.wrapping_sub(stamps.1));
+    leg(2, now.wrapping_sub(done));
+}
+
+fn legs_line(secs: f64) -> String {
+    use std::fmt::Write;
+    let mut out = format!("memory count, upload pending (show-after) legs over the last {secs:.1} s (count, mean ms):");
+    for (i, name) in [
+        "recorded to submitted",
+        "submitted to the host noting the card finished",
+        "finished to the slot flip",
+        "upload-ahead queue: recorded to its job's end",
+        "upload-ahead queue: job's end to the slot flip",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let [n, us] = [0, 1].map(|j| LEGS[i][j].swap(0, Ordering::Relaxed));
+        let _ = write!(out, " {name} {n} {:.1};", us as f64 / 1e3 / n.max(1) as f64);
+    }
+    let _ = write!(out, " flips whose submission's end was not known {}", LEGS_UNKNOWN.swap(0, Ordering::Relaxed));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The second lateness histogram (placed slots from the write) and the
+// census of the slots labelled "waiting for the pass".
+
+/// The census, by a walk on a thread of its own (one at a time), printed
+/// at the next line: [`PassCensus`] and when it was made.
+static CENSUS: std::sync::Mutex<Option<(PassCensus, u64, u64)>> = std::sync::Mutex::new(None);
+static CENSUS_WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Slots whose wait says "waiting for the pass", walked.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct PassCensus {
+    pub(crate) all: u64,
+    /// In the queue and due now, in the queue due later, not in the queue.
+    pub(crate) queue: [u64; 3],
+    /// The slot's view now: texture object the title fills, render target,
+    /// depth, unordered access only, a placed texture, other (or none).
+    pub(crate) kind: [u64; 6],
+    /// Of the texture objects: with the unordered-access flag; with an
+    /// unordered-access view in some slot of the heap.
+    pub(crate) uav_flag: u64,
+    pub(crate) uav_view: u64,
+    /// Age under 1 s, 1-10 s, over 10 s.
+    pub(crate) age: [u64; 3],
+    /// Slots walked for unordered-access views.
+    pub(crate) walked: u64,
+}
+
+fn census_walk() {
+    if CENSUS_WALKING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("victory-memcount-census".into()).spawn(|| {
+        let began = crate::host::now_ms();
+        if let Some(c) = crate::descriptor::with_view_heap_and_title(|title, host| host.memwait_census(title)) {
+            *CENSUS.lock().unwrap_or_else(|e| e.into_inner()) = Some((c, crate::host::now_ms() - began, crate::host::now_ms()));
+        }
+        CENSUS_WALKING.store(false, Ordering::Relaxed);
+    });
+    if spawned.is_err() {
+        CENSUS_WALKING.store(false, Ordering::Relaxed);
+    }
+}
+
+fn placed_line(secs: f64) -> String {
+    use std::fmt::Write;
+    let mut out = format!(
+        "memory count, placed-slot lateness over the last {secs:.1} s (slots written with a placed texture's view while it had no \
+         card copy, from the write to the moment they hold a texture again; such writes {}): ",
+        PLACED_WRITES.swap(0, Ordering::Relaxed)
+    );
+    lateness_part(&LATE_PLACED, &mut out);
+    match crate::descriptor::with_view_heap(|heap| heap.memwait_placed_walk()) {
+        Some((by, oldest, oldest_frames)) => still_waiting(&mut out, by, oldest, oldest_frames),
+        None => out.push_str(" still waiting now: no view heap;"),
+    }
+    let _ = write!(out, " waits the title ended {}.", LATE_PLACED.dropped.swap(0, Ordering::Relaxed));
+    // The census of the first histogram's "waiting for the pass".
+    let census = *CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    match census {
+        Some((c, took, at)) => {
+            let _ = write!(
+                out,
+                " Slots labelled waiting for the texture pass (first histogram; walk {:.0} s ago, {took} ms, {} slots looked through \
+                 for unordered-access views): {}; in the queue due now {}, due later {}, not in the queue {}; their view now: \
+                 texture object the title fills {}, render target {}, depth {}, unordered access only {}, placed texture {}, \
+                 other or none {}; of the texture objects with the unordered-access flag {}, with an unordered-access view in a slot \
+                 {}; age under 1 s {}, 1-10 s {}, over 10 s {}.",
+                crate::host::now_ms().saturating_sub(at) as f64 / 1e3,
+                c.walked,
+                c.all,
+                c.queue[0],
+                c.queue[1],
+                c.queue[2],
+                c.kind[0],
+                c.kind[1],
+                c.kind[2],
+                c.kind[3],
+                c.kind[4],
+                c.kind[5],
+                c.uav_flag,
+                c.uav_view,
+                c.age[0],
+                c.age[1],
+                c.age[2],
+            );
+        }
+        None => out.push_str(" Slots labelled waiting for the texture pass: no walk yet."),
+    }
+    census_walk();
+    out
 }

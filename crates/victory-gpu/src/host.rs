@@ -5085,6 +5085,7 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
+            crate::memcount::finished(last);
             bury(last);
         }
         stage.next("landing: the rest");
@@ -5568,6 +5569,7 @@ impl Host {
             }
             if last > 0 {
                 FINISHED.store(last, Ordering::Release);
+                crate::memcount::finished(last);
                 bury(last);
             }
             line().landed.extend(landed);
@@ -5998,6 +6000,7 @@ impl Host {
         }
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
+        crate::memcount::finished(this_submission);
         bury(this_submission);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);

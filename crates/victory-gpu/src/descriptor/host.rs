@@ -164,6 +164,10 @@ pub(crate) struct HostHeap {
     /// the texture pass did not reach).
     memwait: Box<[std::sync::atomic::AtomicU64]>,
     memseen: Box<[std::sync::atomic::AtomicU32]>,
+    /// `VICTORY_MEMORY_COUNT=1` (else empty): a second wait word per title
+    /// slot, begun where a placed texture's view is written while that
+    /// texture has no card copy (`crate::memcount::placed_wait_start`).
+    memwait_placed: Box<[std::sync::atomic::AtomicU64]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -286,6 +290,10 @@ struct Flip {
     /// The frame it was asked in, of a slot that shows nothing of the
     /// texture until then ([`HostHeap::texture_slot_show_after`]).
     late: Option<u64>,
+    /// `VICTORY_MEMORY_COUNT=1` (else zeros): when the upload was recorded
+    /// and its list submitted, or (upload ahead) its job ended
+    /// ([`crate::memcount::stamp`]); whether it went the upload-ahead way.
+    stamps: (u32, u32, bool),
 }
 
 /// Whether a title slot shows a texture that is new to it only once the
@@ -1670,6 +1678,9 @@ impl HostHeap {
             memseen: (0..if sampler || !crate::memcount::on() { 0 } else { 2 * count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
+            memwait_placed: (0..if sampler || !crate::memcount::on() { 0 } else { count })
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -2349,8 +2360,10 @@ impl HostHeap {
         }
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         let late = Some(crate::frame::current());
+        let recorded = crate::memcount::stamp();
         job.then(move || {
-            let flip = Flip { after: 0, heap, index, handle, key, late };
+            let stamps = (recorded, crate::memcount::stamp(), true);
+            let flip = Flip { after: 0, heap, index, handle, key, late, stamps };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
     }
@@ -2384,7 +2397,7 @@ impl HostHeap {
             pending.push(PendingListFlip {
                 id,
                 origin,
-                flip: Flip { after: 0, heap, index, handle, key, late },
+                flip: Flip { after: 0, heap, index, handle, key, late, stamps: (crate::memcount::stamp(), 0, false) },
             });
             PENDING_LIST_COUNT.store(pending.len(), Release);
         }
@@ -2408,6 +2421,7 @@ impl HostHeap {
                 return;
             };
             flip.after = crate::host::submissions().0;
+            flip.stamps.1 = crate::memcount::stamp();
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
     }
@@ -2572,6 +2586,7 @@ impl HostHeap {
                     same_bytes(was, f.key);
                 }
                 if let Some(since) = f.late {
+                    crate::memcount::upload_flipped(f.stamps, f.after);
                     late_flipped += 1;
                     let frames = crate::frame::current().saturating_sub(since);
                     let n = LATE[0].fetch_add(1, Relaxed) + 1;
@@ -3006,6 +3021,9 @@ impl HostHeap {
             );
             if let (Some(r), Some(cell)) = (resource.as_ref(), self.memwait.get(index as usize)) {
                 crate::memcount::wait_end(cell, r.as_raw() as usize);
+                if let Some(cell) = self.memwait_placed.get(index as usize) {
+                    crate::memcount::placed_wait_end(cell, r.as_raw() as usize);
+                }
             }
             std::mem::replace(&mut *slot, resource)
         };
@@ -3037,6 +3055,147 @@ impl HostHeap {
         if let Some(cell) = self.memwait.get(index as usize) {
             crate::memcount::wait_start(cell, why, history);
         }
+        // A placed wait under way says the same (none begins here).
+        if let Some(cell) = self.memwait_placed.get(index as usize) {
+            crate::memcount::wait_relabel(cell, why);
+        }
+    }
+
+    /// `VICTORY_MEMORY_COUNT=1`: title slot `index` was written with the
+    /// placed texture view `view` and shows nothing until the pass makes
+    /// it: a placed wait begins if that texture has no card copy.
+    #[cfg(feature = "diagnostics")]
+    fn memwait_placed_write(&self, index: u32, view: &View) {
+        if let Some(cell) = self.memwait_placed.get(index as usize)
+            && let Some(history) = crate::resource::memcount_placed_without_copy(view)
+        {
+            crate::memcount::placed_wait_start(cell, history);
+        }
+    }
+
+    /// `VICTORY_MEMORY_COUNT=1`: the texture pass dropped title slot
+    /// `index` without making anything (a texture object the host renders
+    /// to or writes; made on first use): a wait that says "waiting for the
+    /// pass" says so instead.
+    pub(crate) fn memwait_dropped(&self, index: u32) {
+        let pass = |cell: &std::sync::atomic::AtomicU64| {
+            crate::memcount::wait_for_pass(cell.load(std::sync::atomic::Ordering::Relaxed)).is_some()
+                && crate::memcount::wait_relabel(cell, crate::memcount::WaitWhy::Dropped)
+        };
+        if self.memwait.get(index as usize).is_some_and(pass) {
+            crate::memcount::pass_dropped();
+        }
+        if let Some(cell) = self.memwait_placed.get(index as usize) {
+            pass(cell);
+        }
+    }
+
+    /// `VICTORY_MEMORY_COUNT=1`: the placed waits under way.
+    pub(crate) fn memwait_placed_walk(&self) -> ([u64; 5], u64, u64) {
+        crate::memcount::wait_walk(&self.memwait_placed)
+    }
+
+    /// `VICTORY_MEMORY_COUNT=1`: the slots whose (first) wait says
+    /// "waiting for the pass": in the queue or not, the view they hold now,
+    /// whether its texture has an unordered-access view in a slot, age.
+    /// `title` is the title heap this host heap mirrors. Reads every
+    /// title slot's record once when there are any (on the census thread).
+    pub(crate) fn memwait_census(&self, title: &super::Heap) -> crate::memcount::PassCensus {
+        let mut c = crate::memcount::PassCensus::default();
+        let mut found: Vec<(u32, u64)> = Vec::new();
+        for (index, cell) in self.memwait.iter().enumerate() {
+            if let Some(age) = crate::memcount::wait_for_pass(cell.load(std::sync::atomic::Ordering::Relaxed)) {
+                found.push((index as u32, age));
+            }
+        }
+        if found.is_empty() {
+            return c;
+        }
+        // The record at a title slot, read through the kernel (a page the
+        // title unmaps reads as nothing).
+        let record = |index: u32| -> Option<View> {
+            let handle = title.handle(index)?;
+            let mut bytes = [0u8; 12];
+            if !crate::host::read_into(handle as *const u8, &mut bytes) {
+                return None;
+            }
+            let word = |n: usize| u32::from_le_bytes([bytes[4 * n], bytes[4 * n + 1], bytes[4 * n + 2], bytes[4 * n + 3]]);
+            (word(0) == VIEW_TAG).then(|| view_at(word(1), word(2))).flatten()
+        };
+        let frame = crate::frame::current();
+        {
+            let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for &(index, _) in &found {
+                c.queue[match textures.slots.get(&index) {
+                    Some(w) if w.due <= frame => 0,
+                    Some(_) => 1,
+                    None => 2,
+                }] += 1;
+            }
+        }
+        let mut objects: Vec<usize> = Vec::new();
+        for &(index, age) in &found {
+            c.all += 1;
+            c.age[match age {
+                0..1000 => 0,
+                1000..10000 => 1,
+                _ => 2,
+            }] += 1;
+            let kind = match record(index) {
+                Some(View::Shader(r, _)) if r != 0 => match crate::resource::memcount_texture_flags(r as crate::object::This) {
+                    Some(flags) => {
+                        objects.push(r);
+                        if flags & 4 != 0 {
+                            c.uav_flag += 1;
+                        }
+                        if flags & 7 == 0 {
+                            0
+                        } else if flags & 2 != 0 {
+                            2
+                        } else if flags & 1 != 0 {
+                            1
+                        } else {
+                            3
+                        }
+                    }
+                    None => 5,
+                },
+                Some(View::Placed(false, resource, _)) if resource[0] != 1 => 4,
+                _ => 5,
+            };
+            c.kind[kind] += 1;
+        }
+        // The heap's records read through the kernel 2,048 at a time.
+        if !objects.is_empty()
+            && let (Some(start), Some(next)) = (title.handle(0), title.handle(1))
+        {
+            let step = (next - start) as usize;
+            let count = self.memwait.len();
+            let mut unordered = std::collections::HashSet::new();
+            let mut bytes = vec![0u8; 2048 * step];
+            let mut first = 0usize;
+            while step >= 12 && first < count {
+                let n = (count - first).min(2048);
+                let chunk = &mut bytes[..n * step];
+                if crate::host::read_into((start as usize + first * step) as *const u8, chunk) {
+                    for k in 0..n {
+                        let at = k * step;
+                        let word = |w: usize| {
+                            u32::from_le_bytes([chunk[at + 4 * w], chunk[at + 4 * w + 1], chunk[at + 4 * w + 2], chunk[at + 4 * w + 3]])
+                        };
+                        if word(0) == VIEW_TAG
+                            && let Some(View::Unordered(r, _, _)) = view_at(word(1), word(2))
+                        {
+                            unordered.insert(r);
+                        }
+                    }
+                    c.walked += n as u64;
+                }
+                first += n;
+            }
+            c.uav_view = objects.iter().filter(|r| unordered.contains(r)).count() as u64;
+        }
+        c
     }
 
     /// `VICTORY_MEMORY_COUNT=1`: the wait of title slot `index` ends by the
@@ -3045,11 +3204,14 @@ impl HostHeap {
         if let Some(cell) = self.memwait.get(index as usize) {
             crate::memcount::wait_clear(cell);
         }
+        if let Some(cell) = self.memwait_placed.get(index as usize) {
+            crate::memcount::placed_wait_clear(cell);
+        }
     }
 
     /// `VICTORY_MEMORY_COUNT=1`: the waits under way
     /// ([`crate::memcount::wait_walk`]).
-    pub(crate) fn memwait_walk(&self) -> ([u64; 4], u64, u64) {
+    pub(crate) fn memwait_walk(&self) -> ([u64; 5], u64, u64) {
         crate::memcount::wait_walk(&self.memwait)
     }
 
@@ -3443,6 +3605,12 @@ impl HostHeap {
                         self.memwait_start(index, crate::memcount::WaitWhy::Pass, crate::resource::memcount_history_of(&view));
                     } else if !is_null_view(&view) {
                         crate::memcount::blank(crate::memcount::Blank::CannotMake, view_dimension(&view));
+                    }
+                    // A placed texture's view left for the pass: from now on
+                    // the slot shows nothing (the second histogram).
+                    #[cfg(feature = "diagnostics")]
+                    if later && matches!(view, View::Placed(false, ..)) {
+                        self.memwait_placed_write(index, &view);
                     }
                 }
             }
@@ -6037,12 +6205,12 @@ mod bake_flip_tests {
             pending.push(PendingListFlip {
                 id: id1,
                 origin: (1, 1),
-                flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1) },
+                flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1), stamps: (0, 0, false) },
             });
             pending.push(PendingListFlip {
                 id: id2,
                 origin: (2, 1),
-                flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1) },
+                flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1), stamps: (0, 0, false) },
             });
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
         }
@@ -6064,7 +6232,7 @@ mod bake_flip_tests {
                 pending.push(PendingListFlip {
                     id,
                     origin: (3, 1),
-                    flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1) },
+                    flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1), stamps: (0, 0, false) },
                 });
             }
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);

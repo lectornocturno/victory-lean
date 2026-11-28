@@ -1840,6 +1840,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
             return None;
         }
+        // `VICTORY_MEMORY_COUNT=1`: the creation's time, inside a timed
+        // texture pass of this thread.
+        let timed = crate::memcount::inner_begin();
+        let again = if r.host.gone.load(Relaxed) { crate::memcount::INNER_AGAIN } else { crate::memcount::INNER_FIRST };
         let clear = r
             .host
             .clear
@@ -1911,6 +1915,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
             memcount_wanted_hosted(r, crate::memcount::Want::CannotMake);
+            crate::memcount::inner_end(timed, again);
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
@@ -1967,6 +1972,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
+        crate::memcount::inner_end(timed, again);
     }
     let now = crate::host::moment();
     let was = r.host.used.load(Relaxed);
@@ -2027,6 +2033,41 @@ pub(crate) fn memcount_history(this: Option<This>) -> u8 {
         Some(t) => u8::from(resource(t).host.gone.load(std::sync::atomic::Ordering::Relaxed)),
         None => 2,
     }
+}
+
+/// `VICTORY_MEMORY_COUNT=1`: of a placed texture view, the history
+/// ([`memcount_history`]) if its texture has no card copy now, `None` if it
+/// has one or is not a texture the title fills. Nothing is made and
+/// nothing counts as a use.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn memcount_placed_without_copy(view: &crate::descriptor::View) -> Option<u8> {
+    let crate::descriptor::View::Placed(false, words, desc) = view else {
+        return None;
+    };
+    if words[0] == 1 {
+        return None;
+    }
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let Some(this) = texture_at_made(address, words).filter(|t| !t.is_null()) else {
+        return Some(2);
+    };
+    let r = resource(this);
+    if !fills(&r.desc) {
+        return None;
+    }
+    let none = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+    none.then(|| u8::from(r.host.gone.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// `VICTORY_MEMORY_COUNT=1`: the flags of title texture `this` (render
+/// target 1, depth 2, unordered access 4); `None` for a buffer.
+#[cfg(windows)]
+pub(crate) fn memcount_texture_flags(this: This) -> Option<u32> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    (r.desc.dimension != BUFFER).then_some(r.desc.flags)
 }
 
 /// [`memcount_history`] of the texture `view` shows (no object is made).
