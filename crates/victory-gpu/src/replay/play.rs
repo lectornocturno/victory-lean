@@ -771,10 +771,56 @@ impl Player {
                 .filter(|id| !textures.contains(id))
                 .collect()
         };
+        // VICTORY_REPLAY_HEAPS=<kinds>[,min=<bytes>][,max=<bytes>] (kinds: Cached, Combined, separated by '+'):
+        // heaps that hold only buffers and whose CPU view is one of the kinds go to the card's memory, whatever
+        // --buffers says. A note counts the heaps by CPU view, contents and size.
+        // budget=<MB>: heaps over 1 MB stop after this many MB (capture order); skip=<MB>: leave the first this many MB of them.
+        let (mut heap_budget, mut heap_skip) = (u64::MAX, 0u64);
+        let heap_rule: Option<(Vec<String>, u64, u64)> = std::env::var("VICTORY_REPLAY_HEAPS").ok().map(|v| {
+            let (mut kinds, mut min, mut max) = (Vec::new(), 0u64, u64::MAX);
+            for part in v.split(',') {
+                if let Some(n) = part.strip_prefix("budget=") { heap_budget = n.parse::<u64>().unwrap_or(u64::MAX).saturating_mul(1 << 20); }
+                else if let Some(n) = part.strip_prefix("skip=") { heap_skip = n.parse::<u64>().unwrap_or(0).saturating_mul(1 << 20); }
+                else if let Some(n) = part.strip_prefix("min=") { min = n.parse().unwrap_or(0); }
+                else if let Some(n) = part.strip_prefix("max=") { max = n.parse().unwrap_or(u64::MAX); }
+                else { kinds.extend(part.split('+').map(|k| k.to_ascii_lowercase())); }
+            }
+            (kinds, min, max)
+        });
+        let mut census: BTreeMap<String, (u32, u64)> = BTreeMap::new();
+        let mut heap_moved = (0u32, 0u64);
+        let mut heap_large = 0u64;
         for h in &self.frame.heaps {
+            let buffers_only = used_by_buffers_only.contains(&h.id);
+            let seen = gpu::seen(&h.props);
+            let class = match h.size { s if s <= 1 << 20 => "<=1M", s if s <= 16 << 20 => "<=16M", s if s <= 256 << 20 => "<=256M", _ => ">256M" };
+            let c = census.entry(format!("{seen:?}/{}/{class}", if buffers_only { "buffers" } else { "textures" })).or_insert((0, 0));
+            *c = (c.0 + 1, c.1 + h.size);
+            let mut to_card = heap_rule.as_ref().is_some_and(|(kinds, min, max)| {
+                buffers_only && h.size >= *min && h.size <= *max && kinds.contains(&format!("{seen:?}").to_ascii_lowercase())
+            });
+            // budget and skip count heaps over 1 MB only (the small ones always go).
+            let large = h.size > 1 << 20;
+            if to_card && large && heap_skip > 0 {
+                heap_skip = heap_skip.saturating_sub(h.size);
+                to_card = false;
+            }
+            if to_card && large && heap_large + h.size > heap_budget {
+                to_card = false;
+            }
+            if to_card && large {
+                heap_large += h.size;
+            }
+            if to_card {
+                heap_moved = (heap_moved.0 + 1, heap_moved.1 + h.size);
+            }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: h.size,
-                Properties: props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id)),
+                Properties: if to_card {
+                    D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+                } else {
+                    props(&h.props, only.is_empty() && buffers_only)
+                },
                 Alignment: h.alignment,
                 Flags: D3D12_HEAP_FLAGS(h.flags & !DROP),
             };
@@ -784,6 +830,12 @@ impl Player {
                 .with_context(|| format!("heap {}", h.id))?;
             self._heaps.extend(heap.map(|heap| (h.id, heap)));
         }
+        self.notes.push(format!(
+            "heaps by CPU view/contents/size (count, MB): {:?}; moved to the card by VICTORY_REPLAY_HEAPS: {} heaps, {} MB",
+            census.iter().map(|(k, (n, b))| format!("{k} {n} {}", b >> 20)).collect::<Vec<_>>(),
+            heap_moved.0,
+            heap_moved.1 >> 20
+        ));
         let mut failed = 0;
         let mut moves: BTreeMap<String, (u32, u64)> = BTreeMap::new();
         for (index, r) in self.frame.resources.iter().enumerate() {
@@ -1833,7 +1885,16 @@ impl Player {
             // their copies as well.
             let pc = buffer
                 && (buffers == Buffers::Card || room.is_some_and(|room| room < size + (1 << 30)));
-            let props = if pc {
+            // VICTORY_REPLAY_TEXTURE_MASTERS_PC=1: copies of textures in the PC's memory (not mapped).
+            let texture_pc = !buffer && std::env::var("VICTORY_REPLAY_TEXTURE_MASTERS_PC").is_ok_and(|v| v == "1");
+            let props = if texture_pc {
+                D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_CUSTOM,
+                    CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+                    MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                    ..Default::default()
+                }
+            } else if pc {
                 D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_CUSTOM,
                     CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
@@ -1861,7 +1922,7 @@ impl Player {
             match (result, made) {
                 (Ok(()), Some(m)) => {
                     total += size;
-                    in_pc += if pc { size } else { 0 };
+                    in_pc += if pc || texture_pc { size } else { 0 };
                     self.masters.push((id, m));
                 }
                 (e, _) => self.note(format!(
