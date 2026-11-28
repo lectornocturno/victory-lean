@@ -882,3 +882,472 @@ mod tests {
         assert_eq!((out, done), (plain, Batched::default()));
     }
 }
+
+/// A buffer of zeros that `--exp zero-ei` points indirect arguments at.
+pub const ZEROS: u32 = u32::MAX - 4;
+
+/// What [`experiment`] needs to know of the frame.
+pub struct ExpCtx<'a> {
+    /// Pipelines of ours (clamps, compares): left alone.
+    pub ours: &'a HashSet<u32>,
+    /// Pipelines with a mesh shader.
+    pub mesh: &'a HashSet<u32>,
+    /// Signatures that dispatch.
+    pub dispatch_sigs: &'a HashSet<u32>,
+}
+
+/// Card-time experiments (`--exp <name>`, repeatable): each leaves out or
+/// empties one kind of work, to size what it costs. Counts what was changed
+/// by name.
+pub fn experiment(
+    cmds: Vec<Cmd>,
+    exps: &[String],
+    ctx: &ExpCtx,
+    counts: &mut HashMap<String, u64>,
+) -> Vec<Cmd> {
+    let has = |n: &str| exps.iter().any(|e| e == n);
+    let every = |prefix: &str| {
+        exps.iter()
+            .find_map(|e| e.strip_prefix(prefix).and_then(|n| n.parse::<u64>().ok()))
+            .unwrap_or(0)
+    };
+    let (uavc, uavg) = (every("uavc-"), every("uavg-"));
+    let (newc, newg) = (has("uavnew-c"), has("uavnew-g"));
+    // For each command: whether the next work or barrier command after it is a barrier.
+    let mut next_is_barrier = vec![false; cmds.len()];
+    {
+        let mut nb = true; // end of list: counts as synced
+        for i in (0..cmds.len()).rev() {
+            next_is_barrier[i] = nb;
+            if matches!(cmds[i], Cmd::Barriers { .. }) {
+                nb = true;
+            } else if cmds[i].works() {
+                nb = false;
+            }
+        }
+    }
+    let mut index = 0usize;
+    let (mut nc, mut ng) = (0u64, 0u64);
+    let mut bound = NONE;
+    let mut out = Vec::with_capacity(cmds.len());
+    let mut bump = |n: &str| *counts.entry(n.to_string()).or_default() += 1;
+    for c in cmds {
+        let here = index;
+        index += 1;
+        if let Cmd::Pipeline { pso } = &c {
+            bound = *pso;
+        }
+        let ours = ctx.ours.contains(&bound);
+        let c = match c {
+            Cmd::Barriers { mut all } => {
+                if has("bar-all") {
+                    bump("bar-all calls");
+                    continue;
+                }
+                let n = all.len();
+                if has("bar-trans") {
+                    all.retain(|b| !matches!(b, Barrier::Transition { .. }));
+                }
+                if has("bar-alias") {
+                    all.retain(|b| !matches!(b, Barrier::Alias { .. }));
+                }
+                for _ in all.len()..n {
+                    bump("barriers left out");
+                }
+                if all.is_empty() {
+                    continue;
+                }
+                Cmd::Barriers { all }
+            }
+            Cmd::Indirect { signature, most, args, at, count, count_at } => {
+                let kind = if ctx.dispatch_sigs.contains(&signature) {
+                    "dispatch"
+                } else if ctx.mesh.contains(&bound) {
+                    "mesh"
+                } else {
+                    "draw"
+                };
+                if has("drop-ei") || has(&format!("drop-ei-{kind}")) {
+                    bump(&format!("dropped indirect {kind}"));
+                    continue;
+                }
+                let mut c = Cmd::Indirect { signature, most, args, at, count, count_at };
+                if has("zero-ei") || has(&format!("zero-ei-{kind}")) {
+                    bump(&format!("zeroed indirect {kind}"));
+                    c = Cmd::Indirect { signature, most, args: ZEROS, at: 0, count, count_at };
+                } else if has("most1") {
+                    bump("most1");
+                    c = Cmd::Indirect { signature, most: most.min(1), args, at, count, count_at };
+                }
+                c
+            }
+            Cmd::Dispatch { groups } if !ours => {
+                if has("drop-dispatch") {
+                    bump("dropped dispatch");
+                    continue;
+                }
+                if has("zero-direct") || has("zero-dispatch") {
+                    bump("zeroed dispatch");
+                    Cmd::Dispatch { groups: [0; 3] }
+                } else {
+                    Cmd::Dispatch { groups }
+                }
+            }
+            c @ (Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::DispatchMesh { .. }) => {
+                if has("drop-draw") {
+                    bump("dropped draw");
+                    continue;
+                }
+                if has("zero-direct") || has("zero-draw") {
+                    bump("zeroed draw");
+                    match c {
+                        Cmd::Draw { first, first_instance, .. } => {
+                            Cmd::Draw { vertices: 0, instances: 0, first, first_instance }
+                        }
+                        Cmd::DrawIndexed { first, base, first_instance, .. } => {
+                            Cmd::DrawIndexed { indices: 0, instances: 0, first, base, first_instance }
+                        }
+                        _ => Cmd::DispatchMesh { groups: [0; 3] },
+                    }
+                } else {
+                    c
+                }
+            }
+            c => c,
+        };
+        let compute_work = matches!(c, Cmd::Dispatch { .. })
+            || matches!(&c, Cmd::Indirect { signature, .. } if ctx.dispatch_sigs.contains(signature));
+        let graphics_work = c.runs_shaders() && !compute_work;
+        if graphics_work && has("dup-g") {
+            bump("duplicated graphics work");
+            out.push(c.clone());
+        }
+        if !ours && compute_work && has("dup-c") {
+            bump("duplicated compute work");
+            out.push(c.clone());
+        }
+        out.push(c);
+        if !ours && compute_work && uavc > 0 {
+            nc += 1;
+            if nc % uavc == 0 {
+                bump("added barriers after compute");
+                out.push(Cmd::Barriers { all: vec![Barrier::Uav { flags: 0, res: NONE }] });
+            }
+        }
+        if !ours && ((compute_work && newc) || (graphics_work && newg)) && !next_is_barrier[here] {
+            bump("added new sync points");
+            out.push(Cmd::Barriers { all: vec![Barrier::Uav { flags: 0, res: NONE }] });
+        }
+        if graphics_work && uavg > 0 {
+            ng += 1;
+            if ng % uavg == 0 {
+                bump("added barriers after graphics");
+                out.push(Cmd::Barriers { all: vec![Barrier::Uav { flags: 0, res: NONE }] });
+            }
+        }
+    }
+    out
+}
+
+/// What the frame's lists hold, for `--exp census`: lines for the report.
+pub fn census(
+    lists: &[&Vec<Cmd>],
+    ctx: &ExpCtx,
+    sig_shape: &HashMap<u32, String>,
+    is_buffer: &dyn Fn(u32) -> bool,
+) -> Vec<String> {
+    let mut kinds: HashMap<&'static str, u64> = HashMap::new();
+    // shape, count buffer? -> calls, sum of most, max most
+    let mut ei: HashMap<(String, bool, &'static str), (u64, u64, u32)> = HashMap::new();
+    let (mut bcalls, mut tb, mut tt, mut uav, mut uav_all, mut alias) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut per_call: HashMap<usize, u64> = HashMap::new();
+    let mut states: HashMap<(i32, i32), u64> = HashMap::new();
+    let mut most_hist: HashMap<u32, u64> = HashMap::new();
+    // work commands between barrier calls (runs of work with no barrier)
+    let mut run = 0u64;
+    let mut runs: HashMap<u64, u64> = HashMap::new();
+    let mut pipeline_changes_between = 0u64;
+    // sync points: runs of barrier calls with no work between; graphics<->compute switches
+    let (mut syncs, mut switches, mut switch_at_sync) = (0u64, 0u64, 0u64);
+    let mut seg: HashMap<u64, u64> = HashMap::new();
+    let mut kinds_of_lists = Vec::new();
+    for cmds in lists {
+        let mut bound = NONE;
+        let mut last_side = 0u8; // 1 compute, 2 graphics
+        let mut in_sync = false;
+        let mut since = 0u64; // work since the last sync point or switch
+        let (mut has_c, mut has_g) = (false, false);
+        for c in cmds.iter() {
+            let side = match c {
+                Cmd::Dispatch { .. } => 1,
+                Cmd::Indirect { signature, .. } if ctx.dispatch_sigs.contains(signature) => 1,
+                c if c.runs_shaders() => 2,
+                _ => 0,
+            };
+            if matches!(c, Cmd::Barriers { .. }) {
+                if !in_sync {
+                    syncs += 1;
+                    *seg.entry(since.min(64)).or_default() += 1;
+                    since = 0;
+                }
+                in_sync = true;
+            } else if side != 0 {
+                if last_side != 0 && side != last_side {
+                    switches += 1;
+                    if in_sync {
+                        switch_at_sync += 1;
+                    } else {
+                        *seg.entry(since.min(64)).or_default() += 1;
+                        since = 0;
+                    }
+                }
+                in_sync = false;
+                last_side = side;
+                since += 1;
+                has_c |= side == 1;
+                has_g |= side == 2;
+            }
+        }
+        kinds_of_lists.push(match (has_c, has_g) {
+            (true, false) => 1u8,
+            (false, true) => 2,
+            (true, true) => 3,
+            _ => 0,
+        });
+    }
+    let n_lists = kinds_of_lists.len();
+    let count_kind = |k: u8| kinds_of_lists.iter().filter(|&&x| x == k).count();
+    let mut sg: Vec<_> = seg.into_iter().collect();
+    sg.sort();
+    let sync_lines = vec![
+        format!("census: sync points (runs of barrier calls) {syncs}; graphics/compute switches {switches} ({switch_at_sync} at a sync point)"),
+        format!("census: work commands between sync points or switches (64 = 64 or more): {sg:?}"),
+        format!("census: lists {n_lists}: compute only {}, graphics only {}, both {}, no shader work {}", count_kind(1), count_kind(2), count_kind(3), count_kind(0)),
+        format!("census: list kinds in order (1 compute, 2 graphics, 3 both, 0 none): {}", kinds_of_lists.iter().map(|k| char::from(b'0' + k)).collect::<String>()),
+    ];
+    for cmds in lists {
+        let mut bound = NONE;
+        for c in cmds.iter() {
+            let name: &'static str = match c {
+                Cmd::Draw { .. } => "Draw",
+                Cmd::DrawIndexed { .. } => "DrawIndexed",
+                Cmd::Dispatch { .. } => "Dispatch",
+                Cmd::DispatchMesh { .. } => "DispatchMesh",
+                Cmd::CopyBuffer { .. } => "CopyBuffer",
+                Cmd::CopyTexture { .. } => "CopyTexture",
+                Cmd::CopyResource { .. } => "CopyResource",
+                Cmd::Resolve { .. } | Cmd::ResolveRegion { .. } => "Resolve",
+                Cmd::Topology { .. } => "Topology",
+                Cmd::Viewports { .. } => "Viewports",
+                Cmd::Scissors { .. } => "Scissors",
+                Cmd::BlendFactor { .. } => "BlendFactor",
+                Cmd::StencilRef { .. } => "StencilRef",
+                Cmd::Pipeline { .. } => "Pipeline",
+                Cmd::Barriers { .. } => "Barriers",
+                Cmd::Heaps { .. } => "Heaps",
+                Cmd::RootSignature { .. } => "RootSignature",
+                Cmd::Table { .. } => "Table",
+                Cmd::Constants { .. } => "Constants",
+                Cmd::RootView { .. } => "RootView",
+                Cmd::IndexBuffer { .. } => "IndexBuffer",
+                Cmd::VertexBuffers { .. } => "VertexBuffers",
+                Cmd::Targets { .. } => "Targets",
+                Cmd::ClearDepth { .. } | Cmd::ClearTarget { .. } => "Clear",
+                Cmd::Discard { .. } => "Discard",
+                Cmd::BeginQuery { .. } | Cmd::EndQuery { .. } => "Query",
+                Cmd::ResolveQuery { .. } => "ResolveQuery",
+                Cmd::Indirect { .. } => "Indirect",
+                Cmd::WriteImmediate { .. } => "WriteImmediate",
+                Cmd::DepthBounds { .. } => "DepthBounds",
+            };
+            *kinds.entry(name).or_default() += 1;
+            match c {
+                Cmd::Pipeline { pso } => {
+                    bound = *pso;
+                    pipeline_changes_between += 1;
+                }
+                Cmd::Barriers { all } => {
+                    bcalls += 1;
+                    *per_call.entry(all.len().min(16)).or_default() += 1;
+                    *runs.entry(run.min(64)).or_default() += 1;
+                    run = 0;
+                    for b in all {
+                        match b {
+                            Barrier::Transition { res, before, after, .. } => {
+                                if is_buffer(*res) {
+                                    tb += 1
+                                } else {
+                                    tt += 1
+                                }
+                                *states.entry((*before, *after)).or_default() += 1;
+                            }
+                            Barrier::Uav { res, .. } => {
+                                uav += 1;
+                                uav_all += u64::from(*res == NONE);
+                            }
+                            Barrier::Alias { .. } => alias += 1,
+                        }
+                    }
+                }
+                Cmd::Indirect { signature, most, count, .. } => {
+                    run += 1;
+                    let kind = if ctx.dispatch_sigs.contains(signature) {
+                        "dispatch"
+                    } else if ctx.mesh.contains(&bound) {
+                        "mesh"
+                    } else {
+                        "draw"
+                    };
+                    let shape = sig_shape.get(signature).cloned().unwrap_or_default();
+                    let e = ei.entry((shape, *count != NONE, kind)).or_default();
+                    e.0 += 1;
+                    e.1 += u64::from(*most);
+                    e.2 = e.2.max(*most);
+                    *most_hist.entry(most.next_power_of_two()).or_default() += 1;
+                }
+                c if c.works() => run += 1,
+                _ => {}
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    let mut k: Vec<_> = kinds.into_iter().collect();
+    k.sort_by(|a, b| b.1.cmp(&a.1));
+    lines.push(format!("census: commands by kind: {k:?}"));
+    lines.push(format!(
+        "census: barrier calls {bcalls}: transitions of buffers {tb}, of textures {tt}; unordered-access {uav} (of all resources {uav_all}); aliasing {alias}"
+    ));
+    let mut p: Vec<_> = per_call.into_iter().collect();
+    p.sort();
+    lines.push(format!("census: barriers per call (16 = 16 or more): {p:?}"));
+    let mut r: Vec<_> = runs.into_iter().collect();
+    r.sort();
+    lines.push(format!("census: work commands between barrier calls (64 = 64 or more): {r:?}"));
+    let mut s: Vec<_> = states.into_iter().collect();
+    s.sort_by(|a, b| b.1.cmp(&a.1));
+    s.truncate(12);
+    lines.push(format!("census: transitions by (before, after) state, top 12: {s:?}"));
+    let mut e: Vec<_> = ei.into_iter().collect();
+    e.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    for ((shape, counted, kind), (n, sum, max)) in e {
+        lines.push(format!(
+            "census: indirect {kind} signature [{shape}] count buffer {counted}: {n} calls, most summed {sum}, largest {max}"
+        ));
+    }
+    let mut m: Vec<_> = most_hist.into_iter().collect();
+    m.sort();
+    lines.push(format!("census: indirect calls by most (rounded up to a power of two): {m:?}"));
+    lines.push(format!("census: pipeline binds {pipeline_changes_between}"));
+    let mut dsz: HashMap<u64, u64> = HashMap::new();
+    let mut msz: HashMap<u64, u64> = HashMap::new();
+    for cmds in lists {
+        let mut bound = NONE;
+        for c in cmds.iter() {
+            match c {
+                Cmd::Pipeline { pso } => bound = *pso,
+                Cmd::Dispatch { groups } if !ctx.ours.contains(&bound) => {
+                    let n = groups.iter().map(|&g| u64::from(g)).product::<u64>();
+                    *dsz.entry(n.next_power_of_two()).or_default() += 1;
+                }
+                Cmd::DispatchMesh { groups } => {
+                    let n = groups.iter().map(|&g| u64::from(g)).product::<u64>();
+                    *msz.entry(n.next_power_of_two()).or_default() += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    // Sync points by the side of the work before and after them, and what their barriers are.
+    let mut sides: HashMap<String, u64> = HashMap::new();
+    for cmds in lists {
+        let mut prev = '-';
+        let mut open: Option<(char, Vec<String>)> = None;
+        for c in cmds.iter() {
+            match c {
+                Cmd::Barriers { all } => {
+                    let o = open.get_or_insert((prev, Vec::new()));
+                    for b in all {
+                        let k = match b {
+                            Barrier::Transition { res, before, after, .. } => format!("{}{:x}>{:x}", if is_buffer(*res) { "b" } else { "t" }, before, after),
+                            Barrier::Uav { .. } => "uav".to_string(),
+                            Barrier::Alias { .. } => "alias".to_string(),
+                        };
+                        o.1.push(k);
+                    }
+                }
+                c if c.runs_shaders() || c.works() => {
+                    let side = match c {
+                        Cmd::Dispatch { .. } => 'C',
+                        Cmd::Indirect { signature, .. } if ctx.dispatch_sigs.contains(signature) => 'C',
+                        c if c.runs_shaders() => 'G',
+                        _ => 'X',
+                    };
+                    if let Some((p, mut bs)) = open.take() {
+                        bs.sort();
+                        bs.dedup();
+                        let kinds: Vec<String> = bs.iter().map(|b| if b.starts_with('t') { "tex".into() } else if b.starts_with('b') { "buf".into() } else { b.clone() }).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+                        *sides.entry(format!("{p}|{side} {}", kinds.join("+"))).or_default() += 1;
+                    }
+                    prev = side;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut sd: Vec<_> = sides.into_iter().collect();
+    sd.sort_by(|a, b| b.1.cmp(&a.1));
+    sd.truncate(20);
+    lines.push(format!("census: sync points by work before|after (C compute, G graphics, X copy/clear) and barrier kinds, top 20: {sd:?}"));
+    let mut d: Vec<_> = dsz.into_iter().collect();
+    d.sort();
+    let mut m: Vec<_> = msz.into_iter().collect();
+    m.sort();
+    lines.push(format!("census: title direct dispatches by thread groups (rounded up to a power of two): {d:?}"));
+    lines.push(format!("census: direct mesh draws by groups (rounded up to a power of two): {m:?}"));
+    lines.extend(sync_lines);
+    // What lies between one indirect call and the next one in a list.
+    let mut between: HashMap<String, u64> = HashMap::new();
+    let mut contiguous = 0u64;
+    for cmds in lists {
+        let mut last: Option<(u32, u32, u64, u32)> = None; // signature, args, end of args, pso
+        let mut seen: Vec<&'static str> = Vec::new();
+        let mut bound = NONE;
+        for c in cmds.iter() {
+            match c {
+                Cmd::Indirect { signature, most, args, at, .. } => {
+                    if let Some((s, a, end, p)) = last {
+                        let mut k: Vec<&str> = seen.clone();
+                        k.dedup();
+                        let key = format!("{}{}", k.join("+"), if s == *signature && a == *args && p == bound { " same-sig-buf-pso" } else { "" });
+                        *between.entry(key).or_default() += 1;
+                        if seen.is_empty() && s == *signature && a == *args && end == *at {
+                            contiguous += 1;
+                        }
+                    }
+                    let stride = 0; // filled below by caller's shapes is not needed: end compares the next at
+                    let _ = stride;
+                    last = Some((*signature, *args, *at + u64::from(*most) * 0, bound));
+                    seen.clear();
+                }
+                Cmd::Pipeline { pso } => {
+                    bound = *pso;
+                    seen.push("Pipeline");
+                }
+                Cmd::Constants { .. } => seen.push("Constants"),
+                Cmd::RootView { .. } => seen.push("RootView"),
+                Cmd::Table { .. } => seen.push("Table"),
+                Cmd::RootSignature { .. } => seen.push("RootSignature"),
+                Cmd::IndexBuffer { .. } => seen.push("IndexBuffer"),
+                Cmd::Barriers { .. } => seen.push("Barriers"),
+                c if c.works() => seen.push("Work"),
+                _ => seen.push("State"),
+            }
+        }
+    }
+    let mut b: Vec<_> = between.into_iter().collect();
+    b.sort_by(|x, y| y.1.cmp(&x.1));
+    b.truncate(14);
+    lines.push(format!("census: between consecutive indirect calls (top 14): {b:?}"));
+    lines.push(format!("census: indirect calls right after one of the same signature and buffer with nothing between: {contiguous}"));
+    lines
+}

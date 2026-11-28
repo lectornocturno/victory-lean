@@ -107,6 +107,8 @@ pub struct Options {
     pub debug: bool,
     /// The system's breadcrumbs after every command.
     pub breadcrumbs: bool,
+    /// Card-time experiments (`edit::experiment`) and `census`.
+    pub experiments: Vec<String>,
 }
 
 impl Default for Options {
@@ -138,6 +140,7 @@ impl Default for Options {
             compare: false,
             debug: false,
             breadcrumbs: false,
+            experiments: Vec::new(),
         }
     }
 }
@@ -154,6 +157,7 @@ impl Options {
             || self.wait_lists
             || self.only.is_some()
             || !self.skip_shaders.is_empty()
+            || self.experiments.iter().any(|e| e != "census")
     }
 
     /// The same without the experiments.
@@ -170,6 +174,7 @@ impl Options {
             awake: false,
             only: None,
             skip_shaders: Vec::new(),
+            experiments: Vec::new(),
             ..self.clone()
         }
     }
@@ -197,6 +202,8 @@ pub struct Report {
     pub pictures: Vec<(f64, String)>,
     /// Things to know: from the capture and the replay.
     pub notes: Vec<String>,
+    /// Per loop: each list's ms, in order.
+    pub lists_ms: Vec<Vec<f64>>,
 }
 
 impl Report {
@@ -2026,6 +2033,41 @@ impl Player {
             .filter(|p| p.parts.iter().any(|part| matches!(part, wire::Part::Code { kind, .. } if *kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS.0)))
             .map(|p| p.id)
             .collect();
+        let ours: HashSet<u32> = hash.union(&clamp).copied().collect();
+        let mesh: HashSet<u32> = self
+            .frame
+            .pipelines
+            .iter()
+            .filter(|p| p.parts.iter().any(|part| matches!(part, wire::Part::Code { kind, .. } if *kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0)))
+            .map(|p| p.id)
+            .collect();
+        let dispatch_sigs: HashSet<u32> = self
+            .frame
+            .signatures
+            .iter()
+            .filter(|s| s.args.iter().any(|a| a[0] == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32))
+            .map(|s| s.id)
+            .collect();
+        let mut exp_counts: HashMap<String, u64> = HashMap::new();
+        if o.experiments.iter().any(|e| e.starts_with("zero-ei")) {
+            let size = self
+                .frame
+                .signatures
+                .iter()
+                .map(|s| u64::from(s.stride))
+                .max()
+                .unwrap_or(64)
+                * 65536;
+            match gpu::buffer(&self.device, D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_FLAG_NONE) {
+                Ok((res, _)) => {
+                    // SAFETY: a live buffer.
+                    let va = unsafe { res.GetGPUVirtualAddress() };
+                    self.objects.insert(edit::ZEROS, Object { res, va, index: 0, subs: 1 });
+                    report.notes.push(format!("--exp zero-ei: {} KB of zeros", size >> 10));
+                }
+                Err(e) => report.notes.push(format!("--exp zero-ei: no buffer: {e:#}")),
+            }
+        }
         let mut batched = edit::Batched::default();
         let mut jobs = Vec::new();
         let mut scratches = Vec::new();
@@ -2089,7 +2131,19 @@ impl Player {
                     (cmds, n) = edit::merge_barriers(cmds);
                     merged += n;
                 }
+                if !o.experiments.is_empty() {
+                    let ctx = edit::ExpCtx {
+                        ours: &ours,
+                        mesh: &mesh,
+                        dispatch_sigs: &dispatch_sigs,
+                    };
+                    cmds = edit::experiment(cmds, &o.experiments, &ctx, &mut exp_counts);
+                }
                 lists.push(cmds);
+            }
+            if o.experiments.iter().any(|e| e == "join-lists") && lists.len() > 1 {
+                *exp_counts.entry("lists joined".into()).or_default() += lists.len() as u64 - 1;
+                lists = vec![lists.concat()];
             }
             out.push(lists);
         }
@@ -2121,6 +2175,41 @@ impl Player {
             report.notes.push(format!(
                 "--merge-barriers joined {merged} barrier calls to ones before them"
             ));
+        }
+        if !o.experiments.is_empty() {
+            let mut c: Vec<_> = exp_counts.into_iter().collect();
+            c.sort();
+            report.notes.push(format!("--exp {:?}: {c:?}", o.experiments));
+        }
+        if o.experiments.iter().any(|e| e == "census") {
+            let names = ["draw", "draw-indexed", "dispatch", "vbv", "ibv", "constant", "cbv", "srv", "uav", "rays", "mesh"];
+            let sig_shape: HashMap<u32, String> = self
+                .frame
+                .signatures
+                .iter()
+                .map(|s| {
+                    let shape: Vec<String> = s
+                        .args
+                        .iter()
+                        .map(|a| match names.get(a[0] as usize) {
+                            Some(&"constant") => format!("constant x{}", a[3]),
+                            Some(n) => n.to_string(),
+                            None => format!("?{}", a[0]),
+                        })
+                        .collect();
+                    (s.id, format!("{} stride {}", shape.join(","), s.stride))
+                })
+                .collect();
+            let buffers: HashSet<u32> = self
+                .frame
+                .resources
+                .iter()
+                .filter(|r| r.desc.dimension == 1)
+                .map(|r| r.id)
+                .collect();
+            let ctx = edit::ExpCtx { ours: &ours, mesh: &mesh, dispatch_sigs: &dispatch_sigs };
+            let all: Vec<&Vec<Cmd>> = out.iter().flatten().collect();
+            report.notes.extend(edit::census(&all, &ctx, &sig_shape, &|r| buffers.contains(&r)));
         }
         out
     }
@@ -3106,6 +3195,7 @@ impl Player {
                 .sum(),
         );
         report.frame_ms.push(ms(first.first, last.last));
+        report.lists_ms.push(lists.iter().map(|l| ms(l.first, l.last)).collect());
         let each = |l: &[Built]| match (l.first(), l.last()) {
             (Some(a), Some(b)) => ms(a.first, b.last),
             _ => 0.0,
@@ -3125,6 +3215,16 @@ impl Player {
     fn finish(&mut self, o: &Options, (built, mut report): (Sends, Report), stamps: &[Vec<u64>]) -> Result<Report> {
         if o.detailed {
             self.detail(&built, stamps, o, &mut report);
+        }
+        if o.experiments.iter().any(|e| e == "census") && !report.lists_ms.is_empty() {
+            let n = report.lists_ms[0].len();
+            let med: Vec<f64> = (0..n)
+                .map(|i| median(&report.lists_ms.iter().skip(1).map(|l| l[i]).collect::<Vec<_>>()))
+                .collect();
+            report.notes.push(format!(
+                "census: list ms (median of loops after the first), in order: {}",
+                med.iter().map(|m| format!("{m:.3}")).collect::<Vec<_>>().join(" ")
+            ));
         }
         if self.merging {
             let notes = self.merge_notes(o.loops)?;

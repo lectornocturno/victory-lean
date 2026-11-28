@@ -47,6 +47,11 @@ pub(crate) struct Replay {
     /// Leave out unordered-access barriers.
     #[arg(long)]
     no_barriers: bool,
+    /// Card-time experiments (repeatable): bar-all, bar-trans, bar-alias,
+    /// drop-ei[-mesh|-draw|-dispatch], zero-ei[-...], most1, drop-dispatch,
+    /// drop-draw, zero-direct, zero-dispatch, zero-draw; census.
+    #[arg(long = "exp")]
+    exp: Vec<String>,
     /// Join barrier calls with no work between them.
     #[arg(long)]
     merge_barriers: bool,
@@ -297,6 +302,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         compare: r.compare,
         debug: r.debug_layer,
         breadcrumbs: r.breadcrumbs,
+        experiments: r.exp,
     };
     if let Some(text) = &r.slots {
         let (list, command) = text
