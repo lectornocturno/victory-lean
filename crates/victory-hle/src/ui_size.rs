@@ -21,6 +21,12 @@ pub(crate) fn start(base: usize) {
     {
         return;
     }
+    // The interface on a plane of its own: the title keeps the 3840x2160
+    // interface size, which must not be rewritten.
+    if std::env::var("VICTORY_UI_PLANE").as_deref() == Ok("1") {
+        tracing::info!("VICTORY_UI_SIZE=screen does nothing with VICTORY_UI_PLANE=1");
+        return;
+    }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("victory-ui-size".into()).spawn(move || {

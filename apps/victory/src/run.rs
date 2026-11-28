@@ -69,9 +69,21 @@ pub fn run(
     // patched image goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    // The interface on a 3840x2160 plane of its own over the 1440p scene
+    // (`VICTORY_UI_PLANE=1`, off; with the 1440p output only).
+    let ui_plane = std::env::var("VICTORY_UI_PLANE").as_deref() == Ok("1");
+    if ui_plane && !native_1440p {
+        println!("display        VICTORY_UI_PLANE=1 ignored: it needs the 1440p output");
+    }
     let images = if native_1440p {
         anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p)?;
+        if ui_plane {
+            anyhow::ensure!(
+                std::env::var("VICTORY_UI_FIX").ok().filter(|v| !v.trim().is_empty()).is_none(),
+                "VICTORY_UI_PLANE=1 and VICTORY_UI_FIX are alternatives: set only one"
+            );
+        }
+        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p, ui_plane)?;
         // SAFETY: nothing else runs yet; the title and the display mode list
         // read these later.
         unsafe {
@@ -79,6 +91,13 @@ pub fn run(
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
         println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
+        if ui_plane {
+            println!(
+                "display        interface on its own 3840x2160 plane over the {}x{} scene",
+                native_1440p::WIDTH,
+                native_1440p::HEIGHT
+            );
+        }
         // Interface scale candidates (`VICTORY_UI_FIX=canvas[,anchor]`, off).
         let ui_fix = std::env::var("VICTORY_UI_FIX").ok().filter(|v| !v.trim().is_empty());
         let ui = match ui_fix {
@@ -87,6 +106,7 @@ pub fn run(
                 println!("display        interface scale for the output: {}", applied.join(", "));
                 format!("-ui-{}", applied.join("-"))
             }
+            None if ui_plane => "-ui-plane".to_string(),
             None => String::new(),
         };
         let folder = if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" };

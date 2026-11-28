@@ -9254,7 +9254,45 @@ impl Host {
 
     /// Shows `texture`, optionally alpha-compositing a second `overlay` plane
     /// over it (Series S two-plane presentation), and returns them to their states.
+    /// Logs once each time the overlay appears, disappears or changes size.
     pub(crate) fn present_planes(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        overlay: Option<(&ID3D12Resource, u32)>,
+        frame: u64,
+    ) -> Option<bool> {
+        // The overlay's size as `width << 32 | height`, 0 for none: one
+        // comparison per present, a line only on change.
+        static OVERLAY_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let size = overlay.map_or(0, |(over, _)| {
+            // SAFETY: a live overlay resource.
+            let d = unsafe { over.GetDesc() };
+            ((d.Width as u32 as u64) << 32) | d.Height as u64
+        });
+        let before = OVERLAY_SIZE.swap(size, Ordering::Relaxed);
+        if before != size {
+            let (w, h) = ((size >> 32) as u32, size as u32);
+            let (bw, bh) = ((before >> 32) as u32, before as u32);
+            if before == 0 {
+                tracing::info!(frame, overlay_width = w, overlay_height = h, "display output: overlay plane appeared");
+            } else if size == 0 {
+                tracing::info!(frame, overlay_width = bw, overlay_height = bh, "display output: overlay plane disappeared");
+            } else {
+                tracing::info!(
+                    frame,
+                    from_width = bw,
+                    from_height = bh,
+                    overlay_width = w,
+                    overlay_height = h,
+                    "display output: overlay plane changed size"
+                );
+            }
+        }
+        self.present_planes_inner(texture, state, overlay, frame)
+    }
+
+    fn present_planes_inner(
         &self,
         texture: &ID3D12Resource,
         state: u32,
@@ -9301,7 +9339,7 @@ impl Host {
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes_inner(texture, state_u32, None, frame);
                 }
             }
         }
@@ -9340,7 +9378,7 @@ impl Host {
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes_inner(texture, state_u32, None, frame);
                 }
             }
         }
@@ -9401,15 +9439,18 @@ impl Host {
                         drop(back);
                         drop(presenter);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame);
+                        return self.present_planes_inner(texture, state_u32, None, frame);
                     }
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
+                        let over_desc = over.GetDesc();
                         tracing::info!(
                             frame,
-                            width,
-                            height,
+                            base_width = width,
+                            base_height = height,
                             base_format = base_fmt.0,
+                            overlay_width = over_desc.Width,
+                            overlay_height = over_desc.Height,
                             overlay_format = over_fmt.0,
                             "display output: compositing two planes (overlay active)"
                         );
