@@ -13,7 +13,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
 use super::gpu::{self, Seen, Worker};
-use super::record::{At, Heap, Ours, Recorder, Res, lock, not_recorded_calls, read};
+use super::record::{
+    At, Heap, How, Ours, Recorder, Res, TitleEvent, current_title_queue, lock, not_recorded_calls, read,
+};
 use super::states::{COMMON, COPY_SOURCE, Change, States};
 use super::wire::{
     self, ALL, Cmd, Content, Delta, Loc, MISSING, NONE, Place, Slot, Va, ZERO, slot,
@@ -70,6 +72,13 @@ pub(super) fn other_queue(r: &Recorder, lists: u32) {
     }
 }
 
+/// A title queue's event, for the frame being captured.
+pub(super) fn title_event(r: &Recorder, event: TitleEvent) {
+    if let Stage::Capturing(c) = &mut lock(&r.submits).stage {
+        c.note(event);
+    }
+}
+
 /// A submission to the drawing queue, made by `go`.
 pub(super) fn submit(
     r: &Recorder,
@@ -96,8 +105,9 @@ pub(super) fn submit(
             .map(|c| c.as_ref().and_then(|c| c.0.clone()))
             .collect();
         let _ours = Ours::new();
-        if let Err(e) = c.submit(r, queue, &commands) {
-            stop(r, &mut phase, &*e);
+        match c.submit(r, queue, &commands) {
+            Ok(()) => c.note_submit(commands.len()),
+            Err(e) => stop(r, &mut phase, &*e),
         }
     }
     go();
@@ -114,6 +124,7 @@ fn stop(r: &Recorder, phase: &mut Phase, e: &(dyn std::error::Error + Send + Syn
     let _ = std::fs::write(r.folder.join("failed.txt"), e.to_string());
     phase.stage = Stage::Done;
     r.watching.store(false, Ordering::SeqCst);
+    r.noting.store(false, Ordering::SeqCst);
     r.arm(false);
     let held = std::mem::take(&mut *lock(&r.held));
     drop(held);
@@ -154,12 +165,16 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
                     "frame recorder: the next frame is captured"
                 );
                 match Capture::new(r) {
-                    Ok(c) => phase.stage = Stage::Capturing(Box::new(c)),
+                    Ok(c) => {
+                        phase.stage = Stage::Capturing(Box::new(c));
+                        r.noting.store(true, Ordering::SeqCst);
+                    }
                     Err(e) => stop(r, &mut phase, &*e),
                 }
             }
         }
         Stage::Capturing(c) if c.started => {
+            c.note(TitleEvent::Present);
             let _ours = Ours::new();
             let done = c.present(r, texture, state).and_then(|()| {
                 if c.frame < r.settings.frames {
@@ -172,6 +187,7 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
                 Ok(false) => {}
                 Ok(true) => {
                     r.watching.store(false, Ordering::SeqCst);
+                    r.noting.store(false, Ordering::SeqCst);
                     r.arm(false);
                     if let Stage::Capturing(c) = std::mem::replace(&mut phase.stage, Stage::Done) {
                         finished = Some((c, std::mem::take(&mut *lock(&r.held))));
@@ -322,6 +338,11 @@ struct Capture {
     calls: Vec<(String, u64)>,
     began: Instant,
     took: BTreeMap<&'static str, std::time::Duration>,
+    /// The title queues' submissions, waits and signals, in the order our
+    /// line did them (`queues.txt`), with queues and fences numbered as met.
+    order: Vec<String>,
+    queue_ids: HashMap<usize, usize>,
+    fence_ids: HashMap<usize, usize>,
 }
 
 impl Capture {
@@ -360,6 +381,9 @@ impl Capture {
             calls: not_recorded_calls(),
             began: Instant::now(),
             took: BTreeMap::new(),
+            order: Vec::new(),
+            queue_ids: HashMap::new(),
+            fence_ids: HashMap::new(),
         })
     }
 
@@ -372,6 +396,85 @@ impl Capture {
         let out = f(self);
         *self.took.entry(what).or_default() += began.elapsed();
         out
+    }
+
+    /// Queue `q`'s number in `queues.txt` (1 on, in the order met).
+    fn queue_id(&mut self, q: usize) -> usize {
+        let next = self.queue_ids.len() + 1;
+        *self.queue_ids.entry(q).or_insert(next)
+    }
+
+    fn fence_id(&mut self, f: usize) -> usize {
+        let next = self.fence_ids.len() + 1;
+        *self.fence_ids.entry(f).or_insert(next)
+    }
+
+    /// A line of `queues.txt` for a title queue's event.
+    fn note(&mut self, event: TitleEvent) {
+        let how = |h: How| match h {
+            How::Line => "line",
+            How::Joined => "joined",
+            How::AtOnce => "at-once",
+            How::Forced => "forced",
+        };
+        let line = match event {
+            TitleEvent::Run { queue, kind, parts, lists } => {
+                format!("run q{} kind {kind} parts {parts} lists {lists}", self.queue_id(queue))
+            }
+            TitleEvent::Write { queue, at, value, bytes } => {
+                format!("write q{} at {at:#x} bytes {bytes} value {value}", self.queue_id(queue))
+            }
+            TitleEvent::Signal { queue, kind, fence, value, how: h } => format!(
+                "signal q{} kind {kind} fence f{} value {value} how {}",
+                self.queue_id(queue),
+                self.fence_id(fence),
+                how(h)
+            ),
+            TitleEvent::Wait { queue, kind, fence, value, how: h } => format!(
+                "wait q{} kind {kind} fence f{} value {value} how {}",
+                self.queue_id(queue),
+                self.fence_id(fence),
+                how(h)
+            ),
+            TitleEvent::ValueWait { queue, kind, at, bytes, what, how: h } => format!(
+                "value-wait q{} kind {kind} at {at:#x} bytes {bytes} how {} ({what})",
+                self.queue_id(queue),
+                how(h)
+            ),
+            TitleEvent::Present => "present".to_owned(),
+        };
+        self.order.push(line);
+    }
+
+    /// The submission just recorded (number `self.submits.len() - 1` in
+    /// `frame.bin`): whose work it is.
+    fn note_submit(&mut self, lists: usize) {
+        let n = self.submits.len().saturating_sub(1);
+        let line = match current_title_queue() {
+            (q, kind) if kind >= 0 => format!("submit {n} q{} kind {kind} lists {lists}", self.queue_id(q)),
+            _ => format!("submit {n} ours lists {lists}"),
+        };
+        self.order.push(line);
+    }
+
+    /// `queues.txt`: which title queue each submission of `frame.bin` came
+    /// from, and the title's waits and signals between them.
+    fn write_order(&self, r: &Recorder) -> Result<(), Fault> {
+        let mut out = vec![
+            "# frame recorder: title queues of the captured frame, in the order our line sent their work".to_owned(),
+            "# 'submit <n>' = submission n of frame.bin; q<k> = title queue k (numbered as met), kind = D3D12 list type"
+                .to_owned(),
+            "# (0 direct, 2 compute, 3 copy); 'ours' = work of the host layer sent outside a title submission;"
+                .to_owned(),
+            "# 'run' lines precede the submissions of that title submission; waits and signals are the title's;".to_owned(),
+            "# 'write' = a value the lists write when done (what value waits of other queues wait for)".to_owned(),
+        ];
+        let mut queues: Vec<(&usize, &usize)> = self.queue_ids.iter().collect();
+        queues.sort_by_key(|(_, id)| **id);
+        out.push(format!("queues {}", queues.len()));
+        out.extend(self.order.iter().cloned());
+        std::fs::write(r.folder.join("queues.txt"), out.join("\n") + "\n")?;
+        Ok(())
     }
 
     /// Before the first submission of the frame: what the card holds.
@@ -1079,6 +1182,7 @@ impl Capture {
         };
         frame.write(&r.folder.join("frame.bin"))?;
         std::fs::write(r.folder.join("notes.txt"), notes.join("\n"))?;
+        self.write_order(r)?;
         tracing::info!(folder = %r.folder.display(), "frame recorder: the frame is captured");
         Ok(())
     }
