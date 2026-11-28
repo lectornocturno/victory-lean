@@ -1188,6 +1188,9 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// `VICTORY_MEMORY_COUNT=1`: let go by the sweep (`let_go_idle`), and
+    /// counted as such until dropped.
+    swept: std::sync::atomic::AtomicBool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1999,7 +2002,7 @@ fn memcount_wanted_hosted(r: &Resource, why: crate::memcount::Want) {
 /// one (else `bytes` is what its view spans, counted per slot). An object
 /// whose copy is alive is not counted.
 #[cfg(windows)]
-pub(crate) fn memcount_wanted(this: Option<This>, bytes: u64, why: crate::memcount::Want) {
+pub(crate) fn memcount_wanted(this: Option<This>, bytes: u64, why: crate::memcount::Want, first_slot: bool) {
     if !crate::memcount::on() {
         return;
     }
@@ -2011,7 +2014,32 @@ pub(crate) fn memcount_wanted(this: Option<This>, bytes: u64, why: crate::memcou
             }
             memcount_wanted_hosted(r, why);
         }
-        None => crate::memcount::wanted(why, 2, bytes, true),
+        None => crate::memcount::wanted(why, 2, bytes, first_slot),
+    }
+}
+
+/// `VICTORY_MEMORY_COUNT=1`: what texture `this` had of a host copy, for a
+/// slot that shows nothing: 0 never had one, 1 had one let go, 2 no texture
+/// object (`None`).
+#[cfg(windows)]
+pub(crate) fn memcount_history(this: Option<This>) -> u8 {
+    match this.filter(|t| !t.is_null()) {
+        Some(t) => u8::from(resource(t).host.gone.load(std::sync::atomic::Ordering::Relaxed)),
+        None => 2,
+    }
+}
+
+/// [`memcount_history`] of the texture `view` shows (no object is made).
+#[cfg(windows)]
+pub(crate) fn memcount_history_of(view: &crate::descriptor::View) -> u8 {
+    use crate::descriptor::View;
+    match view {
+        View::Placed(false, resource, desc) => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            memcount_history(texture_at_made(address, resource))
+        }
+        &View::Shader(object, _) => memcount_history(Some(object as This)),
+        _ => 2,
     }
 }
 
@@ -2019,13 +2047,19 @@ pub(crate) fn memcount_wanted(this: Option<This>, bytes: u64, why: crate::memcou
 /// tenths `from` on (this period): filled with a host copy now, filled and
 /// without one by now, the others with a copy now (count, bytes; a copy
 /// made level by level counts its tiles' bytes); and the bytes of host
-/// copies alive of textures the title does not fill. A walk of the table
-/// under its lock, each texture under its own (as `card_accounting`).
+/// copies alive of textures the title does not fill; and the copies of
+/// filled textures not used in the period, by what may let them go. A walk
+/// of the table under its lock, each texture under its own (as
+/// `card_accounting`).
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn memcount_used(from: u64) -> ([[u64; 2]; 3], u64) {
+pub(crate) fn memcount_used(from: u64) -> ([[u64; 2]; 3], u64, [[u64; 2]; 3]) {
     use std::sync::atomic::Ordering::Relaxed;
     let mut used = [[0u64; 2]; 3];
     let mut alive_other = 0;
+    // Copies of filled textures not used in the period: all; of them held
+    // by their record alone (no slot, no list: what the sweep may take);
+    // of those, idle for the sweep's 5 s and 4 frames now.
+    let mut idle = [[0u64; 2]; 3];
     let all = textures();
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
@@ -2034,6 +2068,26 @@ pub(crate) fn memcount_used(from: u64) -> ([[u64; 2]; 3], u64) {
         let recent = stamp != 0 && (stamp & 0xffff_ffff) >= from;
         let filled = fills(&r.desc);
         if !recent && filled {
+            if stamp == 0 {
+                continue;
+            }
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((host, _)) = made.as_ref() {
+                let bytes = match &host.tiled {
+                    Some(tiled) => tiled.given_bytes(),
+                    None => host.bytes,
+                };
+                idle[0][0] += 1;
+                idle[0][1] += bytes;
+                if std::sync::Arc::strong_count(host) == 1 && crate::host::references(&host.texture) == 1 {
+                    idle[1][0] += 1;
+                    idle[1][1] += bytes;
+                    if crate::host::long_ago(stamp, 5_000, 4) {
+                        idle[2][0] += 1;
+                        idle[2][1] += bytes;
+                    }
+                }
+            }
             continue;
         }
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -2057,7 +2111,7 @@ pub(crate) fn memcount_used(from: u64) -> ([[u64; 2]; 3], u64) {
         used[i][0] += 1;
         used[i][1] += bytes.unwrap_or_else(|| footprint(&r.desc).map_or(0, |f| f.size));
     }
-    (used, alive_other)
+    (used, alive_other, idle)
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -2567,6 +2621,7 @@ pub(crate) fn let_go_idle() {
             if crate::memcount::on() {
                 r.host.gone_ms.store(crate::host::now_ms().max(1), Relaxed);
                 crate::memcount::let_go(host.bytes);
+                host.swept.store(true, Relaxed);
             }
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -2744,6 +2799,7 @@ impl HostTexture {
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         own_count(&OWN_MADE, bytes, true);
         crate::memcount::texture_made(windows::core::Interface::as_raw(&texture) as usize, bytes);
+        crate::memcount::host_texture_made(&texture, bytes);
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -2758,6 +2814,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            swept: Default::default(),
         }
     }
 
@@ -2770,6 +2827,7 @@ impl HostTexture {
     ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         crate::memcount::texture_made(windows::core::Interface::as_raw(&texture) as usize, 0);
+        crate::memcount::host_texture_made(&texture, 0);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HostTexture {
@@ -2786,6 +2844,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            swept: Default::default(),
         }
     }
 }
@@ -2797,6 +2856,9 @@ impl Drop for HostTexture {
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         crate::memcount::texture_dropped(windows::core::Interface::as_raw(&self.texture) as usize);
+        if self.swept.load(Relaxed) {
+            crate::memcount::swept_dropped(self.bytes);
+        }
         if !self.filled && self.tiled.is_none() {
             own_count(&OWN_GONE, self.bytes, true);
         }

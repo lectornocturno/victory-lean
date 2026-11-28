@@ -166,6 +166,13 @@ unsafe impl Sync for Methods {}
 static NOTICE: Methods = Methods([query as *const (), add_ref as *const (), release as *const ()]);
 
 const ALLOCATOR: usize = usize::MAX;
+/// A host texture's notice ([`host_texture_made`]), under a key of its own.
+const HOST_TEXTURE: usize = usize::MAX - 1;
+
+/// Host textures alive as D3D12 objects (count, bytes): their notice goes
+/// with the object's last reference, which may be after our record of it
+/// (`resource.rs` `HostTexture`) has been dropped.
+static HOST_ALIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     // SAFETY: COM's arguments.
@@ -196,6 +203,9 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             let gone = Box::from_raw(this.cast::<Notice>());
             if gone.kind == ALLOCATOR {
                 ALLOCATORS.fetch_sub(1, Ordering::Relaxed);
+            } else if gone.kind == HOST_TEXTURE {
+                HOST_ALIVE[0].fetch_sub(1, Ordering::Relaxed);
+                HOST_ALIVE[1].fetch_sub(gone.bytes, Ordering::Relaxed);
             } else {
                 sub(gone.kind, gone.bytes);
             }
@@ -208,9 +218,16 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 const KEY: GUID = GUID::from_u128(0x6b1f3c2e_47d9_4a8e_b05c_d2e19a7c3f41);
 
 fn watch(object: &ID3D12Object, kind: usize, bytes: u64) {
+    watch_under(object, kind, bytes, &KEY);
+}
+
+fn watch_under(object: &ID3D12Object, kind: usize, bytes: u64, key: &GUID) {
     if kind == ALLOCATOR {
         let n = ALLOCATORS.fetch_add(1, Ordering::Relaxed) + 1;
         ALLOCATORS_MOST.fetch_max(n, Ordering::Relaxed);
+    } else if kind == HOST_TEXTURE {
+        HOST_ALIVE[0].fetch_add(1, Ordering::Relaxed);
+        HOST_ALIVE[1].fetch_add(bytes, Ordering::Relaxed);
     } else {
         add(kind, bytes);
     }
@@ -219,11 +236,14 @@ fn watch(object: &ID3D12Object, kind: usize, bytes: u64) {
     // object takes its own (and releases an earlier notice under the key).
     unsafe {
         let notice = IUnknown::from_raw(notice.cast());
-        if object.SetPrivateDataInterface(&KEY, &notice).is_err() {
+        if object.SetPrivateDataInterface(key, &notice).is_err() {
             // Not held: count it as gone again.
             drop(notice);
             if kind == ALLOCATOR {
                 ALLOCATORS.fetch_sub(1, Ordering::Relaxed);
+            } else if kind == HOST_TEXTURE {
+                HOST_ALIVE[0].fetch_sub(1, Ordering::Relaxed);
+                HOST_ALIVE[1].fetch_sub(bytes, Ordering::Relaxed);
             } else {
                 sub(kind, bytes);
             }
@@ -239,6 +259,19 @@ pub(crate) fn tag(object: &impl Interface, kind: Kind, bytes: u64) {
     }
     if let Ok(object) = object.cast::<ID3D12Object>() {
         watch(&object, kind as usize, bytes);
+    }
+}
+
+/// A host texture of `bytes` was made (`resource.rs` `HostTexture`): counted
+/// while the D3D12 object lives (a key of its own, so a [`tag`] does not
+/// replace it).
+pub(crate) fn host_texture_made(object: &impl Interface, bytes: u64) {
+    const HOST_KEY: GUID = GUID::from_u128(0x2d8a61f4_93c7_4e05_8b1a_5c7e0f9d2a63);
+    if !on() {
+        return;
+    }
+    if let Ok(object) = object.cast::<ID3D12Object>() {
+        watch_under(&object, HOST_TEXTURE, bytes, &HOST_KEY);
     }
 }
 
@@ -491,6 +524,8 @@ static MADE_AGAIN: [Pair; 3] = [const { Pair::new() }; 3];
 pub(crate) fn let_go(bytes: u64) {
     if on() {
         LET_GO.add(bytes);
+        SWEPT_ALIVE[0].fetch_add(1, Ordering::Relaxed);
+        SWEPT_ALIVE[1].fetch_add(bytes, Ordering::Relaxed);
     }
 }
 
@@ -638,6 +673,315 @@ fn walk_slots() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Lateness of texture slots (the same switch): from the first moment a slot
+// the title wrote with a view of a texture it fills is found showing nothing
+// (null, or the gray stand-in) for want of a card copy, to the moment the
+// slot holds a texture again (`HostHeap::keep`: after show-after's flip when
+// that applies). One word per title slot of the view heap
+// (`HostHeap::memwait`), made only with the switch on.
+
+/// What a slot's wait was last spent on.
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub(crate) enum WaitWhy {
+    /// Written, not yet looked at by the texture pass (not due yet, not
+    /// reached, or past the pass's slot cap).
+    Pass = 0,
+    /// The texture pass found its memory not mapped.
+    Away = 1,
+    /// The texture pass found the card at its room line.
+    Room = 2,
+    /// Its copy is made and uploaded; the slot shows it when that
+    /// submission has finished (show-after).
+    Upload = 3,
+}
+
+const WAIT_WHYS: usize = 4;
+const WAIT_WHY_NAMES: [&str; WAIT_WHYS] = [
+    "waiting for the texture pass",
+    "memory not mapped",
+    "refused for room",
+    "upload pending (show-after)",
+];
+const PRESENT: u64 = 1 << 63;
+
+/// Slots that got a texture again in the period: count and bytes (of the
+/// host copy they hold, when it is one of ours), by frames and by ms, by
+/// what the wait was last spent on (with its ms summed), by history.
+static DONE: Pair = Pair::new();
+static DONE_FRAMES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static DONE_MS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static DONE_WHY: [Pair; WAIT_WHYS] = [const { Pair::new() }; WAIT_WHYS];
+static DONE_WHY_MS: [AtomicU64; WAIT_WHYS] = [const { AtomicU64::new(0) }; WAIT_WHYS];
+static DONE_HISTORY: [Pair; 3] = [const { Pair::new() }; 3];
+/// Waits ended by the title (the slot written with a view that is not of a
+/// texture it fills, or released).
+static WAIT_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Slot word `cell` shows nothing for want of a card copy, for `why`; a
+/// wait begins (`history`: 0 never had a copy, 1 had one let go, 2 no
+/// texture object yet), or the one under way now says `why`.
+pub(crate) fn wait_start(cell: &AtomicU64, why: WaitWhy, history: u8) {
+    if !on() {
+        return;
+    }
+    let mut v = cell.load(Ordering::Relaxed);
+    loop {
+        let new = if v & PRESENT == 0 {
+            PRESENT
+                | u64::from(history.min(2)) << 60
+                | (why as u64) << 56
+                | (frame() & 0xff_ffff) << 32
+                | (crate::host::now_ms() & 0xffff_ffff)
+        } else {
+            (v & !(0xf << 56)) | (why as u64) << 56
+        };
+        if new == v {
+            return;
+        }
+        match cell.compare_exchange_weak(v, new, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(now) => v = now,
+        }
+    }
+}
+
+/// The slot of word `cell` holds the resource at `raw` now: a wait under
+/// way ends (not for the gray stand-in).
+pub(crate) fn wait_end(cell: &AtomicU64, raw: usize) {
+    if !on() || cell.load(Ordering::Relaxed) == 0 || raw == GRAY.load(Ordering::Relaxed) as usize {
+        return;
+    }
+    let v = cell.swap(0, Ordering::Relaxed);
+    if v & PRESENT == 0 {
+        return;
+    }
+    let ms = (crate::host::now_ms() as u32).wrapping_sub(v as u32) as u64;
+    let frames = (frame() & 0xff_ffff).wrapping_sub((v >> 32) & 0xff_ffff) & 0xff_ffff;
+    let why = ((v >> 56) & 0xf) as usize;
+    let history = ((v >> 60) & 0x3) as usize;
+    let bytes = SIZES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|s| s.get(&raw).copied())
+        .unwrap_or(0);
+    DONE.add(bytes);
+    let f = match frames {
+        0..2 => 0,
+        2..8 => 1,
+        8..30 => 2,
+        30..120 => 3,
+        _ => 4,
+    };
+    let m = match ms {
+        0..100 => 0,
+        100..500 => 1,
+        500..2000 => 2,
+        2000..8000 => 3,
+        _ => 4,
+    };
+    DONE_FRAMES[f].fetch_add(1, Ordering::Relaxed);
+    DONE_MS[m].fetch_add(1, Ordering::Relaxed);
+    if let Some(p) = DONE_WHY.get(why) {
+        p.add(bytes);
+        DONE_WHY_MS[why].fetch_add(ms, Ordering::Relaxed);
+    }
+    if let Some(p) = DONE_HISTORY.get(history) {
+        p.add(bytes);
+    }
+}
+
+/// The title wrote the slot of word `cell` with a view that is not of a
+/// texture it fills (or released it): a wait under way is dropped.
+pub(crate) fn wait_clear(cell: &AtomicU64) {
+    if on() && cell.load(Ordering::Relaxed) != 0 && cell.swap(0, Ordering::Relaxed) & PRESENT != 0 {
+        WAIT_DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Waits under way in `cells`: how many, by what they were last spent on,
+/// and the oldest (ms, frames).
+pub(crate) fn wait_walk(cells: &[AtomicU64]) -> ([u64; WAIT_WHYS], u64, u64) {
+    let (now, f) = (crate::host::now_ms() as u32, frame() & 0xff_ffff);
+    let (mut by, mut oldest, mut oldest_frames) = ([0u64; WAIT_WHYS], 0u64, 0u64);
+    for c in cells {
+        let v = c.load(Ordering::Relaxed);
+        if v & PRESENT == 0 {
+            continue;
+        }
+        by[((v >> 56) & 0x3) as usize] += 1;
+        oldest = oldest.max(now.wrapping_sub(v as u32) as u64);
+        oldest_frames = oldest_frames.max(f.wrapping_sub((v >> 32) & 0xff_ffff) & 0xff_ffff);
+    }
+    (by, oldest, oldest_frames)
+}
+
+/// Whether slot stamp `cell` is stamped for the first time in this period.
+pub(crate) fn first_in_period(cell: &std::sync::atomic::AtomicU32) -> bool {
+    let p = PERIOD.load(Ordering::Relaxed) as u32;
+    cell.swap(p, Ordering::Relaxed) != p
+}
+
+/// Why a texture pass stopped.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum Stop {
+    /// Its bytes for the frame were spent.
+    Bytes,
+    /// Its time (`VICTORY_TEXTURE_STAGE_MS`, 250 ms; three times that in a backlog).
+    Time,
+    /// The commit reserve turned it away (`residency::admit_texture_pass`).
+    Reserve,
+    /// An upload or its staging was refused or deferred.
+    Upload,
+    /// Too many slots refused for room in one pass (1,024; 256 without
+    /// `VICTORY_FULL_CARD_PASS`).
+    RefusalCap,
+    /// It went through every slot it was handed, and more were due than it
+    /// is handed (4,096 a pass).
+    SlotCap,
+    /// It went through every slot that was due.
+    Nothing,
+}
+
+const STOPS: usize = 7;
+const STOP_NAMES: [&str; STOPS] = [
+    "byte budget",
+    "time limit",
+    "commit reserve",
+    "upload or staging refused",
+    "refusal cap",
+    "all handed, more due than the slot cap",
+    "nothing left",
+];
+static STOPPED: [AtomicU64; STOPS] = [const { AtomicU64::new(0) }; STOPS];
+/// The most slots due beyond what one pass is handed, in the period.
+static BEYOND_CAP: AtomicU64 = AtomicU64::new(0);
+
+/// A texture pass ended for `why`, with `beyond` due slots it was not handed.
+pub(crate) fn pass_stopped(why: Stop, beyond: u64) {
+    if on() {
+        STOPPED[why as usize].fetch_add(1, Ordering::Relaxed);
+        BEYOND_CAP.fetch_max(beyond, Ordering::Relaxed);
+    }
+}
+
+/// Host copies let go by the sweep whose record is not dropped yet (they
+/// wait in the retire queue for the card to finish): count, bytes.
+static SWEPT_ALIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A host copy of `bytes` let go by the sweep was dropped (`resource.rs`).
+pub(crate) fn swept_dropped(bytes: u64) {
+    if on() {
+        SWEPT_ALIVE[0].fetch_sub(1, Ordering::Relaxed);
+        SWEPT_ALIVE[1].fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+/// The lateness line (a third line beside the two of [`more_lines`]).
+fn lateness_line(secs: f64) -> String {
+    use std::fmt::Write;
+    let mb = |v: u64| v as f64 / (1 << 20) as f64;
+    let done = DONE.take();
+    let frames = DONE_FRAMES.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let ms = DONE_MS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let mut out = format!(
+        "memory count, lateness over the last {secs:.1} s (texture slots that showed nothing for want of a card copy, to the moment \
+         they hold a texture again): got one {} ({:.0} MB of our copies); frames under 2 / 2-8 / 8-30 / 30-120 / over 120: \
+         {}/{}/{}/{}/{}; ms under 100 / 100-500 / 500-2000 / 2000-8000 / over 8000: {}/{}/{}/{}/{}; by what the wait was last \
+         spent on (count, MB, mean ms):",
+        done[0],
+        mb(done[1]),
+        frames[0],
+        frames[1],
+        frames[2],
+        frames[3],
+        frames[4],
+        ms[0],
+        ms[1],
+        ms[2],
+        ms[3],
+        ms[4],
+    );
+    for (i, name) in WAIT_WHY_NAMES.iter().enumerate() {
+        let p = DONE_WHY[i].take();
+        let sum = DONE_WHY_MS[i].swap(0, Ordering::Relaxed);
+        let _ = write!(
+            out,
+            " {name} {} {:.0} MB {:.0} ms;",
+            p[0],
+            mb(p[1]),
+            sum as f64 / p[0].max(1) as f64
+        );
+    }
+    let h = DONE_HISTORY.each_ref().map(Pair::take);
+    let _ = write!(
+        out,
+        " by history: never had a copy {} ({:.0} MB), had one let go {} ({:.0} MB), no texture object yet {} ({:.0} MB);",
+        h[0][0],
+        mb(h[0][1]),
+        h[1][0],
+        mb(h[1][1]),
+        h[2][0],
+        mb(h[2][1]),
+    );
+    match crate::descriptor::with_view_heap(|heap| heap.memwait_walk()) {
+        Some((by, oldest, oldest_frames)) => {
+            let _ = write!(
+                out,
+                " still waiting now {} ({} {} / {} {} / {} {} / {} {}), the oldest {:.1} s ({oldest_frames} frames);",
+                by.iter().sum::<u64>(),
+                WAIT_WHY_NAMES[0],
+                by[0],
+                WAIT_WHY_NAMES[1],
+                by[1],
+                WAIT_WHY_NAMES[2],
+                by[2],
+                WAIT_WHY_NAMES[3],
+                by[3],
+                oldest as f64 / 1e3,
+            );
+        }
+        None => out.push_str(" still waiting now: no view heap;"),
+    }
+    let _ = write!(
+        out,
+        " waits the title ended {}. Texture passes stopped by:",
+        WAIT_DROPPED.swap(0, Ordering::Relaxed)
+    );
+    let stops = STOPPED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let _ = write!(out, " {} passes:", stops.iter().sum::<u64>());
+    for (name, n) in STOP_NAMES.iter().zip(stops) {
+        let _ = write!(out, " {name} {n};");
+    }
+    let _ = write!(
+        out,
+        " most due slots beyond what one pass is handed {}.",
+        BEYOND_CAP.swap(0, Ordering::Relaxed)
+    );
+    // Host textures our records hold against those alive as D3D12 objects.
+    let ours = [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Ordering::Relaxed));
+    let alive = [0, 1].map(|i| HOST_ALIVE[i].load(Ordering::Relaxed));
+    let swept = [0, 1].map(|i| SWEPT_ALIVE[i].load(Ordering::Relaxed));
+    let _ = write!(
+        out,
+        " Host textures: in our records {} ({:.0} MB), alive as D3D12 objects {} ({:.0} MB): dropped from our records and still \
+         held (slots, lists, the retire queue) {} ({:.0} MB, uncounted by the memory count); of those in our records, let go by \
+         the sweep and waiting for the card to finish {} ({:.0} MB)",
+        ours[0],
+        mb(ours[1]),
+        alive[0],
+        mb(alive[1]),
+        alive[0] as i64 - ours[0] as i64,
+        (alive[1] as f64 - ours[1] as f64) / (1 << 20) as f64,
+        swept[0],
+        mb(swept[1]),
+    );
+    out
+}
+
 /// The two more lines: working set, wants, churn and what slots hold; and
 /// blank texture slots. `used` is the walk of the title's textures over
 /// this period (`resource::memcount_used`): title-filled with a copy now,
@@ -645,7 +989,7 @@ fn walk_slots() {
 /// each count and bytes; `alive_other` the bytes of host copies alive of
 /// textures the title does not fill.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn more_lines(used: [[u64; 2]; 3], alive_other: u64) -> Option<[String; 2]> {
+pub(crate) fn more_lines(used: [[u64; 2]; 3], alive_other: u64, idle: [[u64; 2]; 3]) -> Option<[String; 3]> {
     use std::fmt::Write;
     if !on() {
         return None;
@@ -659,7 +1003,8 @@ pub(crate) fn more_lines(used: [[u64; 2]; 3], alive_other: u64) -> Option<[Strin
         "memory count, working set over the last {secs:.1} s: textures the title fills used with a card copy alive now {} ({:.0} MB), \
          used and without a copy by now {} ({:.0} MB); render targets, depth and unordered-access textures used {} ({:.0} MB; \
          all alive {:.0} MB); most in one frame: filled {} / {:.0} MB, others {} / {:.0} MB (count and bytes each their own most). \
-         Wanted without a card copy (distinct textures never had one / had one let go / no object yet, then slots):",
+         Wanted without a card copy (distinct textures never had one / had one let go / distinct slots of views with no texture \
+         object yet, then looks):",
         used[0][0],
         mb(used[0][1]),
         used[1][0],
@@ -686,7 +1031,18 @@ pub(crate) fn more_lines(used: [[u64; 2]; 3], alive_other: u64) -> Option<[Strin
             WANTED_SLOTS[i].swap(0, Ordering::Relaxed),
         );
     }
-    let _ = write!(out, " due slots the texture pass did not reach {}.", NOT_REACHED.swap(0, Ordering::Relaxed));
+    let _ = write!(out, " distinct due slots the texture pass was handed and did not reach {}.", NOT_REACHED.swap(0, Ordering::Relaxed));
+    let _ = write!(
+        out,
+        " Copies of filled textures alive and not used in the period {} ({:.0} MB), of them held by their record alone (no slot, \
+         no list: what the sweep may take) {} ({:.0} MB), of those idle for the sweep's 5 s and 4 frames now {} ({:.0} MB).",
+        idle[0][0],
+        mb(idle[0][1]),
+        idle[1][0],
+        mb(idle[1][1]),
+        idle[2][0],
+        mb(idle[2][1]),
+    );
     let gone = LET_GO.take();
     let again = MADE_AGAIN.each_ref().map(Pair::take);
     let _ = write!(
@@ -720,8 +1076,8 @@ pub(crate) fn more_lines(used: [[u64; 2]; 3], alive_other: u64) -> Option<[Strin
             held[3],
         );
     }
-    let mut blank = String::from(
-        "memory count, blank texture slots in the period (null reads zeros; the gray stand-in is only for 2D and 2D arrays in \
+    let mut blank = format!(
+        "memory count, blank texture slots in the period of {secs:.1} s (null reads zeros; the gray stand-in is only for 2D and 2D arrays in \
          show-after), by kind 2D/2D array/cube/3D/other:",
     );
     for (i, name) in BLANK_NAMES.iter().enumerate() {
@@ -735,7 +1091,7 @@ pub(crate) fn more_lines(used: [[u64; 2]; 3], alive_other: u64) -> Option<[Strin
         GRAY_NOW.load(Ordering::Relaxed),
         GRAY_MOST.swap(GRAY_NOW.load(Ordering::Relaxed), Ordering::Relaxed),
     );
-    Some([out, blank])
+    Some([out, blank, lateness_line(secs)])
 }
 
 /// Where the current period began ([`crate::host::moment`]'s tenths).

@@ -157,6 +157,13 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// `VICTORY_MEMORY_COUNT=1` (else empty): a word per title slot for the
+    /// wait of a slot that shows nothing for want of a card copy
+    /// (`crate::memcount::wait_start`), and two period stamps per title
+    /// slot (counted as a view with no texture object yet; as a due slot
+    /// the texture pass did not reach).
+    memwait: Box<[std::sync::atomic::AtomicU64]>,
+    memseen: Box<[std::sync::atomic::AtomicU32]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -429,6 +436,11 @@ pub(crate) fn view_dimension(view: &View) -> u32 {
         View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
         _ => 0,
     }
+}
+
+/// Whether `view` is a null view (a texture object view of no resource).
+pub(crate) fn is_null_view(view: &View) -> bool {
+    matches!(view, View::Shader(0, _))
 }
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
@@ -1652,6 +1664,12 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            memwait: (0..if sampler || !crate::memcount::on() { 0 } else { count })
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            memseen: (0..if sampler || !crate::memcount::on() { 0 } else { 2 * count })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -2271,6 +2289,9 @@ impl HostHeap {
     /// texture ([`show_after`]).
     pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
         if self.show_later(index, handle) {
+            if crate::memcount::on() && self.shows_none(index) {
+                self.memwait_start(index, crate::memcount::WaitWhy::Upload, 0);
+            }
             self.flip(list, index, handle, Some(crate::frame::current()));
         }
     }
@@ -2322,6 +2343,9 @@ impl HostHeap {
     pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64) {
         if !self.show_later(index, handle) {
             return;
+        }
+        if crate::memcount::on() && self.shows_none(index) {
+            self.memwait_start(index, crate::memcount::WaitWhy::Upload, 0);
         }
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         let late = Some(crate::frame::current());
@@ -2850,7 +2874,7 @@ impl HostHeap {
         let kept = make_twinned(view, self.at(index), self.twin(index));
         if kept.is_none() {
             null_for(view, self.at(index));
-            if crate::memcount::on() && is_texture_view(view) {
+            if crate::memcount::on() && is_texture_view(view) && !is_null_view(view) {
                 crate::memcount::blank(crate::memcount::Blank::CannotMake, view_dimension(view));
             }
         }
@@ -2980,6 +3004,9 @@ impl HostHeap {
                 slot.as_ref().map_or(0, |r| r.as_raw() as usize),
                 resource.as_ref().map_or(0, |r| r.as_raw() as usize),
             );
+            if let (Some(r), Some(cell)) = (resource.as_ref(), self.memwait.get(index as usize)) {
+                crate::memcount::wait_end(cell, r.as_raw() as usize);
+            }
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
@@ -3002,6 +3029,36 @@ impl HostHeap {
             }
         }
         (set, slots, self.kept.len() as u64)
+    }
+
+    /// `VICTORY_MEMORY_COUNT=1`: title slot `index` shows nothing for want
+    /// of a card copy, for `why` ([`crate::memcount::wait_start`]).
+    pub(crate) fn memwait_start(&self, index: u32, why: crate::memcount::WaitWhy, history: u8) {
+        if let Some(cell) = self.memwait.get(index as usize) {
+            crate::memcount::wait_start(cell, why, history);
+        }
+    }
+
+    /// `VICTORY_MEMORY_COUNT=1`: the wait of title slot `index` ends by the
+    /// title's doing ([`crate::memcount::wait_clear`]).
+    pub(crate) fn memwait_clear(&self, index: u32) {
+        if let Some(cell) = self.memwait.get(index as usize) {
+            crate::memcount::wait_clear(cell);
+        }
+    }
+
+    /// `VICTORY_MEMORY_COUNT=1`: the waits under way
+    /// ([`crate::memcount::wait_walk`]).
+    pub(crate) fn memwait_walk(&self) -> ([u64; 4], u64, u64) {
+        crate::memcount::wait_walk(&self.memwait)
+    }
+
+    /// `VICTORY_MEMORY_COUNT=1`: whether title slot `index` is counted for
+    /// the first time in this period as `which` (0: a view with no texture
+    /// object yet; 1: a due slot the texture pass did not reach). False
+    /// with the switch off.
+    pub(crate) fn memseen_first(&self, index: u32, which: usize) -> bool {
+        self.memseen.get(2 * index as usize + which.min(1)).is_some_and(crate::memcount::first_in_period)
     }
 
     /// What slot `index` views.
@@ -3316,6 +3373,9 @@ impl HostHeap {
                 // Left for later and stale since: out of the sets and the stride table.
                 let _ = self.note_buffer(index, None, false);
             }
+            if crate::memcount::on() {
+                self.memwait_clear(index);
+            }
             return None;
         };
         if shown != key {
@@ -3378,13 +3438,16 @@ impl HostHeap {
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
                 if crate::memcount::on() && is_texture_view(&view) {
-                    let why = if waiting.is_some() {
-                        crate::memcount::Blank::NotMade
-                    } else {
-                        crate::memcount::Blank::CannotMake
-                    };
-                    crate::memcount::blank(why, view_dimension(&view));
+                    if waiting.is_some() {
+                        crate::memcount::blank(crate::memcount::Blank::NotMade, view_dimension(&view));
+                        self.memwait_start(index, crate::memcount::WaitWhy::Pass, crate::resource::memcount_history_of(&view));
+                    } else if !is_null_view(&view) {
+                        crate::memcount::blank(crate::memcount::Blank::CannotMake, view_dimension(&view));
+                    }
                 }
+            }
+            if crate::memcount::on() && !self.sampler && (!is_texture_view(&view) || is_null_view(&view)) {
+                self.memwait_clear(index);
             }
             if kept.is_some() || !self.sampler {
                 self.put(index);

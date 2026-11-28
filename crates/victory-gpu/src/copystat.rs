@@ -784,8 +784,8 @@ fn log_memory_summary(card: &[u64]) {
         }
     }
     if crate::memcount::on() {
-        let (used, alive_other) = crate::resource::memcount_used(crate::memcount::period_from());
-        if let Some(lines) = crate::memcount::more_lines(used, alive_other) {
+        let (used, alive_other, idle) = crate::resource::memcount_used(crate::memcount::period_from());
+        if let Some(lines) = crate::memcount::more_lines(used, alive_other, idle) {
             for line in lines {
                 tracing::info!("{line}");
             }

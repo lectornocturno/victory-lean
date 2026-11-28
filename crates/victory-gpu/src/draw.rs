@@ -2678,18 +2678,33 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
+        // `VICTORY_MEMORY_COUNT=1`: why the pass stopped, the slot it
+        // stopped at, and the due slots it was not handed (past its cap).
         #[cfg(feature = "diagnostics")]
-        let (due_total, mut due_seen) = (due.len() as u64, 0u64);
-        for (index, write) in due {
+        let mut stop = crate::memcount::Stop::Nothing;
+        #[cfg(feature = "diagnostics")]
+        let mut current = None;
+        #[cfg(feature = "diagnostics")]
+        let beyond = census[1].saturating_sub(on_time as u64);
+        let mut due = due.into_iter();
+        for (index, write) in due.by_ref() {
             #[cfg(feature = "diagnostics")]
             {
-                due_seen += 1;
+                current = Some(index);
             }
             // What `VICTORY_ROOM` lets be made smaller holds for this slot's
             // texture only, to the end of this iteration whichever way it
             // ends (`resource::reduce_next`).
             let _reduce = crate::resource::ReduceScope;
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+                #[cfg(feature = "diagnostics")]
+                {
+                    stop = if SPENT.load(Ordering::Relaxed) >= bytes_at_most {
+                        crate::memcount::Stop::Bytes
+                    } else {
+                        crate::memcount::Stop::Time
+                    };
+                }
                 served = false;
                 break;
             }
@@ -2877,9 +2892,18 @@ impl State {
                         // goes on, within a count that bounds one pass.
                         host.texture_slot_held(index, write, frame + most);
                         if refused > 1024 {
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                stop = crate::memcount::Stop::RefusalCap;
+                                current = None;
+                            }
                             break;
                         }
                     } else if refused > 256 {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            stop = crate::memcount::Stop::RefusalCap;
+                        }
                         break;
                     }
                     continue;
@@ -2897,6 +2921,10 @@ impl State {
             // `mapped == 0` reclamation (`texture_slot_gone`) has run, and
             // before mirroring a slot to an unuploaded texture.
             if !crate::residency::admit_texture_pass(required) {
+                #[cfg(feature = "diagnostics")]
+                {
+                    stop = crate::memcount::Stop::Reserve;
+                }
                 served = false;
                 break;
             }
@@ -2933,6 +2961,10 @@ impl State {
             };
             let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
             if crate::residency::upload_refused() {
+                #[cfg(feature = "diagnostics")]
+                {
+                    stop = crate::memcount::Stop::Upload;
+                }
                 served = false;
                 break;
             }
@@ -2946,6 +2978,10 @@ impl State {
             };
             let texture = crate::resource::host_resource(resource);
             if crate::residency::upload_refused() {
+                #[cfg(feature = "diagnostics")]
+                {
+                    stop = crate::memcount::Stop::Upload;
+                }
                 served = false;
                 break;
             }
@@ -3015,6 +3051,10 @@ impl State {
                 }
             }
             if ahead.is_none() && crate::residency::upload_refused() {
+                #[cfg(feature = "diagnostics")]
+                {
+                    stop = crate::memcount::Stop::Upload;
+                }
                 served = false;
                 break;
             }
@@ -3038,6 +3078,10 @@ impl State {
             if ahead.is_none()
                 && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
             {
+                #[cfg(feature = "diagnostics")]
+                {
+                    stop = crate::memcount::Stop::Upload;
+                }
                 served = false;
                 break;
             }
@@ -3130,9 +3174,18 @@ impl State {
                 None => host.texture_slot_done(index, write, again),
             }
         }
-        // (A pass that stopped left the slot it stopped at due too.)
+        // (A pass that stopped left the slot it stopped at due too; one
+        // that stopped at the refusal cap held that slot back.)
         #[cfg(feature = "diagnostics")]
-        crate::memcount::not_reached(due_total.saturating_sub(due_seen) + u64::from(!served && due_seen > 0));
+        if crate::memcount::on() {
+            let stopped_at = current.filter(|_| !served);
+            let not_reached = stopped_at.into_iter().chain(due.map(|(index, _)| index));
+            crate::memcount::not_reached(not_reached.filter(|&index| host.memseen_first(index, 1)).count() as u64);
+            if matches!(stop, crate::memcount::Stop::Nothing) && beyond > 0 {
+                stop = crate::memcount::Stop::SlotCap;
+            }
+            crate::memcount::pass_stopped(stop, beyond);
+        }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
@@ -5275,8 +5328,19 @@ fn memcount_slot(
         &View::Shader(object, _) => (Some(object as This), 0),
         _ => return,
     };
-    crate::resource::memcount_wanted(this, bytes, why);
-    if matches!(why, crate::memcount::Want::Room) && host.shows_none(index) {
-        crate::memcount::blank(crate::memcount::Blank::Room, crate::descriptor::host::view_dimension(&view));
+    let first_slot = this.is_some_and(|t| !t.is_null()) || host.memseen_first(index, 0);
+    crate::resource::memcount_wanted(this, bytes, why, first_slot);
+    if host.shows_none(index) {
+        let wait = match why {
+            crate::memcount::Want::Room => Some(crate::memcount::WaitWhy::Room),
+            crate::memcount::Want::Away => Some(crate::memcount::WaitWhy::Away),
+            _ => None,
+        };
+        if let Some(wait) = wait {
+            host.memwait_start(index, wait, crate::resource::memcount_history(this));
+        }
+        if matches!(why, crate::memcount::Want::Room) {
+            crate::memcount::blank(crate::memcount::Blank::Room, crate::descriptor::host::view_dimension(&view));
+        }
     }
 }
