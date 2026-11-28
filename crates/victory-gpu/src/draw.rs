@@ -4036,6 +4036,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            self.native_census(count, instances);
             let frontend = if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None };
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
@@ -4064,6 +4065,37 @@ impl State {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
+    /// With a 1440p output: every different draw without a depth target said
+    /// once, by pipeline, viewport, scissor and the scale of a projection in
+    /// its first table's constants (diagnostics for the frontend's layout).
+    fn native_census(&self, count: u32, instances: u32) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1")) || self.depth != 0 {
+            return;
+        }
+        let Some(pipeline) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        let mut scale = String::from("none");
+        if let Some(Root::Table(table)) = self.roots_ref(false).first()
+            && let Some(View::Constant(address, size)) = crate::descriptor::view(table.wrapping_add(64))
+        {
+            let mut matrix = [0u8; 64];
+            if size >= 128 && crate::host::read_into(address.wrapping_add(64) as *const u8, &mut matrix) {
+                let w: Vec<f32> = matrix.as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect();
+                scale = format!("{size} bytes, canvas {:.0}x{:.0}", 2.0 / w[0], -2.0 / w[5]);
+            }
+        }
+        let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
+        let views: Vec<String> = self.viewports.iter().map(|v| format!("{}+{} {}x{}", v.TopLeftX, v.TopLeftY, v.Width, v.Height)).collect();
+        let text = format!("{hashes:?} viewports {views:?} targets {} triangle {} constants {scale}", self.targets.len(), count == 3 && instances == 1);
+        static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let mut said = SAID.lock().unwrap();
+        if said.len() < 2000 && said.insert(text.clone()) {
+            tracing::info!("1440p census: {text}");
+        }
+    }
+
     /// With a 1440p output (`VICTORY_NATIVE_1440P=1`, set by the runner when
     /// it patches the image for it): the frontend's last triangle is drawn
     /// in output pixels, but some screens project it against the legacy
@@ -4083,9 +4115,11 @@ impl State {
             return None;
         }
         // Why a frontend draw is left as it is: the first 40 said.
-        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        // Why a frontend draw is left as it is: each different reason said once.
+        static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
         let why = |text: String| {
-            if SAID.fetch_add(1, Ordering::Relaxed) < 40 {
+            let mut said = SAID.lock().unwrap();
+            if said.len() < 200 && said.insert(text.clone()) {
                 tracing::info!("frontend draw left as it is: {text}");
             }
         };
