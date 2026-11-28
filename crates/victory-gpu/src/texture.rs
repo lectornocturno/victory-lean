@@ -250,6 +250,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let Some(buffer) = host.uav_buffer(bytes[0]) else {
                     return false;
                 };
+                crate::memcount::tag(&buffer, crate::memcount::Kind::AliasCopy, bytes[0]);
                 crate::host::name(&buffer, || {
                     format!(
                         "alias copy {}x{} f{} to f{}",

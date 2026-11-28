@@ -1793,6 +1793,9 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
 struct Counted {
     /// Not reset since it was made.
     fresh: std::sync::atomic::AtomicBool,
+    /// The memory count's period the list was last reset in
+    /// (`crate::memcount::list_reset`).
+    last: std::sync::atomic::AtomicU64,
 }
 
 impl Counted {
@@ -1801,6 +1804,7 @@ impl Counted {
         LISTS[3].fetch_add(1, Ordering::Relaxed);
         Counted {
             fresh: std::sync::atomic::AtomicBool::new(true),
+            last: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1920,6 +1924,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         return Some(chunk);
     }
     let (buffer, data) = host.upload_buffer(size)?;
+    crate::memcount::tag(&buffer, crate::memcount::Kind::ListScratch, size);
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
@@ -4129,6 +4134,7 @@ impl Host {
             (|| {
                 let allocator: ID3D12CommandAllocator =
                     self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                crate::memcount::allocator(&allocator);
                 let list: ID3D12GraphicsCommandList =
                     self.device
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
@@ -4152,6 +4158,7 @@ impl Host {
             let allocator: ID3D12CommandAllocator = self
                 .device
                 .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            crate::memcount::allocator(&allocator);
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
                 0,
                 D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -4375,7 +4382,9 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
+                let bytes = crate::shadow::card_hash_bytes(size);
+                let before = self.uav_buffer(bytes)?;
+                crate::memcount::tag(&before, crate::memcount::Kind::CardHashes, bytes);
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
@@ -4403,6 +4412,7 @@ impl Host {
             let recorded = unsafe {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
+                    crate::memcount::allocator_reset();
                     list.Reset(allocator, None)?;
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
@@ -4579,6 +4589,7 @@ impl Host {
             let recorded = unsafe {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
+                    crate::memcount::allocator_reset();
                     list.Reset(allocator, None)?;
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
@@ -4661,6 +4672,7 @@ impl Host {
         let copying = relay_copy().then(|| unsafe {
             (|| -> windows::core::Result<(Prelude, ID3D12CommandQueue)> {
                 let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                crate::memcount::allocator(&allocator);
                 let list: ID3D12GraphicsCommandList =
                     self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
                 list.Close()?;
@@ -4845,6 +4857,7 @@ impl Host {
         let ran = unsafe {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
+                    crate::memcount::allocator_reset();
                 list.Reset(&allocator, None)?;
                 for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
                     list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
@@ -5172,6 +5185,7 @@ impl Host {
             let ran = unsafe {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
+                    crate::memcount::allocator_reset();
                     list.Reset(allocator, None)?;
                     for &(i, lo, hi, at) in &pieces {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
@@ -6507,6 +6521,8 @@ impl HostList {
             }
         }
         // SAFETY: the list is not executing.
+        crate::memcount::allocator_reset();
+        crate::memcount::list_reset(&self._alive.last);
         let reset = unsafe {
             self.allocator
                 .Reset()
@@ -6922,6 +6938,7 @@ impl HostList {
         // for); the textures are live.
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
+                crate::memcount::allocator_reset();
                 list.Reset(allocator, None)?;
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
@@ -7281,6 +7298,7 @@ impl HostList {
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = host()?.uav_buffer(256)?;
+        crate::memcount::tag(&buffer, crate::memcount::Kind::IndirectBudget, 256);
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -7362,6 +7380,7 @@ impl HostList {
             .max(needed)
             .next_multiple_of(64 << 10);
         let buffer = host()?.uav_buffer(alloc)?;
+        crate::memcount::tag(&buffer, crate::memcount::Kind::IndirectScratch, alloc);
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
@@ -7384,6 +7403,7 @@ impl HostList {
         if buffer == args.0.len() {
             let size = u64::from(BATCHES * JOBS * SLOT);
             let made = host()?.uav_buffer(size)?;
+            crate::memcount::tag(&made, crate::memcount::Kind::BatchPlace, size);
             name(&made, || format!("indirect batches {size:#x}"));
             args.0.push(made);
         }
@@ -8875,6 +8895,11 @@ impl Host {
         {
             crate::book::made(b, || "an upload buffer".into());
         }
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::memcount::tag(b, crate::memcount::Kind::OtherUpload, size);
+        }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
@@ -9319,6 +9344,7 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
+                    crate::memcount::swap_chain(BUFFERS, width, height);
                     tracing::info!(
                         width,
                         height,
@@ -9579,6 +9605,7 @@ impl Host {
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
+            crate::memcount::swap_chain(BUFFERS, width, height);
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
@@ -9880,6 +9907,11 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::memcount::tag(b, crate::memcount::Kind::OtherMapped, size);
+        }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
@@ -9929,6 +9961,11 @@ impl Host {
             crate::book::made(b, || "an unordered access buffer".into());
         }
         let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::memcount::tag(b, crate::memcount::Kind::OtherCard, size);
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {

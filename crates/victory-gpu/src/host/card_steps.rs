@@ -1293,6 +1293,7 @@ impl Host {
             return Some(own);
         }
         let between = self.uav_buffer(BETWEEN)?;
+        crate::memcount::tag(&between, crate::memcount::Kind::CardSteps, BETWEEN);
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
         Some(Own { list, between })

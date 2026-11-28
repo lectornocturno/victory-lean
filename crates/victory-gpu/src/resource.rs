@@ -538,6 +538,7 @@ fn twin_texture(
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
+        crate::memcount::tag(&buffer, crate::memcount::Kind::StencilThrough, bytes);
         Some(buffer)
     } else {
         None
