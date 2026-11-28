@@ -1474,6 +1474,7 @@ impl State {
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
+            crate::shownull::dropped(crate::shownull::DrawDrop::Other);
             return false;
         }
         if p.rects && self.topology != RECTANGLES {
@@ -1481,21 +1482,26 @@ impl State {
             once!("a rectangle pipeline drawn with another topology");
         }
         if !self.bind(list, p, false) {
+            crate::shownull::dropped(crate::shownull::DrawDrop::Bind);
             return false;
         }
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
         let mut count = 0;
+        // (Show-null: slots bound null, the title's none / not found.)
+        let (mut title_none, mut not_found) = (0u32, 0u32);
         for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
             if p.slots & 1 << slot == 0 {
                 continue;
             }
             count = slot + 1;
             if v.address == 0 || v.size == 0 {
+                title_none |= 1 << slot;
                 continue;
             }
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                not_found |= 1 << slot;
                 continue;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
@@ -1504,6 +1510,9 @@ impl State {
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                 StrideInBytes: v.stride,
             };
+        }
+        if (title_none | not_found) != 0 && crate::shownull::on() {
+            crate::shownull::vertex_null(title_none, not_found);
         }
         // SAFETY: an open list; the views name live host buffers.
         unsafe {
@@ -1514,6 +1523,7 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                crate::shownull::dropped(crate::shownull::DrawDrop::Index);
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
@@ -2803,6 +2813,8 @@ impl State {
                     memcount_slot(heap, host, index, crate::memcount::Want::Away);
                     // Streamed out: what the slot showed is let go.
                     host.texture_slot_gone(index);
+                    #[cfg(feature = "diagnostics")]
+                    show_null_slot(heap, host, index, crate::shownull::Why::Away);
                     host.texture_slot_later(index, write, frame, most);
                     continue;
                 }
@@ -2918,6 +2930,8 @@ impl State {
                     refused += 1;
                     #[cfg(feature = "diagnostics")]
                     memcount_slot(heap, host, index, crate::memcount::Want::Room);
+                    #[cfg(feature = "diagnostics")]
+                    show_null_slot(heap, host, index, crate::shownull::Why::Room);
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
@@ -5350,6 +5364,23 @@ fn budget_targets(
     match first.or(depth) {
         Some((width, height, format)) => crate::host::budget::signature(width, height, colours, depth.is_some(), format),
         None => 0,
+    }
+}
+
+/// `VICTORY_SHOW_NULL=1`: slot `index`, which the texture pass looked at,
+/// gets no card copy for `why`: if it shows nothing, `why`'s stand-in.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn show_null_slot(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    index: u32,
+    why: crate::shownull::Why,
+) {
+    if !crate::shownull::on() {
+        return;
+    }
+    if let Some(view) = heap.handle(index).and_then(crate::descriptor::view) {
+        host.show_null_repaint(index, &view, why);
     }
 }
 

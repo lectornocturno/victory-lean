@@ -399,9 +399,146 @@ fn neutral() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
+/// `VICTORY_SHOW_NULL=1`: the opaque 1x1 RGBA8 stand-in of `why`'s colour
+/// in `shape` (0: 2D, 1: 2D array of 6 slices, for arrays and cubes, 2: 3D).
+fn solid(why: crate::shownull::Why, shape: usize) -> Option<&'static ID3D12Resource> {
+    static MADE: [[std::sync::OnceLock<Option<ID3D12Resource>>; 3]; crate::shownull::WHYS] =
+        [const { [const { std::sync::OnceLock::new() }; 3] }; crate::shownull::WHYS];
+    MADE[why as usize][shape].get_or_init(|| make_solid(why.rgba(), shape)).as_ref()
+}
+
+fn make_solid(rgba: [u8; 4], shape: usize) -> Option<ID3D12Resource> {
+    const PITCH: u64 = 512;
+    let host = host()?;
+    let device = &host.device;
+    let slices: u32 = if shape == 1 { 6 } else { 1 };
+    let (from, data) = host.upload_buffer(PITCH * u64::from(slices))?;
+    // SAFETY: the buffer's mapping; plain creation and recording, waited
+    // for before what it names goes.
+    unsafe {
+        for s in 0..slices as usize {
+            std::ptr::copy_nonoverlapping(rgba.as_ptr(), data.add(s * PITCH as usize), 4);
+        }
+        let mut made: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: if shape == 2 { D3D12_RESOURCE_DIMENSION_TEXTURE3D } else { D3D12_RESOURCE_DIMENSION_TEXTURE2D },
+                    Width: 1,
+                    Height: 1,
+                    DepthOrArraySize: slices as u16,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )
+            .ok()?;
+        let made = made?;
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
+            .ok()?;
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
+        for s in 0..slices {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&made),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: s },
+            };
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: u64::from(s) * PITCH,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: 1,
+                    Height: 1,
+                    Depth: 1,
+                    RowPitch: 256,
+                },
+            };
+            let source = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&from),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            };
+            list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+        }
+        list.Close().ok()?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
+        queue.Signal(&fence, 1).ok()?;
+        // (Without an event: this waits.)
+        fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
+        Some(made)
+    }
+}
+
+/// Whether DXGI format `format` is read as integers.
+fn integer_format(format: u32) -> bool {
+    matches!(format, 3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 22 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 47 | 50 | 52 | 57 | 59 | 62 | 64)
+}
+
+/// `VICTORY_SHOW_NULL=1`: writes the stand-in of this thread's null-write
+/// reason ([`crate::shownull::with`]) at `at` for a shader view of the
+/// title description `words`, instead of a null view. False: left null
+/// (the caller writes the null view).
+fn paint_null(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    use crate::shownull::{Left, left};
+    let (why, index) = crate::shownull::context();
+    if integer_format(crate::resource::pc_format(words[0])) {
+        left(Left::Integer);
+        return false;
+    }
+    let srv = |dimension, anonymous| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: dimension,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: anonymous,
+    };
+    let (shape, desc) = match words[1] {
+        4 => (0, srv(D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+        })),
+        5 => (1, srv(D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 6, ..Default::default() },
+        })),
+        9 => (1, srv(D3D12_SRV_DIMENSION_TEXTURECUBE, D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            TextureCube: D3D12_TEXCUBE_SRV { MipLevels: 1, ..Default::default() },
+        })),
+        10 => (1, srv(D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV { MipLevels: 1, NumCubes: 1, ..Default::default() },
+        })),
+        8 => (2, srv(D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() },
+        })),
+        _ => {
+            left(Left::Kind);
+            return false;
+        }
+    };
+    let (Some(texture), Some(host)) = (solid(why, shape), host()) else {
+        left(Left::Failed);
+        return false;
+    };
+    super::viewcache::srv(&host.device, Some(texture), Some(&desc), at);
+    crate::shownull::painted(why, index);
+    true
+}
+
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
 /// view is a 2D texture's or an array's; else a null one of its kind.
+/// (`VICTORY_SHOW_NULL=1`: the stand-in of the caller's reason for every
+/// kind, held by no slot record, so lateness waits go on.)
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    if crate::shownull::on() {
+        null_for(view, at);
+        return None;
+    }
     const TEXTURE2D: u32 = 4;
     const TEXTURE2D_ARRAY: u32 = 5;
     let dimension = view_dimension(view);
@@ -2268,9 +2405,24 @@ impl HostHeap {
         {
             crate::memcount::blank(crate::memcount::Blank::StreamedOut, view_dimension(&view));
         }
-        self.unmake(index);
+        crate::shownull::with(crate::shownull::Why::Away, index, || self.unmake(index));
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
+    }
+
+    /// `VICTORY_SHOW_NULL=1`: the texture pass made no copy for title slot
+    /// `index` (its view `view`) for `why` (room, or memory not mapped);
+    /// if the slot shows nothing, it shows `why`'s stand-in from now on.
+    pub(crate) fn show_null_repaint(&self, index: u32, view: &View, why: crate::shownull::Why) {
+        if !crate::shownull::on() || self.sampler || !is_texture_view(view) || is_null_view(view) {
+            return;
+        }
+        let _made = self.made.lock(index);
+        if self.made.get(index) != Some(0) {
+            return;
+        }
+        crate::shownull::with(why, index, || null_for(view, self.at(index)));
+        self.put(index);
     }
 
     /// Whether host slot `index` shows the placed texture the title's record
@@ -2336,7 +2488,8 @@ impl HostHeap {
                 note_before(index, shown, "neutral");
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
-                let kept = neutral_for(&view, self.at(index));
+                let kept =
+                    crate::shownull::with(crate::shownull::Why::Waiting, index, || neutral_for(&view, self.at(index)));
                 crate::memcount::blank(crate::memcount::Blank::ShowAfter, view_dimension(&view));
                 self.put(index);
                 self.clear_twin(index);
@@ -2629,9 +2782,14 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        // (Show-null: the caller's reason, white if it set none.)
+        let (why, _) = crate::shownull::context();
         match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.at(index)),
-            None => null_view(self.at(index)),
+            Some(view) => crate::shownull::with(why, index, || null_for(&view, self.at(index))),
+            None => {
+                crate::shownull::left(crate::shownull::Left::NoDesc);
+                null_view(self.at(index));
+            }
         }
         self.put(index);
         self.clear_twin(index);
@@ -2655,7 +2813,7 @@ impl HostHeap {
                 {
                     crate::memcount::blank(crate::memcount::Blank::Stale, view_dimension(&view));
                 }
-                self.unmake(slot);
+                crate::shownull::with(crate::shownull::Why::Other, slot, || self.unmake(slot));
             }
         }
     }
@@ -2888,7 +3046,7 @@ impl HostHeap {
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
         if kept.is_none() {
-            null_for(view, self.at(index));
+            crate::shownull::with(crate::shownull::Why::CannotMake, index, || null_for(view, self.at(index)));
             if crate::memcount::on() && is_texture_view(view) && !is_null_view(view) {
                 crate::memcount::blank(crate::memcount::Blank::CannotMake, view_dimension(view));
             }
@@ -2968,6 +3126,7 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
+            crate::shownull::left(crate::shownull::Left::NoDesc);
             null_view(self.at(index));
             self.put(index);
             self.write_stride(index, 0);
@@ -3598,7 +3757,8 @@ impl HostHeap {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
             if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
+                let why = if later { crate::shownull::Why::Waiting } else { crate::shownull::Why::CannotMake };
+                crate::shownull::with(why, index, || null_for(&view, self.at(index)));
                 if crate::memcount::on() && is_texture_view(&view) {
                     if waiting.is_some() {
                         crate::memcount::blank(crate::memcount::Blank::NotMade, view_dimension(&view));
@@ -5019,9 +5179,26 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
         // cubes), not always 2D.
-        View::Shader(_, Some(desc)) => return null_like(desc, at),
+        View::Shader(r, Some(desc)) => {
+            if crate::shownull::on() {
+                if *r == 0 {
+                    crate::shownull::left(crate::shownull::Left::TitleNull);
+                } else if paint_null(desc, at) {
+                    return;
+                }
+            }
+            return null_like(desc, at);
+        }
         View::Placed(false, _, desc) => {
-            return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
+            let words = desc[..10].try_into().unwrap_or(&[0; 10]);
+            if crate::shownull::on() && paint_null(words, at) {
+                return;
+            }
+            return null_like(words, at);
+        }
+        View::Shader(r, None) if crate::shownull::on() => {
+            crate::shownull::left(if *r == 0 { crate::shownull::Left::TitleNull } else { crate::shownull::Left::NoDesc });
+            return null_view(at);
         }
         View::Constant(..) => {
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();

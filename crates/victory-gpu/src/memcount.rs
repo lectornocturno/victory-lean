@@ -1195,7 +1195,11 @@ pub(crate) fn more_lines(used: [[u64; 2]; 3], alive_other: u64, idle: [[u64; 2];
         GRAY_NOW.load(Ordering::Relaxed),
         GRAY_MOST.swap(GRAY_NOW.load(Ordering::Relaxed), Ordering::Relaxed),
     );
-    Some(vec![out, blank, lateness_line(secs), placed_line(secs), pass_line(secs), legs_line(secs)])
+    let mut lines = vec![out, blank, lateness_line(secs), placed_line(secs), pass_line(secs), legs_line(secs)];
+    if crate::shownull::on() {
+        lines.push(crate::shownull::line(secs));
+    }
+    Some(lines)
 }
 
 /// Where the current period began ([`crate::host::moment`]'s tenths).
