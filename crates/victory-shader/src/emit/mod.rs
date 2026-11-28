@@ -561,7 +561,9 @@ pub fn emit(
                 [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
                     | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
             );
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
+        // `VICTORY_WAVE_WIDE_SKIP` ([`wide_skipped`]): programs named there never take this
+        // form, whatever the switch says.
+        let wide_on = !wide_skipped(&c.digest) && wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
@@ -694,6 +696,37 @@ pub fn emit(
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+}
+
+/// `VICTORY_WAVE_WIDE_SKIP=<hex>[,<hex>...]`: whether the container's digest (the 16 bytes
+/// after `DXBC`, in hex) starts with one of the listed prefixes (8 hex digits at least; shorter
+/// ones are ignored). Such a program does not take the wave-wide form ([`widen`]) even with
+/// `VICTORY_WAVE_WIDE=1`, and keeps the form it has without the switch: a way to keep a
+/// program that loses the card in that form out of it while the others take it. Part of the
+/// translation: the shader cache keys on it.
+fn wide_skipped(digest: &[u8; 16]) -> bool {
+    static SKIP: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let skip = SKIP.get_or_init(|| parse_wide_skip(std::env::var("VICTORY_WAVE_WIDE_SKIP").ok().as_deref()));
+    digest_listed(skip, digest)
+}
+
+/// [`wide_skipped`]'s list: lower-case hex prefixes of 8 digits or more. Pure, for testing.
+fn parse_wide_skip(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or("")
+        .split([',', ' ', ';'])
+        .map(|v| v.trim().to_ascii_lowercase().trim_start_matches("0x").to_string())
+        .filter(|v| v.len() >= 8 && v.len() <= 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect()
+}
+
+/// Whether `digest` in hex starts with one of `list`. Pure, for testing.
+fn digest_listed(list: &[String], digest: &[u8; 16]) -> bool {
+    if list.is_empty() {
+        return false;
+    }
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    list.iter().any(|p| hex.starts_with(p.as_str()))
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -1210,6 +1243,24 @@ mod tests {
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_wave_wide_skip_list_matches_digest_prefixes_only() {
+        let digest = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0, 0, 0, 0, 0, 0, 0, 0x42,
+        ];
+        assert!(parse_wide_skip(None).is_empty());
+        assert!(!digest_listed(&parse_wide_skip(None), &digest));
+        // too short, not hex, or too long: ignored
+        assert!(parse_wide_skip(Some("0123,zz234567,0123456789abcdef0000000000000000042")).is_empty());
+        let list = parse_wide_skip(Some(" 0x012345AB , ffffffff;89abcdef"));
+        assert_eq!(list, ["012345ab", "ffffffff", "89abcdef"]);
+        assert!(!digest_listed(&list, &digest));
+        assert!(digest_listed(&parse_wide_skip(Some("ffffffff,0X01234567")), &digest));
+        // a prefix, not anywhere in the digest
+        assert!(!digest_listed(&parse_wide_skip(Some("89abcdef")), &digest));
+        assert!(digest_listed(&parse_wide_skip(Some("0123456789abcdef0000000000000042")), &digest));
     }
     use super::container::SigElement;
     use super::shader::Shader;
