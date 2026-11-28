@@ -9,8 +9,13 @@ use windows::core::Interface;
 
 use super::*;
 
-/// Submissions stamped (three frames have some hundred and twenty).
+/// Lists made ahead, a ring: three frames have some hundred and twenty
+/// submissions. A slot taken again is that many submissions later, long
+/// after the card ran the one before; its times are kept aside first.
 const MOST: usize = 1024;
+/// Submissions stamped in one recording (the frame budget's take up to
+/// 120 frames).
+const MOST_KEPT: usize = 16384;
 
 struct Stamps {
     /// The first half the lists that go ahead, then those that go behind.
@@ -30,6 +35,9 @@ unsafe impl Sync for Stamps {}
 
 static STAMPS: OnceLock<Option<Stamps>> = OnceLock::new();
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+/// The card's ticks of the submissions whose slots were taken again, by
+/// place (0: not run).
+static KEPT: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
 /// Makes the lists, before the recording begins.
 pub(crate) fn timeline_ready() {
@@ -51,19 +59,45 @@ pub(super) fn take() -> Option<usize> {
         return None;
     }
     let at = NEXT.fetch_add(1, Ordering::Relaxed);
-    (at < MOST).then_some(at)
+    if at >= MOST_KEPT {
+        return None;
+    }
+    if at >= MOST
+        && let Some(Some(stamps)) = STAMPS.get()
+    {
+        // The slot's last submission ran long ago: its times are kept, the
+        // slot is cleared for this one.
+        let ring = at % MOST;
+        // SAFETY: the mapping holds twice `MOST` tick counts; the card wrote
+        // this slot's some hundreds of submissions ago.
+        let was = unsafe {
+            let back = stamps.back as *mut u64;
+            let was = (back.add(ring).read_volatile(), back.add(MOST + ring).read_volatile());
+            back.add(ring).write_volatile(0);
+            back.add(MOST + ring).write_volatile(0);
+            was
+        };
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let place = at - MOST;
+        if kept.len() <= place {
+            kept.resize(place + 1, (0, 0));
+        }
+        kept[place] = was;
+    }
+    Some(at)
 }
 
 /// The list that goes ahead of the submission at `at`, and the one behind.
 pub(super) fn lists(at: usize) -> Option<(ID3D12CommandList, ID3D12CommandList)> {
     let stamps = STAMPS.get()?.as_ref()?;
-    Some((stamps.lists[at].clone(), stamps.lists[MOST + at].clone()))
+    let ring = at % MOST;
+    Some((stamps.lists[ring].clone(), stamps.lists[MOST + ring].clone()))
 }
 
 /// By place, from when to when a submission ran on the card, in ticks of
 /// the PC's counter. Once the card has run them.
 pub(crate) fn timeline_stamps() -> Vec<(u64, u64)> {
-    times(NEXT.load(Ordering::Relaxed).min(MOST))
+    times(NEXT.load(Ordering::Relaxed).min(MOST_KEPT))
 }
 
 /// The stamps are used from the first again, for the next timeline.
@@ -73,6 +107,7 @@ pub(crate) fn timeline_restart() {
         // them some frames ago.
         unsafe { std::ptr::write_bytes(stamps.back as *mut u8, 0, 16 * MOST) };
     }
+    KEPT.lock().unwrap_or_else(|e| e.into_inner()).clear();
     NEXT.store(0, Ordering::Relaxed);
 }
 
@@ -100,10 +135,18 @@ fn times(taken: usize) -> Vec<(u64, u64)> {
         passed => pc.saturating_sub(pc0) as f64 / passed as f64,
     };
     let place = |ticks: u64| (pc0 as f64 + (ticks as f64 - card0 as f64) * rate) as u64;
+    let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     (0..taken)
-        .map(|at| match (back[at], back[MOST + at]) {
-            (0, _) | (_, 0) => (0, 0),
-            (from, to) => (place(from), place(to)),
+        .map(|at| {
+            // Moved aside when the slot was taken again, or still in it.
+            let raw = match at + MOST < taken {
+                true => kept.get(at).copied().unwrap_or((0, 0)),
+                false => (back[at % MOST], back[MOST + at % MOST]),
+            };
+            match raw {
+                (0, _) | (_, 0) => (0, 0),
+                (from, to) => (place(from), place(to)),
+            }
         })
         .collect()
 }

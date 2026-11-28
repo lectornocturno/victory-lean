@@ -1210,6 +1210,10 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// What the list holds, and its card times, for the frame budget
+    /// ([`budget`]).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) contents: budget::Contents,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -3770,6 +3774,8 @@ pub(crate) mod upcheck;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
+pub(crate) mod budget;
+#[cfg(feature = "diagnostics")]
 pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 
 #[cfg(test)]
@@ -4098,6 +4104,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
         let list = self.make_list();
+        #[cfg(feature = "diagnostics")]
+        if let Ok(list) = &list {
+            budget::begin(list);
+        }
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -4197,6 +4207,8 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                contents: budget::Contents::default(),
             })
         }
     }
@@ -4471,12 +4483,23 @@ impl Host {
                         }
                     }
                     list.Close()?;
+                    #[allow(unused_mut)]
+                    let mut sent: Vec<Option<ID3D12CommandList>> = vec![Some(list.cast()?)];
                     #[cfg(feature = "diagnostics")]
                     if let Some([front, behind]) = self.stamp_lists(spans::Kind::Send) {
-                        self.queue.ExecuteCommandLists(&[Some(front), Some(list.cast()?), Some(behind)]);
-                        return Ok(());
+                        sent.insert(0, Some(front));
+                        sent.push(Some(behind));
                     }
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    #[cfg(feature = "diagnostics")]
+                    let own = budget::own_stamp();
+                    #[cfg(feature = "diagnostics")]
+                    if let Some((ahead, behind)) = own.and_then(stamps::lists) {
+                        sent.insert(0, Some(ahead));
+                        sent.push(Some(behind));
+                    }
+                    self.queue.ExecuteCommandLists(&sent);
+                    #[cfg(feature = "diagnostics")]
+                    budget::own("send", own);
                     Ok(())
                 })()
             };
@@ -4846,10 +4869,21 @@ impl Host {
                 let stamped = self.stamp_lists(spans::Kind::Fetch);
                 #[cfg(not(feature = "diagnostics"))]
                 let stamped: Option<[ID3D12CommandList; 2]> = None;
-                match stamped {
-                    Some([front, behind]) => self.queue.ExecuteCommandLists(&[Some(front), lists[0].clone(), Some(behind)]),
-                    None => self.queue.ExecuteCommandLists(&lists),
+                #[allow(unused_mut)]
+                let mut fetched: Vec<Option<ID3D12CommandList>> = match stamped {
+                    Some([front, behind]) => vec![Some(front), lists[0].clone(), Some(behind)],
+                    None => lists.to_vec(),
+                };
+                #[cfg(feature = "diagnostics")]
+                let own = budget::own_stamp();
+                #[cfg(feature = "diagnostics")]
+                if let Some((ahead, behind)) = own.and_then(stamps::lists) {
+                    fetched.insert(0, Some(ahead));
+                    fetched.push(Some(behind));
                 }
+                self.queue.ExecuteCommandLists(&fetched);
+                #[cfg(feature = "diagnostics")]
+                budget::own("fetch", own);
                 let after = *order;
                 drop(order);
                 self.card_sent();
@@ -5143,7 +5177,18 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    #[allow(unused_mut)]
+                    let mut sent: Vec<Option<ID3D12CommandList>> = vec![Some(list.cast()?)];
+                    #[cfg(feature = "diagnostics")]
+                    let own = budget::own_stamp();
+                    #[cfg(feature = "diagnostics")]
+                    if let Some((ahead, behind)) = own.and_then(stamps::lists) {
+                        sent.insert(0, Some(ahead));
+                        sent.push(Some(behind));
+                    }
+                    self.queue.ExecuteCommandLists(&sent);
+                    #[cfg(feature = "diagnostics")]
+                    budget::own("card back", own);
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
@@ -5726,12 +5771,18 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        #[cfg(feature = "diagnostics")]
+        let mut preludes = 0usize;
         for list in runs {
             let uploads =
                 list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
+                #[cfg(feature = "diagnostics")]
+                {
+                    preludes += 1;
+                }
             }
             lists.push(list.list.cast().ok());
         }
@@ -5777,6 +5828,8 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
+        #[cfg(feature = "diagnostics")]
+        let compared = card.as_ref().is_some_and(|c| c.check.is_some());
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             #[cfg(feature = "diagnostics")]
             let stamps = self.stamp_lists(spans::Kind::Compare);
@@ -5830,6 +5883,8 @@ impl Host {
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
+            #[cfg(feature = "diagnostics")]
+            budget::submitted(*submitted, stamp, runs, preludes, compared);
             self.card_sent();
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
@@ -5885,6 +5940,10 @@ impl Host {
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
+                #[cfg(feature = "diagnostics")]
+                if i == 0 {
+                    budget::submitted(*submitted, stamp, runs, preludes, compared);
+                }
                 match waited {
                     Ok(()) => {
                         working(false);
@@ -6389,6 +6448,8 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        budget::close(self);
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -6454,6 +6515,8 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        #[cfg(feature = "diagnostics")]
+        budget::begin(self);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }

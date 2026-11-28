@@ -474,6 +474,10 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// The render and depth targets set, for the frame budget
+    /// (`crate::host::budget::signature`; 0: none known, or no capture).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) budget_targets: u64,
 }
 
 impl Drop for State {
@@ -1184,6 +1188,10 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
+        #[cfg(feature = "diagnostics")]
+        {
+            self.budget_targets = if crate::host::budget::counting() { budget_targets(&views, dsv.as_ref()) } else { 0 };
+        }
         let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
@@ -5038,5 +5046,44 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+/// The frame budget's word for a target set: the size of the first colour
+/// target (else of the depth target) at the view's mip, how many colour
+/// targets, whether there is a depth target, and the format.
+#[cfg(feature = "diagnostics")]
+fn budget_targets(
+    views: &[(
+        Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+        Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC>,
+    )],
+    dsv: Option<&(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, crate::descriptor::RtvRecord)>,
+) -> u64 {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let colours = views.iter().filter(|v| v.0.is_some()).count();
+    let first = views.iter().find_map(|(texture, desc)| {
+        let mip = desc.as_ref().map_or(0, |d| match d.ViewDimension {
+            // SAFETY: the union's member for that dimension.
+            D3D12_RTV_DIMENSION_TEXTURE2D => unsafe { d.Anonymous.Texture2D.MipSlice },
+            // SAFETY: as above.
+            D3D12_RTV_DIMENSION_TEXTURE2DARRAY => unsafe { d.Anonymous.Texture2DArray.MipSlice },
+            _ => 0,
+        });
+        texture.map(|t| crate::host::budget::size_of(t, mip))
+    });
+    let depth = dsv.map(|(texture, record)| {
+        let mip = record.depth_desc().map_or(0, |d| match d.ViewDimension {
+            // SAFETY: the union's member for that dimension.
+            D3D12_DSV_DIMENSION_TEXTURE2D => unsafe { d.Anonymous.Texture2D.MipSlice },
+            // SAFETY: as above.
+            D3D12_DSV_DIMENSION_TEXTURE2DARRAY => unsafe { d.Anonymous.Texture2DArray.MipSlice },
+            _ => 0,
+        });
+        crate::host::budget::size_of(texture, mip)
+    });
+    match first.or(depth) {
+        Some((width, height, format)) => crate::host::budget::signature(width, height, colours, depth.is_some(), format),
+        None => 0,
     }
 }

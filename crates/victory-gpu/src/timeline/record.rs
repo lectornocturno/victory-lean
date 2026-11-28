@@ -59,8 +59,11 @@ struct Slot {
 }
 
 /// Events kept, and stacks.
-const EVENTS: usize = 1 << 20;
-const STACKS: usize = 1 << 16;
+/// (A frame at 4K has some 30,000 events: room for 70 such frames. The
+/// buffers are made at the first recording; pages never written cost
+/// nothing.)
+const EVENTS: usize = 1 << 21;
+const STACKS: usize = 1 << 18;
 /// Return addresses of a stack.
 pub(super) const DEPTH: usize = 14;
 
@@ -71,7 +74,7 @@ static STACK: AtomicPtr<[usize; DEPTH]> = AtomicPtr::new(std::ptr::null_mut());
 static NEXT_STACK: AtomicUsize = AtomicUsize::new(0);
 
 /// [`ticks`] per second.
-pub(super) fn frequency() -> u64 {
+pub(crate) fn frequency() -> u64 {
     static TICKS: OnceLock<u64> = OnceLock::new();
     *TICKS.get_or_init(|| {
         let mut ticks = 0;
@@ -443,6 +446,27 @@ struct Asked {
     after: Vec<f64>,
     frames: u64,
     started: std::time::Instant,
+    /// Frame budget captures (`VICTORY_BUDGET=<folder>`): a recording
+    /// begins whenever this file appears (its text the capture's label), as
+    /// often as asked, each written to a file of its own in the folder.
+    trigger: Option<std::path::PathBuf>,
+}
+
+/// How often the trigger file is looked for.
+const TRIGGER_EVERY: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// A label as a part of a file name: letters, digits, `-` and `_`, at most
+/// 24 of them.
+fn label_of(text: &str) -> String {
+    let label: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(24)
+        .collect();
+    if label.is_empty() { "capture".into() } else { label }
 }
 
 /// `<from s>[+<from s>..],<frames>,<file>`, or a file alone.
@@ -464,8 +488,24 @@ fn asked() -> Option<&'static Asked> {
     static ASKED: OnceLock<Option<Asked>> = OnceLock::new();
     ASKED
         .get_or_init(|| {
-            let file = std::env::var_os("VICTORY_TIMELINE").filter(|v| !v.is_empty())?;
             let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<f64>().ok());
+            if let Some(folder) = std::env::var_os("VICTORY_BUDGET").filter(|v| !v.is_empty()) {
+                let folder = std::path::PathBuf::from(folder);
+                let trigger = std::env::var_os("VICTORY_BUDGET_TRIGGER")
+                    .filter(|v| !v.is_empty())
+                    .map_or_else(|| folder.join("trigger"), std::path::PathBuf::from);
+                let frames = number("VICTORY_BUDGET_FRAMES").map_or(40, |n| n as u64).clamp(2, 120);
+                let _ = std::fs::create_dir_all(&folder);
+                tracing::info!(folder = %folder.display(), trigger = %trigger.display(), frames, "frame budget captures on request (VICTORY_BUDGET)");
+                return Some(Asked {
+                    file: folder.join("budget.json"),
+                    after: Vec::new(),
+                    frames,
+                    started: std::time::Instant::now(),
+                    trigger: Some(trigger),
+                });
+            }
+            let file = std::env::var_os("VICTORY_TIMELINE").filter(|v| !v.is_empty())?;
             let text = file.to_string_lossy();
             let (when, file) = parse(&text);
             let (after, frames) = when.unwrap_or_else(|| {
@@ -479,6 +519,7 @@ fn asked() -> Option<&'static Asked> {
                 after,
                 frames: frames.clamp(1, 60),
                 started: std::time::Instant::now(),
+                trigger: None,
             })
         })
         .as_ref()
@@ -498,6 +539,10 @@ struct Stage {
     made: usize,
     writing: bool,
     before: Option<super::report::Threads>,
+    /// Frame budget captures: the label of the one asked for, and when the
+    /// trigger was last looked for.
+    label: Option<String>,
+    looked: Option<std::time::Instant>,
 }
 
 /// The title's present came back.
@@ -512,26 +557,55 @@ pub(crate) fn presented() {
         made: 0,
         writing: false,
         before: None,
+        label: None,
+        looked: None,
     });
     let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&after) = asked.after.get(stage.made) else {
-        return;
+    let after = match &asked.trigger {
+        Some(trigger) => {
+            if stage.writing {
+                return;
+            }
+            if stage.label.is_none() {
+                // At most every `TRIGGER_EVERY`: one look for a file.
+                if stage.looked.is_some_and(|t| t.elapsed() < TRIGGER_EVERY) {
+                    return;
+                }
+                stage.looked = Some(std::time::Instant::now());
+                let Ok(text) = std::fs::read_to_string(trigger) else {
+                    return;
+                };
+                let _ = std::fs::remove_file(trigger);
+                stage.label = Some(label_of(&text));
+            }
+            0.0
+        }
+        None => {
+            let Some(&after) = asked.after.get(stage.made) else {
+                return;
+            };
+            if stage.writing || asked.started.elapsed().as_secs_f64() < after {
+                return;
+            }
+            after
+        }
     };
-    if stage.writing || asked.started.elapsed().as_secs_f64() < after {
-        return;
-    }
     if !stage.ready {
         // The buffers, the card's lists and the threads' clocks take a
         // while: the recording begins two frames later.
         stage.ready = true;
         make_room();
         crate::host::timeline_ready();
+        crate::host::budget::ready();
         return;
     }
     if !stage.began {
         stage.began = true;
         stage.before = Some(super::report::Threads::now());
-        tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (VICTORY_TIMELINE)");
+        match &stage.label {
+            Some(label) => tracing::info!(label = %label, frames = asked.frames, "a frame budget capture begins (VICTORY_BUDGET)"),
+            None => tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (VICTORY_TIMELINE)"),
+        }
         begin();
         if std::thread::Builder::new().name("victory-sample".into()).spawn(sample).is_err() {
             tracing::warn!("the timeline is without samples of the title's threads");
@@ -547,9 +621,11 @@ pub(crate) fn presented() {
     stage.writing = true;
     let before = stage.before.take().unwrap_or_default();
     // Several recordings: a file each.
-    let file = match asked.after.len() {
-        1 => asked.file.clone(),
-        _ => {
+    let budget = stage.label.take();
+    let file = match (&budget, asked.after.len()) {
+        (Some(label), _) => asked.file.with_file_name(format!("budget-{:02}-{label}.json", stage.made + 1)),
+        (None, 1) => asked.file.clone(),
+        (None, _) => {
             let end = asked.file.extension().map_or("json".into(), |e| e.to_string_lossy().into_owned());
             asked.file.with_extension(format!("{after:.0}.{end}"))
         }
@@ -560,10 +636,15 @@ pub(crate) fn presented() {
         // The spans under way at the last present end first.
         std::thread::sleep(std::time::Duration::from_millis(250));
         let data = end();
-        super::report::write(&file, data, &before, &after, crate::host::timeline_stamps());
+        crate::host::budget::stop();
+        let stamps = crate::host::timeline_stamps();
+        match budget {
+            Some(_) => super::report::write_budget(&file, data, &before, &after, &stamps),
+            None => super::report::write(&file, data, &before, &after, stamps),
+        }
         crate::host::timeline_restart();
         let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
-        (stage.began, stage.frames, stage.writing) = (false, 0, false);
+        (stage.began, stage.frames, stage.writing, stage.ready) = (false, 0, false, asked.trigger.is_none() && stage.ready);
         stage.made += 1;
     };
     if std::thread::Builder::new().name("victory-timeline".into()).spawn(write).is_err() {

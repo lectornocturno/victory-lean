@@ -11,6 +11,9 @@ use super::record::{COPY_QUEUE, DEPTH, Data, Event, Kind, frequency};
 pub(super) struct Threads {
     /// By number: its processor cycles so far, its name, where it started.
     all: HashMap<u32, (u64, String, usize)>,
+    /// By number: its processor time so far (kernel and user, 100 ns
+    /// units), which the system keeps where cycles are not counted.
+    times: HashMap<u32, u64>,
     /// The processor's clock and the performance counter then.
     cycles: u64,
     ticks: u64,
@@ -63,6 +66,12 @@ impl Threads {
                     if !thread.is_null() {
                         let (mut cycles, mut start, mut name) = (0, 0usize, std::ptr::null_mut());
                         QueryThreadCycleTime(thread, &mut cycles);
+                        let mut t = [windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+                        let [created, exited, kernel, user] = &mut t;
+                        if windows_sys::Win32::System::Threading::GetThreadTimes(thread, created, exited, kernel, user) != 0 {
+                            let time = |f: &windows_sys::Win32::Foundation::FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
+                            threads.times.insert(entry.th32ThreadID, time(&t[2]) + time(&t[3]));
+                        }
                         NtQueryInformationThread(thread, START, (&raw mut start).cast(), 8, std::ptr::null_mut());
                         let mut text = String::new();
                         if GetThreadDescription(thread, &mut name) >= 0 && !name.is_null() {
@@ -788,6 +797,101 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
     match written {
         Ok(()) => tracing::info!(file = %file.display(), summary = %beside.display(), events, lost, "the timeline is written"),
         Err(e) => tracing::warn!(error = %e, file = %file.display(), "the timeline could not be written"),
+    }
+}
+
+/// Writes a frame budget capture (`VICTORY_BUDGET`): beside `file` (a
+/// `.json` name) the summary (`.txt`), every event as a table
+/// (`.events.tsv`), the threads with their processor time (`.threads.tsv`)
+/// and the card's side (`.card.tsv`, `crate::host::budget`); the Chrome trace
+/// itself only with `VICTORY_BUDGET_CHROME=1`. Times in microseconds from the
+/// first event.
+pub(super) fn write_budget(file: &std::path::Path, data: Data, before: &Threads, after: &Threads, stamps: &[(u64, u64)]) {
+    use std::io::Write as _;
+    let mut names = Names::new();
+    let (count, lost) = (data.events.len(), data.lost);
+    let trace = Trace::new(data.events, stamps);
+    let origin = trace.events.first().map_or(0, |e| e.t0);
+    let us = |t: u64| (t as f64 - origin as f64) * 1e6 / frequency() as f64;
+    let stem = file.with_extension("");
+    let beside = |end: &str| {
+        let mut name = stem.clone().into_os_string();
+        name.push(end);
+        std::path::PathBuf::from(name)
+    };
+    let mut text = summary(&trace, &mut names, &data.stacks, before, after);
+    if lost > 0 {
+        let _ = writeln!(text, "\n{lost} events were lost: the buffer was full");
+    }
+    let written = (|| -> std::io::Result<()> {
+        std::fs::write(beside(".txt"), &text)?;
+        // The events.
+        let mut out = std::io::BufWriter::new(std::fs::File::create(beside(".events.tsv"))?);
+        writeln!(out, "# victory frame budget, events, v1: kind thread start_us dur_us name a b where; lost {lost}")?;
+        // Where samples were: ours (by function), the system's (by module), or
+        // elsewhere (the title's code).
+        let mut wheres: HashMap<u64, String> = HashMap::new();
+        for e in &trace.events {
+            if e.kind == Kind::Wake {
+                continue;
+            }
+            let at = match e.kind {
+                Kind::Sample => wheres
+                    .entry(e.a)
+                    .or_insert_with(|| match Names::module(e.a as usize) {
+                        (_, _, true) => format!("ours:{}", names.of(e.a as usize).replace(['\t', '\n'], " ")),
+                        (file, _, false) if file != "?" => format!("system:{file}"),
+                        _ => "title".into(),
+                    })
+                    .clone(),
+                _ => String::new(),
+            };
+            let (a, b) = match e.kind {
+                // Ticks inside the calls, as microseconds.
+                Kind::Calls => (e.a, e.b.saturating_mul(1_000_000) / frequency()),
+                _ => (e.a, e.b),
+            };
+            writeln!(
+                out,
+                "{:?}\t{}\t{:.1}\t{:.1}\t{}\t{a}\t{b}\t{at}",
+                e.kind,
+                e.thread,
+                us(e.t0),
+                (e.t1.saturating_sub(e.t0)) as f64 * 1e6 / frequency() as f64,
+                e.name.replace(['\t', '\n'], " ")
+            )?;
+        }
+        out.flush()?;
+        // The threads: processor time during the capture.
+        let rate = (after.cycles.saturating_sub(before.cycles)) as f64 / ms(after.ticks.saturating_sub(before.ticks)).max(1e-9);
+        let mut out = std::io::BufWriter::new(std::fs::File::create(beside(".threads.tsv"))?);
+        writeln!(
+            out,
+            "# victory frame budget, threads, v1: thread ran_ms name; over {:.1} ms",
+            ms(after.ticks.saturating_sub(before.ticks))
+        )?;
+        for (&id, t) in &after.all {
+            let ran = t.0.saturating_sub(before.all.get(&id).map_or(t.0, |b| b.0)) as f64 / rate.max(1e-9);
+            // (Cycles are not counted under Wine: then the system's times.)
+            let ran = match (after.times.get(&id), before.times.get(&id)) {
+                (Some(&a), Some(&b)) if ran <= 0.0 => a.saturating_sub(b) as f64 / 1e4,
+                _ => ran,
+            };
+            let name = if t.1.is_empty() { names.of(t.2 + 1) } else { t.1.clone() };
+            writeln!(out, "{id}\t{ran:.2}\t{}", name.replace(['\t', '\n'], " "))?;
+        }
+        out.flush()?;
+        if std::env::var_os("VICTORY_BUDGET_CHROME").is_some_and(|v| v == "1") {
+            let mut out = std::io::BufWriter::new(std::fs::File::create(file)?);
+            chrome(&trace, &mut names, &data.stacks, after, &mut out)?;
+            out.flush()?;
+        }
+        Ok(())
+    })();
+    crate::host::budget::write(&beside(".card.tsv"), origin, stamps);
+    match written {
+        Ok(()) => tracing::info!(file = %stem.display(), events = count, lost, "the frame budget capture is written"),
+        Err(e) => tracing::warn!(error = %e, file = %stem.display(), "the frame budget capture could not be written"),
     }
 }
 

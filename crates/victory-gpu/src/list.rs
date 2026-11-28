@@ -870,6 +870,8 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    budget_note(this, crate::host::budget::Op::Copy);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -902,6 +904,8 @@ fn unlike(dst: This, src: This) -> bool {
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    budget_note(this, crate::host::budget::Op::Copy);
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
@@ -992,6 +996,8 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    budget_note(this, crate::host::budget::Op::Copy);
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
@@ -1275,6 +1281,8 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    budget_note(this, crate::host::budget::Op::Resolve);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -1351,6 +1359,8 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    budget_note(this, crate::host::budget::Op::Clear);
     #[cfg(windows)]
     {
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
@@ -1401,6 +1411,8 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    budget_note(this, crate::host::budget::Op::Clear);
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
@@ -1440,6 +1452,8 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    budget_note(this, crate::host::budget::Op::Copy);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && dst != 0
@@ -1474,7 +1488,11 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     count_dispatch();
     #[cfg(windows)]
-    with_state(this, |list, s| s.dispatch(list, x, y, z, flags));
+    with_state(this, |list, s| {
+        #[cfg(feature = "diagnostics")]
+        crate::host::budget::note(list, crate::host::budget::Op::Dispatch);
+        s.dispatch(list, x, y, z, flags)
+    });
     #[cfg(not(windows))]
     let _ = (this, x, y, z, flags);
 }
@@ -1783,12 +1801,18 @@ mod state {
     ) {
         super::count_draw();
         with_state(this, |list, s| {
+            #[cfg(feature = "diagnostics")]
+            crate::host::budget::draw(list, crate::host::budget::Op::Draw, s.budget_targets);
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
+        with_state(this, |list, s| {
+            #[cfg(feature = "diagnostics")]
+            crate::host::budget::note(list, crate::host::budget::Op::Dispatch);
+            s.dispatch(list, x, y, z, 0)
+        });
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -1798,7 +1822,11 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| {
+            #[cfg(feature = "diagnostics")]
+            crate::host::budget::draw(list, crate::host::budget::Op::Draw, s.budget_targets);
+            s.dispatch_mesh(list, x)
+        });
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -1816,7 +1844,11 @@ mod state {
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| {
+            #[cfg(feature = "diagnostics")]
+            crate::host::budget::draw(list, crate::host::budget::Op::Draw, s.budget_targets);
+            s.dispatch_mesh(list, x)
+        });
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -1828,6 +1860,8 @@ mod state {
     ) {
         super::count_draw();
         with_state(this, |list, s| {
+            #[cfg(feature = "diagnostics")]
+            crate::host::budget::draw(list, crate::host::budget::Op::Draw, s.budget_targets);
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -1859,6 +1893,17 @@ mod state {
     pub(super) use super::ignored_state as topology;
     pub(super) use super::ignored_state as vertex_buffers;
     pub(super) use super::ignored_state as viewports;
+}
+
+/// The frame budget counts `op` on the list's host list, if a capture runs.
+#[cfg(all(windows, feature = "diagnostics"))]
+#[inline(always)]
+fn budget_note(this: This, op: crate::host::budget::Op) {
+    if crate::host::budget::counting()
+        && let Some(list) = host_list(this)
+    {
+        crate::host::budget::note(list, op);
+    }
 }
 
 fn count_draw() {
@@ -1906,6 +1951,11 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
+            #[cfg(feature = "diagnostics")]
+            match kind == DISPATCH {
+                true => crate::host::budget::note(list, crate::host::budget::Op::IndirectDispatch),
+                false => crate::host::budget::draw(list, crate::host::budget::Op::IndirectDraw, s.budget_targets),
+            }
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
