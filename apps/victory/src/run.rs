@@ -79,7 +79,18 @@ pub fn run(
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
         println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
-        cfg.cache_subdir(if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" })?
+        // Interface scale candidates (`VICTORY_UI_FIX=canvas[,anchor]`, off).
+        let ui_fix = std::env::var("VICTORY_UI_FIX").ok().filter(|v| !v.trim().is_empty());
+        let ui = match ui_fix {
+            Some(parts) => {
+                let applied = native_1440p::prepare_interface(&mut prepared, &parts)?;
+                println!("display        interface scale for the output: {}", applied.join(", "));
+                format!("-ui-{}", applied.join("-"))
+            }
+            None => String::new(),
+        };
+        let folder = if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" };
+        cfg.cache_subdir(&format!("{folder}{ui}"))?
     } else if let Some(scale) = std::env::var("VICTORY_SCENE_SCALE").ok().and_then(|v| v.trim().parse::<f32>().ok()) {
         // The stock 4K output with a smaller scene (`VICTORY_SCENE_SCALE=0.5`:
         // a 1920x1080 scene; stock is 2/3).

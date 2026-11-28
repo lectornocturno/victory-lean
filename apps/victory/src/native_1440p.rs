@@ -75,6 +75,67 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     Ok((render_width, render_height))
 }
 
+/// The interface's own scale in the title, candidates (`VICTORY_UI_FIX`, off
+/// by default; with the 1440p output only). The title lays its interface out
+/// for a 3840x2160 output and scales it by the height of its canvas over
+/// 2160 (`canvas`: the interface scene's scale, recomputed when the canvas
+/// size or the interface size settings change), and in one layout by the
+/// smaller of width over 3840 and height over 2160 (`anchor`). With the
+/// 1440p output the interface comes out 1.5 times too large: each candidate
+/// makes its reference size 1.5 times larger (2160 to 3240, 3840 to 5760),
+/// so that the scale is the output's over 4K, as on the stock image at 4K.
+/// The new constant goes into unreachable padding after the function (int3
+/// bytes, checked), and the load is pointed at it; the load and the
+/// constant it read are checked against the stock bytes first.
+const CANVAS_SCALE_LOAD: u32 = 0x058e_9c17;
+const CANVAS_SCALE_STOCK: [u8; 8] = [0xc5, 0xfa, 0x59, 0x35, 0xe5, 0x09, 0x87, 0x00];
+const CANVAS_SCALE_CAVE: u32 = 0x058e_9cc8;
+const ANCHOR_WIDTH_LOAD: u32 = 0x005c_624d;
+const ANCHOR_WIDTH_STOCK: [u8; 8] = [0xc5, 0xba, 0x59, 0x05, 0xab, 0x43, 0xb9, 0x05];
+const ANCHOR_HEIGHT_LOAD: u32 = 0x005c_6255;
+const ANCHOR_HEIGHT_STOCK: [u8; 8] = [0xc5, 0xb2, 0x59, 0x0d, 0xa7, 0x43, 0xb9, 0x05];
+const ANCHOR_CAVE: u32 = 0x005c_63c8;
+
+/// Applies the interface scale candidates `parts` names (`canvas`,
+/// `anchor`, comma separated) to an image `prepare` has patched; returns
+/// the names applied. Nothing is written if a field differs from stock.
+pub(super) fn prepare_interface(image: &mut PreparedImage, parts: &str) -> Result<Vec<&'static str>> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the interface scale is only known for the retail build {RETAIL_BUILD}"
+    );
+    let parts: Vec<&str> = parts.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
+    for part in &parts {
+        ensure!(matches!(*part, "canvas" | "anchor"), "unknown interface scale part {part} (canvas, anchor)");
+    }
+    let factor = 3840.0f32 / WIDTH as f32;
+    let mut loads: Vec<(u32, [u8; 8], f32, u32)> = Vec::new();
+    let mut applied = Vec::new();
+    if parts.contains(&"canvas") {
+        loads.push((CANVAS_SCALE_LOAD, CANVAS_SCALE_STOCK, 1.0 / 2160.0, CANVAS_SCALE_CAVE));
+        applied.push("canvas");
+    }
+    if parts.contains(&"anchor") {
+        loads.push((ANCHOR_WIDTH_LOAD, ANCHOR_WIDTH_STOCK, 1.0 / 3840.0, ANCHOR_CAVE));
+        loads.push((ANCHOR_HEIGHT_LOAD, ANCHOR_HEIGHT_STOCK, 1.0 / 2160.0, ANCHOR_CAVE + 4));
+        applied.push("anchor");
+    }
+    // Every field checked before any is written.
+    for &(load, stock, value, cave) in &loads {
+        ensure!(*field::<8>(image, load)? == stock, "unexpected interface scale load");
+        let disp = i32::from_le_bytes(stock[4..].try_into()?);
+        let target = load.wrapping_add(8).wrapping_add_signed(disp);
+        ensure!(*field::<4>(image, target)? == value.to_le_bytes(), "unexpected interface scale constant");
+        ensure!(*field::<4>(image, cave)? == [0xcc; 4], "interface scale padding is not free");
+    }
+    for &(load, _, value, cave) in &loads {
+        *field::<4>(image, cave)? = (value / factor).to_le_bytes();
+        let disp = (cave as i32) - (load as i32 + 8);
+        field::<8>(image, load)?[4..].copy_from_slice(&disp.to_le_bytes());
+    }
+    Ok(applied)
+}
+
 /// The stock 3840x2160 output with the scene drawn at `scale` of it (stock:
 /// 2/3, a 2560x1440 scene): only the temporal scene scale is changed, the
 /// title's own temporal pass still scales the scene up to the output and the
@@ -128,5 +189,33 @@ mod tests {
             // Patched once, the image is no longer the stock one: refused.
             assert!(prepare(&mut image, render_1080p).is_err());
         }
+    }
+
+    /// With the retail executable (as above): each interface load reads a
+    /// constant 1.5 times smaller than stock, from padding that was int3;
+    /// a second application is refused; an unknown part writes nothing.
+    #[test]
+    fn interface_scale_loads_read_the_output_reference() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let mut image = victory_loader::prepare(&bytes).unwrap();
+        prepare(&mut image, true).unwrap();
+        let before = image.bytes.clone();
+        assert!(prepare_interface(&mut image, "canvas,bogus").is_err());
+        assert!(image.bytes == before);
+        assert_eq!(prepare_interface(&mut image, "canvas, anchor").unwrap(), ["canvas", "anchor"]);
+        let read = |image: &mut PreparedImage, load: u32| {
+            let at = *field::<8>(image, load).unwrap();
+            let disp = i32::from_le_bytes(at[4..].try_into().unwrap());
+            f32::from_le_bytes(*field::<4>(image, load.wrapping_add(8).wrapping_add_signed(disp)).unwrap())
+        };
+        assert_eq!(read(&mut image, CANVAS_SCALE_LOAD), 1.0 / 2160.0 / 1.5);
+        assert_eq!(read(&mut image, ANCHOR_WIDTH_LOAD), 1.0 / 3840.0 / 1.5);
+        assert_eq!(read(&mut image, ANCHOR_HEIGHT_LOAD), 1.0 / 2160.0 / 1.5);
+        // Only the load's address operand changed, the instruction is kept.
+        assert_eq!(field::<8>(&mut image, CANVAS_SCALE_LOAD).unwrap()[..4], CANVAS_SCALE_STOCK[..4]);
+        assert!(prepare_interface(&mut image, "canvas").is_err());
     }
 }
