@@ -75,6 +75,22 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     Ok((render_width, render_height))
 }
 
+/// The stock 3840x2160 output with the scene drawn at `scale` of it (stock:
+/// 2/3, a 2560x1440 scene): only the temporal scene scale is changed, the
+/// title's own temporal pass still scales the scene up to the output and the
+/// interface keeps its stock layout. Returns the scene's size.
+pub(super) fn prepare_scene_scale(image: &mut PreparedImage, scale: f32) -> Result<(u32, u32)> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the scene scale is only known for the retail build {RETAIL_BUILD}"
+    );
+    ensure!((0.25..=1.0).contains(&scale), "scene scale {scale} outside 0.25..=1");
+    let field = field::<4>(image, TEMPORAL_SCALE)?;
+    ensure!(*field == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
+    *field = scale.to_le_bytes();
+    Ok(((3840.0 * scale) as u32, (2160.0 * scale) as u32))
+}
+
 fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8; N]> {
     let offset = image.info.rva_to_file_offset(rva).context("display profile field missing")? as usize;
     image

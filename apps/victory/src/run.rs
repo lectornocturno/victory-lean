@@ -80,6 +80,13 @@ pub fn run(
         }
         println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
         cfg.cache_subdir(if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" })?
+    } else if let Some(scale) = std::env::var("VICTORY_SCENE_SCALE").ok().and_then(|v| v.trim().parse::<f32>().ok()) {
+        // The stock 4K output with a smaller scene (`VICTORY_SCENE_SCALE=0.5`:
+        // a 1920x1080 scene; stock is 2/3).
+        anyhow::ensure!(matches!(console, Console::SeriesX), "the scene scale needs the Series X profile");
+        let (w, h) = native_1440p::prepare_scene_scale(&mut prepared, scale)?;
+        println!("display        3840x2160 SDR, scene {w}x{h} (VICTORY_SCENE_SCALE={scale})");
+        cfg.cache_subdir(&format!("images/scene-{w}x{h}"))?
     } else {
         cfg.cache_subdir("images")?
     };
