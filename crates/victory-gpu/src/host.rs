@@ -3738,6 +3738,7 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    crate::cast::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
@@ -5568,6 +5569,9 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        if crate::cast::mode() != 0 {
+            crate::cast::ready();
+        }
         #[cfg(feature = "diagnostics")]
         let called = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -6471,6 +6475,15 @@ impl HostList {
     pub(crate) fn has_recorded_work(&self) -> bool {
         !self.deferred().copies.is_empty()
             || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Whether a title texture's host copy is in `wanted` (a host state) in
+    /// this list already (used in it, and nothing moved it since).
+    pub(crate) fn is_in(&self, resource: crate::object::This, wanted: u32) -> bool {
+        let Some(copy) = crate::resource::host_copy(resource) else { return false };
+        let wanted = legal_for(copy.flags(), wanted);
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        states.get(&(std::sync::Arc::as_ptr(&copy) as usize)).is_some_and(|s| s.1 == wanted)
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this

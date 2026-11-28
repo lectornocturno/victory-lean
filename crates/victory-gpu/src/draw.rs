@@ -1553,6 +1553,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        crate::cast::draw_begins();
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -4677,8 +4678,48 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            let mut cast_read = false;
+            let aliased = crate::resource::alias_of(*resource as This).is_some_and(|source| {
+                // Read through the written texture (`crate::cast`): its
+                // copy only when asked for, it in a state shaders read.
+                if crate::cast::reads_source(*resource, source as usize) {
+                    #[cfg(feature = "diagnostics")]
+                    let check = crate::cast::check_now();
+                    #[cfg(not(feature = "diagnostics"))]
+                    let check = false;
+                    // (As the copy alone was made: at the list's first read
+                    // and after the written texture was used in another way.)
+                    let read_already = list.is_in(source, SHADER_RESOURCE);
+                    #[cfg(feature = "diagnostics")]
+                    if check && read_already {
+                        crate::cast::check_skipped();
+                    }
+                    let copy = (crate::cast::copies_too() || check) && !read_already;
+                    if copy && crate::texture::alias(list, *resource as This, source) {
+                        #[cfg(feature = "diagnostics")]
+                        if check {
+                            crate::cast::check(list, *resource as This, source);
+                        }
+                    }
+                    crate::cast::read(copy);
+                    // A draw that also writes it (a view of it with unordered
+                    // access, before or after this one) keeps it in that
+                    // state: no flip back and forth within the draw.
+                    if !crate::cast::written_in_draw(source as usize) {
+                        crate::list::ensure_state(list, source, SHADER_RESOURCE);
+                    }
+                    cast_read = !copy;
+                    true
+                } else {
+                    crate::texture::alias(list, *resource as This, source)
+                }
+            });
+            // Read through the written texture with no copy: the view's own
+            // host texture is neither made nor moved (it holds nothing
+            // anyone reads).
+            if cast_read {
+                return;
+            }
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0
@@ -4724,6 +4765,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             crate::capture::note_target(*resource as This);
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
+            crate::cast::written(*resource);
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);

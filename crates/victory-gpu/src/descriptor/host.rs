@@ -4187,6 +4187,25 @@ fn make_twinned(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
+            // A view placed over the memory of a texture the host writes, in
+            // another format: the written texture, through a view in that
+            // format, where it is castable (`crate::cast`).
+            if crate::cast::mode() != 0
+                && let Some(source) = crate::resource::alias_of(resource)
+                && let Some(words) = desc
+            {
+                let wanted = srv_desc(words);
+                if let Some(texture) = crate::cast::slot_texture(resource as usize, source as usize, wanted.Format) {
+                    super::viewcache::srv(device, Some(&texture), Some(&wanted), at);
+                    return Some(Some(texture));
+                }
+            } else if crate::cast::mode() != 0
+                && let Some(words) = desc
+            {
+                // A slot on the view's own texture, in a format a written
+                // texture could be read in: that view keeps its copies.
+                crate::cast::own_slot(resource as usize, srv_desc(words).Format);
+            }
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;
                 // The title's views of textures with a stencil plane, as it
