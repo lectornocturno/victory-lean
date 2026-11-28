@@ -266,6 +266,9 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    if std::env::var_os("VICTORY_NATIVE_REGS").is_some() {
+        eprintln!("NATIVE stage {:?} wave64 {} vgprs {}", native.stage, native.wave64, native.vgprs);
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every

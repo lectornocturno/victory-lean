@@ -940,6 +940,7 @@ impl Player {
             .max(1);
         let (frame, roots) = (&self.frame, &self.roots);
         let (swapped, kept) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (same, differ) = (AtomicUsize::new(0), AtomicUsize::new(0));
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
@@ -959,6 +960,13 @@ impl Player {
                                 std::fs::read(dir.join(format!("{hash}.dxil"))).ok()
                             });
                             taken.set(taken.get() || other.is_some());
+                            if let Some(o) = &other {
+                                if recorded(i).as_ref() == Some(o) {
+                                    same.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    differ.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
                             other.or_else(|| recorded(i))
                         });
                         if taken.get() && m.is_err() {
@@ -984,10 +992,12 @@ impl Player {
         }
         if shaders.is_some() {
             let n = format!(
-                "{} of {} pipelines made with shaders of the folder given, {} refused with them (as recorded)",
+                "{} of {} pipelines made with shaders of the folder given, {} refused with them (as recorded); shaders taken: {} the same bytes as recorded, {} other",
                 swapped.into_inner(),
                 self.frame.pipelines.len(),
-                kept.into_inner()
+                kept.into_inner(),
+                same.into_inner(),
+                differ.into_inner()
             );
             self.note(n);
         }
@@ -3241,11 +3251,11 @@ impl Player {
     /// is slower) where there are others.
     fn detail(&self, built: &Sends, stamps: &[Vec<u64>], o: &Options, report: &mut Report) {
         let mut kinds: BTreeMap<&str, (Vec<f64>, u32)> = BTreeMap::new();
-        let mut shaders: HashMap<u32, (Vec<f64>, u32)> = HashMap::new();
+        let mut shaders: HashMap<(u32, &str), (Vec<f64>, u32)> = HashMap::new();
         let loops = if stamps.len() > 2 { &stamps[1..] } else { stamps };
         for stamps in loops {
             let mut of_kind: BTreeMap<&str, (f64, u32)> = BTreeMap::new();
-            let mut of_shader: HashMap<u32, (f64, u32)> = HashMap::new();
+            let mut of_shader: HashMap<(u32, &str), (f64, u32)> = HashMap::new();
             for l in built.steps.iter().flat_map(|(_, l)| l) {
                 let mut before = stamps[l.first as usize];
                 for &(at, kind, pso) in &l.stamps {
@@ -3254,7 +3264,7 @@ impl Player {
                     let k = of_kind.entry(kind).or_default();
                     *k = (k.0 + ms, k.1 + 1);
                     if pso != NONE {
-                        let s = of_shader.entry(pso).or_default();
+                        let s = of_shader.entry((pso, kind)).or_default();
                         *s = (s.0 + ms, s.1 + 1);
                     }
                 }
@@ -3277,15 +3287,15 @@ impl Player {
             .map(|(k, (ms, n))| (k.to_owned(), ms, n))
             .collect();
         report.categories.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let mut all: Vec<(f64, u32, u32)> = shaders
+        let mut all: Vec<(f64, u32, (u32, &str))> = shaders
             .into_iter()
-            .map(|(pso, (ms, n))| (ms, n, pso))
+            .map(|(key, (ms, n))| (ms, n, key))
             .collect();
         all.sort_by(|a, b| b.0.total_cmp(&a.0));
         all.truncate(o.top);
         report.shaders = all
             .into_iter()
-            .map(|(ms, n, pso)| {
+            .map(|(ms, n, (pso, kind))| {
                 let name = match self.objects.get(&(pso & !COPY_TO)).filter(|_| pso & COPY_TO != 0) {
                     Some(o) => {
                         let r = &self.frame.resources[o.index];
@@ -3293,7 +3303,7 @@ impl Player {
                     }
                     None => self.pipeline_name(pso),
                 };
-                (ms, n, name)
+                (ms, n, format!("{name} <{kind}>"))
             })
             .collect();
     }

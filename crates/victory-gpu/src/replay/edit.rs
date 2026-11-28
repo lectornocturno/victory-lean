@@ -1022,9 +1022,12 @@ pub fn experiment(
             bump("duplicated graphics work");
             out.push(c.clone());
         }
-        if !ours && compute_work && has("dup-c") {
+        if !ours && compute_work && (has("dup-c") || has("dup-c-bar")) {
             bump("duplicated compute work");
             out.push(c.clone());
+            if has("dup-c-bar") {
+                out.push(Cmd::Barriers { all: vec![Barrier::Uav { flags: 0, res: NONE }] });
+            }
         }
         out.push(c);
         if !ours && compute_work && uavc > 0 {
