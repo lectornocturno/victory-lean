@@ -1891,7 +1891,11 @@ unsafe extern "system" fn copy_descriptors(
 unsafe extern "system" fn execute(this: Ptr, n: u32, lists: *const Ptr) {
     // SAFETY: `n` closed lists, as D3D12 asks; the state is the queue's.
     unsafe {
-        let go = || own!(this, ID3D12CommandQueue_Vtbl.ExecuteCommandLists)(this, n, lists);
+        // The host gets the lists with their own tables (`hook::bare`).
+        let go = || {
+            let all = if lists.is_null() { &[][..] } else { std::slice::from_raw_parts(lists, n as usize) };
+            hook::bare(all, || own!(this, ID3D12CommandQueue_Vtbl.ExecuteCommandLists)(this, n, lists))
+        };
         let Some(r) = recorder().filter(|_| !ours()) else {
             return go();
         };

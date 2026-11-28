@@ -150,6 +150,40 @@ pub(super) unsafe fn ours(this: *mut c_void) -> bool {
     MADE.lock().unwrap_or_else(|e| e.into_inner()).contains(&at)
 }
 
+/// Runs `f` while the objects that point at shims of ours point at their
+/// own tables, then points them at their shims again. For calls that hand
+/// the objects to a host which tells its own objects by their table's
+/// address (vkd3d-proton takes a command list whose table is not its own
+/// for no list at all, and reads through a null pointer).
+///
+/// # Safety
+/// `objects` are live COM objects (or null) no other thread calls meanwhile.
+pub(super) unsafe fn bare<R>(objects: &[*mut c_void], f: impl FnOnce() -> R) -> R {
+    let mut swapped: Vec<(*mut c_void, usize)> = Vec::new();
+    {
+        let made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        for &o in objects {
+            if o.is_null() || swapped.iter().any(|s| s.0 == o) {
+                continue;
+            }
+            // SAFETY: a live COM object starts with its table's address.
+            let at = unsafe { table(o) };
+            if made.contains(&at) {
+                // SAFETY: the object points into a shim; its first word is
+                // its table's address.
+                unsafe { o.cast::<*const usize>().write((*shim(o)).orig) };
+                swapped.push((o, at));
+            }
+        }
+    }
+    let r = f();
+    for (o, at) in swapped {
+        // SAFETY: as above; `at` is the shim's table it pointed at.
+        unsafe { o.cast::<usize>().write(at) };
+    }
+    r
+}
+
 /// After a method that may have set the object's table pointer anew: it
 /// points at its shim (`before`, where it pointed) again. A table it did
 /// not have before gets a shim of its own.
