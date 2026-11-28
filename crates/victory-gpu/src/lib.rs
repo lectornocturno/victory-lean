@@ -104,6 +104,8 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use capture::ask as capture_next_frame;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

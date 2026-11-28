@@ -1,5 +1,9 @@
 //! Diagnostics (`VICTORY_PAIR_SCAN`; off by default): at the given seconds
-//! after start (`VICTORY_PAIR_SCAN=30,90,150`), one pass over the title's
+//! after start (`VICTORY_PAIR_SCAN=30,90,150`), and with `notes` in the list
+//! each time a file `trigger` appears in the folder `VICTORY_PAIR_SCAN_DIR`
+//! names (gamelab writes it on a note starting with `scan`; the file's text
+//! is the pass's label, it is removed when taken, and the next presented
+//! frame is captured with it), one pass over the title's
 //! writable memory for adjacent width/height pairs of the 4K output
 //! (3840, 2160) and of the 1440p one (2560, 1440), as two 32-bit integers or
 //! two 32-bit floats. Each hit is logged with where it is (an offset in the
@@ -198,59 +202,94 @@ pub(crate) fn pass(base: usize, ranges: &[Range], mut found: impl FnMut(&Range, 
     counts
 }
 
-/// Starts the scans at the seconds `VICTORY_PAIR_SCAN` lists, if set.
+/// What asks for a pass: the seconds after start, and whether notes do.
+fn schedule(text: &str) -> (Vec<u64>, bool) {
+    let mut times: Vec<u64> = text.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+    times.sort_unstable();
+    let notes = text.split(',').any(|t| t.trim().eq_ignore_ascii_case("notes"));
+    (times, notes)
+}
+
+/// The label of a trigger waiting in `folder`, taking it (the file is
+/// removed); `None` if there is none.
+fn take_trigger(folder: &std::path::Path) -> Option<String> {
+    let path = folder.join("trigger");
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let label = text.trim();
+    Some(if label.is_empty() { "scan".to_owned() } else { label.chars().take(60).collect() })
+}
+
+/// One pass, logged with `label`.
+#[cfg(windows)]
+fn run_pass(base: usize, label: &str) {
+    let t = Instant::now();
+    let (ranges, total, skipped) = ranges(base);
+    let counts = pass(base, &ranges, |range, address, pair, words| {
+        if range.image {
+            tracing::info!("pair scan {label}: {} in the image at +{:#x}: {words}", pair.name(), address - base);
+        } else {
+            tracing::info!(
+                "pair scan {label}: {} at {address:#x} (region {:#x}, {} KB, +{:#x}): {words}",
+                pair.name(),
+                range.start,
+                range.len >> 10,
+                address - range.start
+            );
+        }
+    });
+    tracing::info!(
+        "pair scan {label}: {} ranges, {} MB private read-write scanned, {} MB left out; \
+         {} {}, {} {}, {} {}, {} {}; {:.1} s",
+        ranges.len(),
+        total >> 20,
+        skipped >> 20,
+        counts[0],
+        Pair::ALL[0].name(),
+        counts[1],
+        Pair::ALL[1].name(),
+        counts[2],
+        Pair::ALL[2].name(),
+        counts[3],
+        Pair::ALL[3].name(),
+        t.elapsed().as_secs_f32()
+    );
+}
+
+/// Starts the scans `VICTORY_PAIR_SCAN` asks for, if set.
 #[cfg(windows)]
 pub(crate) fn start(base: usize) {
     let Ok(text) = std::env::var("VICTORY_PAIR_SCAN") else {
         return;
     };
-    let mut times: Vec<u64> = text.split(',').filter_map(|t| t.trim().parse().ok()).collect();
-    times.sort_unstable();
-    if times.is_empty() || base == 0 {
+    let (mut times, notes) = schedule(&text);
+    let folder = std::env::var_os("VICTORY_PAIR_SCAN_DIR").map(std::path::PathBuf::from).filter(|_| notes);
+    if base == 0 || (times.is_empty() && folder.is_none()) {
         return;
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let began = Instant::now();
+        if let Some(folder) = &folder {
+            // A trigger left by an earlier run is not this run's.
+            let _ = std::fs::remove_file(folder.join("trigger"));
+        }
         let _ = std::thread::Builder::new().name("victory-pair-scan".into()).spawn(move || {
-            for (n, at) in times.into_iter().enumerate() {
-                let wait = Duration::from_secs(at).saturating_sub(began.elapsed());
-                std::thread::sleep(wait);
-                let t = Instant::now();
-                let (ranges, total, skipped) = ranges(base);
-                let counts = pass(base, &ranges, |range, address, pair, words| {
-                    if range.image {
-                        tracing::info!(
-                            "pair scan {n}: {} in the image at +{:#x}: {words}",
-                            pair.name(),
-                            address - base
-                        );
-                    } else {
-                        tracing::info!(
-                            "pair scan {n}: {} at {address:#x} (region {:#x}, {} KB, +{:#x}): {words}",
-                            pair.name(),
-                            range.start,
-                            range.len >> 10,
-                            address - range.start
-                        );
-                    }
-                });
-                tracing::info!(
-                    "pair scan {n} at {at} s: {} ranges, {} MB private read-write scanned, {} MB left out; \
-                     {} {}, {} {}, {} {}, {} {}; {:.1} s",
-                    ranges.len(),
-                    total >> 20,
-                    skipped >> 20,
-                    counts[0],
-                    Pair::ALL[0].name(),
-                    counts[1],
-                    Pair::ALL[1].name(),
-                    counts[2],
-                    Pair::ALL[2].name(),
-                    counts[3],
-                    Pair::ALL[3].name(),
-                    t.elapsed().as_secs_f32()
-                );
+            times.reverse();
+            loop {
+                let now = began.elapsed().as_secs();
+                if times.last().is_some_and(|&at| at <= now) {
+                    let at = times.pop().unwrap();
+                    run_pass(base, &format!("at {at} s"));
+                } else if let Some(label) = folder.as_deref().and_then(take_trigger) {
+                    #[cfg(feature = "diagnostics")]
+                    victory_gpu::capture_next_frame();
+                    run_pass(base, &format!("{label} ({:.0} s after start)", began.elapsed().as_secs_f32()));
+                } else if times.is_empty() && folder.is_none() {
+                    return;
+                } else {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
             }
         });
     });
@@ -259,6 +298,28 @@ pub(crate) fn start(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_and_seconds_are_read_from_the_variable() {
+        assert_eq!(schedule("90, 30,notes"), (vec![30, 90], true));
+        assert_eq!(schedule("NOTES"), (vec![], true));
+        assert_eq!(schedule("30"), (vec![30], false));
+    }
+
+    /// A trigger is taken once (its file removed) with its label; an empty
+    /// one is labelled `scan`; none waiting reads as none.
+    #[test]
+    fn a_trigger_is_taken_once_with_its_label() {
+        let folder = std::env::temp_dir().join(format!("pair-scan-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(take_trigger(&folder), None);
+        std::fs::write(folder.join("trigger"), "scan-t42\n").unwrap();
+        assert_eq!(take_trigger(&folder).as_deref(), Some("scan-t42"));
+        assert_eq!(take_trigger(&folder), None);
+        std::fs::write(folder.join("trigger"), "").unwrap();
+        assert_eq!(take_trigger(&folder).as_deref(), Some("scan"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 
     fn plant(buf: &mut [u8], at: usize, pair: Pair) {
         buf[at..at + 8].copy_from_slice(&pair.bytes());

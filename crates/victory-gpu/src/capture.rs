@@ -142,6 +142,31 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
+/// A capture asked for from outside (`ask`): set until a frame takes it.
+static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The frame that took the last request (it is asked about more than once).
+static ASKED_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Asks for the next presented frame to be saved (with a capture folder).
+pub fn ask() {
+    ASKED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether frame `n` takes a request made with [`ask`]; the same frame
+/// answers yes each time it is asked, the next one no.
+fn takes_request(n: u64) -> bool {
+    use std::sync::atomic::Ordering;
+    if ASKED_FRAME.load(Ordering::Acquire) == n {
+        return true;
+    }
+    if ASKED.swap(false, Ordering::AcqRel) {
+        ASKED_FRAME.store(n, Ordering::Release);
+        tracing::info!(frame = n, "frame captured on request");
+        return true;
+    }
+    false
+}
+
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
     // Before the world, with `VICTORY_CAPTURE_WORLD`: every 16th frame too
@@ -152,7 +177,7 @@ pub(crate) fn wanted(n: u64) -> bool {
     // run, so single frames cannot be compared between runs).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
-    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
+    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world || takes_request(n))
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
@@ -843,6 +868,20 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// One request is taken by one frame, which answers yes each time it is
+    /// asked; the next frame no; a new request by the next frame asked.
+    #[test]
+    fn a_request_is_taken_by_one_frame() {
+        assert!(!super::takes_request(10));
+        super::ask();
+        assert!(super::takes_request(11));
+        assert!(super::takes_request(11));
+        assert!(!super::takes_request(12));
+        super::ask();
+        assert!(super::takes_request(13));
+        assert!(!super::takes_request(14));
+    }
+
     #[test]
     fn crc_matches_the_png_check_value() {
         assert_eq!(super::crc32(b"IEND"), 0xae42_6082);
