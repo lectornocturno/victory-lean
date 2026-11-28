@@ -75,6 +75,10 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     Ok((render_width, render_height))
 }
 
+/// DEAD CANDIDATE, keep off: run ui-fix1 applied `canvas` and the frames did
+/// not change at all; the object it scales was already right (2/3 of its 4K
+/// value) without it.
+///
 /// The interface's own scale in the title, candidates (`VICTORY_UI_FIX`, off
 /// by default; with the 1440p output only). The title lays its interface out
 /// for a 3840x2160 output and scales it by the height of its canvas over

@@ -14,6 +14,8 @@
 mod host;
 mod image_watch;
 #[cfg(windows)]
+mod pair_scan;
+#[cfg(windows)]
 mod ui_size;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
