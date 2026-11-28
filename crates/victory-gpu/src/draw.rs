@@ -2556,10 +2556,17 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        // The card's memory as last asked by `VICTORY_ROOM` (once a pass).
+        let mut room_memory: Option<Option<(u64, u64)>> = None;
+        let mut room_smaller = 0u32;
+        crate::resource::reduce_next(None);
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`).
         if room {
             host.texture_slots_room(frame);
+            // Copies made smaller for want of room grow back
+            // (`VICTORY_ROOM`).
+            crate::resource::grow_reduced(memory);
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
@@ -2663,6 +2670,10 @@ impl State {
         }
         let mut served = true;
         for (index, write) in due {
+            // What `VICTORY_ROOM` lets be made smaller holds for this slot's
+            // texture only, to the end of this iteration whichever way it
+            // ends (`resource::reduce_next`).
+            let _reduce = crate::resource::ReduceScope;
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
                 break;
@@ -2780,10 +2791,60 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            crate::resource::reduce_next(None);
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
-                if !has_its_texture {
+                // `VICTORY_ROOM=1`: made without its largest levels instead
+                // (`resource::room_cut`), when it can be.
+                let smaller = (!has_its_texture && crate::resource::room_on())
+                    .then(|| {
+                        let view = heap.handle(index).and_then(crate::descriptor::view)?;
+                        let placed = crate::descriptor::host::placed_texture(&view);
+                        let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view)) else {
+                            return None;
+                        };
+                        let resource = resource as This;
+                        // (The share asked once a pass, and again every 32 made
+                        // smaller: it takes the pool's lock and the system's
+                        // memory query.)
+                        let share = *room_memory.get_or_insert_with(|| {
+                            crate::resource::room_shares(crate::host::host().and_then(|h| h.video_memory()))
+                        });
+                        crate::resource::room_cut(resource, share).map(|cut| (resource, cut))
+                    })
+                    .flatten();
+                // `VICTORY_ROOM=2`: a texture whose host copy holds what the
+                // view shows takes no more of the card: made as one already
+                // made from this view is.
+                let holds = !has_its_texture
+                    && smaller.is_none()
+                    && crate::resource::room_mode() == 2
+                    && heap.handle(index).and_then(crate::descriptor::view).is_some_and(|view| {
+                        let placed = crate::descriptor::host::placed_texture(&view);
+                        match placed.as_ref().unwrap_or(&view) {
+                            &View::Shader(resource, desc) => crate::resource::holds_view(
+                                resource as This,
+                                desc.map_or(0, |d| crate::resource::first_mip(&d)),
+                            ),
+                            _ => false,
+                        }
+                    });
+                if holds {
+                    crate::resource::ROOM[7].fetch_add(1, Ordering::Relaxed);
+                }
+                if !has_its_texture && smaller.is_none() && !holds {
+                    crate::resource::ROOM[6].fetch_add(1, Ordering::Relaxed);
+                }
+                if holds {
+                } else if smaller.is_some() {
+                    crate::resource::reduce_next(smaller);
+                    // (Asked again every 32 made smaller: each takes room.)
+                    room_smaller += 1;
+                    if room_smaller.is_multiple_of(32) {
+                        room_memory = None;
+                    }
+                } else if !has_its_texture {
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
@@ -2798,8 +2859,8 @@ impl State {
                     }
                     continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
+                let n = if has_its_texture { HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
+                if n == 1 || (n > 0 && n.is_multiple_of(500)) {
                     tracing::info!(
                         so_far = n,
                         slot = index,
@@ -2942,6 +3003,9 @@ impl State {
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
                 readable(list, sampled.kind, view);
                 crate::texture::PICKING.set(None);
+                // `VICTORY_ROOM_CHECK`: a copy made smaller is read back
+                // after this list's uploads (prelude or in the list).
+                crate::texture::room_check_slot(list, resource);
             }
             // A failed or deferred staging allocation leaves this slot due.
             // Publishing it or marking it served would lose the only retry for

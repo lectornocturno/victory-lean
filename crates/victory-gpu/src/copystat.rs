@@ -846,6 +846,38 @@ fn log_memory() {
         mb(card[3]),
     );
     {
+        let room: Vec<u64> = crate::resource::ROOM.iter().map(|k| k.load(Relaxed)).collect();
+        let made: Vec<u64> = crate::resource::OWN_MADE.iter().map(|k| k.load(Relaxed)).collect();
+        let gone: Vec<u64> = crate::resource::OWN_GONE.iter().map(|k| k.load(Relaxed)).collect();
+        tracing::info!(
+            "room since the start: textures the room rule refused {}; made smaller (VICTORY_ROOM=1) {} ({} levels left out, {:.0} MB saved), \
+             refused all the same {} not reducible, {} past 99 %; copies made smaller kept from growing {}; \
+             host's own copies (targets, twins) made / let go by size under 1 MB {}/{}, 1-8 MB {}/{}, 8-32 MB {}/{}, 32 MB and more {}/{}; \
+             their MB made / let go {:.0}/{:.0}",
+            room[6],
+            room[0],
+            room[1],
+            mb(room[2]),
+            room[3],
+            room[4],
+            room[5],
+            made[0], gone[0], made[1], gone[1], made[2], gone[2], made[3], gone[3],
+            mb(made[4..8].iter().sum()),
+            mb(gone[4..8].iter().sum()),
+        );
+        let why: Vec<u64> = crate::resource::ROOM_WHY.iter().map(|k| k.load(Relaxed)).collect();
+        let checks: Vec<u64> = crate::texture::ROOM_CHECKS.iter().map(|k| k.load(Relaxed)).collect();
+        tracing::info!(
+            "room, not reducible since the start: no held levels {}, shape {}, not placed {}, alias {}, not block-compressed {}, \
+             no whole level {}, host copy made already {}; slots made as their host copy holds the view (VICTORY_ROOM=2) {}; copies made smaller grown back {}; room checks (VICTORY_ROOM_CHECK): {} recorded, {} compared, {} alike, \
+             {} differ, {} differ with the title's memory changed since",
+            why[0], why[1], why[2], why[3], why[4], why[5], why[6],
+            room[7],
+            room[8],
+            checks[0], checks[1], checks[2], checks[3], checks[4],
+        );
+    }
+    {
         let [textures, staging] = crate::pool::memory();
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
     }
