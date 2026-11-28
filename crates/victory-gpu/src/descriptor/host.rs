@@ -377,6 +377,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                 queue.Signal(&fence, 1).ok()?;
                 // (Without an event: this waits.)
                 fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
+                crate::memcount::gray_is(windows::core::Interface::as_raw(&made) as usize);
                 Some(made)
             }
         })
@@ -388,11 +389,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
     const TEXTURE2D: u32 = 4;
     const TEXTURE2D_ARRAY: u32 = 5;
-    let dimension = match view {
-        View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        _ => 0,
-    };
+    let dimension = view_dimension(view);
     let desc = match dimension {
         TEXTURE2D => D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -422,6 +419,16 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     // SAFETY: a slot of our heap, a live texture.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     Some(texture.clone())
+}
+
+/// The title's shader view dimension of a texture view (0: none named, or
+/// not a texture's shader view).
+pub(crate) fn view_dimension(view: &View) -> u32 {
+    match view {
+        View::Shader(_, Some(desc)) => desc[1],
+        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
+        _ => 0,
+    }
 }
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
@@ -2226,6 +2233,12 @@ impl HostHeap {
                 }
             }
         }
+        if crate::memcount::on()
+            && let Some(view) = view_at(key as u32, (key >> 32) as u32)
+            && is_texture_view(&view)
+        {
+            crate::memcount::blank(crate::memcount::Blank::StreamedOut, view_dimension(&view));
+        }
         self.unmake(index);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
@@ -2292,6 +2305,7 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 let kept = neutral_for(&view, self.at(index));
+                crate::memcount::blank(crate::memcount::Blank::ShowAfter, view_dimension(&view));
                 self.put(index);
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
@@ -2596,6 +2610,12 @@ impl HostHeap {
             }
             let _made = self.made.lock(slot);
             if self.made.get(slot) == Some(key) {
+                if crate::memcount::on()
+                    && let Some(view) = view_at(key as u32, (key >> 32) as u32)
+                    && is_texture_view(&view)
+                {
+                    crate::memcount::blank(crate::memcount::Blank::Stale, view_dimension(&view));
+                }
                 self.unmake(slot);
             }
         }
@@ -2830,6 +2850,9 @@ impl HostHeap {
         let kept = make_twinned(view, self.at(index), self.twin(index));
         if kept.is_none() {
             null_for(view, self.at(index));
+            if crate::memcount::on() && is_texture_view(view) {
+                crate::memcount::blank(crate::memcount::Blank::CannotMake, view_dimension(view));
+            }
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
@@ -2953,6 +2976,10 @@ impl HostHeap {
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
             }
+            crate::memcount::slot_holds(
+                slot.as_ref().map_or(0, |r| r.as_raw() as usize),
+                resource.as_ref().map_or(0, |r| r.as_raw() as usize),
+            );
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
@@ -2960,6 +2987,21 @@ impl HostHeap {
         if let Some(old) = old {
             crate::host::retire_resource(old);
         }
+    }
+
+    /// For `VICTORY_MEMORY_COUNT=1`: the distinct resources the slots hold,
+    /// the slots that hold one, and the slots walked (each under its lock).
+    pub(crate) fn held_resources(&self) -> (std::collections::HashSet<usize>, u64, u64) {
+        use windows::core::Interface;
+        let mut set = std::collections::HashSet::new();
+        let mut slots = 0;
+        for slot in &self.kept {
+            if let Some(r) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                slots += 1;
+                set.insert(r.as_raw() as usize);
+            }
+        }
+        (set, slots, self.kept.len() as u64)
     }
 
     /// What slot `index` views.
@@ -3335,6 +3377,14 @@ impl HostHeap {
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
+                if crate::memcount::on() && is_texture_view(&view) {
+                    let why = if waiting.is_some() {
+                        crate::memcount::Blank::NotMade
+                    } else {
+                        crate::memcount::Blank::CannotMake
+                    };
+                    crate::memcount::blank(why, view_dimension(&view));
+                }
             }
             if kept.is_some() || !self.sampler {
                 self.put(index);

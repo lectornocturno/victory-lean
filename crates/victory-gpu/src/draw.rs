@@ -2678,7 +2678,13 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
+        #[cfg(feature = "diagnostics")]
+        let (due_total, mut due_seen) = (due.len() as u64, 0u64);
         for (index, write) in due {
+            #[cfg(feature = "diagnostics")]
+            {
+                due_seen += 1;
+            }
             // What `VICTORY_ROOM` lets be made smaller holds for this slot's
             // texture only, to the end of this iteration whichever way it
             // ends (`resource::reduce_next`).
@@ -2757,6 +2763,8 @@ impl State {
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    memcount_slot(heap, host, index, crate::memcount::Want::Away);
                     // Streamed out: what the slot showed is let go.
                     host.texture_slot_gone(index);
                     host.texture_slot_later(index, write, frame, most);
@@ -2767,6 +2775,8 @@ impl State {
                 if mapped < len {
                     if mapped <= host.texture_slot_mapped(index) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        memcount_slot(heap, host, index, crate::memcount::Want::Partly);
                         host.texture_slot_later(index, write, frame, most);
                         continue;
                     }
@@ -2859,6 +2869,8 @@ impl State {
                     }
                 } else if !has_its_texture {
                     refused += 1;
+                    #[cfg(feature = "diagnostics")]
+                    memcount_slot(heap, host, index, crate::memcount::Want::Room);
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
@@ -3118,6 +3130,9 @@ impl State {
                 None => host.texture_slot_done(index, write, again),
             }
         }
+        // (A pass that stopped left the slot it stopped at due too.)
+        #[cfg(feature = "diagnostics")]
+        crate::memcount::not_reached(due_total.saturating_sub(due_seen) + u64::from(!served && due_seen > 0));
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
@@ -5224,5 +5239,44 @@ fn budget_targets(
     match first.or(depth) {
         Some((width, height, format)) => crate::host::budget::signature(width, height, colours, depth.is_some(), format),
         None => 0,
+    }
+}
+
+/// `VICTORY_MEMORY_COUNT=1`: slot `index`, which the texture pass looked at,
+/// gets no card copy of its texture for `why`; counted as wanted (by its
+/// texture object, or by what its view spans if it has none yet), and,
+/// refused for room while it shows nothing, as a blank slot. Never makes
+/// an object or a copy.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn memcount_slot(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    index: u32,
+    why: crate::memcount::Want,
+) {
+    if !crate::memcount::on() {
+        return;
+    }
+    let Some(view) = heap.handle(index).and_then(crate::descriptor::view) else {
+        return;
+    };
+    if !crate::descriptor::host::is_texture_view(&view) {
+        return;
+    }
+    let (this, bytes) = match &view {
+        View::Placed(false, resource, desc) => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let first = crate::resource::first_mip(desc);
+            (
+                crate::resource::texture_at_made(address, resource),
+                crate::resource::placed_bytes_from(resource, first).unwrap_or(0),
+            )
+        }
+        &View::Shader(object, _) => (Some(object as This), 0),
+        _ => return,
+    };
+    crate::resource::memcount_wanted(this, bytes, why);
+    if matches!(why, crate::memcount::Want::Room) && host.shows_none(index) {
+        crate::memcount::blank(crate::memcount::Blank::Room, crate::descriptor::host::view_dimension(&view));
     }
 }
