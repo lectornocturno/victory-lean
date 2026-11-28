@@ -79,6 +79,10 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+mod memcount;
+#[cfg(windows)]
+mod shownull;
+#[cfg(windows)]
 pub mod native;
 #[cfg(windows)]
 mod shadow;

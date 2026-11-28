@@ -430,6 +430,9 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
+    if let Some(b) = &buffer {
+        crate::memcount::tag(b, crate::memcount::Kind::TitleCopies, size);
+    }
     buffer
 }
 
@@ -520,6 +523,9 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
+    if let Some((b, _)) = &made {
+        crate::memcount::tag(b, crate::memcount::Kind::TitleCopiesMapped, size);
+    }
     made
 }
 
@@ -555,6 +561,9 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
+    if let Some(b) = &buffer {
+        crate::memcount::tag(b, crate::memcount::Kind::TitleCopies, size);
     }
     buffer
 }
@@ -5287,6 +5296,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     } else {
         None
     };
+    if let Some(b) = &on_card {
+        crate::memcount::tag(b, crate::memcount::Kind::TitleCopies, len);
+    }
     let buffer = match on_card {
         Some(buffer) => buffer,
         None => host.shared_buffer(len)?.0,

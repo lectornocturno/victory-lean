@@ -1474,6 +1474,7 @@ impl State {
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
+            crate::shownull::dropped(crate::shownull::DrawDrop::Other);
             return false;
         }
         if p.rects && self.topology != RECTANGLES {
@@ -1481,21 +1482,26 @@ impl State {
             once!("a rectangle pipeline drawn with another topology");
         }
         if !self.bind(list, p, false) {
+            crate::shownull::dropped(crate::shownull::DrawDrop::Bind);
             return false;
         }
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
         let mut count = 0;
+        // (Show-null: slots bound null, the title's none / not found.)
+        let (mut title_none, mut not_found) = (0u32, 0u32);
         for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
             if p.slots & 1 << slot == 0 {
                 continue;
             }
             count = slot + 1;
             if v.address == 0 || v.size == 0 {
+                title_none |= 1 << slot;
                 continue;
             }
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                not_found |= 1 << slot;
                 continue;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
@@ -1504,6 +1510,9 @@ impl State {
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                 StrideInBytes: v.stride,
             };
+        }
+        if (title_none | not_found) != 0 && crate::shownull::on() {
+            crate::shownull::vertex_null(title_none, not_found);
         }
         // SAFETY: an open list; the views name live host buffers.
         unsafe {
@@ -1514,6 +1523,7 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                crate::shownull::dropped(crate::shownull::DrawDrop::Index);
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
@@ -2523,6 +2533,13 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return true;
         }
+        // `VICTORY_MEMORY_COUNT=1`: time by stage and counts, per pass kind
+        // (inert with the switch off).
+        let mut timer = crate::memcount::PassTimer::new(match PASS_BUDGET.get() {
+            Some((_, _, true)) => 2,
+            Some(_) => 1,
+            None => 0,
+        });
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
@@ -2596,6 +2613,7 @@ impl State {
         if room {
             host.texture_slots_waiting(frame);
         }
+        timer.lap(crate::memcount::stage::UPKEEP);
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
@@ -2607,6 +2625,8 @@ impl State {
             let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
             due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
         }
+        timer.lap(crate::memcount::stage::DUE);
+        timer.handed(due.len());
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
             count.store(now, Ordering::Relaxed);
@@ -2678,12 +2698,36 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
-        for (index, write) in due {
+        // `VICTORY_MEMORY_COUNT=1`: why the pass stopped, the slot it
+        // stopped at, and the due slots it was not handed (past its cap).
+        #[cfg(feature = "diagnostics")]
+        let mut stop = crate::memcount::Stop::Nothing;
+        #[cfg(feature = "diagnostics")]
+        let mut current = None;
+        #[cfg(feature = "diagnostics")]
+        let beyond = census[1].saturating_sub(on_time as u64);
+        let mut due = due.into_iter();
+        timer.lap(crate::memcount::stage::OTHER);
+        for (index, write) in due.by_ref() {
+            timer.lap(crate::memcount::stage::OTHER);
+            timer.looked();
+            #[cfg(feature = "diagnostics")]
+            {
+                current = Some(index);
+            }
             // What `VICTORY_ROOM` lets be made smaller holds for this slot's
             // texture only, to the end of this iteration whichever way it
             // ends (`resource::reduce_next`).
             let _reduce = crate::resource::ReduceScope;
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+                #[cfg(feature = "diagnostics")]
+                {
+                    stop = if SPENT.load(Ordering::Relaxed) >= bytes_at_most {
+                        crate::memcount::Stop::Bytes
+                    } else {
+                        crate::memcount::Stop::Time
+                    };
+                }
                 served = false;
                 break;
             }
@@ -2712,8 +2756,12 @@ impl State {
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
-            if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
-                if crate::texture::fingerprint(at, len) == print {
+            let checked = host.texture_slot_checked(index);
+            timer.lap(crate::memcount::stage::LOOKUP);
+            if let Some((at, len, print, looks, uploaded)) = checked {
+                let unchanged = crate::texture::fingerprint(at, len) == print;
+                timer.lap(crate::memcount::stage::RECHECK);
+                if unchanged {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => {
@@ -2750,23 +2798,35 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
-            if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
+            timer.lap(crate::memcount::stage::OTHER);
+            let slot_view = heap.handle(index).and_then(crate::descriptor::view);
+            timer.lap(crate::memcount::stage::LOOKUP);
+            if let Some(View::Placed(false, resource, desc)) = slot_view {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(&desc);
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                timer.lap(crate::memcount::stage::MAPPED);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    memcount_slot(heap, host, index, crate::memcount::Want::Away);
                     // Streamed out: what the slot showed is let go.
                     host.texture_slot_gone(index);
+                    #[cfg(feature = "diagnostics")]
+                    show_null_slot(heap, host, index, crate::shownull::Why::Away);
                     host.texture_slot_later(index, write, frame, most);
                     continue;
                 }
                 host.texture_slot_here(index);
                 there = Some(mapped);
                 if mapped < len {
-                    if mapped <= host.texture_slot_mapped(index) {
+                    let before = host.texture_slot_mapped(index);
+                    timer.lap(crate::memcount::stage::MAPPED);
+                    if mapped <= before {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        memcount_slot(heap, host, index, crate::memcount::Want::Partly);
                         host.texture_slot_later(index, write, frame, most);
                         continue;
                     }
@@ -2775,18 +2835,26 @@ impl State {
                     }
                     partly = Some(mapped);
                 }
+                timer.lap(crate::memcount::stage::MAPPED);
             }
             // A texture object the host renders to or writes holds the
             // host's own contents: nothing to bring up to date, and this
             // pass is no use of it (its host copy is made when something
             // uses it, and its slots then: `descriptor::make_waiting`).
+            timer.lap(crate::memcount::stage::OTHER);
             if let Some(View::Shader(object, _)) = heap.handle(index).and_then(crate::descriptor::view)
                 && crate::resource::buffer_bytes(object as This).is_none()
                 && !crate::resource::title_fills(object as This)
             {
+                timer.lap(crate::memcount::stage::LOOKUP);
+                // `VICTORY_MEMORY_COUNT=1`: no longer "waiting for the pass".
+                if crate::memcount::on() {
+                    host.memwait_dropped(index);
+                }
                 host.texture_slot_done(index, write, None);
                 continue;
             }
+            timer.lap(crate::memcount::stage::LOOKUP);
             // From here on a host texture is made: not without room. The
             // slot stays due.
             // Not so a slot already made from this very view: its host
@@ -2801,6 +2869,7 @@ impl State {
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
             crate::resource::reduce_next(None);
+            timer.lap(crate::memcount::stage::OTHER);
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
@@ -2859,19 +2928,33 @@ impl State {
                     }
                 } else if !has_its_texture {
                     refused += 1;
+                    #[cfg(feature = "diagnostics")]
+                    memcount_slot(heap, host, index, crate::memcount::Want::Room);
+                    #[cfg(feature = "diagnostics")]
+                    show_null_slot(heap, host, index, crate::shownull::Why::Room);
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
                         // goes on, within a count that bounds one pass.
                         host.texture_slot_held(index, write, frame + most);
                         if refused > 1024 {
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                stop = crate::memcount::Stop::RefusalCap;
+                                current = None;
+                            }
                             break;
                         }
                     } else if refused > 256 {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            stop = crate::memcount::Stop::RefusalCap;
+                        }
                         break;
                     }
                     continue;
                 }
+                timer.lap(crate::memcount::stage::ROOM);
                 let n = if has_its_texture { HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
                 if n == 1 || (n > 0 && n.is_multiple_of(500)) {
                     tracing::info!(
@@ -2885,9 +2968,14 @@ impl State {
             // `mapped == 0` reclamation (`texture_slot_gone`) has run, and
             // before mirroring a slot to an unuploaded texture.
             if !crate::residency::admit_texture_pass(required) {
+                #[cfg(feature = "diagnostics")]
+                {
+                    stop = crate::memcount::Stop::Reserve;
+                }
                 served = false;
                 break;
             }
+            timer.lap(crate::memcount::stage::OTHER);
             // A slot that shows the texture by an earlier view of it (one
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
@@ -2920,26 +3008,45 @@ impl State {
                 }
             };
             let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+            timer.lap(crate::memcount::stage::LOOKUP);
             if crate::residency::upload_refused() {
+                #[cfg(feature = "diagnostics")]
+                {
+                    stop = crate::memcount::Stop::Upload;
+                }
                 served = false;
                 break;
             }
             let resource = match placed.as_ref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
+                    timer.lap(crate::memcount::stage::OTHER);
                     at_once();
+                    timer.lap(crate::memcount::stage::SHOW_AFTER);
                     host.texture_slot_done(index, write, None);
                     continue;
                 }
             };
+            timer.lap(crate::memcount::stage::OTHER);
             let texture = crate::resource::host_resource(resource);
+            timer.lap(crate::memcount::stage::LOOKUP);
             if crate::residency::upload_refused() {
+                #[cfg(feature = "diagnostics")]
+                {
+                    stop = crate::memcount::Stop::Upload;
+                }
                 served = false;
                 break;
             }
             let title_fills = texture.is_some_and(crate::texture::title_written);
             if !title_fills {
+                timer.lap(crate::memcount::stage::LOOKUP);
+                // `VICTORY_MEMORY_COUNT=1`: no longer "waiting for the pass".
+                if crate::memcount::on() {
+                    host.memwait_dropped(index);
+                }
                 at_once();
+                timer.lap(crate::memcount::stage::SHOW_AFTER);
                 // a render target, a depth or unordered access texture: the host's own
                 host.texture_slot_done(index, write, None);
                 continue;
@@ -2953,7 +3060,9 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
+            timer.lap(crate::memcount::stage::LOOKUP);
             let same = !tabled && crate::texture::unchanged(resource, first);
+            timer.lap(crate::memcount::stage::SAME);
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
@@ -2974,11 +3083,13 @@ impl State {
                         at_once();
                     }
                 }
+                timer.lap(crate::memcount::stage::SHOW_AFTER);
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
                 match memory {
                     Some((at, len)) => {
                         let print = crate::texture::fingerprint(at, len);
+                        timer.lap(crate::memcount::stage::PRINT);
                         host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                     }
                     None => host.texture_slot_done(index, write, again),
@@ -3002,12 +3113,18 @@ impl State {
                     crate::texture::ahead::send(job);
                 }
             }
+            timer.lap(crate::memcount::stage::SHOW_AFTER);
             if ahead.is_none() && crate::residency::upload_refused() {
+                #[cfg(feature = "diagnostics")]
+                {
+                    stop = crate::memcount::Stop::Upload;
+                }
                 served = false;
                 break;
             }
             let late = late && ahead.is_none();
             let _ = crate::residency::take_staging_deferred();
+            timer.lap(crate::memcount::stage::OTHER);
             if let Some(view) = &view
                 && ahead.is_none()
             {
@@ -3020,12 +3137,17 @@ impl State {
                 // after this list's uploads (prelude or in the list).
                 crate::texture::room_check_slot(list, resource);
             }
+            timer.lap(crate::memcount::stage::RECORD);
             // A failed or deferred staging allocation leaves this slot due.
             // Publishing it or marking it served would lose the only retry for
             // some materials.
             if ahead.is_none()
                 && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
             {
+                #[cfg(feature = "diagnostics")]
+                {
+                    stop = crate::memcount::Stop::Upload;
+                }
                 served = false;
                 break;
             }
@@ -3035,12 +3157,14 @@ impl State {
                 }
                 sync.publish.push((index, handle, key));
             }
+            timer.lap(crate::memcount::stage::OTHER);
             if shows_other && let Some(handle) = heap.handle(index) {
                 host.texture_slot_flip(list, index, handle);
             }
             if late && let Some(handle) = heap.handle(index) {
                 host.texture_slot_show_after(list, index, handle);
             }
+            timer.lap(crate::memcount::stage::SHOW_AFTER);
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
                 && let Some(texture) = texture.filter(|t| crate::pool::fresh(t))
@@ -3109,14 +3233,30 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            timer.uploaded(bytes);
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
+                    timer.lap(crate::memcount::stage::OTHER);
                     let print = crate::texture::fingerprint(at, len);
+                    timer.lap(crate::memcount::stage::PRINT);
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                 }
                 None => host.texture_slot_done(index, write, again),
             }
+        }
+        // (A pass that stopped left the slot it stopped at due too; one
+        // that stopped at the refusal cap held that slot back.)
+        #[cfg(feature = "diagnostics")]
+        if crate::memcount::on() {
+            let stopped_at = current.filter(|_| !served);
+            let not_reached = stopped_at.into_iter().chain(due.map(|(index, _)| index));
+            crate::memcount::not_reached(not_reached.filter(|&index| host.memseen_first(index, 1)).count() as u64);
+            if matches!(stop, crate::memcount::Stop::Nothing) && beyond > 0 {
+                stop = crate::memcount::Stop::SlotCap;
+            }
+            crate::memcount::pass_stopped(stop, beyond);
+            timer.finish(stop);
         }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
@@ -5224,5 +5364,72 @@ fn budget_targets(
     match first.or(depth) {
         Some((width, height, format)) => crate::host::budget::signature(width, height, colours, depth.is_some(), format),
         None => 0,
+    }
+}
+
+/// `VICTORY_SHOW_NULL=1`: slot `index`, which the texture pass looked at,
+/// gets no card copy for `why`: if it shows nothing, `why`'s stand-in.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn show_null_slot(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    index: u32,
+    why: crate::shownull::Why,
+) {
+    if !crate::shownull::on() {
+        return;
+    }
+    if let Some(view) = heap.handle(index).and_then(crate::descriptor::view) {
+        host.show_null_repaint(index, &view, why);
+    }
+}
+
+/// `VICTORY_MEMORY_COUNT=1`: slot `index`, which the texture pass looked at,
+/// gets no card copy of its texture for `why`; counted as wanted (by its
+/// texture object, or by what its view spans if it has none yet), and,
+/// refused for room while it shows nothing, as a blank slot. Never makes
+/// an object or a copy.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn memcount_slot(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    index: u32,
+    why: crate::memcount::Want,
+) {
+    if !crate::memcount::on() {
+        return;
+    }
+    let Some(view) = heap.handle(index).and_then(crate::descriptor::view) else {
+        return;
+    };
+    if !crate::descriptor::host::is_texture_view(&view) {
+        return;
+    }
+    let (this, bytes) = match &view {
+        View::Placed(false, resource, desc) => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let first = crate::resource::first_mip(desc);
+            (
+                crate::resource::texture_at_made(address, resource),
+                crate::resource::placed_bytes_from(resource, first).unwrap_or(0),
+            )
+        }
+        &View::Shader(object, _) => (Some(object as This), 0),
+        _ => return,
+    };
+    let first_slot = this.is_some_and(|t| !t.is_null()) || host.memseen_first(index, 0);
+    crate::resource::memcount_wanted(this, bytes, why, first_slot);
+    if host.shows_none(index) {
+        let wait = match why {
+            crate::memcount::Want::Room => Some(crate::memcount::WaitWhy::Room),
+            crate::memcount::Want::Away => Some(crate::memcount::WaitWhy::Away),
+            _ => None,
+        };
+        if let Some(wait) = wait {
+            host.memwait_start(index, wait, crate::resource::memcount_history(this));
+        }
+        if matches!(why, crate::memcount::Want::Room) {
+            crate::memcount::blank(crate::memcount::Blank::Room, crate::descriptor::host::view_dimension(&view));
+        }
     }
 }

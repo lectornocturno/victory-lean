@@ -44,6 +44,10 @@ pub(crate) struct Staging {
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     size: u64,
+    /// Made by the texture pass (`VICTORY_MEMORY_COUNT=1` counts its
+    /// detiling at submission).
+    #[cfg(feature = "diagnostics")]
+    picked: bool,
     data: *mut u8,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
@@ -250,6 +254,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let Some(buffer) = host.uav_buffer(bytes[0]) else {
                     return false;
                 };
+                crate::memcount::tag(&buffer, crate::memcount::Kind::AliasCopy, bytes[0]);
                 crate::host::name(&buffer, || {
                     format!(
                         "alias copy {}x{} f{} to f{}",
@@ -759,7 +764,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     };
     let texture = &copy.texture;
     ahead::listed(&copy);
-    let Some(staging) = staging(resource, &copy, first) else {
+    let timed = crate::memcount::inner_begin();
+    let staging = staging(resource, &copy, first);
+    crate::memcount::inner_end(timed, crate::memcount::INNER_STAGING);
+    let Some(staging) = staging else {
         return;
     };
     use std::sync::atomic::Ordering::Relaxed;
@@ -1545,8 +1553,13 @@ impl Staging {
         let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now();
         let preparing = &crate::host::PREPARING;
-        preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        let us = started.elapsed().as_micros() as u64;
+        preparing[2].fetch_add(us, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        if self.picked && read > 0 {
+            crate::memcount::pass_detiled(us, read as u64);
+        }
     }
 
     fn movie_plane(&self) -> bool {
@@ -2229,6 +2242,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         _piece: piece,
         #[cfg(feature = "diagnostics")]
         size: total,
+        #[cfg(feature = "diagnostics")]
+        picked: PICKING.get().is_some(),
         data,
         footprints,
         rows,

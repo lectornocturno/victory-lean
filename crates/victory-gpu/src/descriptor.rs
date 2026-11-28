@@ -871,6 +871,22 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
+/// [`with_view_heap`] with the title heap too (`VICTORY_MEMORY_COUNT=1`'s
+/// census, on a thread of its own: the heaps' lock is held shared for the
+/// walk).
+#[cfg(windows)]
+pub(crate) fn with_view_heap_and_title<T>(f: impl FnOnce(&Heap, &host::HostHeap) -> T) -> Option<T> {
+    let heaps = SHADER_HEAPS.try_read().ok()?;
+    let (title, host) = heaps
+        .iter()
+        // SAFETY: registered heaps are live (removed when dropped).
+        .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
+        .filter(|heap| !heap.samplers())
+        .filter_map(|heap| Some((heap, heap.host.get()?.as_ref()?)))
+        .max_by_key(|(_, host)| host.count())?;
+    Some(f(title, host))
+}
+
 /// Makes dynamic slot `index` of the host heap behind the title heap at
 /// `heap`, if that heap still exists, the constant buffer view of `size`
 /// bytes of `buffer` at `gpu`.

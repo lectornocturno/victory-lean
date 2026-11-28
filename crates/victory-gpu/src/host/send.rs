@@ -147,10 +147,12 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+    let kind = if mapped.is_some() { crate::memcount::Kind::SendMapped } else { crate::memcount::Kind::SendUpload };
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => host.upload_buffer(size)?,
     };
+    crate::memcount::tag(&buffer, kind, size);
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
         buffer,

@@ -772,6 +772,25 @@ fn log_memory_summary(card: &[u64]) {
         mb(alive[4]),
         mb(crate::host::SPARE_AGED.load(Relaxed)),
     );
+    let lists = crate::host::LISTS[3].load(Relaxed);
+    let old = [
+        textures[1],
+        crate::pool::texture_room(),
+        crate::tiles::STATS[3].load(Relaxed),
+    ];
+    if let Some(lines) = crate::memcount::lines([alive[0], lists], old) {
+        for line in lines {
+            tracing::info!("{line}");
+        }
+    }
+    if crate::memcount::on() {
+        let (used, alive_other, idle) = crate::resource::memcount_used(crate::memcount::period_from());
+        if let Some(lines) = crate::memcount::more_lines(used, alive_other, idle) {
+            for line in lines {
+                tracing::info!("{line}");
+            }
+        }
+    }
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate
