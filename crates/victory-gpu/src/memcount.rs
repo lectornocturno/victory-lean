@@ -68,6 +68,8 @@ pub(crate) enum Kind {
     SendMapped,
     /// Card copies of windows the processor maps (shadow.rs).
     TitleCopiesMapped,
+    /// Lists' scratch chunks in mapped card memory (host.rs `wc_card`).
+    ListScratchMapped,
     /// Every other `mapped_card_buffer`.
     OtherMapped,
     /// Shader-visible view and sampler heaps (descriptor/host.rs
@@ -93,6 +95,7 @@ const NAMES: [(&str, Place); KINDS] = [
     ("other upload", Place::Upload),
     ("send", Place::Mapped),
     ("title window copies", Place::Mapped),
+    ("list scratch", Place::Mapped),
     ("other mapped", Place::Mapped),
     ("view heaps", Place::Mapped),
 ];

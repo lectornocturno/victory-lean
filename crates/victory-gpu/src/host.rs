@@ -1828,6 +1828,114 @@ impl Drop for Counted {
 struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
+    /// Its bytes if it lies in card memory the CPU maps ([`wc_card`]), 0 in
+    /// upload memory.
+    card: u64,
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        if self.card > 0 {
+            WC_CARD[0].fetch_sub(1, Ordering::Relaxed);
+            WC_CARD[1].fetch_sub(self.card, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether lists' scratch memory, our write-combined memory that shaders
+/// read (title constants copied at submission, root data, tables, bytes
+/// placed copies go through), lies in card memory the CPU maps
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`) instead of upload memory in the PC
+/// (`VICTORY_WC_CARD=1`; off by default).
+///
+/// In a replayed city frame the card waited 6.8 ms a frame on reads of PC
+/// memory; the write-combined committed buffers of the frame (upload
+/// memory: almost all of it lists' scratch) moved to card memory took
+/// 3.9-4.2 ms off. With VKD3D `no_upload_hvv` vkd3d-proton keeps every
+/// upload heap out of the card, so this asks for the card explicitly, for
+/// scratch only (texture staging stays in the PC).
+///
+/// The CPU only writes scratch (a read of it would cross the bus a few bytes
+/// at a time). Chunks are made in card memory while fewer than
+/// `VICTORY_WC_CARD_MB` (default 768) are alive there and the card, with the
+/// chunk, stays under `VICTORY_WC_CARD_PCT` percent of its budget (default
+/// 85: the texture queue works up to 90, and these bytes count in the
+/// budget's use it reads); otherwise in upload memory as before.
+pub(crate) fn wc_card() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_WC_CARD").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                cap_mb = wc_card_limits().0 >> 20,
+                budget_percent = wc_card_limits().1,
+                "VICTORY_WC_CARD: lists' scratch memory in card memory the CPU maps"
+            );
+        }
+        on
+    })
+}
+
+/// [`wc_card`]'s most bytes and percent of the card's budget.
+fn wc_card_limits() -> (u64, u64) {
+    static LIMITS: OnceLock<(u64, u64)> = OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let env = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        (env("VICTORY_WC_CARD_MB").unwrap_or(768) << 20, env("VICTORY_WC_CARD_PCT").unwrap_or(85).min(100))
+    })
+}
+
+/// [`wc_card`]: buffers and bytes alive in card memory; buffers and bytes
+/// made in upload memory instead (cap or room), since the start; bytes handed
+/// out of card chunks to lists, since the last frame line.
+pub(crate) static WC_CARD: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// A scratch buffer of `size` bytes in card memory the CPU maps, if
+/// [`wc_card`] is on and there is room; counted in [`WC_CARD`].
+fn wc_card_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if !wc_card() {
+        return None;
+    }
+    let (most, percent) = wc_card_limits();
+    let refused = || {
+        WC_CARD[2].fetch_add(1, Ordering::Relaxed);
+        WC_CARD[3].fetch_add(size, Ordering::Relaxed);
+        None
+    };
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 100 * percent
+    {
+        return refused();
+    }
+    if WC_CARD[1].fetch_add(size, Ordering::Relaxed) + size > most {
+        WC_CARD[1].fetch_sub(size, Ordering::Relaxed);
+        return refused();
+    }
+    let Some(made) = host.mapped_card_buffer(size, false) else {
+        WC_CARD[1].fetch_sub(size, Ordering::Relaxed);
+        return refused();
+    };
+    WC_CARD[0].fetch_add(1, Ordering::Relaxed);
+    crate::memcount::tag(&made.0, crate::memcount::Kind::ListScratchMapped, size);
+    Some(made)
+}
+
+/// The frame line of [`wc_card`].
+fn wc_card_line(frames: f64) {
+    if !wc_card() {
+        return;
+    }
+    let handed = WC_CARD[4].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+    tracing::info!(
+        "write-combined scratch in card memory the CPU maps (VICTORY_WC_CARD): {} MB in {} buffers alive (cap {} MB, \
+         {}% of budget), {handed:.1} MB a frame handed out of them; {} buffers ({} MB) made in upload memory instead so far",
+        WC_CARD[1].load(Ordering::Relaxed) >> 20,
+        WC_CARD[0].load(Ordering::Relaxed),
+        wc_card_limits().0 >> 20,
+        wc_card_limits().1,
+        WC_CARD[2].load(Ordering::Relaxed),
+        WC_CARD[3].load(Ordering::Relaxed) >> 20,
+    );
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -1923,14 +2031,21 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
-    crate::memcount::tag(&buffer, crate::memcount::Kind::ListScratch, size);
+    let (buffer, data, card) = match wc_card_buffer(host, size) {
+        Some((buffer, data)) => (buffer, data, size),
+        None => {
+            let (buffer, data) = host.upload_buffer(size)?;
+            crate::memcount::tag(&buffer, crate::memcount::Kind::ListScratch, size);
+            (buffer, data, 0)
+        }
+    };
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     Some(Chunk {
         buffer,
         data: data as usize,
+        card,
     })
 }
 
@@ -7217,6 +7332,8 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
+            // Rare (one ask over a chunk): stays in upload memory with
+            // [`wc_card`] too.
             let (buffer, data) = host.upload_buffer(len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             self.deferred().hold_upload(buffer.clone(), len);
@@ -7238,6 +7355,9 @@ impl HostList {
             s.used = 0;
         }
         let (data, buffer) = (s.chunks[s.current].0.data, s.chunks[s.current].0.buffer.clone());
+        if s.chunks[s.current].0.card > 0 {
+            WC_CARD[4].fetch_add(len, Ordering::Relaxed);
+        }
         let at = s.used;
         s.used += len;
         Some((buffer, at, (data + at as usize) as *mut u8))
@@ -9028,6 +9148,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
+        wc_card_line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         {
