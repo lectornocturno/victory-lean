@@ -15,15 +15,23 @@
 //! Read with `ReadProcessMemory` in blocks: a region that goes away while it
 //! is read is skipped. Regions are private, committed and plain read-write
 //! (no guard pages); larger than `REGION_LIMIT` or past `TOTAL_LIMIT` in all
-//! are left out and counted.
+//! are left out and counted. `VICTORY_PAIR_SCAN_ALL=1` lifts both limits
+//! (the title's large pools too, up to `ALL_LIMIT`).
 
 use std::time::{Duration, Instant};
 
 const REGION_LIMIT: usize = 512 << 20;
 const TOTAL_LIMIT: usize = 8 << 30;
+const ALL_LIMIT: usize = 48 << 30;
 const BLOCK: usize = 4 << 20;
-/// Hits logged per pair kind and pass (all are counted).
-const LOGGED: usize = 300;
+/// Hits logged per pass: of the 4K pairs, of the 1440p ones (all are counted).
+const LOGGED_4K: usize = 3000;
+const LOGGED_1440: usize = 100;
+
+/// The limits a pass keeps: per region, and in all.
+fn limits(all: bool) -> (usize, usize) {
+    if all { (ALL_LIMIT, ALL_LIMIT) } else { (REGION_LIMIT, TOTAL_LIMIT) }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Pair {
@@ -111,7 +119,8 @@ pub(crate) struct Range {
 /// The writable ranges: the image's writable sections (from its headers at
 /// `base`), then private committed read-write regions outside the image.
 #[cfg(windows)]
-pub(crate) fn ranges(base: usize) -> (Vec<Range>, usize, usize) {
+pub(crate) fn ranges(base: usize, all: bool) -> (Vec<Range>, usize, usize) {
+    let (region_limit, total_limit) = limits(all);
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
     };
@@ -157,7 +166,7 @@ pub(crate) fn ranges(base: usize) -> (Vec<Range>, usize, usize) {
         let len = info.RegionSize;
         let inside_image = start < image_end && start + len > base;
         if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && info.Protect == PAGE_READWRITE && !inside_image {
-            if len > REGION_LIMIT || total + len > TOTAL_LIMIT {
+            if len > region_limit || total + len > total_limit {
                 skipped += len;
             } else {
                 total += len;
@@ -190,7 +199,8 @@ pub(crate) fn pass(base: usize, ranges: &[Range], mut found: impl FnMut(&Range, 
                     }
                     let i = Pair::ALL.iter().position(|p| *p == pair).unwrap();
                     counts[i] += 1;
-                    if counts[i] <= LOGGED {
+                    let logged = if i < 2 { LOGGED_4K } else { LOGGED_1440 };
+                    if counts[i] <= logged {
                         found(range, range.start + off + at, pair, &around(buf, at));
                     }
                 }
@@ -224,7 +234,8 @@ fn take_trigger(folder: &std::path::Path) -> Option<String> {
 #[cfg(windows)]
 fn run_pass(base: usize, label: &str) {
     let t = Instant::now();
-    let (ranges, total, skipped) = ranges(base);
+    let all = std::env::var("VICTORY_PAIR_SCAN_ALL").as_deref() == Ok("1");
+    let (ranges, total, skipped) = ranges(base, all);
     let counts = pass(base, &ranges, |range, address, pair, words| {
         if range.image {
             tracing::info!("pair scan {label}: {} in the image at +{:#x}: {words}", pair.name(), address - base);
@@ -356,7 +367,9 @@ mod tests {
         assert_eq!(seen, [(8, Pair::Float4k), (seam, Pair::Int1440)]);
         assert_eq!(counts, [0, 1, 1, 0]);
         // The region walk lists the heap block that holds `buf`.
-        let (all, _, _) = ranges(0);
+        let (all, _, _) = ranges(0, false);
+        assert_eq!(limits(true), (ALL_LIMIT, ALL_LIMIT));
+        assert_eq!(limits(false), (REGION_LIMIT, TOTAL_LIMIT));
         assert!(all.iter().any(|r| r.start <= start && start < r.start + r.len) || buf.len() > REGION_LIMIT);
     }
 }
