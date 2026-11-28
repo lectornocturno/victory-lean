@@ -13532,4 +13532,114 @@ mod tests {
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
     }
+
+    /// A compute program of `threads` in which thread (x, y) stores 1 at dword `32 y + x` of a
+    /// raw buffer (the program of `wave64_tests.rs`
+    /// `the_console_threads_of_a_two_dimensional_group_are_each_given_once`, which runs it on
+    /// a card), with a count of the wave's lanes (`v_mbcnt`: console lanes) when `lanes`;
+    /// lowered for a host whose waves have at most `host_wave` lanes, with console threads
+    /// from the group counter by rank or (`ticket` false, `VICTORY_THREAD_TICKET=0`) as before.
+    fn numbered(lanes: bool, wave64: bool, threads: [u32; 3], host_wave: u32, ticket: bool) -> Lowered {
+        let mut words = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xFA00_0000,
+        ];
+        if lanes {
+            words.extend_from_slice(&[
+                0xD765_0003, // v_mbcnt_lo_u32_b32 v3, exec_lo, 0
+                0x0001_007E,
+            ]);
+        }
+        words.extend_from_slice(&[
+            0x3408_0285, // v_lshlrev_b32 v4, 5, v1
+            0x4A08_0104, // v_add_nc_u32 v4, v4, v0
+            0x3408_0882, // v_lshlrev_b32 v4, 2, v4
+            0x7E0A_0281, // v_mov_b32 v5, 1
+            0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | 2 << 16 | 5 << 8 | 4, // buffer_store_dword v5, v4, s[8:11], 0 offen
+            S_ENDPGM,
+        ]);
+        let constants = RootParam {
+            sgprs: 4,
+            ..root(RootType::Constants, 0, 0)
+        };
+        let buffer = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 16,
+            layout: vec![constants, root(RootType::Table, 4, 1)],
+            used: vec![buffer],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1 | 1 << 11, // 5 user SGPRs, thread ids x and y in v0, v1
+                threads,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let was = (super::TEST_HOST_WAVE.replace(Some(host_wave)), super::TEST_THREAD_TICKET.replace(Some(ticket)));
+        let lowered = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        });
+        super::TEST_HOST_WAVE.set(was.0);
+        super::TEST_THREAD_TICKET.set(was.1);
+        lowered.expect("lower")
+    }
+
+    /// Which programs take their console threads from the group counter by rank
+    /// (`VICTORY_THREAD_TICKET`, [`super::ticket_on`]): those with console lanes in a group of
+    /// several host waves, whatever the dimensions of the group. The switch changes no other
+    /// translation. (That each thread is then given once is for a card to show:
+    /// `wave64_tests.rs`.)
+    #[test]
+    fn console_lanes_in_a_group_of_several_host_waves_take_their_threads_from_the_counter() {
+        let differs = |lanes, wave64, threads, host_wave| {
+            let (ranked, before) = (
+                numbered(lanes, wave64, threads, host_wave, true),
+                numbered(lanes, wave64, threads, host_wave, false),
+            );
+            assert_eq!(ranked.wave_size, before.wave_size);
+            (ranked.dxil != before.dxil, ranked.wave_size)
+        };
+        // a console of 32-lane waves, 32 x 2 threads: two host waves on any host (issue #1243)
+        assert_eq!(differs(true, false, [32, 2, 1], 32), (true, Some(32)));
+        assert_eq!(differs(true, false, [32, 2, 1], 64), (true, Some(32)));
+        // ... and in one dimension
+        assert_eq!(differs(true, false, [64, 1, 1], 32), (true, Some(32)));
+        // one host wave a group: nothing to hand out
+        assert_eq!(differs(true, false, [32, 1, 1], 32), (false, Some(32)));
+        assert_eq!(differs(true, false, [16, 2, 1], 32), (false, Some(32)));
+        // no console lanes: the host's own thread ids, any wave size
+        assert_eq!(differs(false, false, [32, 2, 1], 32), (false, None));
+        assert_eq!(differs(false, true, [64, 2, 1], 32), (false, None));
+        // a console of 64-lane waves on a host with such waves: 64 x 2 threads are two host
+        // waves, 64 threads one
+        assert_eq!(differs(true, true, [64, 2, 1], 64), (true, Some(64)));
+        assert_eq!(differs(true, true, [64, 1, 1], 64), (false, Some(64)));
+        // ... and cut in halves on a host of 32-lane waves: the counter was there before, the
+        // lanes' places are now their ranks
+        assert_eq!(differs(true, true, [64, 1, 1], 32), (true, Some(32)));
+        assert_eq!(differs(true, true, [64, 2, 1], 32), (true, Some(32)));
+    }
 }
