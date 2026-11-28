@@ -1443,6 +1443,12 @@ pub(crate) fn room_cut(this: This, shares: Option<(u64, u64)>) -> Option<u32> {
         ROOM[4].fetch_add(1, Relaxed);
         return None;
     }
+    // A null view (a slot the title filled with no resource) has nothing to
+    // make smaller: counted with the refusals of `reducible`.
+    if this.is_null() {
+        ROOM_WHY[0].fetch_add(1, Relaxed);
+        return None;
+    }
     let r = resource(this);
     // (`VICTORY_ROOM_CAP_RAW=1`: the size by the plain share too, as the
     // first version did; for comparing the two.)

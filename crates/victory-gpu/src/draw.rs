@@ -2813,6 +2813,10 @@ impl State {
                         let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view)) else {
                             return None;
                         };
+                        // (A null view: no texture to make smaller.)
+                        if resource == 0 {
+                            return None;
+                        }
                         let resource = resource as This;
                         // (The share asked once a pass, and again every 32 made
                         // smaller: it takes the pool's lock and the system's
