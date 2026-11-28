@@ -33,6 +33,7 @@ pub mod diverge;
 pub mod look;
 mod merge;
 pub mod pixel;
+mod queues;
 mod upcopies;
 
 /// The name of the argument clamp's pipeline, by which its passes are
@@ -479,6 +480,7 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
             None => HashMap::new(),
         };
         let mut b = player.prepare(options)?;
+        let _awake = if options.awake { crate::host::awake::start(&player.device, || true) } else { None };
         let (mut stamps_a, mut stamps_b) = (Vec::new(), Vec::new());
         for _ in 0..options.loops.max(1) {
             stamps_a.push(player.once(&plain, &mut a)?);
@@ -554,6 +556,11 @@ pub struct Player {
     /// States as the last run left them (`diverge`).
     at: States,
     notes: Vec<String>,
+    /// `--exp queues2`: the second host queue (and whether it is a compute
+    /// queue), a fence of each queue and the values they were last given.
+    second: Option<(ID3D12CommandQueue, bool)>,
+    fences: Vec<ID3D12Fence>,
+    fenced: [u64; 2],
 }
 
 /// What a command of a list is timed as.
@@ -629,6 +636,9 @@ impl Player {
                 .map(|n| format!("recorder: {n}"))
                 .collect(),
             frame,
+            second: None,
+            fences: Vec::new(),
+            fenced: [0; 2],
         };
         player.check()?;
         let mut steps: Vec<(&str, std::time::Duration)> = Vec::new();
@@ -2366,7 +2376,7 @@ impl Player {
 
     /// Makes the lists of all submissions, and before each one's the copies
     /// of what the CPU wrote.
-    fn build(&self, submits: &[Vec<Vec<Cmd>>], o: &Options) -> Result<Sends> {
+    fn build(&self, submits: &[Vec<Vec<Cmd>>], o: &Options, plan: Option<(queues::Plan, bool)>) -> Result<Sends> {
         // Room for the timestamps of every command that has one.
         let count: usize = submits
             .iter()
@@ -2400,10 +2410,14 @@ impl Player {
         let mut next = 0u32;
         let mut steps = Vec::new();
         for (i, lists) in submits.iter().enumerate() {
+            let kind = match &plan {
+                Some((p, true)) if p.host[i] == 1 => D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                _ => D3D12_COMMAND_LIST_TYPE_DIRECT,
+            };
             let parts = self.delta_parts.get(i).filter(|p| !p.is_empty());
             let delta = match (parts, &self.deltas) {
                 (Some(parts), Some(from)) => {
-                    let open = self.open(&heap, &mut next)?;
+                    let open = self.open_of(kind, &heap, &mut next)?;
                     // SAFETY: an open list; live buffers.
                     unsafe {
                         let mut seen = HashSet::new();
@@ -2437,7 +2451,7 @@ impl Player {
             };
             let mut built = Vec::new();
             for cmds in lists {
-                let open = self.open(&heap, &mut next)?;
+                let open = self.open_of(kind, &heap, &mut next)?;
                 let stamps = self.translate(
                     &open.1,
                     cmds,
@@ -2480,6 +2494,7 @@ impl Player {
             open
         };
         Ok(Sends {
+            plan: plan.map(|p| p.0),
             steps,
             joints,
             resolve,
@@ -2527,27 +2542,25 @@ impl Player {
     }
 
     fn plain_list(&self) -> Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+        self.list_of(D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }
+
+    fn list_of(&self, kind: D3D12_COMMAND_LIST_TYPE) -> Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
         // SAFETY: plain creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
+            let list = self.device.CreateCommandList(0, kind, &allocator, None)?;
             Ok((allocator, list))
         }
     }
 
-    fn open(
+    fn open_of(
         &self,
+        kind: D3D12_COMMAND_LIST_TYPE,
         heap: &ID3D12QueryHeap,
         next: &mut u32,
     ) -> Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u32)> {
-        let (allocator, list) = self.plain_list()?;
+        let (allocator, list) = self.list_of(kind)?;
         // SAFETY: an open list; a query of the heap.
         unsafe { list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, *next) };
         *next += 1;
@@ -3161,6 +3174,9 @@ impl Player {
 
     /// Sends the frame, waits for it, and reads the timestamps.
     fn send(&mut self, s: &Sends, o: &Options) -> Result<Vec<u64>> {
+        if let Some(plan) = &s.plan {
+            return self.send_two(s, plan, o);
+        }
         let cast = |l: &ID3D12GraphicsCommandList| l.cast::<ID3D12CommandList>().map(Some);
         let mut submissions: Vec<Vec<Option<ID3D12CommandList>>> = Vec::new();
         for (delta, lists) in &s.steps {
@@ -3216,6 +3232,62 @@ impl Player {
         Ok(unsafe { std::slice::from_raw_parts(s.data as *const u64, s.count as usize) }.to_vec())
     }
 
+    /// `send` with two host queues (`queues::Plan`): each submission on its
+    /// queue, behind waits for the other queue's signals.
+    fn send_two(&mut self, s: &Sends, plan: &queues::Plan, o: &Options) -> Result<Vec<u64>> {
+        let cast = |l: &ID3D12GraphicsCommandList| l.cast::<ID3D12CommandList>().map(Some);
+        let queues = [
+            self.worker.queue.clone(),
+            self.second.as_ref().map_or_else(|| self.worker.queue.clone(), |s| s.0.clone()),
+        ];
+        let [f0, f1] = [&self.fences[0], &self.fences[1]];
+        let fences = [f0.clone(), f1.clone()];
+        let mut at = vec![0u64; s.steps.len()];
+        let mut used = [false; 2];
+        // SAFETY: closed lists whose last run has finished; our fences.
+        unsafe {
+            for (i, (delta, lists)) in s.steps.iter().enumerate() {
+                let h = plan.host[i];
+                for &j in &plan.waits[i] {
+                    queues[h].Wait(&fences[plan.host[j]], at[j])?;
+                }
+                let mut all = Vec::new();
+                if let Some(d) = delta {
+                    all.push(cast(&d.list)?);
+                }
+                for l in lists {
+                    all.push(cast(&l.list)?);
+                }
+                if !all.is_empty() {
+                    queues[h].ExecuteCommandLists(&all);
+                    used[h] = true;
+                }
+                if plan.signalled[i] {
+                    self.fenced[h] += 1;
+                    queues[h].Signal(&fences[h], self.fenced[h])?;
+                    at[i] = self.fenced[h];
+                }
+                if o.pace > 0.0 {
+                    let until = Instant::now() + std::time::Duration::from_secs_f64(o.pace / 1e3);
+                    while Instant::now() < until {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            if used[1] {
+                self.fenced[1] += 1;
+                queues[1].Signal(&fences[1], self.fenced[1])?;
+                queues[0].Wait(&fences[1], self.fenced[1])?;
+            }
+            queues[0].ExecuteCommandLists(&[cast(&s.resolve.1)?]);
+        }
+        self.worker
+            .idle()
+            .context("the card was lost running the frame")?;
+        // SAFETY: the mapping of `count` resolved timestamps.
+        Ok(unsafe { std::slice::from_raw_parts(s.data as *const u64, s.count as usize) }.to_vec())
+    }
+
     /// Runs the frame as the options say.
     pub fn run(&mut self, o: &Options) -> Result<Report> {
         let mut made = self.prepare(o)?;
@@ -3240,7 +3312,40 @@ impl Player {
             Vec::new()
         };
         let submits = self.edited(o, &mut report, &clamps);
-        Ok((self.build(&submits, o)?, report))
+        let plan = if o.experiments.iter().any(|e| e.starts_with("queues2")) {
+            if o.one_submit || o.wait_lists || o.experiments.iter().any(|e| e == "join-lists") {
+                bail!("queues2 does not go with --one-submit, --wait-lists or join-lists");
+            }
+            let plan = queues::plan(&self.folder, &self.frame, &submits, &self.delta_parts, &o.experiments)?;
+            report.notes.extend(plan.notes.iter().cloned());
+            let same = o.experiments.iter().any(|e| e == "queues2-same");
+            let compute = !same && !o.experiments.iter().any(|e| e == "queues2-direct");
+            if !same && self.second.as_ref().is_none_or(|s| s.1 != compute) {
+                let kind = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
+                // SAFETY: plain creation and queries.
+                let queue: ID3D12CommandQueue = unsafe {
+                    self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() })?
+                };
+                // SAFETY: as above.
+                let frequency = unsafe { queue.GetTimestampFrequency()? } as f64;
+                if frequency != self.frequency {
+                    report.notes.push(format!(
+                        "queues2: the second queue's timestamps tick at {frequency} Hz, the first's at {}: times across queues are off",
+                        self.frequency
+                    ));
+                }
+                self.second = Some((queue, compute));
+            }
+            while self.fences.len() < 2 {
+                // SAFETY: plain creation.
+                let fence: ID3D12Fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+                self.fences.push(fence);
+            }
+            Some((plan, compute))
+        } else {
+            None
+        };
+        Ok((self.build(&submits, o, plan)?, report))
     }
 
     /// One run of the frame, noted in the report; its timestamps.
@@ -3265,7 +3370,14 @@ impl Player {
                 .map(|d| ms(d.first, d.last))
                 .sum(),
         );
-        report.frame_ms.push(ms(first.first, last.last));
+        if built.plan.is_some() {
+            // Two queues: from the first start to the last end, whichever.
+            let start = lists.iter().map(|l| stamps[l.first as usize]).min().unwrap_or(0);
+            let end = lists.iter().map(|l| stamps[l.last as usize]).max().unwrap_or(0);
+            report.frame_ms.push(end.saturating_sub(start) as f64 * 1e3 / self.frequency);
+        } else {
+            report.frame_ms.push(ms(first.first, last.last));
+        }
         report.lists_ms.push(lists.iter().map(|l| ms(l.first, l.last)).collect());
         let each = |l: &[Built]| match (l.first(), l.last()) {
             (Some(a), Some(b)) => ms(a.first, b.last),
@@ -3499,6 +3611,8 @@ impl Player {
 
 /// Everything to send for a frame.
 struct Sends {
+    /// `--exp queues2`: the host queue of each submission and the waits.
+    plan: Option<queues::Plan>,
     /// For each submission: the copies of what the CPU wrote, its lists.
     steps: Vec<(Option<Built>, Vec<Built>)>,
     joints: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
