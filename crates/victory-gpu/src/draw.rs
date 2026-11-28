@@ -4049,11 +4049,19 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            self.native_census(if count == 3 && instances == 1 { "triangle" } else { "draw" });
+            let frontend = if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None };
+            if let Some(viewport) = frontend {
+                viewports(list, &[viewport]);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if frontend.is_some() {
+                viewports(list, &self.viewports);
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4068,6 +4076,126 @@ impl State {
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+    }
+
+    /// With a 1440p output: every different draw without a depth target said
+    /// once, by pipeline, viewport, scissor and the screen sizes found in the
+    /// constants of its roots (diagnostics for the frontend's layout).
+    fn native_census(&self, kind: &str) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1")) || self.depth != 0 {
+            return;
+        }
+        let Some(pipeline) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        const SIZES: [(f32, &str); 10] = [
+            (3840.0, "3840"), (2160.0, "2160"), (2560.0, "2560"), (1440.0, "1440"), (1920.0, "1920"), (1080.0, "1080"),
+            (2.0 / 3840.0, "2/3840"), (2.0 / 2160.0, "2/2160"), (2.0 / 2560.0, "2/2560"), (2.0 / 1440.0, "2/1440"),
+        ];
+        let mut found = std::collections::BTreeSet::new();
+        let mut scan = |words: &mut dyn Iterator<Item = f32>, place: String| {
+            for (at, word) in words.enumerate() {
+                if let Some((_, name)) = SIZES.iter().find(|(v, _)| *v == word.abs()) {
+                    found.insert(format!("{place}+{}:{name}", at * 4));
+                }
+            }
+        };
+        for (slot, root) in self.roots_ref(false).iter().enumerate() {
+            match root {
+                Root::Constants(words) => scan(&mut words.iter().map(|w| f32::from_bits(*w)), format!("root{slot}")),
+                Root::Table(table) => {
+                    for view in 0..4u64 {
+                        if let Some(View::Constant(address, size)) = crate::descriptor::view(table.wrapping_add(view * 32)) {
+                            let mut bytes = vec![0u8; (size as usize).min(1024) & !3];
+                            if crate::host::read_into(address as *const u8, &mut bytes) {
+                                scan(&mut bytes.as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)), format!("root{slot}.view{view}"));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
+        let views: Vec<String> = self.viewports.iter().map(|v| format!("{}+{} {}x{}", v.TopLeftX, v.TopLeftY, v.Width, v.Height)).collect();
+        let cuts: Vec<String> = self.scissors.iter().map(|r| format!("{},{}-{},{}", r.left, r.top, r.right, r.bottom)).collect();
+        let text = format!("{kind} {hashes:?} viewports {views:?} scissors {cuts:?} sizes {found:?}");
+        static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let mut said = SAID.lock().unwrap();
+        if said.len() < 4000 && said.insert(text.clone()) {
+            tracing::info!("1440p census: {text}");
+        }
+    }
+
+    /// With a 1440p output (`VICTORY_NATIVE_1440P=1`, set by the runner when
+    /// it patches the image for it): the frontend's last triangle is drawn
+    /// in output pixels, but some screens project it against the legacy
+    /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
+    /// the projection lands on the 2560x1440 target. The scissor and target
+    /// stay 1440p. From DexNom's fork (`State::native_frontend_viewport`,
+    /// GPL-3.0-or-later).
+    fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1")) {
+            return None;
+        }
+        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        if !pipeline.stages.iter().any(|stage| stage.shader.hash == "0602c2384acbb3b2")
+            || !pipeline.stages.iter().any(|stage| stage.shader.hash == "a78d088fa55aa495")
+        {
+            return None;
+        }
+        // Why a frontend draw is left as it is: the first 40 said.
+        // Why a frontend draw is left as it is: each different reason said once.
+        static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let why = |text: String| {
+            let mut said = SAID.lock().unwrap();
+            if said.len() < 200 && said.insert(text.clone()) {
+                tracing::info!("frontend draw left as it is: {text}");
+            }
+        };
+        if self.depth != 0 {
+            why("a depth target is bound".into());
+            return None;
+        }
+        let [viewport] = self.viewports.as_slice() else {
+            why(format!("{} viewports", self.viewports.len()));
+            return None;
+        };
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+            why(format!("viewport {} {} {}x{}", viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height));
+            return None;
+        }
+        let Some(Root::Table(table)) = self.roots_ref(false).first() else {
+            why("root 0 is no table".into());
+            return None;
+        };
+        let at = crate::descriptor::view(table.checked_add(64)?);
+        let Some(View::Constant(address, size)) = at else {
+            why(format!("no constant view at the table's 64: {at:?}; at 0: {:?}", crate::descriptor::view(*table)));
+            return None;
+        };
+        let mut matrix = [0u8; 64];
+        if size < 128 || !crate::host::read_into(address.checked_add(64)? as *const u8, &mut matrix) {
+            why(format!("constant view of {size} bytes not read"));
+            return None;
+        }
+        #[rustfmt::skip]
+        let legacy_projection: [f32; 16] = [
+            2.0 / 3840.0, 0.0, 0.0, 0.0,
+            0.0, -2.0 / 2160.0, 0.0, 0.0,
+            0.0, 0.0, -1.0, 0.0,
+            -1.0, 1.0, 0.0, 1.0,
+        ];
+        let words: Vec<f32> = matrix.as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect();
+        if words != legacy_projection {
+            why(format!("constant view of {size} bytes, projection {words:?}"));
+            return None;
+        }
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("the frontend's legacy 4K projection drawn on the 1440p target (constant view of {size} bytes)"));
+        Some(D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..*viewport })
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
@@ -4154,6 +4282,7 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            self.native_census("indexed");
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
