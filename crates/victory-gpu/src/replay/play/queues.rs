@@ -103,7 +103,18 @@ fn meets(text: &str, v: u64) -> bool {
     }
 }
 
-fn parse(text: &str, submits: usize) -> Result<Parsed> {
+fn parse(text: &str, submits: usize, whole_runs: bool) -> Result<Parsed> {
+    // Submissions of each run, in order of the runs.
+    let mut sizes: Vec<usize> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("run ") {
+            sizes.push(0);
+        } else if line.starts_with("submit ") && !line.contains(" ours ") {
+            if let Some(n) = sizes.last_mut() {
+                *n += 1;
+            }
+        }
+    }
     let mut tags = vec![Tag::Ours; submits];
     let mut deps: Vec<Vec<usize>> = vec![Vec::new(); submits];
     let mut counts: HashMap<&'static str, u64> = HashMap::new();
@@ -111,6 +122,12 @@ fn parse(text: &str, submits: usize) -> Result<Parsed> {
     // for.
     let mut last: HashMap<u32, usize> = HashMap::new();
     let mut pending: HashMap<u32, Vec<usize>> = HashMap::new();
+    // Waits taken along by a run (`how joined`): they stand before one of
+    // its later parts, so they hold its second submission on (or its first,
+    // if it has one).
+    let mut joined: HashMap<u32, Vec<usize>> = HashMap::new();
+    // Submissions of the current run so far.
+    let mut in_run = 0usize;
     // Signals: (fence, value, submission after which, or None: before the
     // frame's first of that queue).
     let mut signals: Vec<(u32, u64, Option<usize>)> = Vec::new();
@@ -133,6 +150,13 @@ fn parse(text: &str, submits: usize) -> Result<Parsed> {
                 let q = queue.context("run without a queue")?;
                 runs.push(None);
                 run = Some((q, runs.len() - 1));
+                in_run = 0;
+                if sizes.get(runs.len() - 1).copied().unwrap_or(0) < 2 || whole_runs {
+                    // Into the first submission with the others.
+                    if let Some(j) = joined.remove(&q) {
+                        pending.entry(q).or_default().extend(j);
+                    }
+                }
             }
             "write" => {
                 let (Some(q), Some(at), Some(v)) = (queue, hex(word(&w, "at")), num::<u64>(word(&w, "value"))) else {
@@ -164,6 +188,12 @@ fn parse(text: &str, submits: usize) -> Result<Parsed> {
                 if let Some(p) = pending.remove(&q) {
                     deps[n].extend(p);
                 }
+                if in_run == 1
+                    && let Some(j) = joined.remove(&q)
+                {
+                    deps[n].extend(j);
+                }
+                in_run += 1;
                 last.insert(q, n);
                 if let Some((rq, r)) = run
                     && rq == q
@@ -181,9 +211,10 @@ fn parse(text: &str, submits: usize) -> Result<Parsed> {
                 let (Some(q), Some(f), Some(v)) = (queue, num::<u32>(word(&w, "fence")), num::<u64>(word(&w, "value"))) else {
                     continue;
                 };
+                let to = if word(&w, "how") == Some("joined") { &mut joined } else { &mut pending };
                 match signals.iter().find(|s| s.0 == f && s.1 >= v) {
                     Some(&(_, _, Some(after))) => {
-                        pending.entry(q).or_default().push(after);
+                        to.entry(q).or_default().push(after);
                         *counts.entry("fence waits matched to a signal in the frame").or_default() += 1;
                     }
                     Some(&(_, _, None)) => {
@@ -199,9 +230,10 @@ fn parse(text: &str, submits: usize) -> Result<Parsed> {
                     .rev()
                     .find(|(a, v, _)| *a == at && meets(line, *v))
                     .map(|&(_, _, r)| r);
+                let to = if word(&w, "how") == Some("joined") { &mut joined } else { &mut pending };
                 match found.map(|r| runs[r]) {
                     Some(Some(after)) => {
-                        pending.entry(q).or_default().push(after);
+                        to.entry(q).or_default().push(after);
                         *counts.entry("value waits matched to a write in the frame").or_default() += 1;
                     }
                     Some(None) => *counts.entry("value waits matched to a run without submissions").or_default() += 1,
@@ -321,7 +353,7 @@ pub(super) fn plan(
     let has = |n: &str| exps.iter().any(|e| e == n);
     let text = std::fs::read_to_string(folder.join("queues.txt"))
         .context("queues2 needs the capture's queues.txt (a recorder with title queue notes)")?;
-    let parsed = parse(&text, submits.len())?;
+    let parsed = parse(&text, submits.len(), has("queues2-whole-runs"))?;
     let graphics = graphics_pipelines(frame);
     let dispatch_only: HashSet<u32> = frame
         .signatures
@@ -405,6 +437,9 @@ pub(super) fn plan(
             }
         }
     }
+    let title_cross = (0..n)
+        .filter(|&i| parsed.deps[i].iter().any(|&j| host[j] != host[i]))
+        .count();
     let mut waits = vec![Vec::new(); n];
     let mut signalled = vec![false; n];
     let mut cross = 0;
@@ -426,7 +461,13 @@ pub(super) fn plan(
     )];
     let mut c: Vec<_> = parsed.counts.iter().collect();
     c.sort();
-    notes.push(format!("queues2: title waits: {c:?}; buffer conflicts of CPU-written copies {delta_deps}"));
+    notes.push(format!(
+        "queues2: title waits: {c:?}; submissions waiting across queues by the title's order alone {title_cross}; buffer conflicts of CPU-written copies {delta_deps}"
+    ));
+    let line: Vec<String> = (0..n)
+        .map(|i| format!("{i}{}{}", if host[i] == 1 { "c" } else { "" }, waits[i].first().map(|j| format!("<{j}")).unwrap_or_default()))
+        .collect();
+    notes.push(format!("queues2: plan (c = second queue, <j = waits for j): {}", line.join(" ")));
     if !kept.is_empty() {
         let mut k: Vec<_> = kept.iter().collect();
         k.sort();
@@ -460,7 +501,7 @@ submit 4 ours lists 1
 
     #[test]
     fn waits_are_found() {
-        let p = parse(TEXT, 5).unwrap();
+        let p = parse(TEXT, 5, false).unwrap();
         assert_eq!(p.tags[2], Tag::Title { queue: 2, kind: 2 });
         assert_eq!(p.tags[4], Tag::Ours);
         // The value write and the fence signal both come after submission 1.
@@ -468,6 +509,6 @@ submit 4 ours lists 1
         assert!(p.deps[3].contains(&2) && p.deps[3].contains(&1));
         assert!(meets("comparison: 7, reference: 7", 7));
         assert!(!meets("comparison: 7, reference: 8,", 7));
-        assert!(parse(TEXT, 6).is_err());
+        assert!(parse(TEXT, 6, false).is_err());
     }
 }
