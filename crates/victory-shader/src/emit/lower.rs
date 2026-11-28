@@ -1182,17 +1182,18 @@ pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
 /// Whether programs with console lanes in groups of several host waves take their console
 /// threads from a group counter (`ticket`), and whether a host wave's threads are placed by
 /// their rank among its active lanes ([`Lower::wave_base`]): fxceless f299fba1, from
-/// VIctory-NVIDIA 854f57f (Vice-Tay c125c0c). `VICTORY_THREAD_TICKET=0`: as before, the flat
-/// id rounded down for the first and the lane's index for the second. (Upstream's switch
-/// turns only the first off; here it gives back every translation of before.) Part of the
-/// translation: the shader cache keys on it.
+/// VIctory-NVIDIA 854f57f (Vice-Tay c125c0c). Off unless `VICTORY_THREAD_TICKET` is set to
+/// something other than `0` (this line's play builds keep the translations of before by
+/// default): off, the flat id rounded down for the first and the lane's index for the
+/// second. (Upstream's switch turns only the first off; here it gives back every translation
+/// of before.) Part of the translation: the shader cache keys on it.
 fn ticket_on() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_THREAD_TICKET.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THREAD_TICKET").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THREAD_TICKET").is_some_and(|v| v != "0"))
 }
 
 #[cfg(test)]
@@ -4167,7 +4168,7 @@ impl<'a> Lower<'a> {
     /// blocks. Where every wave is full and its lanes are numbered from 0 this gives each
     /// thread the index of before.
     ///
-    /// `VICTORY_THREAD_TICKET=0` ([`ticket_on`]): as before, the wave's lane 0 adds 32 and a
+    /// `VICTORY_THREAD_TICKET` off ([`ticket_on`]): as before, the wave's lane 0 adds 32 and a
     /// thread's place is its lane's index (`console_thread`).
     fn wave_base(&mut self) -> Option<V> {
         let slot = self.halves.or(self.ticket)?;
@@ -4222,7 +4223,7 @@ impl<'a> Lower<'a> {
     }
 
     /// The console thread index of this thread in the group: `wave_base` plus the thread's
-    /// rank in its host wave (with `VICTORY_THREAD_TICKET=0`: plus the host lane), else the
+    /// rank in its host wave (with `VICTORY_THREAD_TICKET` off: plus the host lane), else the
     /// wave's first thread index rounded down plus the lane.
     fn console_thread(&mut self) -> V {
         let (e, i32t) = (self.s.entry, self.s.t.i32);
@@ -13538,7 +13539,7 @@ mod tests {
     /// `the_console_threads_of_a_two_dimensional_group_are_each_given_once`, which runs it on
     /// a card), with a count of the wave's lanes (`v_mbcnt`: console lanes) when `lanes`;
     /// lowered for a host whose waves have at most `host_wave` lanes, with console threads
-    /// from the group counter by rank or (`ticket` false, `VICTORY_THREAD_TICKET=0`) as before.
+    /// from the group counter by rank or (`ticket` false, `VICTORY_THREAD_TICKET` off) as before.
     fn numbered(lanes: bool, wave64: bool, threads: [u32; 3], host_wave: u32, ticket: bool) -> Lowered {
         let mut words = vec![
             0xBE85_0380, // s_mov_b32 s5, 0

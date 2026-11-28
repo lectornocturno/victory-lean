@@ -1024,7 +1024,7 @@ fn one_at_each_thread(wave64: bool, threads: [u32; 3]) -> NativeProgram {
 }
 
 /// [`one_at_each_thread`] for a host of 32-lane waves, with console threads from the group
-/// counter by rank (`ticket`) or as before (`VICTORY_THREAD_TICKET=0`).
+/// counter by rank (`ticket`) or as before (`VICTORY_THREAD_TICKET` off).
 fn numbered(native: &NativeProgram, ticket: bool) -> HostShader {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let was = lower::TEST_THREAD_TICKET.replace(Some(ticket));
@@ -1064,7 +1064,7 @@ fn dwords_written(host: &Host, shader: &HostShader) -> Option<Vec<u32>> {
 /// ids are a bijection of the group. A 32-lane host need not give a host wave a 32-aligned run
 /// of flat ids (2-D groups are filled from 16 x 2 tiles on NVIDIA and RDNA), so the first flat
 /// id of a wave rounded down gave two waves the same ids (issue #1243); the waves now take
-/// their threads from a group counter. With `VICTORY_THREAD_TICKET=0` (the old rounding) the
+/// their threads from a group counter. With `VICTORY_THREAD_TICKET` off (the old rounding) the
 /// count of dwords written is printed, not checked: it depends on the card.
 /// (fxceless f299fba1's test, from VIctory-NVIDIA 854f57f and Vice-Tay c125c0c; the switch is
 /// set for this thread only.)
