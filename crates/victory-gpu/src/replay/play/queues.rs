@@ -26,7 +26,9 @@
 //! included, on the one queue: must give the single queue's times and
 //! picture), `queues2-loose` (with `queues2`: also submissions whose
 //! barriers name states only drawing has), `queues2-deltas-all`,
-//! `queues2-touch` (also any two submissions naming the same buffer directly).
+//! `queues2-touch` (also any two submissions naming the same buffer directly),
+//! `queues2-title-only` (a bound: no waits for the copies of what the CPU
+//! wrote; the picture may break).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -423,7 +425,10 @@ pub(super) fn plan(
             if host[i] == host[j] {
                 continue;
             }
-            let conflict = if has("queues2-deltas-all") {
+            let conflict = if has("queues2-title-only") {
+                // A bound: the title's own waits only.
+                false
+            } else if has("queues2-deltas-all") {
                 !written[i].is_empty()
             } else {
                 !written[i].is_disjoint(&names[j])
