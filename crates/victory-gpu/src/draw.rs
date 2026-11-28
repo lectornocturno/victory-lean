@@ -4078,7 +4078,7 @@ impl State {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
-    /// With a 1440p output and `VICTORY_NATIVE_CENSUS=1` (off by default: it
+    /// With `VICTORY_NATIVE_CENSUS=1`, in either output mode (off by default: it
     /// costs a pipeline lookup, a root scan, title-memory reads, formatting
     /// and a global lock per draw): every different draw without a depth
     /// target said once, by pipeline, viewport, scissor and the screen sizes
@@ -4087,7 +4087,7 @@ impl State {
     fn native_census(&self, kind: &str) {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| {
-            std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1") && std::env::var("VICTORY_NATIVE_CENSUS").as_deref() == Ok("1")
+            std::env::var("VICTORY_NATIVE_CENSUS").as_deref() == Ok("1")
         }) || self.depth != 0
         {
             return;
