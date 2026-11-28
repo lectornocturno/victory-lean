@@ -2367,7 +2367,7 @@ impl Player {
             )?
             .0,
         );
-        let built = self.build(&submits, &Options::default())?;
+        let built = self.build(&submits, &Options::default(), None)?;
         self.restore(true)?;
         self.send(&built, &Options::default())?;
         self.fresh = false;
