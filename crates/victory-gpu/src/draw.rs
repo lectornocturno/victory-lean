@@ -4073,15 +4073,7 @@ impl State {
     /// GPL-3.0-or-later).
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"))
-            || self.depth != 0
-        {
-            return None;
-        }
-        let [viewport] = self.viewports.as_slice() else {
-            return None;
-        };
-        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+        if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1")) {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
@@ -4090,14 +4082,37 @@ impl State {
         {
             return None;
         }
-        let Root::Table(table) = self.roots_ref(false).first()? else {
+        // Why a frontend draw is left as it is: the first 40 said.
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let why = |text: String| {
+            if SAID.fetch_add(1, Ordering::Relaxed) < 40 {
+                tracing::info!("frontend draw left as it is: {text}");
+            }
+        };
+        if self.depth != 0 {
+            why("a depth target is bound".into());
+            return None;
+        }
+        let [viewport] = self.viewports.as_slice() else {
+            why(format!("{} viewports", self.viewports.len()));
             return None;
         };
-        let View::Constant(address, 480) = crate::descriptor::view(table.checked_add(64)?)? else {
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+            why(format!("viewport {} {} {}x{}", viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height));
+            return None;
+        }
+        let Some(Root::Table(table)) = self.roots_ref(false).first() else {
+            why("root 0 is no table".into());
+            return None;
+        };
+        let at = crate::descriptor::view(table.checked_add(64)?);
+        let Some(View::Constant(address, size)) = at else {
+            why(format!("no constant view at the table's 64: {at:?}; at 0: {:?}", crate::descriptor::view(*table)));
             return None;
         };
         let mut matrix = [0u8; 64];
-        if !crate::host::read_into(address.checked_add(64)? as *const u8, &mut matrix) {
+        if size < 128 || !crate::host::read_into(address.checked_add(64)? as *const u8, &mut matrix) {
+            why(format!("constant view of {size} bytes not read"));
             return None;
         }
         #[rustfmt::skip]
@@ -4107,12 +4122,13 @@ impl State {
             0.0, 0.0, -1.0, 0.0,
             -1.0, 1.0, 0.0, 1.0,
         ];
-        if !matrix.as_chunks::<4>().0.iter().zip(legacy_projection).all(|(word, expected)| f32::from_le_bytes(*word) == expected)
-        {
+        let words: Vec<f32> = matrix.as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect();
+        if words != legacy_projection {
+            why(format!("constant view of {size} bytes, projection {words:?}"));
             return None;
         }
         static FIRST: std::sync::Once = std::sync::Once::new();
-        FIRST.call_once(|| tracing::info!("the frontend's legacy 4K projection drawn on the 1440p target"));
+        FIRST.call_once(|| tracing::info!("the frontend's legacy 4K projection drawn on the 1440p target (constant view of {size} bytes)"));
         Some(D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..*viewport })
     }
 
