@@ -112,21 +112,6 @@ fn air() -> f32 {
     })
 }
 
-/// Strength and radius of the creases' shade.
-fn shade() -> [f32; 2] {
-    static SET: OnceLock<[f32; 2]> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let mut shade = [1.0, 0.6];
-        let set = std::env::var("VICTORY_AMBIENT_SHADE").unwrap_or_default();
-        for (to, v) in shade.iter_mut().zip(set.split(',')) {
-            if let Ok(v) = v.trim().parse() {
-                *to = v;
-            }
-        }
-        shade
-    })
-}
-
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
@@ -450,7 +435,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
-    let [strength, radius] = shade();
+    let [strength, radius] = [1.0f32, 0.6];
     let floats = [level, constant, strength, radius, 0.1, 0.45];
     let mut words = [0u32; 12];
     for (to, v) in words.iter_mut().zip(floats) {

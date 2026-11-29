@@ -294,7 +294,7 @@ impl<W: Work> Lane<W> {
         let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
             Some(ask) => W::met(ask),
             // A present comes behind everything given before it.
-            None => !shows || *number == first || !super::forces(),
+            None => !shows || *number == first,
         });
         let (number, forced) = match ready {
             Some(head) => (head.0, false),
@@ -307,7 +307,7 @@ impl<W: Work> Lane<W> {
                     return false;
                 }
                 let state = self.lock();
-                if !super::forces() || !state.items.iter().any(|e| e.number < limit && e.what.shows()) {
+                if !state.items.iter().any(|e| e.number < limit && e.what.shows()) {
                     return false;
                 }
                 (first, true)
@@ -680,23 +680,16 @@ fn stopped(why: usize) {
     let _ = why;
 }
 
-/// How many submissions may be in the line when a submit call returns
-/// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
+/// How many submissions may be in the line when a submit call returns (about
+/// two frames of the title's).
 fn runs_most() -> usize {
-    static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("VICTORY_SUBMIT_DEPTH").unwrap_or(64).max(1))
+    64
 }
 
-/// How many presents may be in the line when a present call returns
-/// (`VICTORY_SUBMIT_FRAMES`; 1: the frame before is sent, this one may not be;
-/// 0: both are).
+/// How many presents may be in the line when a present call returns (the
+/// frame before is sent, this one may not be).
 fn frames_most() -> usize {
-    static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(1))
-}
-
-fn number(name: &str) -> Option<usize> {
-    std::env::var(name).ok()?.trim().parse().ok()
+    1
 }
 
 thread_local! {
@@ -708,30 +701,17 @@ thread_local! {
 /// (`VICTORY_ASYNC_SUBMIT=1`; needs flights with the present sent ahead, as
 /// the relay has them, and lists cut at their waits).
 pub(super) fn on() -> bool {
-    // Diagnostics: on and off while the title runs (`crate::ab`).
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_ASYNC_SUBMIT") {
-        return on && started();
-    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         (std::env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v == "1") || crate::list::thin::wanted()) && started()
     })
 }
 
-/// The line is about to be left for the way without it: everything in it is
-/// done first. (At a present, by the title's thread that submits.)
-#[cfg(feature = "diagnostics")]
-pub(super) fn leave() {
-    LANE.wait_presents(0);
-    LANE.drain();
-}
-
 /// Starts the thread, once: whether there is one.
 fn started() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !crate::host::late_free_present() || !super::cuts() {
+        if !crate::host::late_free_present() {
             tracing::warn!("VICTORY_ASYNC_SUBMIT=1 needs the relay and lists cut at their waits: submissions are prepared by the thread that makes them");
             return false;
         }

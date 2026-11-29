@@ -143,8 +143,7 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// longest idle first): none but those of ten minutes while what is in use
 /// of the card (`used`: without what our own blocks have free, with what is
 /// kept free for others) is under 88 % of its budget, else enough to come
-/// down to 85 %. `VICTORY_TEXTURE_KEEP=0`: [`vram_idle_ms`]' older rule,
-/// all that are idle; `=1`: that rule with its two longer times.
+/// down to 85 %.
 ///
 /// (By those times everything idle for 2.5 s went from 75 % of the budget
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
@@ -173,14 +172,7 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
 /// With room on the card nothing has to go: in session play-1125-0127 88,000
 /// of them (31 GB) went after 5 s with 7 GB of the card free, and 24,700
 /// (12 GB) had to be made and uploaded again.
-/// `VICTORY_TEXTURE_KEEP=0`: 5 s there too, as before.
 pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    let keep = *KEEP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_KEEP").is_none_or(|v| v != "0"));
-    vram_idle_for(video_memory, keep)
-}
-
-fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
     const KEPT_MS: u64 = 600_000;
     const LONG_MS: u64 = 30_000;
     const NORMAL_MS: u64 = 5_000;
@@ -197,8 +189,6 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
         HIGH_MS
     } else if used_pct >= 75 {
         MODERATE_MS
-    } else if !keep {
-        NORMAL_MS
     } else if used_pct >= 68 {
         LONG_MS
     } else {
@@ -350,8 +340,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// Whether memory the card was given stays with it while there is room (on
-/// by default; `VICTORY_KEEP_FREED=0`: it is given back as before). A shader
+/// Memory the card was given stays with it while there is room. A shader
 /// that reads past a view (a raw load through a typed, structured or
 /// constant buffer view has no end on AMD: `indirect::tests::raw_loads_past_views`)
 /// or through a slot that shows wrong data reads whatever lies there, and
@@ -362,21 +351,17 @@ static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic:
 /// 85 % of the card's budget, windows of title memory and staging buffers
 /// for five minutes with 12 GiB of the PC's memory free, and 1 GiB of
 /// scratch chunks.
-pub(crate) fn keep_freed() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_FREED").is_none_or(|v| v != "0"))
-}
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (staging
 /// buffers, loose shadows, and the mapped pipeline library), scaled down
 /// when free physical RAM is low. Never returns less than 2,000 ms.
-/// With plenty of it five minutes ([`keep_freed`]).
+/// With plenty of it five minutes.
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     let effective = match (avail_phys, crate::residency::headroom()) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
+    ram_idle_for(effective, !crate::residency::limited_host_ram())
 }
 
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
@@ -420,14 +405,9 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
-/// `VICTORY_SWEEP=0` keeps everything, as before.
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
-        return;
-    }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -438,8 +418,6 @@ fn sweep() {
     {
         return;
     }
-    #[cfg(feature = "diagnostics")]
-    crate::book::check();
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
@@ -464,11 +442,6 @@ pub(crate) fn retire<T: 'static>(object: T) {
     // (Those the title made and the host has not begun get the next numbers.)
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
-    }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     RETIRED
         .lock()
@@ -480,11 +453,6 @@ pub(crate) fn retire<T: 'static>(object: T) {
 pub(crate) fn retire_resource(object: ID3D12Resource) {
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
-    }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
 }
@@ -494,13 +462,10 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 /// is reset, about two frames: the device losses of the night of 2026-11-25
 /// were page faults in memory nothing of ours named any more, at no command
 /// in particular. Objects let go while nothing runs wait as well: lists
-/// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
+/// recorded and not yet sent may name them.
 fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
-    *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
-        std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-    })
+    *LAG.get_or_init(|| if crate::residency::limited_host_ram() { 16 } else { 64 })
 }
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
@@ -531,15 +496,9 @@ static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// the pass that happens to notice first names only the view it was at:
 /// the three such losses of runs 72, 73 and 82 each came within 5 ms of a
 /// pipeline library call that no line of the log tied to them.
-/// `VICTORY_TRAIL=0`: nothing is kept and nothing is said.
 static TRAIL: Mutex<std::collections::VecDeque<(u64, u32, String)>> = Mutex::new(std::collections::VecDeque::new());
 /// The entries kept.
 const TRAIL_MOST: usize = 96;
-
-fn trail_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TRAIL").is_none_or(|v| v != "0"))
-}
 
 /// Microseconds since the first call.
 pub(crate) fn now_us() -> u64 {
@@ -553,12 +512,8 @@ pub(crate) fn thread_id() -> u32 {
     unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
 }
 
-/// Notes something done to the host's objects ([`TRAIL`]); `what` is only
-/// run when the trail is kept.
+/// Notes something done to the host's objects ([`TRAIL`]).
 pub(crate) fn trail(what: impl FnOnce() -> String) {
-    if !trail_on() {
-        return;
-    }
     let entry = (now_us(), thread_id(), what());
     let mut trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
     if trail.len() >= TRAIL_MOST {
@@ -613,7 +568,7 @@ pub(crate) fn removal_context() -> String {
 /// host device removed.
 pub(crate) fn log_removal_context() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    if SAID.swap(true, Ordering::Relaxed) {
         return;
     }
     tracing::error!("when the host device went: {}", removal_context());
@@ -2061,7 +2016,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
+                let limit = if !crate::residency::limited_host_ram() {
                     SPARE_KEPT
                 } else {
                     SPARE_MOST
@@ -11118,18 +11073,10 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
     #[test]
     fn vram_idle_ms_scales_with_pressure() {
-        let vram_idle_ms = |memory| super::vram_idle_for(memory, false);
-        let keeps = |memory| super::vram_idle_for(memory, true);
+        let vram_idle_ms = super::vram_idle_ms;
         let gib = 1024 * 1024 * 1024;
-        assert_eq!(keeps(Some([100, 67, 0, 0])), 600_000);
-        assert_eq!(keeps(Some([100, 68, 0, 0])), 30_000);
-        assert_eq!(keeps(Some([100, 75, 0, 0])), 2_500);
-        assert_eq!(keeps(Some([100, 85, 0, 0])), 1_000);
-        assert_eq!(keeps(None), 5_000);
-        // Normal (< 75%)
-        assert_eq!(vram_idle_ms(Some([10 * gib, 0, 0, 0])), 5_000);
-        assert_eq!(vram_idle_ms(Some([10 * gib, 7 * gib, 0, 0])), 5_000);
-        assert_eq!(vram_idle_ms(Some([100, 74, 0, 0])), 5_000);
+        assert_eq!(vram_idle_ms(Some([100, 67, 0, 0])), 600_000);
+        assert_eq!(vram_idle_ms(Some([100, 68, 0, 0])), 30_000);
         // Moderate (75%..85%)
         assert_eq!(vram_idle_ms(Some([100, 75, 0, 0])), 2_500);
         assert_eq!(vram_idle_ms(Some([100, 84, 0, 0])), 2_500);

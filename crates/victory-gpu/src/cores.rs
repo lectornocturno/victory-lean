@@ -38,42 +38,27 @@ fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     if fast.len() == sets.len() { Vec::new() } else { fast }
 }
 
-/// `VICTORY_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for
-/// one by one; 2 (the default): the threads they share their work with too;
-/// 3: those that work beside the rest as well (lists translated, descriptors
-/// made): more threads by then than the fast cores run at a time, while the
-/// slow ones stood idle.
-fn stage() -> u32 {
-    static STAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *STAGE.get_or_init(|| std::env::var("VICTORY_FAST_CORES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
-}
-
 /// Asks the system to run the calling thread, which a frame waits for, on
 /// the fast cores only, where the processor has two kinds. That fork's submit
 /// thread was found on a slow one in 1,529 looks of 24,021. (A selection of
 /// processors is a preference the scheduler keeps unless nothing of it is
 /// free.) The title's threads are not asked for.
 pub(crate) fn keep_on_fast_cores(what: &str) {
-    ask(what, 1);
+    ask(what);
 }
 
 /// [`keep_on_fast_cores`] for one of the threads a submission's preparing or
 /// a landing shares its work with.
 pub(crate) fn keep_helper_on_fast_cores(what: &str) {
-    ask(what, 2);
+    ask(what);
 }
 
-/// [`keep_on_fast_cores`] for one of many threads whose work is ahead of what
-/// a frame waits for.
-pub(crate) fn keep_many_on_fast_cores(what: &str) {
-    ask(what, 3);
-}
+/// Threads whose work is ahead of what a frame waits for are not asked for
+/// (more of them than the fast cores run at a time). LEAN-SWEEP
+pub(crate) fn keep_many_on_fast_cores(_what: &str) {}
 
-fn ask(what: &str, from: u32) {
+fn ask(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
-    if stage() < from {
-        return;
-    }
     static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
     let (fast, of) = FAST.get_or_init(|| {
         let sets = cpu_sets();
@@ -88,7 +73,7 @@ fn ask(what: &str, from: u32) {
     if ok == 0 {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
     } else {
-        tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+        tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores");
     }
 }
 

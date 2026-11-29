@@ -11,18 +11,15 @@
 //! - At a device loss ([`at_loss`]): who owns the faulting address and who
 //!   owned it, newest first, and every slot of the view heap whose
 //!   descriptor reaches it.
-//! - `VICTORY_SLOT_CHECK=1`: a thread walks the view heap and says which
-//!   slots name memory that is gone, while nothing is lost yet ([`check`]).
 //!
-//! The book is kept with device-removed data on (`VICTORY_D3D12_DRED`) or the
-//! check; `VICTORY_BOOK=0` keeps none.
+//! The book is kept with device-removed data on (`VICTORY_D3D12_DRED`).
 //!
 //! What the descriptors' bits mean is AMD's (RDNA 2 and 3); on another card
 //! nothing is decoded as an address we know, and nothing is said.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -74,16 +71,8 @@ pub(crate) fn on() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_BOOK").is_none_or(|v| v != "0")
-            && !cfg!(test)
-            && (crate::host::dred_any() || checks())
+        !cfg!(test) && crate::host::dred_any()
     })
-}
-
-/// `VICTORY_SLOT_CHECK=1`.
-pub(crate) fn checks() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_CHECK").is_some_and(|v| v != "0"))
 }
 
 fn with<T>(f: impl FnOnce(&mut Book) -> T) -> T {
@@ -459,114 +448,6 @@ enum Fate {
     Alive,
     Gone(String),
     Never,
-}
-
-/// The addresses a descriptor reads first.
-fn bases(names: Names) -> Vec<(&'static str, u64)> {
-    match names {
-        Names::Nothing => Vec::new(),
-        Names::Texture { base, meta, .. } => {
-            let mut out = vec![("texture", base)];
-            out.extend(meta.map(|m| ("metadata", m)));
-            out
-        }
-        Names::Buffer { base, bytes, .. } => vec![("buffer", base), ("buffer's end", base + bytes - 1)],
-    }
-}
-
-/// Starts the thread of `VICTORY_SLOT_CHECK=1`, once.
-pub(crate) fn check() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    if !checks() || !on() {
-        return;
-    }
-    ONCE.call_once(|| {
-        let _ = std::thread::Builder::new().name("slot check".into()).spawn(walk);
-    });
-}
-
-/// Slots found, since the start: looked at, naming nothing, textures,
-/// buffers, naming what is gone, naming what was never there.
-static FOUND: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-
-fn walk() {
-    use Ordering::Relaxed;
-    const CHUNK: u32 = 4096;
-    let mut at = 0u32;
-    // Slots said already, by slot and address.
-    let mut said: HashMap<(u32, u64), u64> = HashMap::new();
-    let mut suspects: Vec<(u32, [u8; 32], u64)> = Vec::new();
-    let mut round = std::time::Instant::now();
-    let mut never_said = 0;
-    let mut gone_said = 0;
-    loop {
-        let read = crate::descriptor::host::shown_bytes(at, CHUNK);
-        let Some((first, bytes, end)) = read else {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            continue;
-        };
-        for (i, d) in bytes.chunks_exact(32).enumerate() {
-            let d: [u8; 32] = d.try_into().unwrap_or([0; 32]);
-            let names = decode(&d);
-            FOUND[0].fetch_add(1, Relaxed);
-            FOUND[match names {
-                Names::Nothing => 1,
-                Names::Texture { .. } => 2,
-                Names::Buffer { .. } => 3,
-            }]
-            .fetch_add(1, Relaxed);
-            if bases(names).iter().any(|&(_, base)| !matches!(fate(base), Fate::Alive)) {
-                suspects.push((first + i as u32, d, crate::host::now_ms()));
-            }
-        }
-        // Again a moment later: a slot between two states says nothing.
-        let now = crate::host::now_ms();
-        let due: Vec<(u32, [u8; 32], u64)> = {
-            let (due, later) = suspects.into_iter().partition(|s| now >= s.2 + 400);
-            suspects = later;
-            due
-        };
-        for (slot, was, since) in due {
-            let Some((_, again, _)) = crate::descriptor::host::shown_bytes(slot, 1) else { continue };
-            if again != was {
-                continue;
-            }
-            for (part, base) in bases(decode(&was)) {
-                let (what, text) = match fate(base) {
-                    Fate::Alive => continue,
-                    Fate::Gone(text) => (4, text),
-                    Fate::Never => (5, "nothing the book ever had".to_owned()),
-                };
-                FOUND[what].fetch_add(1, Relaxed);
-                let times = said.entry((slot, base)).or_insert(0);
-                *times += 1;
-                let quota = if what == 4 { &mut gone_said } else { &mut never_said };
-                if *times > 1 || *quota >= if what == 4 { 400 } else { 60 } {
-                    continue;
-                }
-                *quota += 1;
-                tracing::warn!(
-                    "slot check: view slot {slot} names {part} {base:#x} ({:?}), {text}; seen since {:.1} s; {}",
-                    decode(&was),
-                    since as f64 / 1e3,
-                    crate::descriptor::host::slot_story(slot)
-                );
-            }
-        }
-        at = first + (bytes.len() / 32) as u32;
-        if at >= end {
-            at = 0;
-            let f = [0, 1, 2, 3, 4, 5].map(|i| FOUND[i].swap(0, Relaxed));
-            let (live, gone, unknown) = with(|b| (b.live.len(), b.gone.len(), b.unknown.clone()));
-            tracing::info!(
-                "slot check: a round of the view heap in {:.1} s: {} slots, {} null, {} textures, {} buffers; {} name what is gone, {} what the book never had; the book has {live} things alive and {gone} gone; textures without an address {unknown:?}",
-                round.elapsed().as_secs_f64(),
-                f[0], f[1], f[2], f[3], f[4], f[5]
-            );
-            round = std::time::Instant::now();
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
 }
 
 /// For the report of a lost device: who has and had the faulting address,
