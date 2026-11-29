@@ -331,7 +331,7 @@ impl Player {
         )?;
         self.extra.insert(PROBE, back);
         self.restore(o.restore)?;
-        let built = self.build(submits, o)?;
+        let built = self.build(submits, o, None)?;
         self.fresh = false;
         self.send(&built, o)?;
         // SAFETY: the mapping; the copies into it have run.

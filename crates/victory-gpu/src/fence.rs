@@ -152,7 +152,12 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
+    if crate::bench::early_fences() {
+        // Told at submission already: the landing's set must not move it back.
+        fence.value.fetch_max(value, Ordering::AcqRel);
+    } else {
+        fence.value.store(value, Ordering::Release);
+    }
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {

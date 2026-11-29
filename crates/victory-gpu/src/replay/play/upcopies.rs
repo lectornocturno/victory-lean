@@ -140,7 +140,7 @@ impl Player {
         let mut report = Report::default();
         self.set_merging(true)?;
         let submits = self.edited(o, &mut report, &[]);
-        let built = self.build(&submits, o)?;
+        let built = self.build(&submits, o, None)?;
         let ids: Vec<u32> = self
             .masters
             .iter()

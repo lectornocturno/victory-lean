@@ -33,6 +33,7 @@ pub mod diverge;
 pub mod look;
 mod merge;
 pub mod pixel;
+mod queues;
 mod upcopies;
 
 /// The name of the argument clamp's pipeline, by which its passes are
@@ -107,6 +108,8 @@ pub struct Options {
     pub debug: bool,
     /// The system's breadcrumbs after every command.
     pub breadcrumbs: bool,
+    /// Card-time experiments (`edit::experiment`) and `census`.
+    pub experiments: Vec<String>,
 }
 
 impl Default for Options {
@@ -138,6 +141,7 @@ impl Default for Options {
             compare: false,
             debug: false,
             breadcrumbs: false,
+            experiments: Vec::new(),
         }
     }
 }
@@ -154,6 +158,7 @@ impl Options {
             || self.wait_lists
             || self.only.is_some()
             || !self.skip_shaders.is_empty()
+            || self.experiments.iter().any(|e| e != "census")
     }
 
     /// The same without the experiments.
@@ -170,6 +175,7 @@ impl Options {
             awake: false,
             only: None,
             skip_shaders: Vec::new(),
+            experiments: Vec::new(),
             ..self.clone()
         }
     }
@@ -197,6 +203,8 @@ pub struct Report {
     pub pictures: Vec<(f64, String)>,
     /// Things to know: from the capture and the replay.
     pub notes: Vec<String>,
+    /// Per loop: each list's ms, in order.
+    pub lists_ms: Vec<Vec<f64>>,
 }
 
 impl Report {
@@ -472,6 +480,7 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
             None => HashMap::new(),
         };
         let mut b = player.prepare(options)?;
+        let _awake = if options.awake { crate::host::awake::start(&player.device, || true) } else { None };
         let (mut stamps_a, mut stamps_b) = (Vec::new(), Vec::new());
         for _ in 0..options.loops.max(1) {
             stamps_a.push(player.once(&plain, &mut a)?);
@@ -547,6 +556,11 @@ pub struct Player {
     /// States as the last run left them (`diverge`).
     at: States,
     notes: Vec<String>,
+    /// `--exp queues2`: the second host queue (and whether it is a compute
+    /// queue), a fence of each queue and the values they were last given.
+    second: Option<(ID3D12CommandQueue, bool)>,
+    fences: Vec<ID3D12Fence>,
+    fenced: [u64; 2],
 }
 
 /// What a command of a list is timed as.
@@ -622,6 +636,9 @@ impl Player {
                 .map(|n| format!("recorder: {n}"))
                 .collect(),
             frame,
+            second: None,
+            fences: Vec::new(),
+            fenced: [0; 2],
         };
         player.check()?;
         let mut steps: Vec<(&str, std::time::Duration)> = Vec::new();
@@ -764,10 +781,56 @@ impl Player {
                 .filter(|id| !textures.contains(id))
                 .collect()
         };
+        // VICTORY_REPLAY_HEAPS=<kinds>[,min=<bytes>][,max=<bytes>] (kinds: Cached, Combined, separated by '+'):
+        // heaps that hold only buffers and whose CPU view is one of the kinds go to the card's memory, whatever
+        // --buffers says. A note counts the heaps by CPU view, contents and size.
+        // budget=<MB>: heaps over 1 MB stop after this many MB (capture order); skip=<MB>: leave the first this many MB of them.
+        let (mut heap_budget, mut heap_skip) = (u64::MAX, 0u64);
+        let heap_rule: Option<(Vec<String>, u64, u64)> = std::env::var("VICTORY_REPLAY_HEAPS").ok().map(|v| {
+            let (mut kinds, mut min, mut max) = (Vec::new(), 0u64, u64::MAX);
+            for part in v.split(',') {
+                if let Some(n) = part.strip_prefix("budget=") { heap_budget = n.parse::<u64>().unwrap_or(u64::MAX).saturating_mul(1 << 20); }
+                else if let Some(n) = part.strip_prefix("skip=") { heap_skip = n.parse::<u64>().unwrap_or(0).saturating_mul(1 << 20); }
+                else if let Some(n) = part.strip_prefix("min=") { min = n.parse().unwrap_or(0); }
+                else if let Some(n) = part.strip_prefix("max=") { max = n.parse().unwrap_or(u64::MAX); }
+                else { kinds.extend(part.split('+').map(|k| k.to_ascii_lowercase())); }
+            }
+            (kinds, min, max)
+        });
+        let mut census: BTreeMap<String, (u32, u64)> = BTreeMap::new();
+        let mut heap_moved = (0u32, 0u64);
+        let mut heap_large = 0u64;
         for h in &self.frame.heaps {
+            let buffers_only = used_by_buffers_only.contains(&h.id);
+            let seen = gpu::seen(&h.props);
+            let class = match h.size { s if s <= 1 << 20 => "<=1M", s if s <= 16 << 20 => "<=16M", s if s <= 256 << 20 => "<=256M", _ => ">256M" };
+            let c = census.entry(format!("{seen:?}/{}/{class}", if buffers_only { "buffers" } else { "textures" })).or_insert((0, 0));
+            *c = (c.0 + 1, c.1 + h.size);
+            let mut to_card = heap_rule.as_ref().is_some_and(|(kinds, min, max)| {
+                buffers_only && h.size >= *min && h.size <= *max && kinds.contains(&format!("{seen:?}").to_ascii_lowercase())
+            });
+            // budget and skip count heaps over 1 MB only (the small ones always go).
+            let large = h.size > 1 << 20;
+            if to_card && large && heap_skip > 0 {
+                heap_skip = heap_skip.saturating_sub(h.size);
+                to_card = false;
+            }
+            if to_card && large && heap_large + h.size > heap_budget {
+                to_card = false;
+            }
+            if to_card && large {
+                heap_large += h.size;
+            }
+            if to_card {
+                heap_moved = (heap_moved.0 + 1, heap_moved.1 + h.size);
+            }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: h.size,
-                Properties: props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id)),
+                Properties: if to_card {
+                    D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+                } else {
+                    props(&h.props, only.is_empty() && buffers_only)
+                },
                 Alignment: h.alignment,
                 Flags: D3D12_HEAP_FLAGS(h.flags & !DROP),
             };
@@ -777,6 +840,12 @@ impl Player {
                 .with_context(|| format!("heap {}", h.id))?;
             self._heaps.extend(heap.map(|heap| (h.id, heap)));
         }
+        self.notes.push(format!(
+            "heaps by CPU view/contents/size (count, MB): {:?}; moved to the card by VICTORY_REPLAY_HEAPS: {} heaps, {} MB",
+            census.iter().map(|(k, (n, b))| format!("{k} {n} {}", b >> 20)).collect::<Vec<_>>(),
+            heap_moved.0,
+            heap_moved.1 >> 20
+        ));
         let mut failed = 0;
         let mut moves: BTreeMap<String, (u32, u64)> = BTreeMap::new();
         for (index, r) in self.frame.resources.iter().enumerate() {
@@ -933,6 +1002,7 @@ impl Player {
             .max(1);
         let (frame, roots) = (&self.frame, &self.roots);
         let (swapped, kept) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (same, differ) = (AtomicUsize::new(0), AtomicUsize::new(0));
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
@@ -952,6 +1022,13 @@ impl Player {
                                 std::fs::read(dir.join(format!("{hash}.dxil"))).ok()
                             });
                             taken.set(taken.get() || other.is_some());
+                            if let Some(o) = &other {
+                                if recorded(i).as_ref() == Some(o) {
+                                    same.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    differ.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
                             other.or_else(|| recorded(i))
                         });
                         if taken.get() && m.is_err() {
@@ -977,10 +1054,12 @@ impl Player {
         }
         if shaders.is_some() {
             let n = format!(
-                "{} of {} pipelines made with shaders of the folder given, {} refused with them (as recorded)",
+                "{} of {} pipelines made with shaders of the folder given, {} refused with them (as recorded); shaders taken: {} the same bytes as recorded, {} other",
                 swapped.into_inner(),
                 self.frame.pipelines.len(),
-                kept.into_inner()
+                kept.into_inner(),
+                same.into_inner(),
+                differ.into_inner()
             );
             self.note(n);
         }
@@ -1816,7 +1895,16 @@ impl Player {
             // their copies as well.
             let pc = buffer
                 && (buffers == Buffers::Card || room.is_some_and(|room| room < size + (1 << 30)));
-            let props = if pc {
+            // VICTORY_REPLAY_TEXTURE_MASTERS_PC=1: copies of textures in the PC's memory (not mapped).
+            let texture_pc = !buffer && std::env::var("VICTORY_REPLAY_TEXTURE_MASTERS_PC").is_ok_and(|v| v == "1");
+            let props = if texture_pc {
+                D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_CUSTOM,
+                    CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+                    MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                    ..Default::default()
+                }
+            } else if pc {
                 D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_CUSTOM,
                     CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
@@ -1844,7 +1932,7 @@ impl Player {
             match (result, made) {
                 (Ok(()), Some(m)) => {
                     total += size;
-                    in_pc += if pc { size } else { 0 };
+                    in_pc += if pc || texture_pc { size } else { 0 };
                     self.masters.push((id, m));
                 }
                 (e, _) => self.note(format!(
@@ -2026,6 +2114,41 @@ impl Player {
             .filter(|p| p.parts.iter().any(|part| matches!(part, wire::Part::Code { kind, .. } if *kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS.0)))
             .map(|p| p.id)
             .collect();
+        let ours: HashSet<u32> = hash.union(&clamp).copied().collect();
+        let mesh: HashSet<u32> = self
+            .frame
+            .pipelines
+            .iter()
+            .filter(|p| p.parts.iter().any(|part| matches!(part, wire::Part::Code { kind, .. } if *kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0)))
+            .map(|p| p.id)
+            .collect();
+        let dispatch_sigs: HashSet<u32> = self
+            .frame
+            .signatures
+            .iter()
+            .filter(|s| s.args.iter().any(|a| a[0] == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32))
+            .map(|s| s.id)
+            .collect();
+        let mut exp_counts: HashMap<String, u64> = HashMap::new();
+        if o.experiments.iter().any(|e| e.starts_with("zero-ei")) {
+            let size = self
+                .frame
+                .signatures
+                .iter()
+                .map(|s| u64::from(s.stride))
+                .max()
+                .unwrap_or(64)
+                * 65536;
+            match gpu::buffer(&self.device, D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_FLAG_NONE) {
+                Ok((res, _)) => {
+                    // SAFETY: a live buffer.
+                    let va = unsafe { res.GetGPUVirtualAddress() };
+                    self.objects.insert(edit::ZEROS, Object { res, va, index: 0, subs: 1 });
+                    report.notes.push(format!("--exp zero-ei: {} KB of zeros", size >> 10));
+                }
+                Err(e) => report.notes.push(format!("--exp zero-ei: no buffer: {e:#}")),
+            }
+        }
         let mut batched = edit::Batched::default();
         let mut jobs = Vec::new();
         let mut scratches = Vec::new();
@@ -2089,7 +2212,19 @@ impl Player {
                     (cmds, n) = edit::merge_barriers(cmds);
                     merged += n;
                 }
+                if !o.experiments.is_empty() {
+                    let ctx = edit::ExpCtx {
+                        ours: &ours,
+                        mesh: &mesh,
+                        dispatch_sigs: &dispatch_sigs,
+                    };
+                    cmds = edit::experiment(cmds, &o.experiments, &ctx, &mut exp_counts);
+                }
                 lists.push(cmds);
+            }
+            if o.experiments.iter().any(|e| e == "join-lists") && lists.len() > 1 {
+                *exp_counts.entry("lists joined".into()).or_default() += lists.len() as u64 - 1;
+                lists = vec![lists.concat()];
             }
             out.push(lists);
         }
@@ -2121,6 +2256,41 @@ impl Player {
             report.notes.push(format!(
                 "--merge-barriers joined {merged} barrier calls to ones before them"
             ));
+        }
+        if !o.experiments.is_empty() {
+            let mut c: Vec<_> = exp_counts.into_iter().collect();
+            c.sort();
+            report.notes.push(format!("--exp {:?}: {c:?}", o.experiments));
+        }
+        if o.experiments.iter().any(|e| e == "census") {
+            let names = ["draw", "draw-indexed", "dispatch", "vbv", "ibv", "constant", "cbv", "srv", "uav", "rays", "mesh"];
+            let sig_shape: HashMap<u32, String> = self
+                .frame
+                .signatures
+                .iter()
+                .map(|s| {
+                    let shape: Vec<String> = s
+                        .args
+                        .iter()
+                        .map(|a| match names.get(a[0] as usize) {
+                            Some(&"constant") => format!("constant x{}", a[3]),
+                            Some(n) => n.to_string(),
+                            None => format!("?{}", a[0]),
+                        })
+                        .collect();
+                    (s.id, format!("{} stride {}", shape.join(","), s.stride))
+                })
+                .collect();
+            let buffers: HashSet<u32> = self
+                .frame
+                .resources
+                .iter()
+                .filter(|r| r.desc.dimension == 1)
+                .map(|r| r.id)
+                .collect();
+            let ctx = edit::ExpCtx { ours: &ours, mesh: &mesh, dispatch_sigs: &dispatch_sigs };
+            let all: Vec<&Vec<Cmd>> = out.iter().flatten().collect();
+            report.notes.extend(edit::census(&all, &ctx, &sig_shape, &|r| buffers.contains(&r)));
         }
         out
     }
@@ -2197,7 +2367,7 @@ impl Player {
             )?
             .0,
         );
-        let built = self.build(&submits, &Options::default())?;
+        let built = self.build(&submits, &Options::default(), None)?;
         self.restore(true)?;
         self.send(&built, &Options::default())?;
         self.fresh = false;
@@ -2206,7 +2376,7 @@ impl Player {
 
     /// Makes the lists of all submissions, and before each one's the copies
     /// of what the CPU wrote.
-    fn build(&self, submits: &[Vec<Vec<Cmd>>], o: &Options) -> Result<Sends> {
+    fn build(&self, submits: &[Vec<Vec<Cmd>>], o: &Options, plan: Option<(queues::Plan, bool)>) -> Result<Sends> {
         // Room for the timestamps of every command that has one.
         let count: usize = submits
             .iter()
@@ -2240,10 +2410,14 @@ impl Player {
         let mut next = 0u32;
         let mut steps = Vec::new();
         for (i, lists) in submits.iter().enumerate() {
+            let kind = match &plan {
+                Some((p, true)) if p.host[i] == 1 => D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                _ => D3D12_COMMAND_LIST_TYPE_DIRECT,
+            };
             let parts = self.delta_parts.get(i).filter(|p| !p.is_empty());
             let delta = match (parts, &self.deltas) {
                 (Some(parts), Some(from)) => {
-                    let open = self.open(&heap, &mut next)?;
+                    let open = self.open_of(kind, &heap, &mut next)?;
                     // SAFETY: an open list; live buffers.
                     unsafe {
                         let mut seen = HashSet::new();
@@ -2277,7 +2451,7 @@ impl Player {
             };
             let mut built = Vec::new();
             for cmds in lists {
-                let open = self.open(&heap, &mut next)?;
+                let open = self.open_of(kind, &heap, &mut next)?;
                 let stamps = self.translate(
                     &open.1,
                     cmds,
@@ -2320,6 +2494,7 @@ impl Player {
             open
         };
         Ok(Sends {
+            plan: plan.map(|p| p.0),
             steps,
             joints,
             resolve,
@@ -2367,27 +2542,25 @@ impl Player {
     }
 
     fn plain_list(&self) -> Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+        self.list_of(D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }
+
+    fn list_of(&self, kind: D3D12_COMMAND_LIST_TYPE) -> Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
         // SAFETY: plain creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
+            let list = self.device.CreateCommandList(0, kind, &allocator, None)?;
             Ok((allocator, list))
         }
     }
 
-    fn open(
+    fn open_of(
         &self,
+        kind: D3D12_COMMAND_LIST_TYPE,
         heap: &ID3D12QueryHeap,
         next: &mut u32,
     ) -> Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u32)> {
-        let (allocator, list) = self.plain_list()?;
+        let (allocator, list) = self.list_of(kind)?;
         // SAFETY: an open list; a query of the heap.
         unsafe { list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, *next) };
         *next += 1;
@@ -3001,6 +3174,9 @@ impl Player {
 
     /// Sends the frame, waits for it, and reads the timestamps.
     fn send(&mut self, s: &Sends, o: &Options) -> Result<Vec<u64>> {
+        if let Some(plan) = &s.plan {
+            return self.send_two(s, plan, o);
+        }
         let cast = |l: &ID3D12GraphicsCommandList| l.cast::<ID3D12CommandList>().map(Some);
         let mut submissions: Vec<Vec<Option<ID3D12CommandList>>> = Vec::new();
         for (delta, lists) in &s.steps {
@@ -3056,6 +3232,65 @@ impl Player {
         Ok(unsafe { std::slice::from_raw_parts(s.data as *const u64, s.count as usize) }.to_vec())
     }
 
+    /// `send` with two host queues (`queues::Plan`): each submission on its
+    /// queue, behind waits for the other queue's signals.
+    fn send_two(&mut self, s: &Sends, plan: &queues::Plan, o: &Options) -> Result<Vec<u64>> {
+        let cast = |l: &ID3D12GraphicsCommandList| l.cast::<ID3D12CommandList>().map(Some);
+        let queues = [
+            self.worker.queue.clone(),
+            self.second.as_ref().map_or_else(|| self.worker.queue.clone(), |s| s.0.clone()),
+        ];
+        let [f0, f1] = [&self.fences[0], &self.fences[1]];
+        let fences = [f0.clone(), f1.clone()];
+        let mut at = vec![0u64; s.steps.len()];
+        let mut used = [false; 2];
+        // SAFETY: closed lists whose last run has finished; our fences.
+        unsafe {
+            for (i, (delta, lists)) in s.steps.iter().enumerate() {
+                let h = plan.host[i];
+                for &j in &plan.waits[i] {
+                    queues[h].Wait(&fences[plan.host[j]], at[j])?;
+                }
+                // (The copies alone first, as `send` sends them: each call
+                // costs the card a wait of its own under vkd3d-proton.)
+                if let Some(d) = delta {
+                    queues[h].ExecuteCommandLists(&[cast(&d.list)?]);
+                    used[h] = true;
+                }
+                let mut all = Vec::new();
+                for l in lists {
+                    all.push(cast(&l.list)?);
+                }
+                if !all.is_empty() {
+                    queues[h].ExecuteCommandLists(&all);
+                    used[h] = true;
+                }
+                if plan.signalled[i] {
+                    self.fenced[h] += 1;
+                    queues[h].Signal(&fences[h], self.fenced[h])?;
+                    at[i] = self.fenced[h];
+                }
+                if o.pace > 0.0 {
+                    let until = Instant::now() + std::time::Duration::from_secs_f64(o.pace / 1e3);
+                    while Instant::now() < until {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            if used[1] {
+                self.fenced[1] += 1;
+                queues[1].Signal(&fences[1], self.fenced[1])?;
+                queues[0].Wait(&fences[1], self.fenced[1])?;
+            }
+            queues[0].ExecuteCommandLists(&[cast(&s.resolve.1)?]);
+        }
+        self.worker
+            .idle()
+            .context("the card was lost running the frame")?;
+        // SAFETY: the mapping of `count` resolved timestamps.
+        Ok(unsafe { std::slice::from_raw_parts(s.data as *const u64, s.count as usize) }.to_vec())
+    }
+
     /// Runs the frame as the options say.
     pub fn run(&mut self, o: &Options) -> Result<Report> {
         let mut made = self.prepare(o)?;
@@ -3080,7 +3315,40 @@ impl Player {
             Vec::new()
         };
         let submits = self.edited(o, &mut report, &clamps);
-        Ok((self.build(&submits, o)?, report))
+        let plan = if o.experiments.iter().any(|e| e.starts_with("queues2")) {
+            if o.one_submit || o.wait_lists || o.experiments.iter().any(|e| e == "join-lists") {
+                bail!("queues2 does not go with --one-submit, --wait-lists or join-lists");
+            }
+            let plan = queues::plan(&self.folder, &self.frame, &submits, &self.delta_parts, &o.experiments)?;
+            report.notes.extend(plan.notes.iter().cloned());
+            let same = o.experiments.iter().any(|e| e == "queues2-same");
+            let compute = !same && !o.experiments.iter().any(|e| e == "queues2-direct");
+            if !same && self.second.as_ref().is_none_or(|s| s.1 != compute) {
+                let kind = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
+                // SAFETY: plain creation and queries.
+                let queue: ID3D12CommandQueue = unsafe {
+                    self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() })?
+                };
+                // SAFETY: as above.
+                let frequency = unsafe { queue.GetTimestampFrequency()? } as f64;
+                if frequency != self.frequency {
+                    report.notes.push(format!(
+                        "queues2: the second queue's timestamps tick at {frequency} Hz, the first's at {}: times across queues are off",
+                        self.frequency
+                    ));
+                }
+                self.second = Some((queue, compute));
+            }
+            while self.fences.len() < 2 {
+                // SAFETY: plain creation.
+                let fence: ID3D12Fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+                self.fences.push(fence);
+            }
+            Some((plan, compute))
+        } else {
+            None
+        };
+        Ok((self.build(&submits, o, plan)?, report))
     }
 
     /// One run of the frame, noted in the report; its timestamps.
@@ -3105,7 +3373,15 @@ impl Player {
                 .map(|d| ms(d.first, d.last))
                 .sum(),
         );
-        report.frame_ms.push(ms(first.first, last.last));
+        if built.plan.is_some() {
+            // Two queues: from the first start to the last end, whichever.
+            let start = lists.iter().map(|l| stamps[l.first as usize]).min().unwrap_or(0);
+            let end = lists.iter().map(|l| stamps[l.last as usize]).max().unwrap_or(0);
+            report.frame_ms.push(end.saturating_sub(start) as f64 * 1e3 / self.frequency);
+        } else {
+            report.frame_ms.push(ms(first.first, last.last));
+        }
+        report.lists_ms.push(lists.iter().map(|l| ms(l.first, l.last)).collect());
         let each = |l: &[Built]| match (l.first(), l.last()) {
             (Some(a), Some(b)) => ms(a.first, b.last),
             _ => 0.0,
@@ -3126,6 +3402,16 @@ impl Player {
         if o.detailed {
             self.detail(&built, stamps, o, &mut report);
         }
+        if o.experiments.iter().any(|e| e == "census") && !report.lists_ms.is_empty() {
+            let n = report.lists_ms[0].len();
+            let med: Vec<f64> = (0..n)
+                .map(|i| median(&report.lists_ms.iter().skip(1).map(|l| l[i]).collect::<Vec<_>>()))
+                .collect();
+            report.notes.push(format!(
+                "census: list ms (median of loops after the first), in order: {}",
+                med.iter().map(|m| format!("{m:.3}")).collect::<Vec<_>>().join(" ")
+            ));
+        }
         if self.merging {
             let notes = self.merge_notes(o.loops)?;
             report.notes.extend(notes);
@@ -3141,11 +3427,11 @@ impl Player {
     /// is slower) where there are others.
     fn detail(&self, built: &Sends, stamps: &[Vec<u64>], o: &Options, report: &mut Report) {
         let mut kinds: BTreeMap<&str, (Vec<f64>, u32)> = BTreeMap::new();
-        let mut shaders: HashMap<u32, (Vec<f64>, u32)> = HashMap::new();
+        let mut shaders: HashMap<(u32, &str), (Vec<f64>, u32)> = HashMap::new();
         let loops = if stamps.len() > 2 { &stamps[1..] } else { stamps };
         for stamps in loops {
             let mut of_kind: BTreeMap<&str, (f64, u32)> = BTreeMap::new();
-            let mut of_shader: HashMap<u32, (f64, u32)> = HashMap::new();
+            let mut of_shader: HashMap<(u32, &str), (f64, u32)> = HashMap::new();
             for l in built.steps.iter().flat_map(|(_, l)| l) {
                 let mut before = stamps[l.first as usize];
                 for &(at, kind, pso) in &l.stamps {
@@ -3154,7 +3440,7 @@ impl Player {
                     let k = of_kind.entry(kind).or_default();
                     *k = (k.0 + ms, k.1 + 1);
                     if pso != NONE {
-                        let s = of_shader.entry(pso).or_default();
+                        let s = of_shader.entry((pso, kind)).or_default();
                         *s = (s.0 + ms, s.1 + 1);
                     }
                 }
@@ -3177,15 +3463,15 @@ impl Player {
             .map(|(k, (ms, n))| (k.to_owned(), ms, n))
             .collect();
         report.categories.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let mut all: Vec<(f64, u32, u32)> = shaders
+        let mut all: Vec<(f64, u32, (u32, &str))> = shaders
             .into_iter()
-            .map(|(pso, (ms, n))| (ms, n, pso))
+            .map(|(key, (ms, n))| (ms, n, key))
             .collect();
         all.sort_by(|a, b| b.0.total_cmp(&a.0));
         all.truncate(o.top);
         report.shaders = all
             .into_iter()
-            .map(|(ms, n, pso)| {
+            .map(|(ms, n, (pso, kind))| {
                 let name = match self.objects.get(&(pso & !COPY_TO)).filter(|_| pso & COPY_TO != 0) {
                     Some(o) => {
                         let r = &self.frame.resources[o.index];
@@ -3193,7 +3479,7 @@ impl Player {
                     }
                     None => self.pipeline_name(pso),
                 };
-                (ms, n, name)
+                (ms, n, format!("{name} <{kind}>"))
             })
             .collect();
     }
@@ -3328,6 +3614,8 @@ impl Player {
 
 /// Everything to send for a frame.
 struct Sends {
+    /// `--exp queues2`: the host queue of each submission and the waits.
+    plan: Option<queues::Plan>,
     /// For each submission: the copies of what the CPU wrote, its lists.
     steps: Vec<(Option<Built>, Vec<Built>)>,
     joints: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,

@@ -266,6 +266,37 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    if std::env::var_os("VICTORY_NATIVE_REGS").is_some() {
+        eprintln!("NATIVE stage {:?} wave64 {} vgprs {}", native.stage, native.wave64, native.vgprs);
+        if let crate::native::StageIo::Ms(m) = &native.io {
+            eprintln!("MESHIO threads {} max_vertices {} max_primitives {} lds {} outputs {}", m.threads, m.max_vertices, m.max_primitives, m.lds_bytes, m.outputs.len());
+            for (bi, b) in p.blocks.iter().enumerate() {
+                for (ii, i) in b.insts.iter().enumerate() {
+                    if i.name() == "s_sendmsg" && matches!(i.fields, crate::gfx10::Fields::Sopp { imm } if imm & 0xF == 9) {
+                        eprintln!("ALLOC block {bi} m0 {:?}", i.reads);
+                        for j in b.insts[..ii].iter().rev().take(12) {
+                            if j.writes.iter().any(|(r, _)| *r == crate::ir::Reg::S(124)) {
+                                eprintln!("ALLOC-M0 {} {:?}", j.name(), j.fields);
+                                if let crate::gfx10::Fields::Sop { src, .. } = &j.fields
+                                    && let Some(crate::gfx10::Operand::Scalar { code, .. }) = src.first()
+                                {
+                                    let code = *code;
+                                    // every writer of that scalar in the program, with what it reads
+                                    for b2 in &p.blocks {
+                                        for k in &b2.insts {
+                                            if k.writes.iter().any(|(r, _)| *r == crate::ir::Reg::S(code)) {
+                                                eprintln!("ALLOC-SRC {} {:?}", k.name(), k.fields);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every

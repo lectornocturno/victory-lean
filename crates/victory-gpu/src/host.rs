@@ -5593,6 +5593,20 @@ impl HostList {
         self.used_pipeline(name);
     }
 
+    /// Diagnostics: the values the list writes at the bottom of the pipe
+    /// when it has run (address, value, bytes), for the frame recorder.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn written_values(&self) -> Vec<(usize, u64, usize)> {
+        self.deferred()
+            .writes
+            .iter()
+            .filter_map(|&(at, what, bytes)| match what {
+                crate::queue::Written::Value(v) => Some((at, v, bytes)),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }

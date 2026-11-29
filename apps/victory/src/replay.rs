@@ -47,6 +47,11 @@ pub(crate) struct Replay {
     /// Leave out unordered-access barriers.
     #[arg(long)]
     no_barriers: bool,
+    /// Card-time experiments (repeatable): bar-all, bar-trans, bar-alias,
+    /// drop-ei[-mesh|-draw|-dispatch], zero-ei[-...], most1, drop-dispatch,
+    /// drop-draw, zero-direct, zero-dispatch, zero-draw; census.
+    #[arg(long = "exp")]
+    exp: Vec<String>,
     /// Join barrier calls with no work between them.
     #[arg(long)]
     merge_barriers: bool,
@@ -297,6 +302,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         compare: r.compare,
         debug: r.debug_layer,
         breadcrumbs: r.breadcrumbs,
+        experiments: r.exp,
     };
     if let Some(text) = &r.slots {
         let (list, command) = text
@@ -465,18 +471,26 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         }
     }
     println!("{} containers not found", missing.len());
-    victory_shader::emit::set_host_max_wave(64);
-    victory_shader::emit::set_host_rdna(true);
+    // VICTORY_RETRANSLATE_HOST=nvidia: as the host of 32-lane waves translates (default: RDNA).
+    let nvidia = std::env::var("VICTORY_RETRANSLATE_HOST").is_ok_and(|v| v == "nvidia");
+    victory_shader::emit::set_host_max_wave(if nvidia { 32 } else { 64 });
+    victory_shader::emit::set_host_rdna(!nvidia);
+    // With VICTORY_WAVE_WHY: one thread, each program named before its lines.
+    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some() || std::env::var_os("VICTORY_NATIVE_REGS").is_some();
     victory_shader::emit::set_view_heap_limit(view_limit);
     victory_shader::emit::set_raw_views(raw_views);
     let all: Vec<_> = wanted.iter().collect();
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let started = std::time::Instant::now();
     std::thread::scope(|s| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+        let threads = if why { 1 } else { std::thread::available_parallelism().map_or(4, |n| n.get()) };
+        for _ in 0..threads {
             s.spawn(|| {
                 while let Some((stage, hash)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Ok(bytes) = std::fs::read(kept.join(format!("{hash}.cdxil"))) else { continue };
+                    if why {
+                        eprintln!("PROGRAM {stage} {hash}");
+                    }
                     match victory_shader::emit::translate(&bytes) {
                         Ok(t) => {
                             if std::fs::write(into.join(format!("{hash}.dxil")), &t.dxil).is_ok() {

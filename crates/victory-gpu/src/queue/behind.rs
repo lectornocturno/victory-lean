@@ -372,7 +372,8 @@ impl<W: Work> Lane<W> {
                 }
             }
         }
-        let Entry { what, round, .. } = entry;
+        let Entry { what, round, queue, .. } = entry;
+        GOING.with(|g| g.set(queue));
         crate::descriptor::with_job_round(round, || what.go(forced));
         {
             let mut state = self.lock();
@@ -383,6 +384,11 @@ impl<W: Work> Lane<W> {
         self.moved.notify_all();
         true
     }
+}
+
+thread_local! {
+    /// The queue of the entry being done on this thread (`Lane::step`).
+    static GOING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
@@ -524,6 +530,21 @@ impl Work for Job {
                 return Err(next);
             }
         }
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let Job::Run(queue, ..) | Job::Joined(queue, ..) = self {
+            let queue = *queue;
+            match &next {
+                Job::Value(wait) => note::value_wait(queue, wait, note::How::Joined),
+                &Job::Wait(fence, value) => note::event(|| note::E::Wait {
+                    queue,
+                    kind: note::kind(queue),
+                    fence,
+                    value,
+                    how: note::How::Joined,
+                }),
+                _ => {}
+            }
+        }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
             Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
@@ -561,6 +582,28 @@ impl Work for Job {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a queue still stood at a wait at a present: it was not met"));
         }
+        #[cfg(all(windows, feature = "diagnostics"))]
+        {
+            let queue = GOING.with(std::cell::Cell::get);
+            let how = if forced { note::How::Forced } else { note::How::Line };
+            match &self {
+                &Job::Wait(fence, value) => {
+                    note::event(|| note::E::Wait { queue, kind: note::kind(queue), fence, value, how });
+                }
+                Job::Value(wait) => note::value_wait(queue, wait, how),
+                &Job::Signal(fence, value) => {
+                    note::event(|| note::E::Signal { queue, kind: note::kind(queue), fence, value, how });
+                }
+                Job::Run(queue, lists, order) => note::run(*queue, 1, lists, order),
+                Job::Joined(queue, lists, order, parts, _) => note::run(*queue, 1 + parts.len(), lists, order),
+                Job::Present(..) | Job::Lists(..) => {}
+            }
+        }
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let _tag = match &self {
+            Job::Run(queue, ..) | Job::Joined(queue, ..) => note::tag(*queue),
+            _ => None,
+        };
         match self {
             // (A folded one is unfolded, never done.)
             Job::Wait(..) | Job::Value(..) | Job::Lists(..) => {}
@@ -587,6 +630,14 @@ impl Work for Job {
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
                 for (fence, value) in signals {
+                    #[cfg(all(windows, feature = "diagnostics"))]
+                    note::event(|| note::E::Signal {
+                        queue,
+                        kind: note::kind(queue),
+                        fence,
+                        value,
+                        how: note::How::Joined,
+                    });
                     if !crate::host::late_signal(fence, value) {
                         crate::fence::set(fence as This, value);
                     }
@@ -616,6 +667,45 @@ impl Work for Job {
 }
 
 static LANE: Lane<Job> = Lane::new();
+
+/// Diagnostics: the title queues' work in the order the line does it, for
+/// the frame recorder (`replay::record::title_event`; nothing unless a frame
+/// is being captured).
+#[cfg(all(windows, feature = "diagnostics"))]
+mod note {
+    use super::This;
+    pub(super) use crate::replay::record::{How, TitleEvent as E};
+
+    pub(super) fn kind(queue: usize) -> u32 {
+        super::super::queue(queue as This).kind
+    }
+
+    pub(super) fn event(e: impl FnOnce() -> E) {
+        crate::replay::record::title_event(e);
+    }
+
+    /// While it lives, what this thread sends is `queue`'s work.
+    pub(super) fn tag(queue: usize) -> Option<impl Drop> {
+        crate::replay::record::title_queue(queue, || kind(queue))
+    }
+
+    /// A submission and the values its lists write when they have run.
+    pub(super) fn run(queue: usize, parts: usize, lists: &[crate::list::Detached], order: &[usize]) {
+        event(|| E::Run { queue, kind: kind(queue), parts, lists: order.len() });
+        for &i in order {
+            for (at, value, bytes) in lists[i].host().written_values() {
+                event(|| E::Write { queue, at, value, bytes });
+            }
+        }
+    }
+
+    pub(super) fn value_wait(queue: usize, wait: &crate::list::ValueWait, how: How) {
+        event(|| {
+            let (at, bytes) = wait.place();
+            E::ValueWait { queue, kind: kind(queue), at: at as u64, bytes: bytes as u64, what: format!("{wait:?}"), how }
+        });
+    }
+}
 
 /// Submissions and presents in the line that have not been given to the host
 /// yet.
@@ -821,18 +911,38 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
     let fence = fence as usize;
+    if crate::bench::early_fences() {
+        // Gate 0 rig: the title sees the value now; the queued signal below
+        // sets it again in order.
+        crate::fence::set(fence as This, value);
+    }
+    let mut at_once = false;
     LANE.push_behind(this as usize, false, Job::Signal(fence, value), || {
+        at_once = true;
         if !crate::host::late_signal(fence, value) {
             crate::fence::set(fence as This, value);
         }
     });
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if at_once {
+        let queue = this as usize;
+        note::event(|| note::E::Signal { queue, kind: note::kind(queue), fence, value, how: note::How::AtOnce });
+    }
+    let _ = at_once;
 }
 
 /// Queue `this` waits for `fence`: nothing if it has nothing in the line and
 /// the fence is there already.
 pub(super) fn wait(this: This, fence: This, value: u64) {
     let always = crate::fence::completed(fence) < value;
-    LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || {});
+    let mut at_once = false;
+    LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || at_once = true);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if at_once {
+        let (queue, fence) = (this as usize, fence as usize);
+        note::event(|| note::E::Wait { queue, kind: note::kind(queue), fence, value, how: note::How::AtOnce });
+    }
+    let _ = at_once;
 }
 
 /// A present on queue `this` of `texture`, in the state the lists recorded so
@@ -847,7 +957,9 @@ pub(super) fn present(
     STATS[PRESENTS].fetch_add(1, Relaxed);
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
-    LANE.wait_presents(FRAMES_MOST);
+    if !crate::bench::no_present_wait() {
+        LANE.wait_presents(FRAMES_MOST);
+    }
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 

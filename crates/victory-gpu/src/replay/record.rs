@@ -328,6 +328,9 @@ pub(super) struct Recorder {
     /// A frame is being captured: descriptor writes are noted, resources
     /// made are kept alive.
     pub(super) watching: AtomicBool,
+    /// A frame is being captured (from the present before it): the title
+    /// queues' events are noted (`title_event`).
+    pub(super) noting: AtomicBool,
     pub(super) writes: Mutex<Vec<(u32, u32, u32)>>,
     /// Resources kept alive for a capture, by id. One that dies all the same
     /// (its last reference was going when ours was taken) is taken out: see
@@ -421,6 +424,7 @@ impl Recorder {
             device: Mutex::default(),
             armed: AtomicBool::new(false),
             watching: AtomicBool::new(false),
+            noting: AtomicBool::new(false),
             writes: Mutex::default(),
             held: Mutex::default(),
             problems: Mutex::default(),
@@ -884,6 +888,71 @@ pub fn name(object: &impl Interface, text: &str) {
 pub fn present(texture: &ID3D12Resource, state: D3D12_RESOURCE_STATES) {
     if let Some(r) = recorder() {
         snap::present(r, texture, state.0 as u32);
+    }
+}
+
+thread_local! {
+    /// The title queue (its address and kind) whose work this thread is
+    /// sending to the host queue now; kind -1: none (our own work).
+    static TITLE_QUEUE: Cell<(usize, i32)> = const { Cell::new((0, -1)) };
+}
+
+/// While it lives, what this thread sends to the host queue is the work of
+/// one title queue.
+pub(crate) struct TitleQueue((usize, i32));
+
+impl Drop for TitleQueue {
+    fn drop(&mut self) {
+        TITLE_QUEUE.with(|t| t.set(self.0));
+    }
+}
+
+/// What this thread sends to the host queue while what this returns lives is
+/// title queue `queue`'s work (`kind`: the queue's list type). Noted with each
+/// submission of a captured frame (`queues.txt`). Nothing when the recorder
+/// is off.
+pub(crate) fn title_queue(queue: usize, kind: impl FnOnce() -> u32) -> Option<TitleQueue> {
+    recorder()?;
+    let was = TITLE_QUEUE.with(|t| t.replace((queue, kind() as i32)));
+    Some(TitleQueue(was))
+}
+
+pub(super) fn current_title_queue() -> (usize, i32) {
+    TITLE_QUEUE.with(Cell::get)
+}
+
+/// How a title queue's wait or signal was met in our line of work.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum How {
+    /// Taken out of the line on its turn.
+    Line,
+    /// Taken along with a submission of the same queue before it.
+    Joined,
+    /// The queue had nothing in the line: done at the title's call.
+    AtOnce,
+    /// Not met at a present: the line went on regardless.
+    Forced,
+}
+
+/// The title's work between its queues, in the order our line does it.
+#[derive(Debug)]
+pub(crate) enum TitleEvent {
+    /// A submission (or `parts` joined) of `lists` lists is sent now.
+    Run { queue: usize, kind: u32, parts: usize, lists: usize },
+    /// A value a submission's lists write when they have run (bottom of the
+    /// pipe): what another queue's value wait may wait for.
+    Write { queue: usize, at: usize, value: u64, bytes: usize },
+    Signal { queue: usize, kind: u32, fence: usize, value: u64, how: How },
+    Wait { queue: usize, kind: u32, fence: usize, value: u64, how: How },
+    /// A part of a submission waits for a value in memory.
+    ValueWait { queue: usize, kind: u32, at: u64, bytes: u64, what: String, how: How },
+    Present,
+}
+
+/// Notes a title queue event for the frame being captured (`queues.txt`).
+pub(crate) fn title_event(event: impl FnOnce() -> TitleEvent) {
+    if let Some(r) = recorder().filter(|r| r.noting.load(Ordering::Relaxed)) {
+        snap::title_event(r, event());
     }
 }
 
@@ -1891,7 +1960,11 @@ unsafe extern "system" fn copy_descriptors(
 unsafe extern "system" fn execute(this: Ptr, n: u32, lists: *const Ptr) {
     // SAFETY: `n` closed lists, as D3D12 asks; the state is the queue's.
     unsafe {
-        let go = || own!(this, ID3D12CommandQueue_Vtbl.ExecuteCommandLists)(this, n, lists);
+        // The host gets the lists with their own tables (`hook::bare`).
+        let go = || {
+            let all = if lists.is_null() { &[][..] } else { std::slice::from_raw_parts(lists, n as usize) };
+            hook::bare(all, || own!(this, ID3D12CommandQueue_Vtbl.ExecuteCommandLists)(this, n, lists))
+        };
         let Some(r) = recorder().filter(|_| !ours()) else {
             return go();
         };
