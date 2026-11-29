@@ -19,6 +19,12 @@ use crate::png;
 /// floor set from noise.
 pub const FLOOR_MARGIN_DB: f64 = 1.0;
 
+/// The sanity threshold for a play against the capture's reference (the
+/// live title run, whose timing differs from a play's): a present passes at
+/// or above this PSNR. `<capture>/reference-db.txt` overrides it per
+/// capture, `tbench --reference-db` for the whole run.
+pub const REFERENCE_DB: f64 = 30.0;
+
 #[derive(Clone, Debug)]
 pub struct PresentCmp {
     pub n: u32,
@@ -201,6 +207,14 @@ pub fn compare_dirs(a: &Path, b: &Path) -> Result<Comparison> {
 }
 
 impl Comparison {
+    /// Drops the presents the play (side a) did not produce, as a play of
+    /// fewer frames than the reference holds; returns how many.
+    pub fn retain_played(&mut self) -> usize {
+        let before = self.presents.len();
+        self.presents.retain(|p| p.problem.as_deref() != Some("missing in a"));
+        before - self.presents.len()
+    }
+
     pub fn first_present_difference(&self) -> Option<&PresentCmp> {
         self.presents.iter().find(|p| !p.identical())
     }
@@ -336,19 +350,32 @@ pub fn floor_file(capture: &Path) -> std::path::PathBuf {
 }
 
 pub fn read_floor(capture: &Path) -> Result<Option<f64>> {
-    let path = floor_file(capture);
-    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(None) };
+    read_db_file(&floor_file(capture))
+}
+
+/// `<capture>/reference-db.txt`: the reference threshold for this capture
+/// (same layout as `floor.txt`).
+pub fn reference_db_file(capture: &Path) -> std::path::PathBuf {
+    capture.join("reference-db.txt")
+}
+
+pub fn read_reference_db(capture: &Path) -> Result<Option<f64>> {
+    read_db_file(&reference_db_file(capture))
+}
+
+fn read_db_file(path: &Path) -> Result<Option<f64>> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Ok(None) };
     let value = text
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty() && !l.starts_with('#'))
         .with_context(|| format!("{}: no value", path.display()))?;
-    let floor = if value == "inf" {
+    let db = if value == "inf" {
         f64::INFINITY
     } else {
         value.parse().with_context(|| format!("{}: bad value {value:?}", path.display()))?
     };
-    Ok(Some(floor))
+    Ok(Some(db))
 }
 
 pub fn write_floor(capture: &Path, floor: f64, note: &str) -> Result<()> {

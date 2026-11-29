@@ -33,6 +33,11 @@ pub(crate) struct Tbench {
     /// loss is listed (`play.attempt-<n>`, result `loss`).
     #[arg(long, default_value_t = 3)]
     attempts: u32,
+    /// PSNR threshold (dB) against each capture's reference (the live
+    /// title run, different timing); default: the capture's
+    /// `reference-db.txt`, else 30. The last-run check keeps the floor.
+    #[arg(long)]
+    reference_db: Option<f64>,
 }
 
 pub(crate) fn run(options: Tbench) -> Result<()> {
@@ -67,6 +72,7 @@ pub(crate) fn run(options: Tbench) -> Result<()> {
         last: options.last,
         out: options.out.clone(),
         attempts: options.attempts,
+        reference_db: options.reference_db,
     })?;
     print!("{}", result.report());
     println!("written: {}", options.out.join("bench-result.tsv").display());

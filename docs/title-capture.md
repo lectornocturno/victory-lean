@@ -144,9 +144,14 @@ it passes, with the player's submissions, written through so a loss leaves the l
 - Built (crate `victory-bench`, host-tested; the app's commands are thin front ends):
   `victory tcompare <a> <b> [--floor <dB>]`, `victory tcompare --floor-from <c> <d> [--set-floor <capture>]`
   (floor = lowest PSNR of two plays minus 1 dB, written to `<capture>/floor.txt`; no file = exact), and
-  `victory tbench <captures...> --out <dir> [--player "<cmd> {capture} {out}"] [--known <toml>] [--last <dir>]`
-  (checks: play, reference.presents/.checksums, last.presents/.checksums; writes `bench-result.tsv` and
-  `bench-report.txt`; exit 1 on any unknown failure).
+  `victory tbench <captures...> --out <dir> [--player "<cmd> {capture} {out}"] [--known <toml>] [--last <dir>]
+  [--reference-db <dB>]` (checks: play, reference.presents/.checksums, last.presents/.checksums; writes
+  `bench-result.tsv` and `bench-report.txt`; exit 1 on any unknown failure).
+- Thresholds: plays of one capture are compared with each other at the floor (`floor.txt`; none = exact), and so is
+  `last.*` (the last good play of the same core). The reference comes from the live title run, whose timing differs
+  from a play's, so `reference.presents` is a sanity check: PSNR at least 30 dB (`--reference-db` for the run, else
+  `<capture>/reference-db.txt`, else 30), over the presents the play produced (a frame-1 play is compared with
+  reference present 1 only; the detail line counts the reference presents not played).
 
 ## Milestones (each with its check)
 
