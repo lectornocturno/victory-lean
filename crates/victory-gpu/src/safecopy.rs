@@ -387,7 +387,7 @@ mod tests {
 
     #[test]
     fn copies_every_length_and_alignment() {
-        assert!(on());
+        install();
         let (a, b) = (Pages::new(1 << 16), Pages::new(1 << 16));
         a.fill();
         for len in [0usize, 1, 3, 4, 8, 31, 64, 255, 4095, 4096, 4097, 60_000] {
@@ -408,7 +408,7 @@ mod tests {
     /// every alignment and length; a page that is not there fails.
     #[test]
     fn only_changed_dwords_are_put() {
-        assert!(on());
+        install();
         let pages = Pages::new(3 << 12);
         for at in [0usize, 1, 2, 3, 4, 13, 4090] {
             for len in [0usize, 1, 3, 4, 5, 31, 32, 33, 64, 100, 1000, 4096] {
@@ -461,7 +461,7 @@ mod tests {
     /// memory and in what it held, no dword without one is stored.
     #[test]
     fn a_merge_puts_what_the_card_changed_and_nothing_else() {
-        assert!(on());
+        install();
         let pages = Pages::new(1 << 12);
         let mut seed = 1u32;
         let mut random = move || {
@@ -520,7 +520,7 @@ mod tests {
     /// written counts the same.
     #[test]
     fn a_merge_into_missing_memory_fails() {
-        assert!(on());
+        install();
         let pages = Pages::new(1 << 13);
         let mut old = 0;
         for (missing, take) in [(true, false), (true, true), (false, false), (false, true)] {
@@ -557,7 +557,7 @@ mod tests {
     #[test]
     fn merges_undo_no_write_of_other_threads() {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-        assert!(on());
+        install();
         let pages = Pages::new(1 << 12);
         let base = pages.0 as usize;
         // SAFETY: committed, aligned memory, only touched as atomics or by
@@ -630,7 +630,7 @@ mod tests {
     fn copy_costs() {
         use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        assert!(on());
+        install();
         let Some(host) = crate::host::host() else { return };
         const N: usize = 128 << 20;
         let from = Pages::new(N);
@@ -678,7 +678,7 @@ mod tests {
     /// and the process goes on.
     #[test]
     fn faults_are_failures() {
-        assert!(on());
+        install();
         let (a, b) = (Pages::new(3 << 12), Pages::new(3 << 12));
         a.fill();
         let mut old = 0;
