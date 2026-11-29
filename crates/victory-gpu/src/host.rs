@@ -3269,28 +3269,6 @@ pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool 
     matches!(last, Some((at, crate::queue::Written::Value(v), n)) if *at == address && *n >= bytes && wait.holds_for(*v))
 }
 
-/// Lists and the order they run in.
-type Run<T> = (Vec<T>, Vec<usize>);
-
-/// `order`'s first `cut` places and the rest, each with the lists they name;
-/// as it was if a list is named on both sides.
-fn split<T>(lists: Vec<T>, order: Vec<usize>, cut: usize) -> Result<[Run<T>; 2], Run<T>> {
-    let (first, second) = order.split_at(cut);
-    if first.is_empty() || second.is_empty() || first.iter().any(|i| second.contains(i)) {
-        return Err((lists, order));
-    }
-    let behind: Vec<bool> = (0..lists.len()).map(|i| second.contains(&i)).collect();
-    let place = |i: usize| behind[..i].iter().filter(|&&b| b == behind[i]).count();
-    let orders = [first, second].map(|half| half.iter().map(|&i| place(i)).collect::<Vec<_>>());
-    let mut halves: [Vec<T>; 2] = [Vec::new(), Vec::new()];
-    for (list, behind) in lists.into_iter().zip(&behind) {
-        halves[usize::from(*behind)].push(list);
-    }
-    let [a, b] = halves;
-    let [x, y] = orders;
-    Ok([(a, x), (b, y)])
-}
-
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
@@ -5265,21 +5243,6 @@ impl Host {
             return;
         }
         late_threads();
-        if let Some(cut) = {
-            let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            card_steps::cut_for(&runs)
-        } {
-            match split(lists, order, cut) {
-                Ok([(lists, order), (more, behind)]) => {
-                    let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
-                    let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
-                    self.execute_parts(lists, order, &first);
-                    self.execute_parts(more, behind, &second);
-                }
-                Err((lists, order)) => self.send_late(lists, order, parts),
-            }
-            return;
-        }
         self.send_late(lists, order, parts);
     }
 
@@ -7961,7 +7924,7 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
 
 #[cfg(test)]
 mod written_spans_tests {
-    use super::{Touch, front_spans, split, written_spans};
+    use super::{Touch, front_spans, written_spans};
 
     #[test]
     fn everything_is_refreshed_in_front_but_what_a_part_gave_its_shaders() {
@@ -7988,19 +7951,6 @@ mod written_spans_tests {
             .into_iter(),
         );
         assert_eq!(found, [(1, 10, 40), (2, 0, 5), (4, 7, 9)]);
-    }
-
-    #[test]
-    fn a_submission_is_cut_between_its_lists() {
-        // Lists c and e are in neither half's order: they go with the first.
-        let Ok([first, second]) = split(vec!['a', 'b', 'c', 'd', 'e'], vec![1, 3, 0], 1) else {
-            panic!("no list is named twice");
-        };
-        let run = |(lists, order): &(Vec<char>, Vec<usize>)| order.iter().map(|&i| lists[i]).collect::<String>();
-        assert_eq!((run(&first), run(&second)), ("b".into(), "da".into()));
-        assert_eq!(first.0.len() + second.0.len(), 5);
-        assert!(split(vec!['a', 'b'], vec![0, 1, 0], 2).is_err());
-        assert!(split(vec!['a', 'b'], vec![0, 1], 0).is_err());
     }
 
     #[test]
