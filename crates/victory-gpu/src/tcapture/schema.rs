@@ -139,7 +139,9 @@ pub static GRAPHICS: St = St { name: "D3D12_GRAPHICS_PIPELINE_STATE_DESC", size:
 pub static COMPUTE: St = St { name: "D3D12_COMPUTE_PIPELINE_STATE_DESC", size: 56, nested: Nested::Compute };
 pub static STREAM: St = St { name: "D3D12_PIPELINE_STATE_STREAM_DESC", size: 16, nested: Nested::Stream };
 pub static SIGNATURE: St = St { name: "D3D12_COMMAND_SIGNATURE_DESC", size: 24, nested: Nested::Signature };
-pub static PLANE: St = St { name: "present plane", size: 24, nested: Nested::Plane };
+/// The retail layout: the prefix (token, count, resources), source
+/// rectangles, destination, color space, seven option words.
+pub static PLANE: St = St { name: "present plane", size: 72, nested: Nested::Plane };
 pub static PAGE_BATCH: St = St { name: "page mapping batch", size: 24, nested: Nested::PageBatch };
 pub static BARRIER_GROUP: St = St { name: "D3D12_BARRIER_GROUP", size: 16, nested: Nested::BarrierGroup };
 pub static BARRIER: St = st("D3D12_RESOURCE_BARRIER", 32);

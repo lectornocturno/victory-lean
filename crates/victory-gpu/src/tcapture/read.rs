@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use super::schema::{self, A, Method, Nested, St};
 pub use super::slot::{Slot, SlotView};
 use super::{
-    MAGIC, MARK_END, MARK_PRESENT, MARK_START, NOTE_NAMES, R_CALL, R_DIRTY, R_IMAGE, R_MARK, R_NOTE, R_RETURN, R_SLOTS,
-    R_WRITES,
+    MAGIC, MARK_END, MARK_PRESENT, MARK_START, NOTE_NAMES, R_CALL, R_CARD, R_DIRTY, R_IMAGE, R_MARK, R_NOTE, R_RETURN,
+    R_SLOTS, R_WRITES,
 };
 
 struct Cursor<'a> {
@@ -401,8 +401,25 @@ pub struct Slots {
     pub slots: Vec<Slot>,
 }
 
+/// Title memory the old core put card results into since the last point
+/// (`R_CARD`; landings of shader writes, copies back), comes before that
+/// point's `R_WRITES`: the pages of `R_WRITES` that overlap these ranges
+/// hold what the recorded card wrote. A player whose core produces them
+/// itself may leave those parts out.
+#[derive(Clone, Debug)]
+pub struct CardWrote {
+    pub seq: u64,
+    pub call_seq: u64,
+    pub thread: u32,
+    pub window: u32,
+    pub frame: u32,
+    /// (address, bytes), joined and sorted.
+    pub ranges: Vec<(u64, u64)>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Record {
+    CardWrote(CardWrote),
     Call(Call),
     Return(Return),
     Note(NoteRecord),
@@ -631,6 +648,17 @@ pub fn parse(body: &[u8]) -> Result<Record, String> {
             r.done().then_some(Record::Slots(Slots { seq, call_seq, thread, window, frame, slots }))
         })()
         .ok_or_else(|| cut("slots")),
+        R_CARD => (|| {
+            let seq = r.u64()?;
+            let call_seq = r.u64()?;
+            let thread = r.u32()?;
+            let window = r.u32()?;
+            let frame = r.u32()?;
+            let n = r.u32()? as usize;
+            let ranges: Vec<(u64, u64)> = (0..n).map(|_| Some((r.u64()?, r.u64()?))).collect::<Option<_>>()?;
+            r.done().then_some(Record::CardWrote(CardWrote { seq, call_seq, thread, window, frame, ranges }))
+        })()
+        .ok_or_else(|| cut("card")),
         other => Ok(Record::Unknown(other)),
     }
 }
@@ -737,6 +765,50 @@ pub const OBJ_HEAP: u8 = 2;
 pub const ORIGIN_RESERVATION: u8 = 0;
 pub const ORIGIN_OBJECT: u8 = 1;
 pub const ORIGIN_VIEW: u8 = 2;
+/// Milestone 3: bytes of a buffer the card wrote, from the old core's host
+/// copy, where they differ from title memory. Comes after the other memory
+/// chunks and overrides them.
+pub const ORIGIN_FLUSH: u8 = 3;
+
+/// One subresource of a flushed texture, stored linear (rows packed).
+#[derive(Clone, Debug)]
+pub struct TextureSub {
+    /// The title's mip level (the host copy's level + its base), array
+    /// slice, plane.
+    pub level: u32,
+    pub slice: u32,
+    pub plane: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    /// Bytes per row as stored, and rows per depth slice (block rows for
+    /// compressed formats).
+    pub row_bytes: u32,
+    pub rows: u32,
+    pub bytes: u64,
+    offset: u64,
+}
+
+/// Milestone 3: a texture the card writes (render target, depth or
+/// unordered access: the old core never fills it from title memory), its
+/// host copy's texels at the start point (`C_TEXTURES`).
+#[derive(Clone, Debug)]
+pub struct Texture {
+    /// The title's resource object (as in the journal).
+    pub object: u64,
+    /// The title's format and the host copy's (DXGI numbers).
+    pub format: u32,
+    pub host_format: u32,
+    /// D3D12 dimension (2 = 1D, 3 = 2D, 4 = 3D), host copy's size.
+    pub dimension: u32,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array: u32,
+    pub mips: u32,
+    /// The title level the host copy's level 0 is.
+    pub base: u32,
+    pub subs: Vec<TextureSub>,
+}
 
 /// A run of title memory in the image: `pages` 4 KiB pages from `at`; the
 /// pages that are not zero are stored ([`Image::chunk_runs`]).
@@ -779,6 +851,8 @@ pub struct Image {
     pub objects: Vec<Object>,
     pub chunks: Vec<Chunk>,
     pub skipped: Vec<Skipped>,
+    /// Milestone 3: flushed textures (bytes read with [`Image::texture_sub`]).
+    pub textures: Vec<Texture>,
     /// Chunk tags this reader does not know (skipped).
     pub unknown_chunks: Vec<u32>,
 }
@@ -796,6 +870,7 @@ pub const C_SLOTS: u32 = 8;
 pub const C_FENCES: u32 = 9;
 pub const C_OBJECTS: u32 = 10;
 pub const C_SKIPPED: u32 = 11;
+pub const C_TEXTURE: u32 = 12;
 
 /// Reads the start image of window `window` of the capture in `dir` (its
 /// folder or `calls.bin`): everything but the memory bytes, which
@@ -821,6 +896,55 @@ pub fn image(dir: &Path, window: u32) -> Result<Image, String> {
         let len = u64::from_le_bytes(h[4..].try_into().unwrap());
         if tag == C_END {
             break;
+        }
+        if tag == C_TEXTURE {
+            // Header and subresource table; the texels stay on disk.
+            let mut fixed = [0u8; 48];
+            f.read_exact(&mut fixed).map_err(err)?;
+            let w = |k: usize| u32::from_le_bytes(fixed[k..k + 4].try_into().unwrap());
+            let object = u64::from_le_bytes(fixed[..8].try_into().unwrap());
+            let width = u64::from_le_bytes(fixed[20..28].try_into().unwrap());
+            let nsub = w(44) as usize;
+            let mut table = vec![0u8; nsub * 44];
+            f.read_exact(&mut table).map_err(err)?;
+            let mut offset = pos + 48 + table.len() as u64;
+            let mut subs = Vec::with_capacity(nsub);
+            for e in table.chunks_exact(44) {
+                let v = |k: usize| u32::from_le_bytes(e[k..k + 4].try_into().unwrap());
+                let bytes = u64::from_le_bytes(e[36..44].try_into().unwrap());
+                subs.push(TextureSub {
+                    level: v(0),
+                    slice: v(4),
+                    plane: v(8),
+                    width: v(12),
+                    height: v(16),
+                    depth: v(20),
+                    row_bytes: v(24),
+                    rows: v(28),
+                    bytes,
+                    offset,
+                });
+                offset += bytes;
+                let _ = v(32);
+            }
+            if offset != pos + len {
+                return Err(format!("{}: texture chunk of the wrong size", file.display()));
+            }
+            img.textures.push(Texture {
+                object,
+                format: w(8),
+                host_format: w(12),
+                dimension: w(16),
+                width,
+                height: w(28),
+                depth_or_array: w(32),
+                mips: w(36),
+                base: w(40),
+                subs,
+            });
+            f.seek(SeekFrom::Start(pos + len)).map_err(err)?;
+            pos += len;
+            continue;
         }
         if tag == C_MEMORY {
             // Header and bitmap only; the bytes stay on disk.
@@ -956,6 +1080,18 @@ pub fn image(dir: &Path, window: u32) -> Result<Image, String> {
 }
 
 impl Image {
+    /// The texels of subresource `s` of flushed texture `t`, rows packed.
+    pub fn texture_sub(&self, t: usize, s: usize) -> Result<Vec<u8>, String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let sub = &self.textures[t].subs[s];
+        let err = |e: std::io::Error| format!("{}: {e}", self.file.display());
+        let mut f = std::fs::File::open(&self.file).map_err(err)?;
+        f.seek(SeekFrom::Start(sub.offset)).map_err(err)?;
+        let mut data = vec![0u8; sub.bytes as usize];
+        f.read_exact(&mut data).map_err(err)?;
+        Ok(data)
+    }
+
     /// Bytes of memory stored (pages not zero).
     pub fn stored_bytes(&self) -> u64 {
         self.chunks.iter().map(|c| u64::from(c.stored) * 4096).sum()
@@ -1066,6 +1202,7 @@ struct Frame {
     dirty_parts: u64,
     writes: u64,
     write_bytes: u64,
+    card_bytes: u64,
     slots: u64,
     core: [u64; 4],
     time_ns: u64,
@@ -1207,6 +1344,12 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
                 }
                 in_window = true;
             }
+            Record::CardWrote(c) => {
+                if let Some((_, f)) = current.as_mut() {
+                    f.card_bytes += c.ranges.iter().map(|r| r.1).sum::<u64>();
+                }
+                in_window = true;
+            }
             Record::Slots(s) => {
                 let unknown = s.slots.iter().filter(|s| matches!(s.view, SlotView::Unknown(_))).count() as u64;
                 unknown_slots += unknown;
@@ -1289,7 +1432,12 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
                     img.sections.len(),
                     img.views.len()
                 );
-                for (origin, name) in [(ORIGIN_RESERVATION, "reservations"), (ORIGIN_OBJECT, "resource/heap memory"), (ORIGIN_VIEW, "page mappings")] {
+                for (origin, name) in [
+                    (ORIGIN_RESERVATION, "reservations"),
+                    (ORIGIN_OBJECT, "resource/heap memory"),
+                    (ORIGIN_VIEW, "page mappings"),
+                    (ORIGIN_FLUSH, "buffers the card wrote (flush)"),
+                ] {
                     let cs: Vec<&Chunk> = img.chunks.iter().filter(|c| c.origin == origin).collect();
                     let span: u64 = cs.iter().map(|c| u64::from(c.pages) * 4096).sum();
                     let stored: u64 = cs.iter().map(|c| u64::from(c.stored) * 4096).sum();
@@ -1324,6 +1472,14 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
                     kinds.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")
                 );
                 let _ = writeln!(t, "  fences {}, resources/heaps {}, unreadable ranges {}", img.fences.len(), img.objects.len(), img.skipped.len());
+                let tex_bytes: u64 = img.textures.iter().flat_map(|x| x.subs.iter()).map(|s| s.bytes).sum();
+                let _ = writeln!(
+                    t,
+                    "  textures the card wrote (flush): {}, {} subresources, {:.1} MB",
+                    img.textures.len(),
+                    img.textures.iter().map(|x| x.subs.len()).sum::<usize>(),
+                    tex_bytes as f64 / 1e6
+                );
                 for s in img.skipped.iter().take(10) {
                     let _ = writeln!(t, "    unreadable: {:.1} MB, reason {}", s.len as f64 / 1e6, s.reason);
                 }
@@ -1341,7 +1497,7 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
         let _ = writeln!(t, "window {w}: {} frames", frames.len());
         let _ = writeln!(
             t,
-            "  frame      calls  list-calls  core-recorded  core-translated   MB  submissions  dirty-64K  dirty-4K  write-points  cpu-write-MB  slots-changed  ms"
+            "  frame      calls  list-calls  core-recorded  core-translated   MB  submissions  dirty-64K  dirty-4K  write-points  cpu-write-MB  card-wrote-MB  slots-changed  ms"
         );
         let mut last = *start;
         let mut last_ns = *start_ns;
@@ -1355,7 +1511,7 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
             };
             let _ = writeln!(
                 t,
-                "  {:5} {:10} {:11} {:>14} {:>16} {:5.1} {:12} {:10} {:9} {:13} {:13.1} {:14} {:5.1}",
+                "  {:5} {:10} {:11} {:>14} {:>16} {:5.1} {:12} {:10} {:9} {:13} {:13.1} {:14.1} {:14} {:5.1}",
                 k + 1,
                 f.calls,
                 f.list_calls,
@@ -1367,6 +1523,7 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
                 f.dirty_parts,
                 f.writes,
                 f.write_bytes as f64 / 1e6,
+                f.card_bytes as f64 / 1e6,
                 f.slots,
                 f.time_ns.saturating_sub(last_ns) as f64 / 1e6
             );

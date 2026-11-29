@@ -7070,6 +7070,8 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // says the same when it fails, so the question is only asked then.
     if title_dst {
         // The kernel writes the destination: it must not be guarded.
+        #[cfg(feature = "diagnostics")]
+        crate::tcapture::card_wrote(dst as usize, len);
         crate::watch::writing(dst as usize, len);
     }
     #[cfg(feature = "diagnostics")]

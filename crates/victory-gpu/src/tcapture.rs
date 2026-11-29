@@ -29,6 +29,7 @@
 //! per-frame counts beside the core's own counters. Layout:
 //! `docs/title-capture.md`, "Format".
 
+mod flush;
 mod mem;
 pub mod read;
 pub mod schema;
@@ -68,6 +69,9 @@ pub const R_IMAGE: u8 = 6;
 pub const R_WRITES: u8 = 7;
 /// Descriptor slots the title changed by CPU, decoded.
 pub const R_SLOTS: u8 = 8;
+/// Title memory the old core put card results into since the last point
+/// (landings, copies back): the `R_WRITES` pages there are the card's.
+pub const R_CARD: u8 = 9;
 
 /// Outs the recorder adds to a return record: a resource's GPU address
 /// (creates), a fence value's address (`CreateFence`).
@@ -121,6 +125,8 @@ pub const NOTE_NAMES: [&str; 14] = [
     "reserved",
     "released",
 ];
+
+pub use flush::preload_texture;
 
 /// Whether the capture is on (`VICTORY_TCAPTURE`).
 #[inline]
@@ -190,6 +196,9 @@ struct Capture {
     /// The core's present count the window starts after (`u64::MAX`: no
     /// window yet), for the reference pictures.
     reference_base: AtomicU64,
+    /// In a window: title memory the core put card results into since the
+    /// last point.
+    card: Mutex<Vec<(u64, u64)>>,
 }
 
 /// What a frame of a window counted.
@@ -352,6 +361,7 @@ impl Capture {
             gate_lock: Mutex::new(()),
             gate_open: Condvar::new(),
             reference_base: AtomicU64::new(u64::MAX),
+            card: Mutex::new(Vec::new()),
         })
     }
 }
@@ -444,7 +454,7 @@ impl Out {
         self.seq += 1;
         let len = (r.len() - 4) as u32;
         r[..4].copy_from_slice(&len.to_le_bytes());
-        if r.len() >= 13 && matches!(r[4], R_CALL | R_NOTE | R_MARK | R_DIRTY | R_IMAGE | R_WRITES | R_SLOTS) {
+        if r.len() >= 13 && matches!(r[4], R_CALL | R_NOTE | R_MARK | R_DIRTY | R_IMAGE | R_WRITES | R_SLOTS | R_CARD) {
             r[5..13].copy_from_slice(&self.seq.to_le_bytes());
         }
         self.bytes += r.len() as u64;
@@ -645,6 +655,16 @@ extern "system" fn before(ctx: &mut Ctx) -> usize {
     orig
 }
 
+/// The core put card results into title memory `[at, at + len)` (a landing,
+/// a copy back): noted in a window for the next point's `R_CARD`.
+pub(crate) fn card_wrote(at: usize, len: usize) {
+    let Some(cap) = capture() else { return };
+    if len == 0 || !cap.window.load(Relaxed) {
+        return;
+    }
+    lock(&cap.card).push((at as u64, (at + len) as u64));
+}
+
 /// Waits while the start image is made (with a bound, in case the thread
 /// making it waits for this one).
 fn wait_at_gate(cap: &Capture) {
@@ -702,6 +722,24 @@ fn at_point(cap: &Capture, why: u8) -> Vec<Vec<u8>> {
         r
     };
     let mut records = Vec::new();
+    let mut card = std::mem::take(&mut *lock(&cap.card));
+    if !card.is_empty() {
+        card.sort_unstable();
+        let mut joined: Vec<(u64, u64)> = Vec::new();
+        for (at, end) in card {
+            match joined.last_mut() {
+                Some(last) if at <= last.1 => last.1 = last.1.max(end),
+                _ => joined.push((at, end)),
+            }
+        }
+        let mut r = head(R_CARD);
+        r.extend_from_slice(&(joined.len() as u32).to_le_bytes());
+        for (at, end) in joined {
+            r.extend_from_slice(&at.to_le_bytes());
+            r.extend_from_slice(&(end - at).to_le_bytes());
+        }
+        records.push(r);
+    }
     let bytes: u64 = p.runs.iter().map(|r| r.1.len() as u64).sum();
     if !p.runs.is_empty() {
         let mut r = head(R_WRITES);
@@ -1377,6 +1415,7 @@ fn begin_window(cap: &Capture) {
         out.start_core = core;
         out.asked = crate::watch::asking_now();
         mark(cap, &mut out, MARK_START, core);
+        lock(&cap.card).clear();
         out.window_no
     };
     let path = cap.folder.join(format!("image-{window_no}.bin"));
@@ -1430,6 +1469,12 @@ fn begin_window(cap: &Capture) {
         slots = stats.slots,
         unknown_slots = stats.unknown_slots,
         unread_pages = stats.unread_pages,
+        flush_buffers = stats.flush.buffers,
+        flush_buffer_mb = format_args!("{:.1}", stats.flush.buffer_pages as f64 * 4096.0 / 1e6),
+        flush_textures = stats.flush.textures,
+        flush_texture_mb = format_args!("{:.1}", stats.flush.texture_bytes as f64 / 1e6),
+        flush_skipped = stats.flush.skipped,
+        flush_ms = format_args!("{:.1}", stats.flush.us as f64 / 1e3),
         idle,
         rounds,
         stall_ms = format_args!("{:.1}", stall.as_secs_f64() * 1e3),
@@ -1453,6 +1498,19 @@ fn summary(cap: &Capture, out: &mut Out) {
             i.unknown_slots,
             i.unread_pages,
             stall as f64 / 1e3
+        );
+        let fl = i.flush;
+        let _ = writeln!(
+            s,
+            "flush: {} copies looked at ({:.1} MB), {} pages differ ({:.1} MB); {} textures ({:.1} MB); {} not read; {:.1} ms",
+            fl.buffers,
+            fl.buffer_bytes as f64 / 1e6,
+            fl.buffer_pages,
+            fl.buffer_pages as f64 * 4096.0 / 1e6,
+            fl.textures,
+            fl.texture_bytes as f64 / 1e6,
+            fl.skipped,
+            fl.us as f64 / 1e3
         );
     }
     let _ = writeln!(

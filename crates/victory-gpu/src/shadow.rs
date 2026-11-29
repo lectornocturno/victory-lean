@@ -1707,6 +1707,8 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
 /// memory going back in time now and then: runs pool1, blame1 and seriess2
 /// ended in the title decoding garbage.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    #[cfg(feature = "diagnostics")]
+    crate::tcapture::card_wrote(at, title.len());
     crate::watch::writing(at, title.len());
     crate::safecopy::install();
     PUT[0].fetch_add(1, Ordering::Relaxed);
@@ -2435,6 +2437,8 @@ impl Shadow {
             }
         }
         for (from, to) in joined {
+            #[cfg(feature = "diagnostics")]
+            crate::tcapture::card_wrote(from, to - from);
             crate::watch::writing(from, to - from);
         }
     }
@@ -4353,6 +4357,29 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let shadow = Arc::new(shadow);
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
     Some(shadow)
+}
+
+/// For the title-side capture's flush: every copy the card may have written
+/// that is not title memory in place: title buffers' copies shaders were
+/// declared to write, copies of memory outside buffers likewise, and the
+/// copies programs reach by address (whose stores are not brought back).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn tcapture_card_written() -> Vec<Arc<Shadow>> {
+    let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
+    all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.extend(CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade));
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|s| s.place.is_none() && (s.written() || s.window) && seen.insert(s.id));
+    all
+}
+
+#[cfg(feature = "diagnostics")]
+impl Shadow {
+    /// For the flush: where the copy's bytes are for the CPU (a copy in the
+    /// PC's memory), or `None` for one in the card's memory (`buffer`).
+    pub(crate) fn tcapture_mapped(&self) -> Option<*const u8> {
+        self.card.is_none().then_some(self.data.cast_const())
+    }
 }
 
 /// Copies of title memory outside buffers, by (start, length).

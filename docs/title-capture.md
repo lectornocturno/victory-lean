@@ -55,13 +55,14 @@ Reader: `victory_gpu::tcapture::read` (`victory_hle::tcapture::read`): `open(dir
 
 | type | body after seq | meaning |
 |---|---|---|
-| 1 CALL | thread u32, table u16, slot u16, method u16, flags u8, nargs u8, args u64[], nblobs u16, (tag u16, len u32, bytes)[] | as M1 (`schema.rs`); `CreateDescriptorHeap` copies 32 B (description + placement) |
+| 1 CALL | thread u32, table u16, slot u16, method u16, flags u8, nargs u8, args u64[], nblobs u16, (tag u16, len u32, bytes)[] | as M1 (`schema.rs`); `CreateDescriptorHeap` copies 32 B (description + placement); `PresentX` planes 72 B each (retail layout) |
 | 2 RETURN | (no seq: the call's) rax u64, nouts u8, (arg u8, value u64)[], blobs | out `0xfe` = GPU address of a resource made, `0xfd` = fence value address |
 | 3 NOTE | thread u32, kind u8, a..d u64 | `Note` in `tcapture.rs`; 12 `reserved` = every `XMemVirtualAlloc` (pool placeholders too): at, len, kind / protect (bit 63: no address passed), flags; 13 `released` = the title's `VirtualFree` |
 | 4 MARK | kind u8, window u32, frame u32, core u64[4], time_ns u64, core_frame u64 | start / present / end of a window |
 | 5 DIRTY | window u32, frame u32, pages u64, parts u64 | the core's own count (M1), before each submission |
 | 6 IMAGE | window u32, bytes u64, stall_us u64 | `image-<w>.bin` written; comes right after MARK start |
 | 7 WRITES | call_seq u64, thread u32, window u32, frame u32, why u8 (1 submit, 2 CPU fence signal), n u32, (address u64, len u32, bytes)[] | title memory that changed since the last point, whole 4 KiB pages; apply before call `call_seq` |
+| 9 CARD | call_seq u64, thread u32, window u32, frame u32, n u32, (address u64, len u64)[] | title memory the old core put card results into since the last point (landings, copies back), before that point's WRITES: WRITES pages overlapping it hold the recorded card's results |
 | 8 SLOTS | call_seq u64, thread u32, window u32, frame u32, n u32, slot records | descriptor slots changed by title CPU code, decoded; write before `call_seq` |
 
 Slot record (`slot.rs`): handle u64, kind u8, payload: 1 CBV (address u64, size u32), 2 SRV (resource u64, has u8, desc
@@ -81,7 +82,17 @@ section, offset); 5 memory (at u64, pages u32 of 4 KiB, origin u8 (0 reservation
 mapping), bitmap, the bytes of the pages set in it; a section page shown at several addresses is stored once, at
 one of them); 7 descriptor heaps (object, kind u32, count u32, flags u32, increment u32, start u64); 8 slot table
 (n u32, slot records); 9 fences (object, address, value); 10 resources/heaps (object, kind u8, GPU address, core
-memory bytes); 11 unreadable ranges (at, len, reason u32). Unknown tags: skip.
+memory bytes); 11 unreadable ranges (at, len, reason u32); 12 texture (milestone 3, below). Unknown tags: skip.
+
+Milestone 3 (flush), in the image after the memory chunks: memory chunks of origin 3 = buffer pages where the old
+core's host copy (copies shaders were declared to write, and copies reached by address) differs from title memory
+after the settle; apply after the others. Chunk 12, one per texture the old core never fills from title memory
+(render target, depth, unordered access) that has a host copy: object u64, title format u32, host format u32,
+dimension u32, width u64, height u32, depth/array u32, mips u32, base u32 (title level of host level 0), nsub u32;
+nsub × (level (title's), slice, plane, width, height, depth, row_bytes, rows per slice, 0, bytes u64); then each
+subresource's texels, rows packed. Cost (house, `p1/m3/house2`): 1348 copies compared (1.06 GB), 22.4 MB of pages differ; 654 textures, 988
+subresources, 1.69 GB; 3.4 s, start stall 7.1 s (3.6 s without). Reader: `Image::textures`, `Image::texture_sub(t, s)`. Player: write them with
+`victory_gpu::tcapture::preload_texture(resource, level, slice, plane, row_bytes, rows, depth, &texels)`.
 
 `reference/presents.tsv`: `# hash=blake3`, header `n frame w h format hash`; one line per present of the window
 (n 1-based, frame = core present count, format = DXGI number); hash over the read-back pixels with rows packed
