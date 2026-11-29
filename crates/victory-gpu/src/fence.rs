@@ -99,11 +99,10 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return S_OK;
     }
     if event.is_null() {
-        // With submissions sent to the card and not waited for
-        // (`crate::host::late`) the signal may be behind them: they are
-        // settled, which sets it.
+        // Submissions are sent to the card and not waited for: the signal
+        // may be behind them. They are settled, which sets it.
         #[cfg(windows)]
-        if crate::host::late() {
+        {
             drop(waiters);
             crate::queue::before_sync();
             crate::host::settle_for_fence();
@@ -140,8 +139,11 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         }
         // shortcut: a null event means "block until reached"; nothing can
         // reach it while no GPU work runs, so fail instead of hanging.
-        tracing::warn!(value, "blocking fence wait not implemented");
-        return E_NOTIMPL;
+        #[cfg(not(windows))]
+        {
+            tracing::warn!(value, "blocking fence wait not implemented");
+            return E_NOTIMPL;
+        }
     }
     waiters.push((value, event as usize));
     S_OK

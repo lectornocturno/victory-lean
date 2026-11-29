@@ -1,4 +1,4 @@
-//! List calls that only write down their arguments (`VICTORY_THIN=1`); what
+//! List calls that only write down their arguments; what
 //! they mean is worked out by threads of ours, beside the title's.
 //!
 //! Why: the title makes 45,000 to 60,000 list calls a frame. Each was
@@ -40,22 +40,16 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
 
-/// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
-/// of submissions, which it turns on).
+/// Whether list calls are only written down (needs the line of submissions,
+/// which it turns on).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        wanted() && crate::host::host().is_some() && crate::queue::line_on() && {
+        crate::host::host().is_some() && crate::queue::line_on() && {
             start();
             true
         }
     })
-}
-
-/// Whether it is asked for.
-pub(crate) fn wanted() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN").is_some_and(|v| v == "1"))
 }
 
 /// What a title list keeps: the recording being written and the words of it
@@ -323,7 +317,7 @@ fn start() {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }
-    tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    tracing::info!(threads, "list calls are written down and translated by threads of ours");
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -344,12 +338,12 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
-    if !wanted() || !on() {
+    if !on() {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
+        "list calls translated by threads of ours per frame: {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
         s[0],
         s[1] / 1000.0,
         s[2],

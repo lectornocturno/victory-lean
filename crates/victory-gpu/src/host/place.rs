@@ -291,9 +291,8 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
-    /// What copies with two sides cost to make (ignored: a measurement for
-    /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
-    /// memory.
+    /// What copies with two sides cost to make (ignored: a measurement):
+    /// buffers of 64 KiB on the card and in the PC's memory.
     #[test]
     #[ignore]
     fn small_buffers_cost() {
