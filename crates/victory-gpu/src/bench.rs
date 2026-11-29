@@ -25,7 +25,9 @@
 //! the line (as `2`; the line stays bounded by its room for submissions,
 //! whose wait is timed); `c` the frame clock is released: the title's frame
 //! waits end at once instead of on its 33.3 ms ticks, so a title faster than
-//! its own pacing shows. E.g. `3pc`; flags also work at level `0` (`0c`: the
+//! its own pacing shows; `e` (with `3`) fences are told at submission, an
+//! experiment that shows how much translation latency the title waits for
+//! (our translation may then read memory the title reused). E.g. `3pc`; flags also work at level `0` (`0c`: the
 //! normal build without the title's pacing).
 //!
 //! Unset or `0`: off, the normal build.
@@ -48,6 +50,11 @@ const NO_PRESENT_WAIT: u8 = 1;
 const FREE_CLOCK: u8 = 2;
 /// The title's fence polls (`GetCompletedValue`) since the last report.
 pub(crate) static POLLS: AtomicU64 = AtomicU64::new(0);
+/// Fence events the title asked for that were not yet due, set since the last
+/// report, and the time from each ask to its setting (microseconds, summed).
+pub(crate) static EVENT_WAITS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static EVENT_WAIT_US: AtomicU64 = AtomicU64::new(0);
+const EARLY_TELL: u8 = 4;
 
 fn switch_file() -> Option<&'static std::path::PathBuf> {
     static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
@@ -97,11 +104,15 @@ pub(crate) fn at_present() {
     init();
     let presents = PRESENTS.fetch_add(1, Relaxed) + 1;
     if presents % 150 == 0 {
+        let (waits, us) = (EVENT_WAITS.swap(0, Relaxed) as f64, EVENT_WAIT_US.swap(0, Relaxed) as f64);
         tracing::info!(
             polls = POLLS.swap(0, Relaxed) as f64 / 150.0,
+            event_waits = waits / 150.0,
+            event_wait_ms_each = if waits > 0.0 { us / waits / 1000.0 } else { 0.0 },
+            event_wait_ms_per_frame = us / 150.0 / 1000.0,
             level = LEVEL.load(Relaxed),
             flags = FLAGS.load(Relaxed),
-            "gate0 title fence polls per frame (GetCompletedValue), over the last 150 presents"
+            "gate0 title fence polls per frame (GetCompletedValue), and its fence events not yet due when asked: per frame, ms from ask to set; over the last 150 presents"
         );
     }
     if let Some(file) = switch_file() {
@@ -116,6 +127,7 @@ pub(crate) fn at_present() {
                     match c {
                         b'p' => flags |= NO_PRESENT_WAIT,
                         b'c' => flags |= FREE_CLOCK,
+                        b'e' => flags |= EARLY_TELL,
                         _ => {}
                     }
                 }
@@ -150,6 +162,13 @@ pub(crate) fn fences_never_back() -> bool {
 pub(crate) fn no_present_wait() -> bool {
     init();
     LEVEL.load(Relaxed) == 2 || FLAGS.load(Relaxed) & NO_PRESENT_WAIT != 0
+}
+
+/// Fences are told at submission while card work is dropped (the `e` flag).
+/// An experiment: the title may then reuse memory our translation threads
+/// still read (a crash of ours, not of the card, is possible).
+pub(crate) fn early_with_drop() -> bool {
+    drop_card() && FLAGS.load(Relaxed) & EARLY_TELL != 0
 }
 
 /// The title's frame waits end at once (the `c` flag).

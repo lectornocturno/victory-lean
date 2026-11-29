@@ -929,7 +929,7 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
     let fence = fence as usize;
-    if crate::bench::early_fences() && !crate::bench::drop_card() {
+    if (crate::bench::early_fences() && !crate::bench::drop_card()) || crate::bench::early_with_drop() {
         // Gate 0 rig: the title sees the value now; the queued signal below
         // sets it again in order.
         crate::fence::set(fence as This, value);

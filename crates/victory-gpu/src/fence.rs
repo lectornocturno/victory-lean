@@ -36,7 +36,8 @@ struct Fence {
     value: AtomicU64,
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
-    waiters: Mutex<Vec<(u64, usize)>>,
+    /// Value, event, and when the title asked (Gate 0: how late its events come).
+    waiters: Mutex<Vec<(u64, usize, std::time::Instant)>>,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -146,7 +147,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             return E_NOTIMPL;
         }
     }
-    waiters.push((value, event as usize));
+    waiters.push((value, event as usize, std::time::Instant::now()));
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
@@ -159,10 +160,12 @@ pub(crate) fn set(this: This, value: u64) {
     } else {
         fence.value.store(value, Ordering::Release);
     }
-    waiters.retain(|&(wanted, event)| {
+    waiters.retain(|&(wanted, event, asked)| {
         let reached = wanted <= value;
         if reached {
             set_event(event);
+            crate::bench::EVENT_WAITS.fetch_add(1, Ordering::Relaxed);
+            crate::bench::EVENT_WAIT_US.fetch_add(asked.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         !reached
     });
