@@ -31,6 +31,10 @@ pub mod resolve;
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod freeze;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use freeze::{Frozen, freeze_title};
 #[cfg(windows)]
 mod threads;
 #[cfg(windows)]

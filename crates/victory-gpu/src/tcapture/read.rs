@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use super::schema::{self, A, Method, Nested, St};
 pub use super::slot::{Slot, SlotView};
 use super::{
-    MAGIC, MARK_END, MARK_PRESENT, MARK_START, NOTE_NAMES, R_CALL, R_CARD, R_DIRTY, R_IMAGE, R_MARK, R_NOTE, R_RETURN,
+    MAGIC, MARK_END, MARK_PRESENT, MARK_START, NOTE_NAMES, R_CALL, R_CARD, R_DIRTY, R_IMAGE, R_MARK, R_NOTE, R_OPEN, R_RETURN,
     R_SLOTS, R_UPLOAD, R_WRITES,
 };
 
@@ -433,8 +433,24 @@ pub struct Uploads {
     pub blocks: Vec<(u64, u64, Vec<u8>)>,
 }
 
+/// At a window's start, right after its MARK start (`R_OPEN`): the lists
+/// whose calls of the pre-roll (calls flagged `schema::FLAG_PREROLL`, the
+/// frame before the window) must be replayed before the window's calls,
+/// from the reset at `reset_seq` on: lists open, or closed and not yet
+/// submitted. `LIST_INCOMPLETE`: begun before the pre-roll (calls missing).
+#[derive(Clone, Debug)]
+pub struct OpenLists {
+    pub seq: u64,
+    pub window: u32,
+    /// (list object, state, reset_seq).
+    pub lists: Vec<(u64, u8, u64)>,
+}
+
+pub use super::{LIST_CLOSED, LIST_INCOMPLETE, LIST_OPEN};
+
 #[derive(Clone, Debug)]
 pub enum Record {
+    Open(OpenLists),
     Uploads(Uploads),
     CardWrote(CardWrote),
     Call(Call),
@@ -665,6 +681,14 @@ pub fn parse(body: &[u8]) -> Result<Record, String> {
             r.done().then_some(Record::Slots(Slots { seq, call_seq, thread, window, frame, slots }))
         })()
         .ok_or_else(|| cut("slots")),
+        R_OPEN => (|| {
+            let seq = r.u64()?;
+            let window = r.u32()?;
+            let n = r.u32()? as usize;
+            let lists: Vec<(u64, u8, u64)> = (0..n).map(|_| Some((r.u64()?, r.u8()?, r.u64()?))).collect::<Option<_>>()?;
+            r.done().then_some(Record::Open(OpenLists { seq, window, lists }))
+        })()
+        .ok_or_else(|| cut("open lists")),
         R_UPLOAD => (|| {
             let seq = r.u64()?;
             let call_seq = r.u64()?;
@@ -1266,6 +1290,8 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
     let mut last_seq = 0u64;
     let mut order_breaks = 0u64;
     let mut first_time = None::<u64>;
+    let mut open_lists: Vec<(u32, usize, usize)> = Vec::new();
+    let mut preroll_calls = 0u64;
 
     while let Some((size, rec)) = rd.next() {
         records += 1;
@@ -1290,6 +1316,9 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
                 last_seq = call.seq;
                 pending.insert(call.seq);
                 in_window = call.in_window();
+                if call.flags & schema::FLAG_PREROLL != 0 {
+                    preroll_calls += 1;
+                }
                 let name = rd.name(&call);
                 let family = rd.tables.get(call.table as usize).map_or("?", |t| t.family.as_str()).to_owned();
                 if in_window {
@@ -1378,6 +1407,11 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
                     f.writes += 1;
                     f.write_bytes += w.runs.iter().map(|r| r.1.len() as u64).sum::<u64>();
                 }
+                in_window = true;
+            }
+            Record::Open(o) => {
+                let inc = o.lists.iter().filter(|l| l.1 == LIST_INCOMPLETE).count();
+                open_lists.push((o.window, o.lists.len(), inc));
                 in_window = true;
             }
             Record::Uploads(u) => {
@@ -1594,6 +1628,10 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
         Err(_) => {
             let _ = writeln!(t, "reference presents: none");
         }
+    }
+    let _ = writeln!(t, "pre-roll calls: {preroll_calls}");
+    for (w, n, inc) in &open_lists {
+        let _ = writeln!(t, "window {w}: {n} lists to replay from the pre-roll ({inc} begun before it: incomplete)");
     }
     let _ = writeln!(t, "render target / depth views not known: {unknown_views}");
     let _ = writeln!(t, "descriptor slots of unknown encoding: {unknown_slots}");
