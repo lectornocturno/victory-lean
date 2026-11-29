@@ -63,6 +63,12 @@ heaps are stored decoded. The player writes each slot through the core under tes
 - **Test runner** `victory tbench <captures...>`: every capture through the core of the build, compared with the
   capture's reference and with the last good run; a known-failure list (`bench/known-failures.toml`: capture, check,
   reason) turns expected differences into "known", anything else is a failure.
+- Built (crate `victory-bench`, host-tested; the app's commands are thin front ends):
+  `victory tcompare <a> <b> [--floor <dB>]`, `victory tcompare --floor-from <c> <d> [--set-floor <capture>]`
+  (floor = lowest PSNR of two plays minus 1 dB, written to `<capture>/floor.txt`; no file = exact), and
+  `victory tbench <captures...> --out <dir> [--player "<cmd> {capture} {out}"] [--known <toml>] [--last <dir>]`
+  (checks: play, reference.presents/.checksums, last.presents/.checksums; writes `bench-result.tsv` and
+  `bench-report.txt`; exit 1 on any unknown failure).
 
 ## Milestones (each with its check)
 
