@@ -627,6 +627,10 @@ pub(crate) enum Written {
 impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at`.
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
+        // Card results into title memory (bottom-of-pipe values, query
+        // results, timestamps): the capture's points name them.
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::tcapture::card_wrote(at as usize, bytes);
         let value = match self {
             Written::Value(v) => v,
             Written::GpuTimestamp => {
