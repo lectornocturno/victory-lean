@@ -89,7 +89,8 @@ after the settle; apply after the others. Chunk 12, one per texture the old core
 (render target, depth, unordered access) that has a host copy: object u64, title format u32, host format u32,
 dimension u32, width u64, height u32, depth/array u32, mips u32, base u32 (title level of host level 0), nsub u32;
 nsub × (level (title's), slice, plane, width, height, depth, row_bytes, rows per slice, 0, bytes u64); then each
-subresource's texels, rows packed. Reader: `Image::textures`, `Image::texture_sub(t, s)`. Player: write them with
+subresource's texels, rows packed. Cost (house, `p1/m3/house2`): 1348 copies compared (1.06 GB), 22.4 MB of pages differ; 654 textures, 988
+subresources, 1.69 GB; 3.4 s, start stall 7.1 s (3.6 s without). Reader: `Image::textures`, `Image::texture_sub(t, s)`. Player: write them with
 `victory_gpu::tcapture::preload_texture(resource, level, slice, plane, row_bytes, rows, depth, &texels)`.
 
 `reference/presents.tsv`: `# hash=blake3`, header `n frame w h format hash`; one line per present of the window
