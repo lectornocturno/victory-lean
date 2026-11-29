@@ -20,7 +20,7 @@
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-use super::mem::{ImageFile, Model, O_RESOURCE};
+use super::mem::{ImageFile, Model, O_DESCRIPTOR_HEAP, O_RESOURCE};
 use crate::object::This;
 
 const K4: u64 = 4096;
@@ -158,6 +158,11 @@ pub(super) fn write(f: &mut ImageFile, model: &Model) -> std::io::Result<FlushSt
     if crate::host::host().is_none() {
         return Ok(st);
     }
+    // Descriptor memory travels as slots only: pages holding any of it are
+    // never flushed.
+    let heaps: Vec<_> =
+        model.objects.iter().filter(|(_, k)| **k == O_DESCRIPTOR_HEAP).map(|(&o, _)| super::mem::heap_info(o)).collect();
+    let heap_pages = super::mem::heap_pages(&heaps);
     // Buffers: pages whose copy differs from title memory.
     for shadow in crate::shadow::tcapture_card_written() {
         let (start, len) = shadow.span();
@@ -200,7 +205,7 @@ pub(super) fn write(f: &mut ImageFile, model: &Model) -> std::io::Result<FlushSt
             let (from, to) = (p.max(start), (p + K4).min(start + len));
             let ours = &card[(from - start) as usize..(to - start) as usize];
             let title = &mut page[(from - p) as usize..(to - p) as usize];
-            if readable && title != ours {
+            if readable && title != ours && !super::mem::overlaps(&heap_pages, p, p + K4) {
                 title.copy_from_slice(ours);
                 match &mut run {
                     Some((at, bytes)) if *at + bytes.len() as u64 == p => bytes.extend_from_slice(&page),
