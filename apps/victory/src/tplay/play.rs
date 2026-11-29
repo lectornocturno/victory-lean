@@ -186,6 +186,8 @@ struct Counts {
     slots_skipped: BTreeMap<String, u64>,
     writes_applied: u64,
     write_refused: u64,
+    placed_resources: u64,
+    unsettled_presents: u64,
     write_bytes: u64,
     memory_failures: u64,
 }
@@ -229,7 +231,8 @@ struct Player {
 /// not committed), as `xmem` decides.
 fn placeholder(kind: u32) -> bool {
     const PAGES_64K: u32 = 0x2000_0000 | 0x40_0000;
-    kind & PAGES_64K == PAGES_64K && kind & 0x1000 == 0
+    const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
+    (kind & PAGES_64K == PAGES_64K || kind & MEM_RESERVE_PLACEHOLDER != 0) && kind & 0x1000 == 0
 }
 
 /// The first pass: the pools (from the views mapped in them), the title's
@@ -595,6 +598,10 @@ impl Player {
         let mut outs = [0u64; 16];
         let mut this = 0u64;
         let all = &c.blobs;
+        // A committed resource in title memory: at its address again.
+        let placed_at = r.out(read::OUT_GPU_ADDRESS).filter(|&a| {
+            m.name.starts_with("CreateCommittedResource") && a != 0
+        });
         let mut nest = Nest { p: self, blobs: Blobs { all, next: 0 }, arena: &mut arena };
         if m.args.len() > 16 || c.args.len() != m.args.len() {
             return Err(Skip("argument count".into()));
@@ -706,9 +713,27 @@ impl Player {
             // title called (same layout: same device interface).
             unsafe { *(*(this as *const *const usize)).add(c.slot as usize) }
         };
+        if let Some(a) = placed_at {
+            NEXT_RESOURCE_AT.store(a, std::sync::atomic::Ordering::Relaxed);
+        }
+        // A present shows the frame's work: the core's line drained first.
+        let unsettled = m.class == schema::Class::Present && !victory_hle::settle();
         // SAFETY: the method with arguments built as the title passed them.
         let rax = unsafe { victory_tplay_call(f, args.as_ptr()) };
         drop(nest);
+        if unsettled {
+            self.counts.unsettled_presents += 1;
+        }
+        if placed_at.is_some() {
+            self.counts.placed_resources += 1;
+            NEXT_RESOURCE_AT.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(a) = placed_at
+            && let Some(&(at, size)) = PLACED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.0 == a)
+        {
+            self.held.push((at, at + size));
+            self.title.push((at, at + size));
+        }
         self.calls_played += 1;
         *self.counts.played.entry(key.to_owned()).or_default() += 1;
         // An error the run did not have.
@@ -959,7 +984,8 @@ impl Player {
         match &slot.view {
             SlotView::Empty => return self.slot_skip("empty (left as the image has it)"),
             SlotView::Stale { .. } => return self.slot_skip("stale (a released resource)"),
-            SlotView::Unknown(_) => return self.slot_skip("unknown (null for the old core: left as the image has it)"),
+            SlotView::Unknown(_) => return self.slot_skip("unknown encoding"),
+            SlotView::Null(_) => return self.slot_skip("null (no old-core record: left as the image has it)"),
             SlotView::Constant { address, size } => {
                 let a = self.tr(*address);
                 let p = words(&[a as u32, (a >> 32) as u32, *size, 0], 0);
@@ -1093,6 +1119,58 @@ fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     png.extend((!crc).to_be_bytes());
 }
 
+/// The address the next resource the core makes had in the run (title
+/// memory from the title's own allocator), 0 for none.
+static NEXT_RESOURCE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Resource memory the player placed at the run's address (not freed: it is
+/// the title's).
+static PLACED: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+static PLACED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The core's allocator for committed resources: at the run's address when
+/// the player knows it, else the OS layer's (`XMemAlloc`). In the run the
+/// title's hooks placed these in its own memory, and title data holds their
+/// addresses.
+extern "system" fn resource_alloc(size: usize, attributes: u64) -> *mut std::ffi::c_void {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    let at = NEXT_RESOURCE_AT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if at != 0 && at.is_multiple_of(64 << 10) {
+        // SAFETY: a reservation at a fixed address of our own process
+        // (refused if anything is there).
+        let got = unsafe { VirtualAlloc(at as *const _, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        if got as u64 == at {
+            PLACED.lock().unwrap_or_else(|e| e.into_inner()).push((at, size as u64));
+            PLACED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return got;
+        }
+    }
+    xmem::XMemAlloc(size, attributes)
+}
+
+extern "system" fn resource_free(at: *mut std::ffi::c_void, attributes: u64) {
+    let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = placed.iter().position(|&p| p.0 == at as u64) {
+        placed.swap_remove(i);
+        return;
+    }
+    drop(placed);
+    xmem::XMemFree(at, attributes);
+}
+
+/// Where this program's image lies: base and size.
+fn own_image() -> (u64, u64) {
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *const u8;
+    }
+    // SAFETY: our own module's mapped headers.
+    unsafe {
+        let base = GetModuleHandleW(std::ptr::null());
+        let pe = base.add((base.add(0x3c) as *const u32).read_unaligned() as usize);
+        let size = (pe.add(24 + 56) as *const u32).read_unaligned();
+        (base as u64, u64::from(size))
+    }
+}
+
 fn peak_memory() -> (u64, u64) {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -1109,8 +1187,21 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     }
     *SINK.lock().unwrap() = Some(Sink { out: o.out.clone(), n: 0, tsv: String::new() });
     victory_hle::take_presents(presented);
+    victory_hle::wait_for_every_pipeline();
+    victory_hle::use_resource_allocator(resource_alloc, resource_free);
     let first = first_pass(&o.capture)?;
     let t_first = t0.elapsed();
+    // The player's own image must not lie where the run had title memory
+    // (a game run has victory.exe at its default base, title memory right
+    // after it).
+    let (base, size) = own_image();
+    if let Some(&(s, e)) = first.allocated.iter().chain(&first.pools).find(|&&(s, e)| s < base + size && e > base) {
+        bail!(
+            "this victory.exe lies at {base:#x}..{:#x}, where the captured run had title memory ({s:#x}..{e:#x}): \
+             play with a build linked at a high base (EXTRA_RUSTFLAGS=\"-C link-arg=/BASE:0x7ff700000000\" build-victory.sh ...)",
+            base + size
+        );
+    }
     let folder = if o.capture.is_dir() { o.capture.clone() } else { o.capture.parent().unwrap_or(Path::new(".")).to_owned() };
     let mut rd = read::open(&o.capture).map_err(anyhow::Error::msg)?;
     let mut p = Player {
@@ -1230,8 +1321,14 @@ pub(crate) fn play(o: Options) -> Result<bool> {
             );
         }
     }
-    // Let the core finish what it was given.
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    // Let the core finish what it was given: every present played read
+    // back (the core presents from its own thread).
+    let presents_played = p.counts.played.get("queue.30 PresentX").copied().unwrap_or(0) as u32;
+    let wait_from = Instant::now();
+    while SINK.lock().unwrap().as_ref().map_or(0, |s| s.n) < presents_played && wait_from.elapsed().as_secs() < 60 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
     let t_play = t0.elapsed();
     let (peak_commit, peak_ws) = peak_memory();
     let presents = SINK.lock().unwrap().as_ref().map_or(0, |s| s.n);
@@ -1242,13 +1339,14 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     let _ = writeln!(s, "frames\t{} played (window frames {lo}..{})", p.frame.min(hi), if hi == u32::MAX { "end".into() } else { hi.to_string() });
     let _ = writeln!(s, "reached end\t{reached_end}");
     let _ = writeln!(s, "calls played\t{}", p.calls_played);
-    let _ = writeln!(s, "presents\t{presents}");
+    let _ = writeln!(s, "presents\t{presents} ({} played before the card went idle)", p.counts.unsettled_presents);
     let _ = writeln!(s, "objects live\t{}", p.objs.len());
     let _ = writeln!(s, "device errors\t{errors}");
     let _ = writeln!(s, "memory failures\t{}", p.counts.memory_failures);
     let _ = writeln!(s, "start image ms\t{t_image}");
     let _ = writeln!(s, "CPU writes applied\t{} ({:.1} MB; {} runs outside memory the player holds)", p.counts.writes_applied, p.counts.write_bytes as f64 / 1e6, p.counts.write_refused);
     let _ = writeln!(s, "descriptor slots written\t{}", p.counts.slots_written);
+    let _ = writeln!(s, "committed resources at the run's address\t{} of {}", PLACED_COUNT.load(std::sync::atomic::Ordering::Relaxed), p.counts.placed_resources);
     for (k, n) in &p.counts.slots_skipped {
         let _ = writeln!(s, "  slots skipped {n:10}  {k}");
     }

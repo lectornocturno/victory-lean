@@ -266,6 +266,9 @@ pub(crate) fn early(p: &Arc<Pending>) {
 ///
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
+    if WAIT_FOR_EVERY.load(Ordering::Relaxed) {
+        return wait_whole(p);
+    }
     if !p.screen {
         return;
     }
@@ -318,6 +321,30 @@ fn wait(p: &Pending, frame: u64) {
         crate::copystat::C::PipelineWaitUs,
         started.elapsed().as_micros() as u64,
     );
+}
+
+/// The title-capture player: every draw waits for its pipeline (up to the
+/// give-up time), so that a played frame does not depend on how fast
+/// pipelines were made (`wait_for_every_pipeline`).
+static WAIT_FOR_EVERY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn wait_for_every_pipeline() {
+    WAIT_FOR_EVERY.store(true, Ordering::Relaxed);
+}
+
+/// Waits for `p` until it is made or given up on.
+fn wait_whole(p: &Pending) {
+    let limit = Duration::from_millis(GIVE_UP_AFTER);
+    let started = Instant::now();
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() && !p.given_up.load(Ordering::Relaxed) {
+        let rest = limit.saturating_sub(started.elapsed());
+        if rest.is_zero() {
+            break;
+        }
+        held = done.wait_timeout(held, rest.min(Duration::from_millis(100))).unwrap_or_else(|e| e.into_inner()).0;
+    }
 }
 
 const NOT_QUEUED: u8 = 0;

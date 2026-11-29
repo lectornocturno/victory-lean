@@ -591,6 +591,13 @@ mod library;
 #[cfg(windows)]
 mod make;
 
+/// Every draw waits for its pipeline to be made (the title-capture
+/// player: frames played do not depend on how fast pipelines compile).
+#[cfg(windows)]
+pub fn wait_for_every_pipeline() {
+    make::wait_for_every_pipeline();
+}
+
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
 #[cfg(windows)]
