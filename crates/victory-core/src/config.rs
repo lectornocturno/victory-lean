@@ -1,7 +1,7 @@
 //! Where the user's files live.
 //!
 //! Resolution order for each value: environment variable, then the config
-//! file (`VICTORY_CONFIG`, else `./victory.toml`), then the default.
+//! file (`./victory.toml`), then the default.
 //! See `victory.example.toml` at the repository root.
 
 use std::path::{Path, PathBuf};
@@ -46,19 +46,11 @@ struct FilePaths {
 impl Config {
     /// Loads configuration from the environment and the config file.
     pub fn load() -> Result<Self> {
-        let explicit = explicit_config_path(|k| std::env::var_os(k));
-        let path = explicit
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("victory.toml"));
+        let path = PathBuf::from("victory.toml");
         let file = if path.is_file() {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
             Some((path, text))
-        } else if let Some(p) = explicit {
-            anyhow::bail!(
-                "VICTORY_CONFIG points at {}, which does not exist",
-                p.display()
-            );
         } else {
             None
         };
@@ -79,12 +71,7 @@ impl Config {
         env: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self> {
         let env_path = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let test_titles = match env("VICTORY_TEST_TITLES") {
-            Some(v) if !v.is_empty() => std::env::split_paths(&v)
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect(),
-            _ => file.test_titles,
-        };
+        let test_titles = file.test_titles;
         let cache_dir = env_path("VICTORY_CACHE_DIR")
             .or(file.cache_dir)
             .map_or_else(|| default_dir("cache"), Ok)?;
@@ -117,14 +104,6 @@ impl Config {
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
     }
-}
-
-/// The config file explicitly named by the environment, if any. An empty
-/// `VICTORY_CONFIG` means unset, like the other path variables.
-fn explicit_config_path(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    env("VICTORY_CONFIG")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
 }
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
@@ -171,40 +150,6 @@ mod tests {
         let env = |k: &str| (k == "VICTORY_GAME_DIR").then(OsString::new);
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-file"));
-    }
-
-    #[test]
-    fn empty_test_titles_env_is_ignored() {
-        let file = FilePaths {
-            test_titles: vec!["from-file".into()],
-            ..Default::default()
-        };
-        let env = |k: &str| (k == "VICTORY_TEST_TITLES").then(OsString::new);
-        let cfg = Config::resolve(file, None, env).unwrap();
-        assert_eq!(cfg.test_titles, vec![PathBuf::from("from-file")]);
-    }
-
-    #[test]
-    fn test_titles_env_splits_paths() {
-        let value = std::env::join_paths(["first", "second"]).unwrap();
-        let file = FilePaths::default();
-        let env = |k: &str| (k == "VICTORY_TEST_TITLES").then(|| value.clone());
-        let cfg = Config::resolve(file, None, env).unwrap();
-        assert_eq!(
-            cfg.test_titles,
-            vec![PathBuf::from("first"), PathBuf::from("second")]
-        );
-    }
-
-    #[test]
-    fn empty_config_env_is_ignored() {
-        let empty = |k: &str| (k == "VICTORY_CONFIG").then(OsString::new);
-        assert_eq!(explicit_config_path(empty), None);
-        let set = |k: &str| (k == "VICTORY_CONFIG").then(|| OsString::from("custom.toml"));
-        assert_eq!(
-            explicit_config_path(set),
-            Some(PathBuf::from("custom.toml"))
-        );
     }
 
     #[test]

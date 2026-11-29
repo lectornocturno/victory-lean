@@ -1,15 +1,7 @@
-//! Linux only, off by default (`VICTORY_LINUX_HELPER=1`): a probe of the
-//! native helper (`linux/helper/`, a Wine unix library paired with the
-//! builtin PE `victory_linux.dll`). Once, some seconds after the title's
-//! page pool exists, it checks on the pool's real memory that the helper
-//! loads, that the pool section's unix fd can be mapped natively
-//! (`mmap(MAP_FIXED|MAP_SHARED)`) inside a placeholder, that the bytes match
-//! the title's own view, and that userfaultfd async write-protect plus one
-//! `PAGEMAP_SCAN` reports exactly the pages written. It touches only a
-//! placeholder of its own; its writes are atomic adds of zero (the bytes
-//! never change). Then it compares the cost of native and Wine remaps in the
-//! process as it is, and logs what Wine reports about a native mapping
-//! before and after the placeholder is freed.
+//! Linux only: the native helper (`linux/helper/`, a Wine unix library paired
+//! with the builtin PE `victory_linux.dll`) for the native remaps
+//! (`VICTORY_NATIVE_REMAP=1`): loading it, the pool sections' unix fds, and
+//! the self-test of guard faults on native pages.
 //!
 //! The helper must be found as a Wine builtin: `WINEDLLPATH` must name the
 //! folder holding `victory_linux.dll` and `victory_linux.so`; Wine passes it
@@ -17,27 +9,20 @@
 //! path (Proton's loader does not find an unknown builtin by bare name).
 
 use std::ffi::c_void;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Memory::{
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    PAGE_NOACCESS, PAGE_READWRITE, UnmapViewOfFile2, VirtualAlloc2, VirtualFree, VirtualQuery,
+    MEM_RELEASE, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc2,
+    VirtualFree,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use super::{PAGE, on_wine, physical};
+use super::PAGE;
 
 const HELLO: u32 = 0;
 const HANDLE_FD: u32 = 1;
 const MAP: u32 = 2;
 const RESERVE: u32 = 3;
-const UFFD_OPEN: u32 = 4;
-const UFFD_WP: u32 = 5;
-const SCAN: u32 = 6;
-const MAPS_AT: u32 = 7;
 const CLOSE: u32 = 9;
 const PROTECT: u32 = 10;
 
@@ -66,49 +51,6 @@ struct Map {
     offset: u64,
     fd: i64,
     prot: i64,
-    err: i64,
-}
-#[repr(C)]
-#[derive(Default)]
-struct UffdOpen {
-    fd: i64,
-    features: u64,
-    err: i64,
-}
-#[repr(C)]
-#[derive(Default)]
-struct UffdWp {
-    uffd: i64,
-    addr: u64,
-    len: u64,
-    do_register: i64,
-    err: i64,
-}
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct Region {
-    start: u64,
-    end: u64,
-    categories: u64,
-}
-#[repr(C)]
-#[derive(Default)]
-struct Scan {
-    start: u64,
-    end: u64,
-    protect: u64,
-    vec: u64,
-    vec_len: u64,
-    regions: u64,
-    pages: u64,
-    walk_end: u64,
-    ns: u64,
-    err: i64,
-}
-#[repr(C)]
-struct MapsAt {
-    addr: u64,
-    line: [u8; 256],
     err: i64,
 }
 
@@ -161,17 +103,6 @@ impl Helper {
             return Ok(Helper { call });
         }
         Err(format!("victory_linux.dll not found in {tried} WINEDLLDIR folders (set WINEDLLPATH to the helper folder)"))
-    }
-
-    fn maps_line(&self, addr: usize) -> String {
-        let mut q = MapsAt { addr: addr as u64, line: [0; 256], err: 0 };
-        self.call(MAPS_AT, &mut q);
-        if q.err != 0 {
-            return "(no unix mapping)".into();
-        }
-        let line = String::from_utf8_lossy(&q.line[..q.line.iter().position(|&b| b == 0).unwrap_or(256)]).to_string();
-        // Drop the address range; keep permissions, offset, device, inode and backing.
-        line.split_once(' ').map(|(_, rest)| rest.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or(line)
     }
 }
 
@@ -248,265 +179,6 @@ pub(super) fn close(fd: i64) {
         let mut c = [fd, 0i64];
         h.call(CLOSE, &mut c);
     }
-}
-
-pub(super) fn enabled() -> bool {
-    on_wine() && std::env::var_os("VICTORY_LINUX_HELPER").is_some_and(|v| v == "1")
-}
-
-/// Starts the probe once, for the first pool section.
-pub(super) fn probe_later() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let delay = std::env::var("VICTORY_LINUX_HELPER_DELAY").ok().and_then(|s| s.parse().ok()).unwrap_or(30u64);
-        let _ = std::thread::Builder::new().name("linux-helper-probe".into()).spawn(move || {
-            std::thread::sleep(Duration::from_secs(delay));
-            match probe() {
-                Ok(()) => tracing::info!("linux helper probe: done"),
-                Err(e) => tracing::warn!("linux helper probe: stopped: {e}"),
-            }
-        });
-    });
-}
-
-fn median(mut v: Vec<f64>) -> (f64, f64) {
-    v.sort_by(|a, b| a.total_cmp(b));
-    (v[v.len() / 2], v[v.len() * 95 / 100])
-}
-
-fn probe() -> Result<(), String> {
-    let t = Instant::now();
-    let helper = Helper::load()?;
-    let mut hello = Hello::default();
-    helper.call(HELLO, &mut hello);
-    tracing::info!(
-        version = hello.version,
-        unprivileged_userfaultfd = hello.unpriv_uffd,
-        load_us = t.elapsed().as_micros() as u64,
-        "linux helper probe: helper loaded"
-    );
-
-    // A title view of the pool, and its section, held while we work.
-    let (section, title_at, index, views) = {
-        let physical = physical();
-        let views = physical.views.len();
-        // A view whose first 4 KiB are not all zero, if one is near the middle.
-        let (&at, (_, slice)) = physical
-            .views
-            .iter()
-            .skip(views / 2)
-            .take(4000)
-            // SAFETY: a mapped title view, readable.
-            .find(|(at, _)| unsafe { std::slice::from_raw_parts(**at as *const u8, 4096) }.iter().any(|&b| b != 0))
-            .or_else(|| physical.views.iter().nth(views / 2))
-            .ok_or("no title view of the pool yet")?;
-        (Arc::clone(&slice.section), at, slice.index, views)
-    };
-    let mut hf = HandleFd { handle: section.handle as u64, fd: -1, fs_magic: 0, size: 0, path: [0; 192], err: 0 };
-    helper.call(HANDLE_FD, &mut hf);
-    if hf.fd < 0 {
-        return Err(format!("no unix fd behind the pool section (status {:#x})", hf.err));
-    }
-    let fd = hf.fd;
-    tracing::info!(
-        fs_magic = format_args!("{:#x}", hf.fs_magic),
-        size_mib = hf.size >> 20,
-        memfd = hf.path.starts_with(b"/memfd:"),
-        title_views = views,
-        "linux helper probe: pool section fd"
-    );
-
-    // Our own placeholder, 64 slots.
-    const SLOTS: usize = 64;
-    // SAFETY: a fresh reservation of our own.
-    let base = unsafe {
-        VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), SLOTS * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0)
-    } as usize;
-    if base == 0 {
-        return Err("no placeholder for the probe".into());
-    }
-    let native_map = |slot: usize, page: usize, pages: usize| -> i64 {
-        let mut m = Map { addr: (base + slot * PAGE) as u64, len: (pages * PAGE) as u64, offset: (page * PAGE) as u64, fd, ..Default::default() };
-        let s = helper.call(MAP, &mut m);
-        if s != 0 { s as i64 } else { m.err }
-    };
-
-    // (a) native remap of the title's page; compare with the title's view.
-    let t = Instant::now();
-    let err = native_map(0, index, 1);
-    let first_us = t.elapsed().as_secs_f64() * 1e6;
-    if err != 0 {
-        return Err(format!("(a) native mmap of the pool fd refused: errno {err}"));
-    }
-    // SAFETY: both are 64 KiB of the same section page, readable.
-    let same = unsafe {
-        std::slice::from_raw_parts(base as *const u8, PAGE) == std::slice::from_raw_parts(title_at as *const u8, PAGE)
-    };
-    let nonzero = unsafe { std::slice::from_raw_parts(base as *const u8, PAGE) }.iter().any(|&b| b != 0);
-    tracing::info!(same_bytes_as_title_view = same, nonzero, first_us, "linux helper probe: (a) native mmap of a pool page");
-
-    // Cost: native remaps of pool pages into our slots, then Wine's way.
-    let pages = section.pages;
-    let mut rng = 0x9e3779b97f4a7c15u64;
-    let mut next = || {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        rng as usize
-    };
-    let mut native = Vec::new();
-    for k in 0..400 {
-        let t = Instant::now();
-        if native_map(1 + k % 31, next() % pages, 1) != 0 {
-            return Err("native remap failed".into());
-        }
-        native.push(t.elapsed().as_secs_f64() * 1e6);
-    }
-    for slot in 1..32 {
-        let mut r = Map { addr: (base + slot * PAGE) as u64, len: PAGE as u64, ..Default::default() };
-        helper.call(RESERVE, &mut r);
-    }
-    let process = unsafe { GetCurrentProcess() };
-    let (mut wmap, mut wunmap) = (Vec::new(), Vec::new());
-    for k in 0..60 {
-        let at = base + (1 + k % 31) * PAGE;
-        let t = Instant::now();
-        // SAFETY: our placeholder; split, map, unmap back to a placeholder.
-        let ok = unsafe {
-            VirtualFree(at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-            MapViewOfFile3(section.handle, process, at as *const c_void, ((next() % pages) * PAGE) as u64, PAGE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0).Value as usize == at
-        };
-        wmap.push(t.elapsed().as_secs_f64() * 1e6);
-        let t = Instant::now();
-        // SAFETY: the view just mapped.
-        unsafe { UnmapViewOfFile2(process, MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER) };
-        wunmap.push(t.elapsed().as_secs_f64() * 1e6);
-        if !ok {
-            return Err("Wine remap in the probe placeholder failed".into());
-        }
-    }
-    let (n50, n95) = median(native);
-    let (m50, m95) = median(wmap);
-    let (u50, u95) = median(wunmap);
-    tracing::info!(
-        native_remap_us_median = n50, native_remap_us_p95 = n95,
-        wine_split_map_us_median = m50, wine_split_map_us_p95 = m95,
-        wine_unmap_us_median = u50, wine_unmap_us_p95 = u95,
-        title_views = physical().views.len(),
-        "linux helper probe: remap cost, native vs Wine"
-    );
-
-    // (b) userfaultfd async write-protect + PAGEMAP_SCAN on 16 pool pages
-    // (one native mapping of 1 MiB at slots 40..56).
-    let mut u = UffdOpen::default();
-    helper.call(UFFD_OPEN, &mut u);
-    if u.fd < 0 {
-        return Err(format!("(b) userfaultfd refused: errno {}", u.err));
-    }
-    let first = next() % (pages - 16);
-    if native_map(40, first, 16) != 0 {
-        return Err("native map of 16 pages failed".into());
-    }
-    let r0 = base + 40 * PAGE;
-    let len = 16 * PAGE;
-    let touch = |offset: usize| {
-        // SAFETY: inside our 1 MiB native mapping. A compare-exchange of a
-        // byte with itself writes without changing it, whoever else writes
-        // it (an atomic add of zero would be lowered to a plain load).
-        let byte = unsafe { &*((r0 + offset) as *const std::sync::atomic::AtomicU8) };
-        let mut v = byte.load(std::sync::atomic::Ordering::Relaxed);
-        while let Err(now) = byte.compare_exchange(v, v, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed) {
-            v = now;
-        }
-    };
-    for off in (0..len).step_by(4096) {
-        touch(off);
-    }
-    let t = Instant::now();
-    let mut w = UffdWp { uffd: u.fd, addr: r0 as u64, len: len as u64, do_register: 1, err: 0 };
-    helper.call(UFFD_WP, &mut w);
-    let register_us = t.elapsed().as_secs_f64() * 1e6;
-    if w.err != 0 {
-        return Err(format!("(b) UFFDIO_REGISTER/WRITEPROTECT refused: errno {}", w.err));
-    }
-    let mut vec = vec![Region::default(); 1024];
-    let mut scan = |protect: bool| -> Result<(Vec<u64>, f64, f64), String> {
-        let mut s = Scan { start: r0 as u64, end: (r0 + len) as u64, protect: protect as u64, vec: vec.as_mut_ptr() as u64, vec_len: 1024, ..Default::default() };
-        let t = Instant::now();
-        helper.call(SCAN, &mut s);
-        let us = t.elapsed().as_secs_f64() * 1e6;
-        if s.err != 0 {
-            return Err(format!("(b) PAGEMAP_SCAN refused: errno {}", s.err));
-        }
-        let mut written = Vec::new();
-        for r in &vec[..s.regions as usize] {
-            let mut p = r.start;
-            while p < r.end {
-                written.push((p - r0 as u64) / 4096);
-                p += 4096;
-            }
-        }
-        Ok((written, us, s.ns as f64 / 1e3))
-    };
-    let (before, _, _) = scan(true)?;
-    let want = [3u64, 17, 18, 200];
-    for &p in &want {
-        touch(p as usize * 4096 + 123);
-    }
-    let (got, scan_us, scan_ioctl_us) = scan(true)?;
-    let (again, _, _) = scan(true)?;
-    tracing::info!(
-        after_register = before.len(),
-        written = want.len(),
-        found = got.len(),
-        exact = got == want,
-        after_rescan = again.len(),
-        register_us,
-        scan_us,
-        scan_ioctl_us,
-        "linux helper probe: (b) userfaultfd async write-protect + PAGEMAP_SCAN on pool pages"
-    );
-
-    // What Wine reports about the native mapping, then after freeing.
-    let query = |at: usize| {
-        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a query into a local.
-        unsafe { VirtualQuery(at as *const c_void, &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
-        (m.State, m.Type, m.Protect)
-    };
-    let (state, kind, protect) = query(r0);
-    tracing::info!(
-        state = format_args!("{state:#x}"), kind = format_args!("{kind:#x}"), protect = format_args!("{protect:#x}"),
-        unix = helper.maps_line(r0),
-        "linux helper probe: VirtualQuery of a native mapping (Wine still sees its placeholder)"
-    );
-    // Wine split our placeholder into pieces (the Wine remaps above): free
-    // each piece.
-    let mut freed = 0;
-    let mut at = base;
-    while at < base + SLOTS * PAGE {
-        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a query into a local.
-        if unsafe { VirtualQuery(at as *const c_void, &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-            break;
-        }
-        // SAFETY: a piece of our placeholder; Wine releases what lies in it.
-        freed += unsafe { VirtualFree(m.BaseAddress, 0, MEM_RELEASE) } as usize;
-        at = m.BaseAddress as usize + m.RegionSize;
-    }
-    let (state, _, _) = query(r0);
-    tracing::info!(
-        pieces_freed = freed,
-        state = format_args!("{state:#x}"),
-        unix = helper.maps_line(r0),
-        "linux helper probe: after VirtualFree(MEM_RELEASE) of the placeholder"
-    );
-    for fd in [u.fd, fd] {
-        let mut c = [fd, 0i64];
-        helper.call(CLOSE, &mut c);
-    }
-    drop(section);
-    Ok(())
 }
 
 /// Native remapping's one assumption about Wine that the probe did not

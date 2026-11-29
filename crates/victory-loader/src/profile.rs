@@ -1,6 +1,6 @@
 //! Where the process's time goes: `VICTORY_PROFILE=<from>,<to>,<ms>,<file>`
 //! samples the stacks of the busiest threads every `<ms>` milliseconds
-//! between two times (seconds, as `VICTORY_STACKS`), and writes them counted
+//! between two times (seconds), and writes them counted
 //! to `<file>` at the end (several of them, one after another, with `;`
 //! between). A thread that waits is sampled like one that
 //! runs: its top frame says which (`ntdll`'s system calls).
@@ -46,7 +46,6 @@ struct Thread {
     last: u64,
     now: u64,
     samples: u64,
-    named_again: bool,
 }
 
 fn cpu(thread: HANDLE) -> u64 {
@@ -77,9 +76,6 @@ pub fn profile_on_schedule(phase: fn() -> u32) {
 fn profile((from, to, every, file): (Duration, Duration, Duration, String), start: Instant, phase: fn() -> u32) {
     std::thread::sleep(from.saturating_sub(start.elapsed()));
     eprintln!("VIctory: the profile begins");
-    // Read before any thread is suspended (no lock taken while one is).
-    crate::stacks::ours_only();
-    crate::crash::our_code();
     let mut threads: HashMap<u32, Thread> = HashMap::new();
     let mut chosen: Vec<u32> = Vec::new();
     let mut counts: HashMap<(u32, u32, Vec<u64>), u64> = HashMap::new();
@@ -115,13 +111,6 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
 }
 
 /// Opens the threads that are new, and chooses the ones to sample.
-/// `VICTORY_PROFILE_THREADS=<prefix>`: sample only the threads whose name
-/// starts with it (e.g. `victory-`). Under Wine the unwinder can fault on
-/// some title threads' stacks; our own threads unwind through our tables.
-fn only_threads() -> Option<String> {
-    std::env::var("VICTORY_PROFILE_THREADS").ok().filter(|p| !p.is_empty())
-}
-
 fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
     for id in other_threads() {
         threads.entry(id).or_insert_with(|| {
@@ -138,23 +127,11 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
                 last: first,
                 now: first,
                 samples: 0,
-                named_again: false,
             }
         });
     }
     let mut ran: Vec<(u64, u32)> = Vec::new();
-    let only = only_threads();
     for (&id, t) in threads.iter_mut().filter(|(_, t)| !t.handle.is_null()) {
-        if let Some(prefix) = &only {
-            // (A thread named after it was first seen: asked again once.)
-            if t.name.is_empty() && !t.named_again {
-                t.name = name_of(t.handle);
-                t.named_again = true;
-            }
-            if !t.name.starts_with(prefix.as_str()) {
-                continue;
-            }
-        }
         t.now = cpu(t.handle);
         ran.push((t.now - t.last, id));
         t.last = t.now;

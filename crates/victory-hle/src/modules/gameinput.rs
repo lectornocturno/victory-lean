@@ -152,16 +152,14 @@ fn merged(a: PadState, b: PadState) -> PadState {
     }
 }
 
-/// Whether the title sees one pad that is always there, fed by the keyboard
-/// and by every host pad (on by default; `VICTORY_ONE_PAD=0` shows each host
-/// pad as a device of its own, and the stand-in only while there is none).
-/// The title keeps to the pad it started with: with the stand-in taken away
-/// when a pad was switched on, it showed its controller-disconnected screen
-/// until the pad was off again. It also keeps a pad the host lists twice (its
-/// own slot and a remapper's) from being two players.
-fn one_pad() -> bool {
-    std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
-}
+// The title sees one pad that is always there, fed by the keyboard and by
+// every host pad (`Hub::start`; the hub's other mode, each host pad as a
+// device of its own and the stand-in only while there is none, is what the
+// tests drive). The title keeps to the pad it started with: with the
+// stand-in taken away when a pad was switched on, it showed its
+// controller-disconnected screen until the pad was off again. It also keeps
+// a pad the host lists twice (its own slot and a remapper's) from being two
+// players.
 
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
@@ -359,7 +357,7 @@ pub struct Hub {
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
-    /// The title sees one pad ([`one_pad`]).
+    /// The title sees one pad (as `Hub::start` makes it).
     one_pad: bool,
     state: Mutex<State>,
     /// A device callback returned.
@@ -413,7 +411,7 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source, one_pad());
+        let hub = Hub::new(source, true);
         hub.poll();
         std::thread::spawn(move || {
             loop {
