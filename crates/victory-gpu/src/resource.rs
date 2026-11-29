@@ -2334,7 +2334,19 @@ pub(crate) fn host_resource<'a>(
 pub(crate) fn is_resource(this: This) -> bool {
     let mut table = [0; size_of::<usize>()];
     crate::host::read_into(this.cast(), &mut table)
-        && usize::from_ne_bytes(table) == RESOURCE_FUNCTIONS.0.as_ptr() as usize
+        && is_resource_table(usize::from_ne_bytes(table))
+}
+
+#[cfg(windows)]
+fn is_resource_table(table: usize) -> bool {
+    if table == RESOURCE_FUNCTIONS.0.as_ptr() as usize {
+        return true;
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::tcapture::on() {
+        return crate::tcapture::base_table(table) == Some(RESOURCE_FUNCTIONS.0.as_ptr() as usize);
+    }
+    false
 }
 
 /// A title texture's host copy, shared, for a list to hold.
@@ -3104,7 +3116,7 @@ extern "system" fn heap_properties(
 }
 
 /// IUnknown 3, object 4, device child 1, heap 1.
-static HEAP_FUNCTIONS: Table<24> = {
+pub(crate) static HEAP_FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<HEAP, 24>());
     f[0] = heap_query as *const ();
     f[2] = heap_release as *const ();
@@ -3115,7 +3127,7 @@ static HEAP_FUNCTIONS: Table<24> = {
 
 /// IUnknown 3, object 4, device child 1, resource 10 (7 as on PC, then 3
 /// console ones).
-static RESOURCE_FUNCTIONS: Table<32> = {
+pub(crate) static RESOURCE_FUNCTIONS: Table<32> = {
     let mut f = object::d3d12_object(object::missing_table::<RESOURCE, 32>());
     f[0] = resource_query as *const ();
     f[2] = resource_release as *const ();

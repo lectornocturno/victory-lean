@@ -1009,8 +1009,8 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+pub(crate) static FUNCTIONS: Table<36> = Table(queue_table(false));
+pub(crate) static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {

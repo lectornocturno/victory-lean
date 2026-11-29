@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
@@ -41,7 +41,10 @@ pub fn guid_text(g: &Iid) -> String {
 
 #[repr(C)]
 pub struct Object {
-    functions: *const *const (),
+    /// Read by the title as a plain pointer; atomic only so that the
+    /// title-side capture (`crate::tcapture`) can put a table of its own in
+    /// before the object is handed out.
+    functions: AtomicPtr<*const ()>,
     /// Device index (bits 0-2) and bookkeeping bits; all zero.
     bits: u32,
     refs: AtomicU32,
@@ -52,7 +55,7 @@ unsafe impl Sync for Object {}
 impl Object {
     pub(crate) const fn new<const N: usize>(table: &'static Table<N>) -> Self {
         Object {
-            functions: table.0.as_ptr(),
+            functions: AtomicPtr::new(table.0.as_ptr().cast_mut()),
             bits: 0,
             refs: AtomicU32::new(0),
         }
@@ -94,6 +97,10 @@ pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mu
     }
     let hr = match found {
         Some(object) => {
+            #[cfg(all(windows, feature = "diagnostics"))]
+            if crate::tcapture::on() {
+                crate::tcapture::tap(object);
+            }
             add_ref(object);
             // SAFETY: checked non-null; the title passes room for a pointer.
             unsafe { out.write(object) };
@@ -271,7 +278,7 @@ pub(crate) const ROOT_SIGNATURE: usize = 12;
 pub(crate) const QUERY_HEAP: usize = 13;
 pub(crate) const COMMAND_SIGNATURE: usize = 14;
 pub(crate) const PIPELINE: usize = 15;
-const KINDS: [&str; 16] = [
+pub(crate) const KINDS: [&str; 16] = [
     "device",
     "DXGI device",
     "adapter",
@@ -344,6 +351,32 @@ fn caller() -> String {
     String::new()
 }
 
+/// The table pointer of `object`, as the title reads it.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn table_of(object: This) -> *const *const () {
+    // SAFETY: `object` is one of ours.
+    unsafe { &*object }.functions.load(Ordering::Relaxed)
+}
+
+/// Puts `table` in as the table of `object` (the title-side capture).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn set_table(object: This, table: *const *const ()) {
+    // SAFETY: `object` is one of ours.
+    unsafe { &*object }.functions.store(table.cast_mut(), Ordering::Relaxed);
+}
+
+/// Whether `f` is the logging stand-in of slot `slot` of an object of kind
+/// `kind` (a method we have not written).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn is_missing(kind: usize, slot: usize, f: *const ()) -> bool {
+    macro_rules! of {
+        ($($k:literal)*) => {
+            match kind { $($k => missing_table::<$k, MAX_SLOTS>()[slot] == f,)* _ => false }
+        };
+    }
+    slot < MAX_SLOTS && slot > 2 && of!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
+}
+
 /// Accepts and ignores (debug-only settings).
 pub(crate) extern "system" fn ignore() -> HRESULT {
     S_OK
@@ -381,7 +414,7 @@ pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*cons
 #[cfg(test)]
 pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
     // SAFETY: `object` is ours and its table has the slot.
-    let f = unsafe { *(*object).functions.add(offset / 8) };
+    let f = unsafe { *(*object).functions.load(Ordering::Relaxed).add(offset / 8) };
     // SAFETY: the caller names the slot's signature.
     unsafe { std::mem::transmute_copy(&f) }
 }

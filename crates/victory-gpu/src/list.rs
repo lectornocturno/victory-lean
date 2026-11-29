@@ -1492,7 +1492,7 @@ extern "system" fn resolve_queries(
 }
 
 /// IUnknown 3, object 4, device child 1, allocator 2.
-static ALLOCATOR_FUNCTIONS: Table<24> = {
+pub(crate) static ALLOCATOR_FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<ALLOCATOR, 24>());
     f[0] = allocator_query as *const ();
     f[2] = allocator_release as *const ();
@@ -2238,13 +2238,13 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 
 /// Every slot up to the limit exists and logs, for the methods newer
 /// titles add.
-static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
-static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+pub(crate) static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
+pub(crate) static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 /// Of lists whose calls are written down.
 #[cfg(windows)]
-static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
+pub(crate) static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 #[cfg(windows)]
-static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
+pub(crate) static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 #[cfg(test)]
 mod tests {

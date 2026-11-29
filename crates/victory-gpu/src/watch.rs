@@ -76,6 +76,29 @@ pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
     pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
 }
 
+/// Of the pages the core found written by an asking after `since`: how
+/// many (64 KiB), and their 4 KiB parts written; and the asking now. For the
+/// title-side capture's sizing of CPU writes per submission.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn written_since(since: u64) -> (u64, u64, u64) {
+    let now = ASKED.load(std::sync::atomic::Ordering::Relaxed);
+    let j = journal();
+    let (mut pages, mut parts) = (0, 0);
+    for (&page, &at) in &j.written {
+        if at > since {
+            pages += 1;
+            parts += u64::from(j.parts_since(page, since).count_ones());
+        }
+    }
+    (pages, parts, now)
+}
+
+/// The latest asking's number.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn asking_now() -> u64 {
+    ASKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Numbers the askings; 0 is "never". Counted up with the journal held
 /// (shared will do: what notes an answer holds it alone).
 static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -856,6 +879,8 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::tcapture::note(crate::tcapture::Note::Allocated, at as u64, len as u64, 0, 0);
     if len == 0 {
         return;
     }
@@ -1601,6 +1626,8 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::tcapture::note(crate::tcapture::Note::KernelWillWrite, at as u64, len as u64, 0, 0);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if PROTECTED.any(at / BLOCK, last) {
@@ -1625,6 +1652,8 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    #[cfg(feature = "diagnostics")]
+    crate::tcapture::note(crate::tcapture::Note::KernelWriting, at as u64, len as u64, 0, 0);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -1736,6 +1765,8 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// ([`views_mapped`]). What is guarded of its pages at other views is opened,
 /// and not guarded again before the change is done ([`Remapping`]).
 pub fn title_memory_splitting(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::tcapture::note(crate::tcapture::Note::Splitting, at as u64, len as u64, 0, 0);
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
     if others.is_empty() {
         return;
@@ -1969,6 +2000,8 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::tcapture::note(crate::tcapture::Note::Remapped, at as u64, len as u64, 0, 0);
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -1979,6 +2012,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::tcapture::note(crate::tcapture::Note::Unmapping, at as u64, len as u64, 0, 0);
     crate::texback::remapped(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -2003,6 +2038,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::tcapture::note(crate::tcapture::Note::Freed, at as u64, len as u64, 0, 0);
     // Nothing stays in place over it (the address may be other memory's
     // the moment it is free).
     crate::inplace::title_memory_freeing(at, len);

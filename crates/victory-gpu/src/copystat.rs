@@ -165,6 +165,10 @@ pub(crate) fn peek(c: C) -> u64 {
     COUNT.iter().map(|b| b.0[i].load(Relaxed)).sum()
 }
 
+/// Times the counters went back to 0 ([`log`]), for the title-side
+/// capture's per-frame comparisons.
+pub(crate) static RESETS: AtomicU64 = AtomicU64::new(0);
+
 /// Counter `i`, all sets together, from now on 0.
 fn taken(i: usize) -> u64 {
     COUNT.iter().map(|b| b.0[i].swap(0, Relaxed)).sum()
@@ -1047,6 +1051,7 @@ fn page_faults() -> u64 {
 /// second or more: a 4 s frame after an unlogged 4 s frame showed two
 /// frames' counts as one's).
 pub(crate) fn log(frames: f64) {
+    RESETS.fetch_add(1, Relaxed);
     let counted = taken(C::Frames as usize);
     let frames = if counted > 0 { counted as f64 } else { frames };
     static FAULTS: AtomicU64 = AtomicU64::new(0);

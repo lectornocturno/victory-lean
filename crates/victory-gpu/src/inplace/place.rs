@@ -225,6 +225,8 @@ pub(crate) fn changed_since(since: u64, at: u64, len: u64) -> bool {
 /// what is in place there is let go (the tables forget it; its heap goes
 /// when the last list and slot that hold it do).
 pub fn title_memory_freeing(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::tcapture::note(crate::tcapture::Note::Freeing, at as u64, len as u64, 0, 0);
     if !on() {
         return;
     }

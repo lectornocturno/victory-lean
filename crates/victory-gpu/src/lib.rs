@@ -88,6 +88,22 @@ mod upload;
 mod watch;
 #[cfg(windows)]
 mod texback;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod tcapture;
+
+/// The address to give the title for module export `slot` (the title-side
+/// capture's stub for it when `VICTORY_TCAPTURE` is set, else `f`): 0
+/// virtual memory setup, 1 device creation, 2 and 3 root signature
+/// serialization, 4 the deserializer.
+pub fn tap_export(slot: usize, f: usize) -> usize {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    return tcapture::tap_export(slot, f);
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    {
+        let _ = slot;
+        f
+    }
+}
 
 #[cfg(windows)]
 pub use host::on_failure;

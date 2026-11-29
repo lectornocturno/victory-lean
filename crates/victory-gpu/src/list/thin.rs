@@ -337,11 +337,22 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         .collect()
 }
 
+/// Calls translated so far (since the last [`line`]) and the lines so far:
+/// for the title-side capture's per-frame comparisons.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn translated() -> (u64, u64) {
+    (STATS[0].load(Relaxed), LINES.load(Relaxed))
+}
+#[cfg(feature = "diagnostics")]
+static LINES: AtomicU64 = AtomicU64::new(0);
+
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
     if !on() {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    LINES.fetch_add(1, Relaxed);
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
         "list calls translated by threads of ours per frame: {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",

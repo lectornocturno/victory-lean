@@ -85,24 +85,24 @@ pub(crate) fn module() -> HleModule {
         exports: vec![
             HleExport {
                 name: "D3D12ConfigureVirtualMemoryX",
-                address: device::configure_virtual_memory as *const () as usize,
+                address: victory_gpu::tap_export(0, device::configure_virtual_memory as *const () as usize),
             },
             HleExport {
                 name: "D3D12XboxCreateDevice",
-                address: create_device as *const () as usize,
+                address: victory_gpu::tap_export(1, create_device as *const () as usize),
             },
             HleExport {
                 name: "D3D12SerializeRootSignature",
-                address: victory_gpu::root::serialize as *const () as usize,
+                address: victory_gpu::tap_export(2, victory_gpu::root::serialize as *const () as usize),
             },
             HleExport {
                 name: "D3D12SerializeVersionedRootSignature",
-                address: victory_gpu::root::serialize_versioned as *const () as usize,
+                address: victory_gpu::tap_export(3, victory_gpu::root::serialize_versioned as *const () as usize),
             },
             // The AMD upscaler's (Series S).
             HleExport {
                 name: "D3D12CreateRootSignatureDeserializer",
-                address: victory_gpu::root::create_deserializer as *const () as usize,
+                address: victory_gpu::tap_export(4, victory_gpu::root::create_deserializer as *const () as usize),
             },
             // A data import: the title reads the id at this address.
             HleExport {

@@ -7,6 +7,8 @@ mod census;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod tplay;
 mod run;
 mod shader;
 mod translate;
@@ -149,6 +151,10 @@ enum Command {
     /// Run a captured frame's GPU work again (diagnostics builds).
     #[cfg(all(windows, feature = "diagnostics"))]
     Replay(replay::Replay),
+    /// Play a title-side capture (`VICTORY_TCAPTURE`) through the core
+    /// (diagnostics builds; only `--dry` so far).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    Tplay(tplay::Tplay),
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -214,6 +220,8 @@ fn main() -> Result<()> {
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
+        #[cfg(all(windows, feature = "diagnostics"))]
+        Command::Tplay(options) => tplay::run(options),
         Command::Config => show_config(),
     }
 }
