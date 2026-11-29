@@ -475,6 +475,30 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
     let nvidia = std::env::var("VICTORY_RETRANSLATE_HOST").is_ok_and(|v| v == "nvidia");
     victory_shader::emit::set_host_max_wave(if nvidia { 32 } else { 64 });
     victory_shader::emit::set_host_rdna(!nvidia);
+    // VICTORY_XLAT_OFF=<names, comma-separated>: test-only knock-outs of the translator's own additions, for card
+    // timing only (the picture may be wrong): loops, strides, clamps, guards, split, bias; `float` drops the exact
+    // float forms (as for RDNA hosts).
+    if let Ok(list) = std::env::var("VICTORY_XLAT_OFF") {
+        use victory_shader::emit as e;
+        let mut bits = 0;
+        for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            bits |= match name {
+                "loops" => e::OFF_LOOPS,
+                "strides" => e::OFF_STRIDES,
+                "clamps" => e::OFF_CLAMPS,
+                "guards" => e::OFF_GUARDS,
+                "split" => e::OFF_SPLIT,
+                "bias" => e::OFF_BIAS,
+                "float" => {
+                    e::set_host_rdna(true);
+                    0
+                }
+                other => anyhow::bail!("VICTORY_XLAT_OFF: no knock-out {other}"),
+            };
+        }
+        e::set_knockout(bits);
+        println!("translator knock-outs: {list} (bits {bits:#x})");
+    }
     // With VICTORY_WAVE_WHY: one thread, each program named before its lines.
     let why = std::env::var_os("VICTORY_WAVE_WHY").is_some() || std::env::var_os("VICTORY_NATIVE_REGS").is_some();
     victory_shader::emit::set_view_heap_limit(view_limit);

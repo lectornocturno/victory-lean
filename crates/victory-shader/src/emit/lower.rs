@@ -1034,6 +1034,35 @@ fn lane_constant_masks(st: &Structured) -> bool {
     false
 }
 
+/// Test-only knock-outs of the translator's own additions, for timing a
+/// captured frame with them gone (`victory replay --retranslate` with
+/// `VICTORY_XLAT_OFF`; the game never sets them). The picture may be wrong
+/// and a knock-out may read past what the additions guard. Bits: [`OFF_LOOPS`]...
+static KNOCKOUT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// No loop safety counters.
+pub const OFF_LOOPS: u32 = 1;
+/// No reads of the host's stride table: a heap-picked buffer's stride is a constant 16.
+pub const OFF_STRIDES: u32 = 2;
+/// No index clamps on the sampler heap, the stride table and the memory directory.
+pub const OFF_CLAMPS: u32 = 4;
+/// No guards for partly active lanes (selects and branches around writes).
+pub const OFF_GUARDS: u32 = 8;
+/// Console wave64 compute programs run as if each host wave of 32 were a whole
+/// console wave: no exchange between halves, no LDS barriers or meetings, no
+/// thread relabelling.
+pub const OFF_SPLIT: u32 = 16;
+/// No `USER_VIEW_BIAS` adds on root UAV offsets.
+pub const OFF_BIAS: u32 = 32;
+
+/// See [`KNOCKOUT`].
+pub fn set_knockout(bits: u32) {
+    KNOCKOUT.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn knocked(bit: u32) -> bool {
+    KNOCKOUT.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
+}
+
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1412,6 +1441,9 @@ impl<'a> Lower<'a> {
             // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
+            if wave == 64 && host_max_wave() == 32 && knocked(OFF_SPLIT) {
+                wave = 32;
+            }
             if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
@@ -1468,7 +1500,7 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            if wave == 32 && x.native.wave64 {
+            if wave == 32 && x.native.wave64 && !knocked(OFF_SPLIT) {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
@@ -2266,7 +2298,7 @@ impl<'a> Lower<'a> {
                 .preds
                 .iter()
                 .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
-            if header {
+            if header && !knocked(OFF_LOOPS) {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
@@ -3017,9 +3049,11 @@ impl<'a> Lower<'a> {
         // Inside the directory whatever the address (lanes that do not run
         // compute one too); its last entry is never filled.
         let last = k(self, MEMORY_PAGES - 1);
-        let page = self
-            .s
-            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
+        let page = if knocked(OFF_CLAMPS) {
+            page
+        } else {
+            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last])
+        };
         let k3 = k(self, 3);
         let at = self.s.m.bin(c, Bin::Shl, page, k3);
         let directory = self.s.root_srv_handle(SLOT_MEMORY);
@@ -4286,6 +4320,9 @@ impl<'a> Lower<'a> {
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
+        if knocked(OFF_GUARDS) {
+            return Ok(None);
+        }
         match self.x.st.guards[b][i] {
             None => Ok(None),
             Some(g) => Ok(Some(self.boolean(g, self.cur)?)),
@@ -6981,7 +7018,7 @@ impl<'a> Lower<'a> {
         let rp = *self.x.native.layout.get(param)?;
         // (Title memory by address where the user-data table is spilled:
         // [`Lower::root_memory`].)
-        if rp.root != RootType::Descriptor || crate::spill::is_spilled(self.x.native) {
+        if rp.root != RootType::Descriptor || crate::spill::is_spilled(self.x.native) || knocked(OFF_BIAS) {
             return None;
         }
         let kind = self
@@ -7385,6 +7422,9 @@ impl<'a> Lower<'a> {
             Some(RootType::Table) if allow_table => super::shader::SLOT_TABLE_STRIDES,
             _ => return Ok(None),
         };
+        if knocked(OFF_STRIDES) {
+            return Ok(Some(self.s.m.i32(16)));
+        }
         let key = (self.cur, *load, *first);
         if let Some(&v) = self.strides.get(&key) {
             return Ok(Some(v));
@@ -7395,7 +7435,11 @@ impl<'a> Lower<'a> {
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
         let i32t = self.s.t.i32;
-        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        let slot = if knocked(OFF_CLAMPS) {
+            slot
+        } else {
+            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last])
+        };
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
         let h = self.s.root_srv_handle(srv_slot);
