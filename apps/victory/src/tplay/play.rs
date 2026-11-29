@@ -29,6 +29,7 @@ pub(crate) struct Options {
     pub frames: Option<(u32, u32)>,
     /// Stop at the window's start (the journal alone).
     pub journal_only: bool,
+    pub targets: bool,
 }
 
 // One call of the core with sixteen arguments: the first four in both the
@@ -188,6 +189,8 @@ struct Counts {
     write_refused: u64,
     placed_resources: u64,
     unsettled_presents: u64,
+    /// Textures, subresources preloaded, failed, bytes; flushed buffer bytes.
+    preloaded: (u64, u64, u64, u64, u64),
     write_bytes: u64,
     memory_failures: u64,
 }
@@ -897,7 +900,11 @@ impl Player {
         }
         let mut bytes = 0u64;
         let mut refused = 0u64;
-        for i in 0..img.chunks.len() {
+        // The card's own writes (flush) after the rest.
+        let mut order: Vec<usize> = (0..img.chunks.len()).filter(|&i| img.chunks[i].origin != read::ORIGIN_FLUSH).collect();
+        order.extend((0..img.chunks.len()).filter(|&i| img.chunks[i].origin == read::ORIGIN_FLUSH));
+        let mut flushed = 0u64;
+        for i in order {
             let origin = img.chunks[i].origin;
             for (at, b) in img.chunk_runs(i).map_err(anyhow::Error::msg)? {
                 let to = if origin == read::ORIGIN_OBJECT { self.tr(at) } else { at };
@@ -911,6 +918,9 @@ impl Player {
                 // run had it (or the core's memory for the object).
                 unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), to as *mut u8, b.len()) };
                 bytes += b.len() as u64;
+                if origin == read::ORIGIN_FLUSH {
+                    flushed += b.len() as u64;
+                }
             }
         }
         let mut fences = 0;
@@ -924,6 +934,34 @@ impl Player {
         let slots = img.slots.len();
         for slot in &img.slots {
             self.write_slot(slot);
+        }
+        // Textures the card wrote: their texels into the core's host copies.
+        let (mut subs, mut sub_failed, mut tex_bytes) = (0u64, 0u64, 0u64);
+        let mut first_failures: Vec<String> = Vec::new();
+        for (t, tex) in img.textures.iter().enumerate() {
+            let Some(new) = self.obj(tex.object).filter(|&n| n != 0) else {
+                sub_failed += tex.subs.len() as u64;
+                continue;
+            };
+            for (k, sub) in tex.subs.iter().enumerate() {
+                let r = img.texture_sub(t, k).and_then(|data| {
+                    tex_bytes += data.len() as u64;
+                    victory_hle::tcapture::preload_texture(new as usize, sub.level, sub.slice, sub.plane, sub.row_bytes as usize, sub.rows, sub.depth, &data)
+                });
+                match r {
+                    Ok(()) => subs += 1,
+                    Err(e) => {
+                        sub_failed += 1;
+                        if first_failures.len() < 5 {
+                            first_failures.push(e);
+                        }
+                    }
+                }
+            }
+        }
+        self.counts.preloaded = (img.textures.len() as u64, subs, sub_failed, tex_bytes, flushed);
+        for e in first_failures {
+            println!("preload failed: {e}");
         }
         println!(
             "start image {w}: {:.1} MB of memory ({refused} runs not written: not held by the player), {fences} fences, {} heaps, {slots} slots ({} written), {} skipped ranges",
@@ -1330,6 +1368,16 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     }
     std::thread::sleep(std::time::Duration::from_millis(200));
     let t_play = t0.elapsed();
+    let mut targets = String::new();
+    if o.targets {
+        let mut all: Vec<(u32, u32, u32, u64, u64)> = p.objs.values().filter_map(|&new| victory_hle::card_texture_stats(new as usize)).collect();
+        all.sort_by(|a, b| (u64::from(b.1) * u64::from(b.2)).cmp(&(u64::from(a.1) * u64::from(a.2))));
+        let empty = all.iter().filter(|t| t.3 == 0).count();
+        let _ = writeln!(targets, "card-written textures\t{} ({empty} all zero); the 40 largest: format w x h, % of bytes not zero", all.len());
+        for t in all.iter().take(40) {
+            let _ = writeln!(targets, "  {:3} {:5} x {:5}  {:6.2} %", t.0, t.1, t.2, 100.0 * t.3 as f64 / t.4.max(1) as f64);
+        }
+    }
     let (peak_commit, peak_ws) = peak_memory();
     let presents = SINK.lock().unwrap().as_ref().map_or(0, |s| s.n);
     let errors: u64 = p.counts.errors.values().sum();
@@ -1346,6 +1394,8 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     let _ = writeln!(s, "start image ms\t{t_image}");
     let _ = writeln!(s, "CPU writes applied\t{} ({:.1} MB; {} runs outside memory the player holds)", p.counts.writes_applied, p.counts.write_bytes as f64 / 1e6, p.counts.write_refused);
     let _ = writeln!(s, "descriptor slots written\t{}", p.counts.slots_written);
+    let (t, ok, bad, tb, fb) = p.counts.preloaded;
+    let _ = writeln!(s, "flush\t{:.1} MB of card-written buffers; {t} textures, {ok} subresources preloaded ({:.1} MB), {bad} failed", fb as f64 / 1e6, tb as f64 / 1e6);
     let _ = writeln!(s, "committed resources at the run's address\t{} of {}", PLACED_COUNT.load(std::sync::atomic::Ordering::Relaxed), p.counts.placed_resources);
     for (k, n) in &p.counts.slots_skipped {
         let _ = writeln!(s, "  slots skipped {n:10}  {k}");
@@ -1356,6 +1406,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     let names = |k: usize| names.get(k).copied().unwrap_or("?");
     let _ = writeln!(s, "notes played\t{}", (1..16).filter(|&k| p.counts.notes_played[k] > 0).map(|k| format!("{} {}", names(k), p.counts.notes_played[k])).collect::<Vec<_>>().join(", "));
     let _ = writeln!(s, "notes left\t{}", (1..16).filter(|&k| p.counts.notes_ignored[k] > 0).map(|k| format!("{} {}", names(k), p.counts.notes_ignored[k])).collect::<Vec<_>>().join(", "));
+    s.push_str(&targets);
     let _ = writeln!(s, "calls by method:");
     for (k, n) in &p.counts.played {
         let _ = writeln!(s, "  {n:10}  {k}");

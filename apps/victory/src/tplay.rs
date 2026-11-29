@@ -26,6 +26,10 @@ pub(crate) struct Tplay {
     /// Play the journal only (up to the window's start).
     #[arg(long)]
     journal_only: bool,
+    /// After the play: what the card-written textures hold (how many bytes
+    /// are not zero), the largest first.
+    #[arg(long)]
+    targets: bool,
     /// The console the capture's run was (`series-x`: 2560x1440 display).
     #[arg(long, default_value = "series-x")]
     console: String,
@@ -59,7 +63,7 @@ pub(crate) fn run(options: Tplay) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     victory_loader::report_crashes();
-    let ok = play::play(play::Options { capture: options.capture, out: options.out, frames, journal_only: options.journal_only })?;
+    let ok = play::play(play::Options { capture: options.capture, out: options.out, frames, journal_only: options.journal_only, targets: options.targets })?;
     if !ok {
         bail!("the play did not reach the end without a device error (play.txt)");
     }

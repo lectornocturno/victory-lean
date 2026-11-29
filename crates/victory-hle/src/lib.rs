@@ -32,6 +32,8 @@ pub use victory_gpu::{PresentHook, settle, take_presents};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::pipeline::wait_for_every_pipeline;
 #[cfg(all(windows, feature = "diagnostics"))]
+pub use victory_gpu::benchread::card_texture_stats;
+#[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::resource::use_allocator as use_resource_allocator;
 
 #[cfg(windows)]

@@ -17,6 +17,8 @@
 
 mod alt;
 mod bench;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod benchread;
 #[allow(dead_code)]
 mod clock;
 mod trim;
