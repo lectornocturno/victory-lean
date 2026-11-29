@@ -238,6 +238,7 @@ struct Player {
     window: bool,
     frame: u32,
     calls_played: u64,
+    last_call: String,
 }
 
 /// Whether an `XMemVirtualAlloc` kind is a pool placeholder (64 KiB pages,
@@ -567,6 +568,7 @@ impl Player {
             return;
         };
         let key = m.key();
+        self.last_call = format!("seq {} {key} (window frame {})", c.seq, self.frame + 1);
         if c.flags & (schema::FLAG_MISSING | schema::FLAG_NO_SCHEMA) != 0 {
             self.skip(&key, "a slot the core has not written");
             return;
@@ -1253,6 +1255,69 @@ extern "system" fn resource_free(at: *mut std::ffi::c_void, attributes: u64) {
     xmem::XMemFree(at, attributes);
 }
 
+/// The play's summary (`play.txt`): written as the play goes and at its end.
+#[allow(clippy::too_many_arguments)]
+fn summary(
+    p: &Player,
+    o: &Options,
+    (lo, hi): (u32, u32),
+    reached_end: bool,
+    t_image: u128,
+    t_play: std::time::Duration,
+    t_first: std::time::Duration,
+    t_window_ms: u128,
+    targets: &str,
+) -> String {
+    let (peak_commit, peak_ws) = peak_memory();
+    let presents = SINK.lock().unwrap().as_ref().map_or(0, |s| s.n);
+    let errors: u64 = p.counts.errors.values().sum();
+    let mut s = String::new();
+    let _ = writeln!(s, "capture\t{}", o.capture.display());
+    let _ = writeln!(s, "build\t{}", std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default());
+    let _ = writeln!(s, "frames\t{} played (window frames {lo}..{})", p.frame.min(hi), if hi == u32::MAX { "end".into() } else { hi.to_string() });
+    let _ = writeln!(s, "reached end\t{reached_end}");
+    let _ = writeln!(s, "calls played\t{}", p.calls_played);
+    let _ = writeln!(s, "presents\t{presents} ({} played before the card went idle)", p.counts.unsettled_presents);
+    let _ = writeln!(s, "objects live\t{}", p.objs.len());
+    let _ = writeln!(s, "device errors\t{errors}");
+    let _ = writeln!(s, "memory failures\t{}", p.counts.memory_failures);
+    let _ = writeln!(s, "start image ms\t{t_image}");
+    let _ = writeln!(s, "CPU writes applied\t{} ({:.1} MB; {} runs outside memory the player holds; {:.1} MB the run's card wrote left to this card)", p.counts.writes_applied, p.counts.write_bytes as f64 / 1e6, p.counts.write_refused, p.counts.card_bytes_left as f64 / 1e6);
+    let _ = writeln!(s, "upload memory written\t{:.1} KB", p.counts.upload_bytes as f64 / 1e3);
+    let _ = writeln!(s, "resources not at their recorded GPU address\t{} (mapped by range)", p.counts.objects_elsewhere);
+    let _ = writeln!(s, "descriptor slots written\t{}", p.counts.slots_written);
+    let (t, ok, bad, tb, fb) = p.counts.preloaded;
+    let _ = writeln!(s, "flush\t{:.1} MB of card-written buffers; {t} textures, {ok} subresources preloaded ({:.1} MB), {bad} failed", fb as f64 / 1e6, tb as f64 / 1e6);
+    let _ = writeln!(s, "committed resources at the run's address\t{} of {}", PLACED_COUNT.load(std::sync::atomic::Ordering::Relaxed), p.counts.placed_resources);
+    for (k, n) in &p.counts.slots_skipped {
+        let _ = writeln!(s, "  slots skipped {n:10}  {k}");
+    }
+    let _ = writeln!(s, "play ms\t{} (first pass {}, window {})", t_play.as_millis(), t_first.as_millis(), t_window_ms);
+    let _ = writeln!(s, "peak memory\tcommit {:.2} GB, working set {:.2} GB", peak_commit as f64 / 1e9, peak_ws as f64 / 1e9);
+    let names = victory_hle::tcapture::NOTE_NAMES;
+    let names = |k: usize| names.get(k).copied().unwrap_or("?");
+    let _ = writeln!(s, "notes played\t{}", (1..16).filter(|&k| p.counts.notes_played[k] > 0).map(|k| format!("{} {}", names(k), p.counts.notes_played[k])).collect::<Vec<_>>().join(", "));
+    let _ = writeln!(s, "notes left\t{}", (1..16).filter(|&k| p.counts.notes_ignored[k] > 0).map(|k| format!("{} {}", names(k), p.counts.notes_ignored[k])).collect::<Vec<_>>().join(", "));
+    s.push_str(targets);
+    let _ = writeln!(s, "calls by method:");
+    for (k, n) in &p.counts.played {
+        let _ = writeln!(s, "  {n:10}  {k}");
+    }
+    let _ = writeln!(s, "skipped calls by method:");
+    for (k, n) in &p.counts.skipped {
+        let _ = writeln!(s, "  {n:10}  {k}");
+    }
+    let _ = writeln!(s, "device errors by method:");
+    for (k, n) in &p.counts.errors {
+        let _ = writeln!(s, "  {n:10}  {k}");
+    }
+    for e in &p.counts.first_errors {
+        let _ = writeln!(s, "  {e}");
+    }
+    let _ = writeln!(s, "last call played\t{}", p.last_call);
+    s
+}
+
 /// Where this program's image lies: base and size.
 fn own_image() -> (u64, u64) {
     unsafe extern "system" {
@@ -1324,6 +1389,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         window: false,
         frame: 0,
         calls_played: 0,
+        last_call: String::new(),
     };
     let mut pools_ok = 0;
     // Format 2 reserves them in order with the rest (notes `reserved`).
@@ -1347,6 +1413,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     let mut t_window = None;
     let mut reached_end = false;
     let mut last_report = Instant::now();
+    let mut last_progress = Instant::now();
     let mut t_image = 0u128;
     while let Some((_, r)) = rd.next() {
         let Ok(r) = r else {
@@ -1417,6 +1484,14 @@ pub(crate) fn play(o: Options) -> Result<bool> {
             },
             _ => {}
         }
+        if last_progress.elapsed().as_secs() >= 5 {
+            last_progress = Instant::now();
+            if let Some(out) = &o.out {
+                let mut text = String::from("# in progress (the play has not ended)\n");
+                text.push_str(&summary(&p, &o, (lo, hi), false, t_image, t0.elapsed(), t_first, t_window.map_or(0, |t| t.elapsed().as_millis()), ""));
+                let _ = std::fs::write(out.join("play.txt"), text);
+            }
+        }
         if last_report.elapsed().as_secs() >= 30 {
             last_report = Instant::now();
             println!(
@@ -1447,52 +1522,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
             let _ = writeln!(targets, "  {:3} {:5} x {:5}  {:6.2} %", t.0, t.1, t.2, 100.0 * t.3 as f64 / t.4.max(1) as f64);
         }
     }
-    let (peak_commit, peak_ws) = peak_memory();
-    let presents = SINK.lock().unwrap().as_ref().map_or(0, |s| s.n);
-    let errors: u64 = p.counts.errors.values().sum();
-    let mut s = String::new();
-    let _ = writeln!(s, "capture\t{}", o.capture.display());
-    let _ = writeln!(s, "build\t{}", std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default());
-    let _ = writeln!(s, "frames\t{} played (window frames {lo}..{})", p.frame.min(hi), if hi == u32::MAX { "end".into() } else { hi.to_string() });
-    let _ = writeln!(s, "reached end\t{reached_end}");
-    let _ = writeln!(s, "calls played\t{}", p.calls_played);
-    let _ = writeln!(s, "presents\t{presents} ({} played before the card went idle)", p.counts.unsettled_presents);
-    let _ = writeln!(s, "objects live\t{}", p.objs.len());
-    let _ = writeln!(s, "device errors\t{errors}");
-    let _ = writeln!(s, "memory failures\t{}", p.counts.memory_failures);
-    let _ = writeln!(s, "start image ms\t{t_image}");
-    let _ = writeln!(s, "CPU writes applied\t{} ({:.1} MB; {} runs outside memory the player holds; {:.1} MB the run's card wrote left to this card)", p.counts.writes_applied, p.counts.write_bytes as f64 / 1e6, p.counts.write_refused, p.counts.card_bytes_left as f64 / 1e6);
-    let _ = writeln!(s, "upload memory written\t{:.1} KB", p.counts.upload_bytes as f64 / 1e3);
-    let _ = writeln!(s, "resources not at their recorded GPU address\t{} (mapped by range)", p.counts.objects_elsewhere);
-    let _ = writeln!(s, "descriptor slots written\t{}", p.counts.slots_written);
-    let (t, ok, bad, tb, fb) = p.counts.preloaded;
-    let _ = writeln!(s, "flush\t{:.1} MB of card-written buffers; {t} textures, {ok} subresources preloaded ({:.1} MB), {bad} failed", fb as f64 / 1e6, tb as f64 / 1e6);
-    let _ = writeln!(s, "committed resources at the run's address\t{} of {}", PLACED_COUNT.load(std::sync::atomic::Ordering::Relaxed), p.counts.placed_resources);
-    for (k, n) in &p.counts.slots_skipped {
-        let _ = writeln!(s, "  slots skipped {n:10}  {k}");
-    }
-    let _ = writeln!(s, "play ms\t{} (first pass {}, window {})", t_play.as_millis(), t_first.as_millis(), t_window.map_or(0, |t| t.elapsed().as_millis()));
-    let _ = writeln!(s, "peak memory\tcommit {:.2} GB, working set {:.2} GB", peak_commit as f64 / 1e9, peak_ws as f64 / 1e9);
-    let names = victory_hle::tcapture::NOTE_NAMES;
-    let names = |k: usize| names.get(k).copied().unwrap_or("?");
-    let _ = writeln!(s, "notes played\t{}", (1..16).filter(|&k| p.counts.notes_played[k] > 0).map(|k| format!("{} {}", names(k), p.counts.notes_played[k])).collect::<Vec<_>>().join(", "));
-    let _ = writeln!(s, "notes left\t{}", (1..16).filter(|&k| p.counts.notes_ignored[k] > 0).map(|k| format!("{} {}", names(k), p.counts.notes_ignored[k])).collect::<Vec<_>>().join(", "));
-    s.push_str(&targets);
-    let _ = writeln!(s, "calls by method:");
-    for (k, n) in &p.counts.played {
-        let _ = writeln!(s, "  {n:10}  {k}");
-    }
-    let _ = writeln!(s, "skipped calls by method:");
-    for (k, n) in &p.counts.skipped {
-        let _ = writeln!(s, "  {n:10}  {k}");
-    }
-    let _ = writeln!(s, "device errors by method:");
-    for (k, n) in &p.counts.errors {
-        let _ = writeln!(s, "  {n:10}  {k}");
-    }
-    for e in &p.counts.first_errors {
-        let _ = writeln!(s, "  {e}");
-    }
+    let s = summary(&p, &o, (lo, hi), reached_end, t_image, t_play, t_first, t_window.map_or(0, |t| t.elapsed().as_millis()), &targets);
     print!("{s}");
     if let Some(out) = &o.out {
         std::fs::write(out.join("play.txt"), &s)?;
@@ -1500,5 +1530,5 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     if p.pending.len() > 64 {
         bail!("{} calls without a return", p.pending.len());
     }
-    Ok(reached_end && errors == 0)
+    Ok(reached_end && p.counts.errors.values().sum::<u64>() == 0)
 }
