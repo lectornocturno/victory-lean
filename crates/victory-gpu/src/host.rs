@@ -2,7 +2,7 @@
 //! window to present on.
 //!
 //! shortcut: every submission is waited for, so CPU and GPU never overlap
-//! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
+//! (unless the relay is on, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -2321,9 +2321,7 @@ impl Drop for Deferred {
     }
 }
 
-/// Whether a queue's submissions go to the card without a wait for each
-/// (`VICTORY_LATE_WAIT=1`; off by default, and off in the timing run, which
-/// waits for every list on its own).
+/// Whether a queue's submissions go to the card without a wait for each.
 ///
 /// Every submission was prepared, sent, waited for and copied back before
 /// the next one was looked at, so the card stood idle while we prepared
@@ -2368,27 +2366,14 @@ impl Drop for Deferred {
 /// its submissions, without waiting for the first, may be seen by the
 /// first's shaders (as on the console, where the card reads title memory
 /// when it runs, not when the list is submitted).
+///
+/// On with the relay (`crate::shadow::relay`), and then with what follows.
 pub(crate) fn late() -> bool {
-    late_stage() > 0
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(crate::shadow::relay)
 }
 
-/// `VICTORY_LATE_WAIT`: 0 (off), 1, or 2 ([`late_exact`]).
-fn late_stage() -> u8 {
-    static STAGE: OnceLock<u8> = OnceLock::new();
-    *STAGE.get_or_init(|| {
-        match std::env::var("VICTORY_LATE_WAIT").as_deref() {
-            Ok("1") => 1,
-            Ok("2") => 2,
-            Ok("3") => 3,
-            // The relay alone: on top of stage 3.
-            Err(_) if crate::shadow::relay() => 3,
-            _ => 0,
-        }
-    })
-}
-
-/// Stage 2 of [`late`] (`VICTORY_LATE_WAIT=2`): point 3 of its list is no
-/// longer a point. Where the title wrote a page that lies in a range a
+/// With [`late`] point 3 of its list is no longer a point. Where the title wrote a page that lies in a range a
 /// flight's shaders may write, the bytes the title changed are found (the
 /// page as it is now against what the copy held when the flight was
 /// prepared) and put into the copy, and only those: what the flight's
@@ -2406,12 +2391,9 @@ fn late_stage() -> u8 {
 /// if it wrote it afterwards; settled first it was always the shader's.
 /// The title writing a byte a shader of its own is writing is a race on
 /// the console too.
-fn late_exact() -> bool {
-    late_stage() > 1
-}
-
-/// Stage 3 of [`late`] (`VICTORY_LATE_WAIT=3`: stage 2, and the present is
-/// no longer a point where flights are settled). The copy to the back
+///
+/// With [`late`] the present is no longer a point where flights are
+/// settled ([`late_free_present`]). The copy to the back
 /// buffer is sent as a flight of its own (`Host::execute_own`, a list of
 /// its own for each present in the air) and the swap chain is told to
 /// present behind it; the queue's call returns, and the card finishes the
@@ -2425,12 +2407,11 @@ fn late_exact() -> bool {
 /// submission settles the flights all the same, for the sweep that lets
 /// idle host objects go (it needs nothing in the air).
 pub(crate) fn late_free_present() -> bool {
-    late_stage() > 2
+    late()
 }
 
-/// The relay's first stage (`VICTORY_RELAY=1`; off by default; it turns
-/// [`late`] on at stage 3 unless `VICTORY_LATE_WAIT` says another stage,
-/// and is off with it, in the timing run and with kept snapshots).
+/// The relay's first stage (`VICTORY_RELAY=1`; it turns [`late`] on, and is
+/// off with kept snapshots).
 ///
 /// With [`late`] alone every settle does three things on the thread that
 /// holds the submission lock: it waits for everything in the air, copies
@@ -2461,8 +2442,7 @@ pub(crate) fn late_free_present() -> bool {
 /// goes to the queue under [`QUEUE_ORDER`], which says which sends of
 /// title bytes the card had received when it ran.
 pub(crate) fn relay() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| late_stage() > 0 && crate::shadow::relay())
+    late()
 }
 
 /// The relay's second stage (`VICTORY_RELAY=2`): a submission that reads
@@ -2589,31 +2569,16 @@ mod relay_tests {
     }
 }
 
-/// The most host lists in the air before the flights are settled
-/// (`VICTORY_LATE_WAIT_LISTS`, 256; `=128` is the value before: with the
-/// relay it stopped the submitting thread twice a frame for 92-103 ms in
-/// all while the card stood idle 64-113 ms a frame, runs 158, 159 and 162;
+/// The most host lists in the air before the flights are settled (128
+/// stopped the submitting thread twice a frame for 92-103 ms in all with the
+/// relay while the card stood idle 64-113 ms a frame, runs 158, 159 and 162;
 /// 32 settled the flights three times a
 /// frame in run 92 and 64 still 1.3-1.7 times in run 99, with 12,919 tables
 /// asked and none refused; watch "tables asked, N refused"): their dynamic
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before (run 45).
-fn late_most() -> usize {
-    static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
-    })
-}
-
-/// Whether a submission with bottom-of-pipe writes may fly
-/// (`VICTORY_LATE_WAIT_WRITES=0`: it is settled as soon as it is sent, so
-/// the title is told at once, as before; for telling a title that polls
-/// such a value from one that does not).
-fn late_writes() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LATE_WAIT_WRITES").is_none_or(|v| v != "0"))
-}
+const LATE_MOST: usize = 256;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -3050,7 +3015,7 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
             }
         }
     }
-    if late_exact() {
+    if late() {
         // The title's bytes are put in beside the flights' writes; a
         // settle is still due where that could not be done. At most this
         // many changed runs go up to copies in the card's memory, each a
@@ -3208,10 +3173,7 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
-/// [`settle_now`] at a present, and for a fence the title blocks on.
-pub(crate) fn settle_for_present() {
-    settle_now(WHY_SYNC);
-}
+/// [`settle_now`] for a fence the title blocks on.
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
@@ -3297,11 +3259,7 @@ fn late_threads() {
         if let Err(e) = std::thread::Builder::new().name("victory-late-wait".into()).spawn(late_helper) {
             tracing::warn!(error = %e, "no thread to settle submissions sent ahead: they are settled by the calls that follow");
         }
-        tracing::info!(
-            most = late_most(),
-            writes = late_writes(),
-            "submissions are sent to the card without a wait for each (VICTORY_LATE_WAIT=1)"
-        );
+        tracing::info!(most = LATE_MOST, "submissions are sent to the card without a wait for each");
         if relay() {
             // Without it nothing would ever land.
             if let Err(e) = std::thread::Builder::new().name("victory-relay".into()).spawn(relay_worker) {
@@ -3553,7 +3511,7 @@ fn late_line(frames: f64) {
          settled for: a synchronous submission or present {:.1}, the card had run them {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
          a texture {:.1}), a step of ours {:.1}, {} lists in the air {:.1}, \
-         bottom-of-pipe writes (VICTORY_LATE_WAIT_WRITES=0) {:.1}, a blocking fence wait {:.1}; \
+         bottom-of-pipe writes {:.1}, a blocking fence wait {:.1}; \
          {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
         s[0],
         s[1],
@@ -3568,7 +3526,7 @@ fn late_line(frames: f64) {
         s[16],
         s[17],
         s[WHY_RUN],
-        late_most(),
+        LATE_MOST,
         s[WHY_MOST],
         s[WHY_WRITES],
         s[WHY_FENCE],
@@ -3633,10 +3591,10 @@ fn late_line(frames: f64) {
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
-    if late_exact() {
+    if late() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
         tracing::info!(
-            "title bytes put in under flights' shader writes per frame (VICTORY_LATE_WAIT=2): {pages:.0} pages looked at, \
+            "title bytes put in under flights' shader writes per frame: {pages:.0} pages looked at, \
              {runs:.0} changed runs, {:.2} MB",
             bytes / (1 << 20) as f64
         );
@@ -5074,7 +5032,6 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
-        let told = !sent.writes.is_empty();
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
@@ -5098,15 +5055,13 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
-            *flying >= late_most()
+            *flying >= LATE_MOST
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
-        if told && !late_writes() {
-            self.settle(&mut submitted, WHY_WRITES);
-        } else if most && relay_exact() {
+        if most && relay_exact() {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < late_most());
+            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
         } else if most {
             self.settle(&mut submitted, WHY_MOST);
         } else {
@@ -5242,7 +5197,7 @@ impl Host {
                         .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
                         .collect();
                     fail(format_args!(
-                        "host GPU device removed after {flights} submissions sent ahead (VICTORY_LATE_WAIT=1) of {} lists{}{}",
+                        "host GPU device removed after {flights} submissions sent ahead of {} lists{}{}",
                         runs.len(),
                         self.removal_data(&runs),
                         last_notes(&runs)

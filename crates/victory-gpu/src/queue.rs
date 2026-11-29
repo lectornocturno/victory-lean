@@ -724,10 +724,6 @@ extern "system" fn present(
     #[cfg(windows)]
     if behind::on() {
         // The present goes into the line of what the queues were given.
-    } else if crate::host::late() && !crate::host::late_free_present() {
-        crate::host::settle_for_present();
-        release_held(false);
-        crate::host::settle_for_present();
     } else if crate::host::late() {
         // The present is sent ahead too: what waits for a value a flight
         // will write runs behind that flight, and nothing is settled here.
