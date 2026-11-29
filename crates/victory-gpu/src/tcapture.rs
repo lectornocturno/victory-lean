@@ -17,10 +17,17 @@
 //! OS layer's title memory notifications ([`note`]). When a file named `go`
 //! appears in the folder: `VICTORY_TCAPTURE_FRAMES` frames (default 1) of
 //! every call, in one order (sequence number and thread), from the first
-//! present after it. Shader containers go to `blobs/<hash>.bin` once. Per
-//! submission in a frame window: the pages the core found written since the
-//! last one (to size the memory image of milestone 2). Each window ends with
-//! `window-<n>.txt`: per-frame counts beside the core's own counters.
+//! present after it. Shader containers go to `blobs/<hash>.bin` once.
+//!
+//! Milestone 2 ([`mem`]): view writes, descriptor copies and `Map` are not
+//! journaled; at the window's start (title threads held at their next call,
+//! line drained, card idle) `image-<n>.bin` takes the address space, title
+//! memory, the descriptor slot table (decoded), fences and objects. At each
+//! submission and CPU fence signal of the window: the pages that changed,
+//! with bytes, and the slots the title changed by CPU. The window's presents
+//! are read back into `reference/`. Each window ends with `window-<n>.txt`:
+//! per-frame counts beside the core's own counters. Layout:
+//! `docs/title-capture.md`, "Format".
 
 mod mem;
 pub mod read;

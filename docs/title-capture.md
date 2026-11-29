@@ -69,6 +69,8 @@ u32[10]), 3 UAV (resource, counter u64, has, desc u32[10]), 4 sampler u32[13], 5
 (unordered u8, resource desc u32[14], view desc u32[16]), 7 RTV / 8 DSV (resource u64, has u8, desc u32[6]), 0 empty,
 9 null (bytes that are no old-core record: the old core reads a null descriptor; first 16 B), 0xfe stale (named a released resource), 0xff unknown (an old-core record not decoded; must not occur).
 
+Cost (house, M, `p1/m2/house1`): start image 7.8 GB (12.1 GB spanned, zero pages skipped), 3.6 s stall; each point
+hashes all of it (~0.57 s, 13-17 s per frame), so windows are slow but complete; CPU writes ~320-365 MB per frame.
 Outside windows the journal no longer has view writes (`Create*View`, samplers, `CopyDescriptors*`), `Map`, nor
 repeated `GetGPUAddressX` of one fence: the start image's slot table and fence table carry their state.
 
