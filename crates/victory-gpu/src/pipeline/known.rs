@@ -1,28 +1,26 @@
-//! Every pipeline the title has ever created, kept on disk
-//! (`VICTORY_PIPELINE_BOOK=1`), and their host pipelines made ahead of a run
-//! (`victory warm`), so that the driver's own cache on disk has them before
-//! a draw asks for one.
+//! Pipelines the title created, as kept on disk by earlier builds, and
+//! their host pipelines made ahead of a run (`victory warm`), so that the
+//! driver's own cache on disk has them before a draw asks for one.
 //!
 //! The title creates 84,000 pipelines while it loads and draws with some
 //! 2,000 of them; which ones is known from earlier runs (`library`), and
 //! those are made during loading. One met for the first time (a place never
 //! seen, or everything after a change of the translator or of the driver) is
 //! compiled when a draw wants it. Making all of them in the running title
-//! (`VICTORY_EARLY_ALL=1`) ended it inside the driver's compiler; made here,
+//! ended it inside the driver's compiler; made here,
 //! a compiler that crashes or hangs ends a child process, costs that pipeline
 //! alone and is named in `warm-bad.txt`.
 //!
-//! Two files beside the library, both only ever added to (a torn end is cut
-//! off): `known-shaders.bin` (stage, hash, length, container) and
+//! Two files beside the library, both only ever added to: `known-shaders.bin` (stage, hash, length, container) and
 //! `known-pipelines.bin` (length, then the key, the shaders' stages and
 //! hashes, and the graphics state). They hold the title's own code: they stay
 //! in the cache folder.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -36,115 +34,6 @@ const PIPELINES: &str = "known-pipelines.bin";
 /// Stages by their number in the files.
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
-
-/// `VICTORY_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
-fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_BOOK").is_some_and(|v| v == "1"))
-}
-
-struct Book {
-    dir: PathBuf,
-    keys: HashSet<[u8; 16]>,
-    shaders: HashSet<[u8; 32]>,
-    /// Not yet written: shaders, then pipelines.
-    new: [Vec<u8>; 2],
-    added: usize,
-}
-
-static BOOK: OnceLock<Option<Mutex<Book>>> = OnceLock::new();
-
-fn book() -> Option<&'static Mutex<Book>> {
-    BOOK.get_or_init(|| {
-        let dir = super::library::folder().filter(|_| on())?;
-        std::fs::create_dir_all(&dir).ok()?;
-        let mut keys = HashSet::new();
-        let mut shaders = HashSet::new();
-        let ends = [
-            walk_shaders(&dir, |_, hash, _, _| drop(shaders.insert(hash))),
-            walk_pipelines(&dir, |_, bytes| {
-                keys.extend(bytes.first_chunk::<16>().copied());
-            }),
-        ];
-        for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
-            let path = dir.join(file);
-            if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
-                && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
-            {
-                let _ = f.set_len(end);
-            }
-        }
-        tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
-        let spawned = std::thread::Builder::new().name("victory-known".into()).spawn(|| {
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                flush();
-            }
-        });
-        spawned.ok()?;
-        Some(Mutex::new(Book { dir, keys, shaders, new: Default::default(), added: 0 }))
-    })
-    .as_ref()
-}
-
-/// The title created a pipeline.
-pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
-    let Some(book) = book() else { return };
-    let mut id = [0u8; 16];
-    for (at, b) in id.iter_mut().enumerate() {
-        *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
-    }
-    let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
-    if shaders.is_empty() || !book.keys.insert(id) {
-        return;
-    }
-    let mut entry = id.to_vec();
-    entry.push(shaders.len() as u8);
-    for s in shaders {
-        let hash = *blake3::hash(&s.container).as_bytes();
-        let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
-        entry.push(stage);
-        entry.extend(hash);
-        if book.shaders.insert(hash) {
-            let new = &mut book.new[0];
-            new.push(stage);
-            new.extend(hash);
-            new.extend((s.container.len() as u32).to_le_bytes());
-            new.extend(&s.container);
-        }
-    }
-    entry.push(u8::from(graphics.is_some()));
-    if let Some(g) = graphics {
-        g.put(&mut entry);
-    }
-    book.new[1].extend((entry.len() as u32).to_le_bytes());
-    book.new[1].extend(entry);
-    book.added += 1;
-}
-
-/// Writes what was noted.
-fn flush() {
-    let Some(Some(book)) = BOOK.get() else { return };
-    let (dir, new, added) = {
-        let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
-        if book.added == 0 {
-            return;
-        }
-        (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added))
-    };
-    for (file, bytes) in [SHADERS, PIPELINES].iter().zip(&new) {
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(file))
-            .and_then(|mut f| f.write_all(bytes));
-        if let Err(e) = written {
-            tracing::warn!(error = %e, file, "title pipelines not written down");
-            return;
-        }
-    }
-    tracing::info!(pipelines = added, "title pipelines written down");
-}
 
 /// Calls `f` with each container's stage, hash, place and length; where the
 /// last whole one ends.
@@ -324,7 +213,8 @@ macro_rules! numbers {
 }
 
 impl GraphicsState {
-    /// The state as bytes.
+    /// The state as bytes, as earlier builds wrote it.
+    #[cfg(test)]
     fn put(&self, out: &mut Vec<u8>) {
         out.push(u8::from(self.depth_bounds));
         for f in [self.rasterizer.DepthBiasClamp, self.rasterizer.SlopeScaledDepthBias] {

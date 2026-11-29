@@ -26,13 +26,9 @@
 //!
 //! On this line `VICTORY_VIEW_CACHE=2` (`alt2`) is level 1: of what level 2
 //! added on our own line, the heap pass ahead of the submit thread is this
-//! line's own (`VICTORY_HEAP_SYNC_ASIDE`, on unless 0), and the memo of
-//! buffer views' look-ups is not here (this line's buffer views have raw
-//! twins and homes of their own bytes, and no count of the buffer tables'
-//! changes to trust a remembered look-up by).
-//! `VICTORY_VIEW_CACHE_CHECK=1`: every hit also compares its resource with
-//! what it was when the entry was made (description and address); a
-//! mismatch is counted, said, and the view made afresh.
+//! line's own, and the memo of buffer views' look-ups is not here (this
+//! line's buffer views have raw twins and homes of their own bytes, and no
+//! count of the buffer tables' changes to trust a remembered look-up by).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -41,14 +37,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-/// Frames an entry stays after its last use (`VICTORY_VIEW_CACHE_AGE`,
-/// default 8: at the picker some views come back every 5 frames).
-fn age() -> u64 {
-    static AGE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *AGE.get_or_init(|| {
-        std::env::var("VICTORY_VIEW_CACHE_AGE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).clamp(1, 1000)
-    })
-}
+/// Frames an entry stays after its last use (at the picker some views come
+/// back every 5 frames).
+const AGE: u64 = 8;
 /// Shards of each cache (each with its own lock and its own slots).
 const SHARDS: usize = 64;
 
@@ -64,11 +55,6 @@ fn mode() -> (u8, bool) {
         Ok("alt2") => (2, true),
         _ => (0, false),
     })
-}
-
-fn check() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VIEW_CACHE_CHECK").as_deref() == Ok("1"))
 }
 
 /// Whether the cache (and the host heaps' slot locks, `HostHeap::mirror`)
@@ -108,7 +94,7 @@ fn level() -> u8 {
 /// Counters: 0, 1: host view calls made (misses, and every view with the
 /// cache off) on the submit thread, on others (all counted as others here);
 /// 2, 3: hits (copies) the same; 8: entries let go by age; 9: views made
-/// without an entry (shard full); 10: check mismatches; 11: views not
+/// without an entry (shard full); 10: unused; 11: views not
 /// cacheable (an unknown dimension); 12, 13: waits on a shard's lock and
 /// their nanoseconds.
 pub(crate) static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
@@ -129,8 +115,6 @@ struct Entry {
     used: u64,
     /// Holds the pointer of the key (see the module's comment).
     _resource: Option<ID3D12Resource>,
-    /// [`fingerprint`] of the resource when the entry was made.
-    print: u64,
 }
 
 struct Shard {
@@ -178,18 +162,7 @@ impl std::hash::Hasher for Fx {
 }
 
 fn slots(sampler: bool) -> u32 {
-    static VIEWS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    if sampler {
-        return 4096;
-    }
-    // (The memo has as many as the view cache.)
-    *VIEWS.get_or_init(|| {
-        std::env::var("VICTORY_VIEW_CACHE_SLOTS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(1 << 17)
-            .clamp(SHARDS as u32 * 16, 1 << 20)
-    })
+    if sampler { 4096 } else { 1 << 17 }
 }
 
 fn make_cache(sampler: bool) -> Option<Cache> {
@@ -229,7 +202,7 @@ fn make_cache(sampler: bool) -> Option<Cache> {
             })
         })
         .collect();
-    tracing::info!(slots = count, sampler, age = age(), "view cache made (VICTORY_VIEW_CACHE)");
+    tracing::info!(slots = count, sampler, age = AGE, "view cache made (VICTORY_VIEW_CACHE)");
     Some(Cache { _heap: heap, cpu, step, kind, shards })
 }
 
@@ -263,29 +236,6 @@ fn clear() {
             crate::host::retire(r);
         }
     }
-}
-
-/// A resource's description and address, hashed (check mode).
-fn fingerprint(resource: Option<&ID3D12Resource>) -> u64 {
-    let Some(r) = resource else { return 0 };
-    if !check() {
-        return 0;
-    }
-    use std::hash::Hasher;
-    // SAFETY: a live resource.
-    let d = unsafe { r.GetDesc() };
-    let mut h = Fx::default();
-    h.write_u64(d.Dimension.0 as u64);
-    h.write_u64(d.Width);
-    h.write_u64(u64::from(d.Height));
-    h.write_u64(u64::from(d.DepthOrArraySize) | u64::from(d.MipLevels) << 16);
-    h.write_u64(d.Format.0 as u64);
-    h.write_u64(d.Flags.0 as u64);
-    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        // SAFETY: a live buffer.
-        h.write_u64(unsafe { r.GetGPUVirtualAddress() });
-    }
-    h.finish() | 1
 }
 
 /// Whether this is the submit thread (not told apart on this line).
@@ -330,28 +280,16 @@ fn put(sampler: bool, key: Option<Key>, resource: Option<&ID3D12Resource>, at: D
     };
     let now = crate::frame::current();
     let mut gone: Vec<Option<ID3D12Resource>> = Vec::new();
-    if now >= shard.swept + age() {
-        sweep(&mut shard, now, age(), &mut gone);
+    if now >= shard.swept + AGE {
+        sweep(&mut shard, now, AGE, &mut gone);
     }
     let cpu = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.cpu + slot as usize * c.step };
     let mut hit = None;
     if let Some(entry) = shard.map.get_mut(&key) {
-        if check() && entry.print != fingerprint(resource) {
-            STATS[10].fetch_add(1, Relaxed);
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("a view cache hit whose resource changed since (VICTORY_VIEW_CACHE_CHECK): made afresh"));
-        } else {
-            entry.used = now;
-            hit = Some(entry.slot);
-        }
+        entry.used = now;
+        hit = Some(entry.slot);
     }
     if hit.is_none() {
-        if let Some(old) = shard.map.remove(&key) {
-            // A check mismatch: the entry goes.
-            shard.free.push(old.slot);
-            gone.push(old._resource);
-            ENTRIES.fetch_sub(1, Relaxed);
-        }
         if shard.free.is_empty() {
             // Full: what this frame did not use goes first.
             sweep(&mut shard, now, 1, &mut gone);
@@ -359,7 +297,7 @@ fn put(sampler: bool, key: Option<Key>, resource: Option<&ID3D12Resource>, at: D
         if let Some(slot) = shard.free.pop() {
             make(cpu(slot));
             STATS[s].fetch_add(1, Relaxed);
-            shard.map.insert(key, Entry { slot, used: now, _resource: resource.cloned(), print: fingerprint(resource) });
+            shard.map.insert(key, Entry { slot, used: now, _resource: resource.cloned() });
             ENTRIES.fetch_add(1, Relaxed);
             // SAFETY: a slot of our CPU-side heap, just made, to a slot of
             // the caller's.

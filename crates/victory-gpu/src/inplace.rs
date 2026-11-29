@@ -3,11 +3,10 @@
 //! and write the title's bytes themselves and no host copy stands between
 //! (the console's one memory).
 //!
-//! `VICTORY_INPLACE`: unset, on where the platform's [`backing`] can
-//! mirror (Linux with native remapping on), copies elsewhere (one log line
-//! says so); 0: off, every window is a copy (the force-copies switch); 1:
-//! on; `views` or `private`: only that kind. On or not, nothing is opened
-//! until the start-up check ([`startup`]) has passed for it. What is
+//! On where the platform's [`backing`] can mirror (Linux with native
+//! remapping on), copies elsewhere (one log line says so). On or not,
+//! nothing is opened until the start-up check ([`startup`]) has passed for
+//! it. What is
 //! opened in place, in [`place`]:
 //! - view memory (the page pool's views) by section offset: an ask that
 //!   lies in one run of a section is a buffer placed in a heap opened on a
@@ -23,10 +22,8 @@
 //! Everything else, and every refusal, is the copy, with its reason
 //! counted. The platform part (where view memory is, mirrors) is
 //! [`backing`]; what the host and driver take is measured at the start
-//! ([`startup`]) and on every slab opened ([`place`]). The test compare
-//! (`VICTORY_INPLACE_CHECK`) is [`check`]; the probe and census of the
-//! openings (`VICTORY_INPLACE_PROBE`, diagnostics builds) are [`probe`].
-//! The pin budget is `VICTORY_INPLACE_MB` ([`limits::most`]).
+//! ([`startup`]) and on every slab opened ([`place`]). The pin budget is
+//! [`limits::most`].
 //!
 //! What the Direct3D runtime and the kernel answer, measured on this PC
 //! with the software adapter (the rules are theirs, not the adapter's;
@@ -70,19 +67,14 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::{Interface, s};
+use windows::core::Interface;
 use windows_sys::Win32::System::Memory as mem;
 
 mod backing;
-mod check;
 mod place;
-#[cfg(feature = "diagnostics")]
-mod probe;
 mod startup;
 
 pub use place::title_memory_freeing;
@@ -93,32 +85,12 @@ const K64: usize = 64 << 10;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
-/// What `VICTORY_INPLACE` asks for: (view memory, private memory), or
-/// `None` when unset (the default).
-fn asked() -> Option<(bool, bool)> {
-    static ASKED: std::sync::OnceLock<Option<(bool, bool)>> = std::sync::OnceLock::new();
-    *ASKED.get_or_init(|| match std::env::var("VICTORY_INPLACE").as_deref().map(str::trim) {
-        Err(_) | Ok("") => None,
-        Ok("1") => Some((true, true)),
-        Ok("views") => Some((true, false)),
-        Ok("private") => Some((false, true)),
-        Ok("0") => Some((false, false)),
-        Ok(other) => {
-            tracing::warn!("VICTORY_INPLACE={other:?} is not 0, 1, views or private: copies only");
-            Some((false, false))
-        }
-    })
-}
-
-/// What is turned on: (view memory, private memory). Unset, both where the
-/// backing can mirror; native remapping is turned on once the title makes
-/// its page pool and stays on, so this is read again until it is (nothing
-/// is in place before: the start-up check has not begun).
-fn kinds() -> (bool, bool) {
-    asked().unwrap_or_else(|| {
-        let on = backing::backing().supported();
-        (on, on)
-    })
+/// Whether anything is opened in place: where the backing can mirror;
+/// native remapping is turned on once the title makes its page pool and
+/// stays on, so this is read again until it is (nothing is in place
+/// before: the start-up check has not begun).
+pub(crate) fn on() -> bool {
+    backing::backing().supported()
 }
 
 /// The log line for the default: once when the first tick finds it off
@@ -126,40 +98,28 @@ fn kinds() -> (bool, bool) {
 fn say_default() {
     use std::sync::atomic::AtomicU8;
     static SAID: AtomicU8 = AtomicU8::new(0);
-    if asked().is_some() {
-        return;
-    }
     let (said, now) = (SAID.load(Ordering::Relaxed), if on() { 2 } else { 1 });
     if said == now || said == 2 {
         return;
     }
     SAID.store(now, Ordering::Relaxed);
     if now == 2 {
-        tracing::info!("title memory in place: on by default (VICTORY_INPLACE unset; native remapping is on; VICTORY_INPLACE=0 forces copies)");
+        tracing::info!("title memory in place: on (native remapping is on)");
     } else {
-        tracing::info!("title memory in place: VICTORY_INPLACE unset and native remapping is not on (this platform cannot mirror title memory): copies");
+        tracing::info!("title memory in place: native remapping is not on (this platform cannot mirror title memory): copies");
     }
-}
-
-/// Whether anything is opened in place this run.
-pub(crate) fn on() -> bool {
-    let (views, private) = kinds();
-    views || private
 }
 
 /// The limits, in one place.
 pub(crate) mod limits {
     /// The most bytes the driver holds locked for us at once (slabs,
-    /// mirrors, private memory in place): `VICTORY_INPLACE_MB`, by default
-    /// a third of the PC's memory (2 GiB at least). These pages are the
+    /// mirrors, private memory in place): a third of the PC's memory (2 GiB
+    /// at least). These pages are the
     /// title's own: opening them does not add them, it makes them
     /// unswappable, and brings in pages of a slab the title never touched.
     pub(crate) fn most() -> u64 {
         static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         *MOST.get_or_init(|| {
-            if let Some(mb) = std::env::var("VICTORY_INPLACE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
-                return mb << 20;
-            }
             use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
             let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
             // SAFETY: a sized structure of ours.
@@ -195,8 +155,6 @@ pub(crate) fn tick() {
         place::slabs_idle();
         place::say();
     }
-    #[cfg(feature = "diagnostics")]
-    probe::tick();
 }
 
 /// The views that show `[at, at + len)` (64 KiB lines), joined where they
@@ -226,15 +184,10 @@ fn pieces_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize
     Some(out)
 }
 
-/// What a heap is opened on (the probe tries all three).
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+/// What a heap is opened on: a committed part of a `VirtualAlloc`
+/// allocation (address and bytes).
 pub(crate) enum From {
-    /// A whole `VirtualAlloc` allocation, by its base address.
-    Region(usize),
-    /// A committed part of one: address and bytes.
     Part(usize, usize),
-    /// A section made with `SEC_COMMIT`, by its handle.
-    Section(usize),
 }
 
 /// Opens a heap on memory the process has.
@@ -243,9 +196,7 @@ pub(crate) fn open(device: &ID3D12Device, from: From) -> windows::core::Result<I
     // themselves; a refusal is an error code.
     unsafe {
         match from {
-            From::Region(at) => device.cast::<ID3D12Device3>()?.OpenExistingHeapFromAddress(at as *const c_void),
             From::Part(at, bytes) => device.cast::<ID3D12Device13>()?.OpenExistingHeapFromAddress1(at as *const c_void, bytes),
-            From::Section(handle) => device.cast::<ID3D12Device3>()?.OpenExistingHeapFromFileMapping(HANDLE(handle as *mut c_void)),
         }
     }
 }
@@ -545,7 +496,7 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
 }
 
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
 }
@@ -594,6 +545,9 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
 /// and every address the title sees it at (0: no more); `None` if the page is
 /// in no view of a section, or in very many. While the caller holds
 /// `crate::watch::title_memory_reading`.
+/// LEAN-SWEEP: called only by `crate::watch::put_beside`, which nothing
+/// calls now.
+#[allow(dead_code)]
 pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
     for asked in [false, true] {
         {
@@ -618,7 +572,7 @@ pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
     None
 }
 
-#[cfg(any(test, feature = "diagnostics"))]
+#[cfg(test)]
 fn fill(at: *mut u8, len: usize, seed: u8) {
     for i in 0..len {
         // SAFETY: the caller's own committed memory of `len` bytes.
@@ -626,7 +580,7 @@ fn fill(at: *mut u8, len: usize, seed: u8) {
     }
 }
 
-#[cfg(any(test, feature = "diagnostics"))]
+#[cfg(test)]
 fn same(at: *const u8, bytes: &[u8]) -> bool {
     // SAFETY: the caller's own committed memory of that length.
     unsafe { std::slice::from_raw_parts(at, bytes.len()) == bytes }
@@ -711,8 +665,8 @@ impl Rig {
         }
     }
 
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     /// The GPU writes `bytes` at `offset` of `resource` (a copy).
+    #[cfg(test)]
     fn store(&mut self, resource: &ID3D12Resource, offset: u64, bytes: &[u8]) -> windows::core::Result<()> {
         let up = self.committed(D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         let mut data = std::ptr::null_mut();
@@ -726,55 +680,6 @@ impl Rig {
         self.run(|list| unsafe { list.CopyBufferRegion(resource, offset, &up, 0, bytes.len() as u64) })
     }
 
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-    /// A compute shader stores, through a root unordered-access view at
-    /// `gpu`, the sum of the buffer's first two words in its third.
-    fn shade(&mut self, gpu: u64) -> windows::core::Result<()> {
-        const SOURCE: &str = "#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() { b.Store(8, b.Load(0) + b.Load(4)); }\n";
-        let mut code: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; then the
-        // blob's own bytes, which hold the root signature too.
-        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
-            D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("inplace"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None)?;
-            let code = code.ok_or_else(windows::core::Error::empty)?;
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
-            let pso = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
-                ..Default::default()
-            })?;
-            (root, pso)
-        };
-        // SAFETY: an open list of ours; the view names a live buffer.
-        self.run(|list| unsafe {
-            list.SetComputeRootSignature(&root);
-            list.SetPipelineState(&pso);
-            list.SetComputeRootUnorderedAccessView(0, gpu);
-            list.Dispatch(1, 1, 1);
-        })
-    }
-
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-    /// Milliseconds the card takes to copy `bytes` of `from` into its own
-    /// memory, the best of three.
-    fn copy_ms(&mut self, from: &ID3D12Resource, bytes: u64) -> windows::core::Result<f64> {
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let mut to: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation.
-        unsafe {
-            self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer_desc(bytes, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut to)?
-        };
-        let to = to.ok_or_else(windows::core::Error::empty)?;
-        let mut best = f64::MAX;
-        for _ in 0..3 {
-            let started = crate::clock::Instant::now();
-            // SAFETY: two live buffers of `bytes` bytes or more.
-            self.run(|list| unsafe { list.CopyBufferRegion(&to, 0, from, 0, bytes) })?;
-            best = best.min(started.elapsed().as_secs_f64() * 1000.0);
-        }
-        Ok(best)
-    }
 }
 
 #[cfg(test)]

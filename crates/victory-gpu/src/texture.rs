@@ -44,10 +44,6 @@ pub(crate) struct Staging {
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     size: u64,
-    /// Made by the texture pass (`VICTORY_MEMORY_COUNT=1` counts its
-    /// detiling at submission).
-    #[cfg(feature = "diagnostics")]
-    picked: bool,
     data: *mut u8,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
@@ -60,13 +56,15 @@ pub(crate) struct Staging {
     first: u32,
     level0: u32,
     read: usize,
-    /// The host copy was made smaller for want of room (`VICTORY_ROOM=1`).
-    reduced: bool,
     /// Which host copy it uploads into, and what that is told to hold.
     serial: u64,
     holds: Arc<crate::resource::Holds>,
-    /// Made by the pass over textures picked by index, for one upload
-    /// ([`once`]): read when the list is submitted, and never looked at again.
+    /// Made by the pass over textures picked by index, for one upload: read
+    /// when the list is submitted, and never looked at again. Such a buffer
+    /// is filled without asking the write watch and the guards: what they
+    /// say is for the next refresh, and there is none. Asking guards the
+    /// texture's blocks (a change of protection, under the lock every other
+    /// refresh wants), and the title's next write there faults to open them.
     once: std::sync::atomic::AtomicBool,
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
@@ -84,19 +82,8 @@ pub(crate) struct Staging {
     /// How many bytes of the texture's memory were mapped when a list last
     /// recorded an upload of it ([`fill_unlocked`]; 0: not asked).
     expected: std::sync::atomic::AtomicU64,
-    /// Levels on demand (`crate::tiles`): the texture's host copy was made
-    /// without memory of its own when the staging buffer was made.
-    on_demand: bool,
-    /// For such a texture: the levels that were the title's at the last
-    /// detiling (a bit a level; the staging buffer holds zeros for the
-    /// others), and what that was judged by ([`Staging::judgement`]).
-    detiled: std::sync::atomic::AtomicU32,
-    judged: [std::sync::atomic::AtomicU64; 2],
-    /// For such a texture: when an upload last left a held level without
-    /// tiles (`crate::host::moment`, never 0; 0: none did). The upload is
-    /// recorded again about a second later if the card has room by then
-    /// ([`upload`]).
-    waiting: std::sync::atomic::AtomicU64,
+    /// What was levels on demand (a switch, off): always false. LEAN-SWEEP
+    pub(crate) on_demand: bool,
     /// Recorded for a one-shot decoration bake (`BAKING`): submission-time
     /// refresh must wait for title memory to stop remapping
     /// (`title_memory_reading`) instead of taking `no_wait()` /
@@ -114,17 +101,16 @@ struct Last {
     partial: Option<u64>,
     /// Until this frame a guarded texture is hashed at every check: its
     /// first checks, and after the hash found a change the guard had not
-    /// seen ([`hot_textures`]). 0: not checked under the guard yet.
+    /// seen ([`HOT_FRAMES`]). 0: not checked under the guard yet.
     hot_until: u64,
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
 /// and after the hash found a change the guard did not see.
-const HOT_FRAMES: u64 = 64;
-
-/// Whether a guarded texture whose memory the hash found changed although
-/// the guard saw no write is hashed at every check for a while
-/// ([`HOT_FRAMES`]), not every eighth frame. A title that writes such a
+///
+/// A guarded texture whose memory the hash found changed although the
+/// guard saw no write is hashed at every check for a while, not every
+/// eighth frame. A title that writes such a
 /// texture through another view of its pages (the guard sees none of it)
 /// every frame, a video's frames in a ring of three, showed each one up
 /// to eight frames late and in turns: the boot logo video and the loading
@@ -132,12 +118,8 @@ const HOT_FRAMES: u64 = 64;
 /// the presented picture cycled through three, a new one every eight
 /// frames). A texture also starts hot, for the ones written that way from
 /// the start (the six-star screen of the first seconds, which the hash
-/// never caught changing). `VICTORY_TEXTURE_HOT=0`: every eighth frame
-/// only, as before.
-fn hot_textures() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
-}
+/// never caught changing).
+const HOT_FRAMES: u64 = 64;
 
 // SAFETY: the staging mapping is written only at submission, under
 // `last`'s lock; the title memory is only read.
@@ -254,7 +236,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let Some(buffer) = host.uav_buffer(bytes[0]) else {
                     return false;
                 };
-                crate::memcount::tag(&buffer, crate::memcount::Kind::AliasCopy, bytes[0]);
                 crate::host::name(&buffer, || {
                     format!(
                         "alias copy {}x{} f{} to f{}",
@@ -383,9 +364,9 @@ fn no_wait() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_some_and(|v| v == "1"))
 }
 
-/// Whether a refresh that does not wait ([`no_wait`]) and finds a page
-/// missing fills a staging buffer that was never filled from the pages that
-/// are there (`VICTORY_TEXTURE_FILL=0`: it was left as it was made).
+/// A refresh that does not wait ([`no_wait`]) and finds a page missing
+/// fills a staging buffer that was never filled from the pages that are
+/// there.
 ///
 /// Left for the next refresh, it was uploaded as it was: the upload is
 /// recorded before the refresh, and a texture picked by index has no next
@@ -396,15 +377,16 @@ fn no_wait() -> bool {
 /// 2,382 had zeros in the first level shown; 137 of that frame's 787 repeated
 /// uploads put zeros over a filled level (run pic1-1; 68,700 refreshes left
 /// in the 150 s of world of run play1).
-fn fill_unlocked() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_FILL").is_none_or(|v| v != "0"))
+///
+/// Whether such a refresh fills such a buffer: always. LEAN-SWEEP
+pub(crate) fn fill_unlocked() -> bool {
+    true
 }
 
 /// Since the last frame-rate line, with [`no_wait`]: refreshes that read
 /// through the kernel because title memory was being remapped, and those
 /// left for the next refresh because a page was not there; staging buffers
-/// filled from the pages there ([`fill_unlocked`]), and of them those that
+/// filled from the pages there, and of them those that
 /// got less than was mapped (their slots are looked at again).
 pub(crate) static UNLOCKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
@@ -448,30 +430,6 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
             read.resize(size, 0);
         }
         f(&mut read[..size])
-    })
-}
-
-/// Whether a texture all of whose memory is mapped is read through the
-/// kernel's copy instead of in place (`VICTORY_TEXTURE_COPY=1`; off by
-/// default). Round 3 of the memory work read every such texture that way
-/// to be safe from pages taken away under the read; it cost 0.6 ms per MB
-/// against 0.3 in place (90-105 ms a frame while the world streams in, runs
-/// 72 and 73, against 20-40), and both runs with it lost the graphics
-/// device, for a reason not found. The read in place is safe now for
-/// another reason (`crate::watch::title_memory_reading`); this switch is
-/// left to tell whether the copy was what lost the device.
-fn through_copy() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_COPY").is_some_and(|v| v == "1"))
-}
-
-/// Calls `f` with the `size` bytes of title memory at `memory`, read
-/// through the kernel into this thread's read buffer; pages that are not
-/// there read as zeros. The bytes are those a read in place would see.
-fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> R {
-    with_read(size, |read| {
-        crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
-        f(read)
     })
 }
 
@@ -673,17 +631,6 @@ thread_local! {
     pub(crate) static PICKING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether a staging buffer made for one upload of a texture picked by index
-/// is filled without asking the write watch and the guards
-/// (`VICTORY_TEXTURE_ONCE=0`: with, as before). What they say is for the next
-/// refresh, and there is none: the buffer goes with the upload. Asking guards
-/// the texture's blocks (a change of protection, under the lock every other
-/// refresh wants), and the title's next write there faults to open them.
-fn once() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
-}
-
 /// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
 /// lanes of folded multiplications over 64 bytes at a time. (Not a
 /// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
@@ -764,9 +711,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     };
     let texture = &copy.texture;
     ahead::listed(&copy);
-    let timed = crate::memcount::inner_begin();
     let staging = staging(resource, &copy, first);
-    crate::memcount::inner_end(timed, crate::memcount::INNER_STAGING);
     let Some(staging) = staging else {
         return;
     };
@@ -781,32 +726,6 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging.once.store(false, Relaxed);
     }
     staging.used.store(crate::host::moment(), Relaxed);
-    // Levels on demand: a view of the texture now starts at another
-    // level, or another texture now starts inside its span, with no byte
-    // of its memory changed. The levels are judged anew: detiled again at
-    // this list's submission, and uploaded by this list.
-    if staging.on_demand && staging.judgement() != staging.judged() {
-        staging.forget();
-        staging.dirty.store(true, Relaxed);
-    }
-    // Levels on demand: the last upload left a held level without tiles
-    // (the card had no room, or no heap could be had), and nothing else
-    // would record an upload again until the title writes the texture: the
-    // level stayed empty, the texture blurred or black. Asked again about
-    // once a second, and only when the card has room; the staging buffer
-    // still holds the level's bytes.
-    if staging.on_demand {
-        let since = staging.waiting.load(Relaxed);
-        if since != 0 && crate::host::long_ago(since, 1000, 2) {
-            if crate::resource::room_lately() {
-                staging.waiting.store(0, Relaxed);
-                staging.dirty.store(true, Relaxed);
-                crate::tiles::STATS[10].fetch_add(1, Relaxed);
-            } else {
-                staging.waiting.store(crate::host::moment().max(1), Relaxed);
-            }
-        }
-    }
     // The video decoder cycles CPU-written linear plane buffers. Keep a
     // dedicated per-list upload buffer through the list's GPU fence so
     // concurrent frames never overwrite each other or stall on staging hashes.
@@ -826,107 +745,22 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging.uploaded.store(true, Relaxed);
         return;
     }
-    // Uploads in the list's prelude (`VICTORY_PRELUDE_UPLOAD`, on unless
-    // `0`): whether to copy is asked at submission, after the staging buffer
-    // was refreshed for this submission, and the copy is recorded on the
-    // prelude that runs just before the list. A change found at submission
+    // Uploads in the list's prelude: whether to copy is asked at submission,
+    // after the staging buffer was refreshed for this submission, and the
+    // copy is recorded on the prelude that runs just before the list. A change found at submission
     // is on the card for this very list, not for the next one that samples
     // the texture; and the record-time look at `uploaded` / `dirty` below,
     // which lists recorded on other threads (`VICTORY_THIN`) or refreshed
     // ahead of their part (`VICTORY_JOIN_PARTS`) raced, is not needed.
     // (After Belobug 5d6bd841.)
-    if prelude_upload() {
-        if no_wait() && fill_unlocked() && (!staging.uploaded.load(Relaxed) || staging.dirty.load(Relaxed)) {
-            let there = match picking {
-                Some(there) if there != u64::MAX => there,
-                _ => mapped_bytes(staging.memory, staging.read),
-            };
-            staging.expected.store(there, Relaxed);
-        }
-        let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
-        list.defer_upload(PreludeUpload {
-            staging,
-            copy,
-            on_demand,
-        });
-        return;
-    }
-    // The host texture has the staging buffer's contents: only the check
-    // at submission is left, and what it finds changed the next list that
-    // samples the texture uploads (a frame late where every list of the
-    // frame was recorded before that check). During a one-shot bake we
-    // always record the copy so any change found at submission lands in
-    // VRAM before the bake draw executes.
-    if !baking && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::TexSkipped, 1);
-        list.defer_texture(staging);
-        return;
-    }
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::TexUploads, 1);
-    if no_wait() && fill_unlocked() {
+    if no_wait() && (!staging.uploaded.load(Relaxed) || staging.dirty.load(Relaxed)) {
         let there = match picking {
             Some(there) if there != u64::MAX => there,
             _ => mapped_bytes(staging.memory, staging.read),
         };
         staging.expected.store(there, Relaxed);
     }
-    record_upload(list, resource, texture, &staging, &staging.buffer, staging.base);
-    // When the list is submitted, its copy takes what the staging buffer
-    // holds by then: noted before the check below, which sets `dirty`
-    // again if it detiles (the next list then uploads once more).
-    {
-        let staging = staging.clone();
-        list.defer_host(move || {
-            staging.uploaded.store(true, Relaxed);
-            staging.dirty.store(false, Relaxed);
-        });
-    }
-    // A host copy that took the place of one with fewer levels: the slots
-    // that show that one are made again once this upload has run.
-    if staging.first == staging.level0 && copy.grown.swap(false, Relaxed) {
-        let start = staging.memory as u64;
-        list.defer_host(move || crate::descriptor::host::levels_changed_after(start));
-    }
-    let noted = staging.clone();
-    // Levels on demand (`crate::tiles`): after the check below, in the
-    // order of this list's steps, and before the list is executed, the
-    // levels the staging buffer holds as the title's are given the card's
-    // memory if they have none. The list copies every level, so each one
-    // given here is written whole by it (the rest are copies into no
-    // memory, which the card drops).
-    let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
-    let Some(on_demand) = on_demand else {
-        // Once per submission however many of its lists sample the texture.
-        list.defer_texture(staging);
-        // Then what the list's copy puts in the host copy is known.
-        list.defer_host(move || noted.note_held());
-        return;
-    };
-    list.defer_texture(staging.clone());
-    list.defer_host(move || {
-        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
-        staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
-        // A texture picked by index has no staging buffer after this
-        // upload: its slots are made due again by the texture pass.
-        if waiting {
-            crate::descriptor::host::levels_waiting(staging.memory as u64);
-        }
-    });
-}
-
-/// Whether title textures are uploaded on the prelude of the list that
-/// samples them, decided at submission ([`PreludeUpload`]): on unless
-/// `VICTORY_PRELUDE_UPLOAD=0` (recorded in the list, decided when it is
-/// recorded, as before).
-pub(crate) fn prelude_upload() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_PRELUDE_UPLOAD").is_none_or(|v| v != "0");
-        tracing::info!(on, "title texture uploads in the list prelude (VICTORY_PRELUDE_UPLOAD)");
-        on
-    })
+    list.defer_upload(PreludeUpload { staging, copy });
 }
 
 /// Claims an upload for [`PreludeUpload::finish_refresh`]: `Some(first)`
@@ -942,16 +776,15 @@ fn claim_upload(uploaded: &std::sync::atomic::AtomicBool, dirty: &std::sync::ato
 
 /// A title texture a list samples, whose upload is decided at submission
 /// once its staging buffer was refreshed, and recorded on the list's
-/// prelude ([`prelude_upload`]).
+/// prelude.
 #[derive(Clone)]
 pub(crate) struct PreludeUpload {
     pub(crate) staging: Arc<Staging>,
     pub(crate) copy: Arc<crate::resource::HostTexture>,
-    on_demand: Option<crate::resource::OnDemand>,
 }
 
 // SAFETY: the host texture is named only in queue calls, which any thread
-// may make (as `crate::resource::OnDemand`); `Staging` is both.
+// may make; `Staging` is both.
 unsafe impl Send for PreludeUpload {}
 // SAFETY: as above.
 unsafe impl Sync for PreludeUpload {}
@@ -976,20 +809,7 @@ impl PreludeUpload {
         if staging.first == staging.level0 && self.copy.grown.swap(false, Relaxed) {
             crate::descriptor::host::levels_changed_after(staging.memory as u64);
         }
-        // Levels on demand (`crate::tiles`): the levels the staging buffer
-        // holds as the title's are given the card's memory, if they have
-        // none, before the prelude copies every level.
-        if let Some(on_demand) = &self.on_demand {
-            let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
-            staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
-            // A texture picked by index has no staging buffer after this
-            // upload: its slots are made due again by the texture pass.
-            if waiting {
-                crate::descriptor::host::levels_waiting(staging.memory as u64);
-            }
-        } else {
-            staging.note_held();
-        }
+        staging.note_held();
         Some(first)
     }
 
@@ -1104,182 +924,23 @@ fn record_upload(
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    if staging.reduced && staging.first == staging.level0 && room_check_left() {
-        room_check_record(list, resource, texture, staging);
-    }
 }
 
-/// `VICTORY_ROOM_CHECK=<n>` (`=1`: 200): the first `n` uploads into host
-/// copies made smaller for want of room are read back from the card once
-/// their list has run, and their level 0 is compared with the title's
-/// level it stands for, detiled anew from title memory ([`RoomCheck`]).
-fn room_check_left() -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let n = *N.get_or_init(|| match std::env::var("VICTORY_ROOM_CHECK").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
-        Some(1) => 200,
-        Some(n) => n,
-        None => 0,
-    });
-    static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let left = n > 0 && TAKEN.fetch_add(1, Relaxed) < n;
-    if !left {
-        ROOM_CHECK_ON.store(false, Relaxed);
-    }
-    left
-}
+/// What was a read-back check of host copies made smaller (a switch, off).
+/// LEAN-SWEEP
+pub(crate) fn room_check_slot(_list: &HostList, _resource: This) {}
 
-/// [`room_check_record`] for the texture pass, after it made `resource`
-/// readable on `list` (its upload in the list's prelude or in the list, not
-/// on the queue ahead): a host copy made smaller, held whole from its first
-/// level, is read back once the list has run.
-pub(crate) fn room_check_slot(list: &HostList, resource: This) {
-    if !crate::resource::room_on() || !ROOM_CHECK_ON.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    let Some(copy) = crate::resource::made_copy(resource) else { return };
-    if !copy.reduced {
-        return;
-    }
-    let staging = {
-        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-        map.as_ref().and_then(|m| m.get(&(resource as usize)).cloned())
-    };
-    let Some(staging) = staging else { return };
-    if staging.first != staging.level0 || staging.serial != copy.serial || !room_check_left() {
-        return;
-    }
-    room_check_record(list, resource, &copy.texture, &staging);
-}
-
-/// Whether `VICTORY_ROOM_CHECK` still has checks to take (cheap to ask).
-static ROOM_CHECK_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// Since the start ([`room_check_left`]): checks recorded, compared, alike,
-/// differing, and differing where the title memory read now is not what
-/// was uploaded (the title changed it in between: not counted as a fault).
+/// Since the start: checks recorded, compared, alike, differing, and
+/// differing where the title memory changed in between (always zeros now).
+/// LEAN-SWEEP
 pub(crate) static ROOM_CHECKS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
-/// A read-back of level 0 of a host copy made smaller ([`room_check_left`]).
-pub(crate) struct RoomCheck {
-    buffer: ID3D12Resource,
-    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    rows: u32,
-    row_bytes: u64,
-    memory: *const u8,
-    read: usize,
-    layout: victory_formats::texture::Layout,
-    level: u32,
-    uploaded: Option<Digest>,
-}
+/// What was a read-back of level 0 of a host copy made smaller: never made.
+/// LEAN-SWEEP
+pub(crate) struct RoomCheck;
 
-// SAFETY: the title memory pointer is only read through the kernel's copy.
-unsafe impl Send for RoomCheck {}
-
-fn room_check_record(list: &HostList, resource: This, texture: &ID3D12Resource, staging: &Staging) {
-    use std::sync::atomic::Ordering::Relaxed;
-    const COPY_SOURCE: u32 = 0x800;
-    let Some(host) = host() else { return };
-    // SAFETY: a live texture.
-    let d = unsafe { texture.GetDesc() };
-    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-    let (mut rows, mut row_bytes, mut total) = (0u32, 0u64, 0u64);
-    // SAFETY: outputs for one subresource.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &d,
-            0,
-            1,
-            0,
-            Some(&mut footprint),
-            Some(&mut rows),
-            Some(&mut row_bytes),
-            Some(&mut total),
-        );
-    }
-    let total = total.max(u64::from(footprint.Footprint.RowPitch) * u64::from(rows));
-    let Some(buffer) = host.read_back_buffer(total) else { return };
-    crate::list::ensure_state(list, resource, COPY_SOURCE);
-    let to = D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: a borrowed pointer the location never releases.
-        pResource: unsafe { std::mem::transmute_copy(&buffer) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-    };
-    let from = D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-    };
-    // SAFETY: an open list; the texture is in the copy-source state.
-    unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
-    // Back to where shaders read it.
-    const SHADER_RESOURCE: u32 = 0x40 | 0x80;
-    crate::list::ensure_state(list, resource, SHADER_RESOURCE);
-    ROOM_CHECKS[0].fetch_add(1, Relaxed);
-    let uploaded = staging.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
-    list.room_check(RoomCheck {
-        buffer,
-        footprint,
-        rows,
-        row_bytes,
-        memory: staging.memory,
-        read: staging.read,
-        layout: staging.layout.clone(),
-        level: staging.level0,
-        uploaded,
-    });
-}
-
-/// Once the list that read `c` back has run: its rows against the title's
-/// level, detiled from title memory now.
-pub(crate) fn room_check_land(c: &RoomCheck) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let pitch = c.footprint.Footprint.RowPitch as usize;
-    let len = pitch * c.rows as usize;
-    let mut data = std::ptr::null_mut();
-    // SAFETY: a read-back buffer of ours the list has written.
-    let card = unsafe {
-        if c.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-            return;
-        }
-        let bytes = std::slice::from_raw_parts(data.cast::<u8>().cast_const(), len).to_vec();
-        c.buffer.Unmap(0, None);
-        bytes
-    };
-    let mut linear = vec![0u8; len];
-    let (detiled, now) = with_title(c.memory, c.read, |tiled| {
-        (c.layout.detile(tiled, c.level, 0, &mut linear, pitch, len).is_ok(), digest(tiled))
-    });
-    if !detiled {
-        return;
-    }
-    ROOM_CHECKS[1].fetch_add(1, Relaxed);
-    let row = (c.row_bytes as usize).min(pitch);
-    let differ = (0..c.rows as usize).position(|r| card[r * pitch..r * pitch + row] != linear[r * pitch..r * pitch + row]);
-    match differ {
-        None => {
-            ROOM_CHECKS[2].fetch_add(1, Relaxed);
-        }
-        Some(_) if c.uploaded.is_some_and(|u| u != now) => {
-            ROOM_CHECKS[4].fetch_add(1, Relaxed);
-        }
-        Some(r) => {
-            let n = ROOM_CHECKS[3].fetch_add(1, Relaxed) + 1;
-            if n <= 20 {
-                tracing::warn!(
-                    level = c.level,
-                    row = r,
-                    rows = c.rows,
-                    width = c.footprint.Footprint.Width,
-                    height = c.footprint.Footprint.Height,
-                    "VICTORY_ROOM_CHECK: a host copy made smaller differs from the title's level it stands for"
-                );
-            }
-        }
-    }
-}
+/// LEAN-SWEEP
+pub(crate) fn room_check_land(_c: &RoomCheck) {}
 
 fn fill_plane(
     layout: &victory_formats::texture::Layout,
@@ -1307,29 +968,6 @@ fn fill_plane(
             once!("could not copy the linear plane into the list's upload buffer: {error:?}");
         }
     });
-}
-
-/// Levels on demand: the levels a list claimed for its zeros
-/// (`crate::tiles::Tiled::claim`), held by the list's submission-time
-/// step. A list that is reset without having been submitted gives the
-/// claim up, or the next list that writes those levels would send no zeros
-/// and what its write does not cover would be what the tiles' last owner
-/// left.
-struct Claimed {
-    on_demand: crate::resource::OnDemand,
-    fresh: u32,
-    ran: std::sync::atomic::AtomicBool,
-}
-
-impl Drop for Claimed {
-    fn drop(&mut self) {
-        if self.fresh != 0
-            && !*self.ran.get_mut()
-            && let Some(tiled) = self.on_demand.tiled()
-        {
-            tiled.unclaim(self.fresh);
-        }
-    }
 }
 
 /// Records copies of zeros into every subresource of `texture`, which is in
@@ -1372,160 +1010,11 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     }
 }
 
-/// Levels on demand (`crate::tiles`): the card itself is about to write
-/// title texture `resource` in `list` (a copy or a resolve into level
-/// `level`, or into every level). If its host copy `texture` was made
-/// without memory, the levels written get theirs when the list is
-/// submitted, ahead of it on the queue; the ones that have none yet are
-/// first written with zeros, here in the same list, so that what the
-/// card's write does not cover is not what the tiles' last owner left.
-/// To be called before the list is brought to the state of that write.
-/// shortcut: two lists that write the same new level, submitted in the
-/// other order than recorded, lose the first one's write under the zeros
-/// of the other; so does an upload recorded and not yet submitted.
-pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resource, level: Option<u32>) {
-    let Some(on_demand) = crate::resource::host_tiled(resource) else {
-        return;
-    };
-    let Some(tiled) = on_demand.tiled() else {
-        return;
-    };
-    let levels = match level {
-        Some(level) => tiled.with_level(level),
-        None => tiled.every_level(),
-    };
-    if levels == 0 {
-        return;
-    }
-    let fresh = tiled.claim(levels);
-    // Of them, the ones whose zeros could not be recorded.
-    let mut unzeroed = if host().is_none() { fresh } else { 0 };
-    if fresh != 0
-        && let Some(host) = host()
-    {
-        const COPY_DEST: u32 = 0x400;
-        crate::list::ensure_state(list, resource, COPY_DEST);
-        // SAFETY: a live resource.
-        let d = unsafe { texture.GetDesc() };
-        for level in (0..u32::from(d.MipLevels).min(32)).filter(|&level| fresh & (1u32 << level) != 0) {
-            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-            let mut bytes = 0u64;
-            // SAFETY: outputs for one subresource.
-            unsafe {
-                host.device
-                    .GetCopyableFootprints(&d, level, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
-            }
-            let Some((buffer, data)) = list.upload(host, bytes) else {
-                // (With the levels that share its tiles, if it is one of
-                // the small ones.)
-                unzeroed |= tiled.with_level(level);
-                continue;
-            };
-            // SAFETY: a mapped buffer of `bytes` bytes, just made.
-            unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: a borrowed pointer the location never releases.
-                pResource: unsafe { std::mem::transmute_copy(texture) },
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level },
-            };
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: as above; the list holds the buffer until it is reset.
-                pResource: unsafe { std::mem::transmute_copy(&buffer) },
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-            };
-            // SAFETY: an open list; both locations name live resources.
-            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
-        }
-    }
-    // A new level without its zeros gets no tiles from this list: the
-    // card's write into it is lost (the level reads zeros, as before the
-    // write), which is less wrong than a part write over what the tiles'
-    // last owner left. The next list that writes it claims it again.
-    unzeroed &= fresh;
-    if unzeroed != 0 {
-        tiled.unclaim(unzeroed);
-    }
-    let levels = levels & !unzeroed;
-    if levels == 0 {
-        return;
-    }
-    let memory = crate::resource::texture_memory(resource).map_or(0, |(memory, _)| memory as u64);
-    let step = Claimed {
-        on_demand,
-        fresh: fresh & !unzeroed,
-        ran: std::sync::atomic::AtomicBool::new(false),
-    };
-    list.defer_host(move || {
-        step.ran.store(true, std::sync::atomic::Ordering::Relaxed);
-        step.on_demand.card_wrote(levels, memory);
-    });
-}
+/// What was the step that gave levels written by the card their memory
+/// (levels on demand, a switch, off). LEAN-SWEEP
+pub(crate) fn card_writes(_list: &HostList, _resource: This, _texture: &ID3D12Resource, _level: Option<u32>) {}
 
 impl Staging {
-    /// Levels on demand: what says, beside the mapping, which levels of
-    /// the texture are the title's now. First the lowest level a live view
-    /// of the texture shows (0 without a view that says): the title's own
-    /// word, a texture it holds from level 3 on is viewed from level 3.
-    /// Then where the next texture placed in this one's span starts, in
-    /// bytes from this one's start (`u64::MAX`: none does): for a texture
-    /// viewed from level 0 although a neighbour sits where its large
-    /// levels would be.
-    fn judgement(&self) -> [u64; 2] {
-        let start = self.memory as u64;
-        let first = crate::descriptor::host::first_viewed(start).map_or(0, u64::from);
-        let limit = crate::descriptor::host::next_start(start, start.saturating_add(self.layout.size))
-            .map_or(u64::MAX, |at| at - start);
-        [first, limit]
-    }
-
-    /// What [`Staging::judgement`] said at the last detiling.
-    fn judged(&self) -> [u64; 2] {
-        use std::sync::atomic::Ordering::Relaxed;
-        [self.judged[0].load(Relaxed), self.judged[1].load(Relaxed)]
-    }
-
-    /// Levels on demand: the levels that are the title's now, a bit a
-    /// level. A level is held if no view starts above it, its bytes end
-    /// before the next texture starts, and all of them are mapped. The
-    /// smallest levels share the texture's first block and are held
-    /// together. (The console layout: that block first, then the other
-    /// levels from the smallest up, level 0 last:
-    /// `victory_formats::texture::Layout`.) A texture this cannot tell
-    /// the levels of holds them all.
-    fn held_levels(&self, [first, limit]: [u64; 2]) -> u32 {
-        let mips = &self.layout.mips;
-        if self.layout.slices != 1 || mips.is_empty() || mips.len() > 32 {
-            return u32::MAX;
-        }
-        let tail = (self.layout.first_tail_mip as usize).min(mips.len());
-        let there = |from: u64, to: u64| {
-            to > from && to <= limit && committed(self.memory.wrapping_add(from as usize), (to - from) as usize)
-        };
-        let mut held = 0u32;
-        for (level, m) in mips.iter().enumerate().take(tail) {
-            let end = if level == 0 { self.layout.slice_size } else { mips[level - 1].offset };
-            if level as u64 >= first && there(m.offset, end) {
-                held |= 1 << level;
-            }
-        }
-        if tail < mips.len() && there(0, self.layout.alignment.min(self.layout.slice_size)) {
-            for level in tail..mips.len() {
-                if level as u64 >= first {
-                    held |= 1 << level;
-                }
-            }
-        }
-        held
-    }
-
-    /// Forgets what the staging buffer was last filled from: the next
-    /// refresh detiles anew, whether the memory changed or not.
-    fn forget(&self) {
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Last::default();
-    }
-
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
         (self.memory as usize, self.read)
@@ -1556,17 +1045,12 @@ impl Staging {
         let us = started.elapsed().as_micros() as u64;
         preparing[2].fetch_add(us, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
-        #[cfg(feature = "diagnostics")]
-        if self.picked && read > 0 {
-            crate::memcount::pass_detiled(us, read as u64);
-        }
     }
 
     fn movie_plane(&self) -> bool {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM;
         let desc = &self.layout.desc;
-        !self.on_demand
-            && desc.dimension == victory_formats::texture::Dimension::Tex2d
+        desc.dimension == victory_formats::texture::Dimension::Tex2d
             && desc.swizzle.0 == 0
             && desc.depth == 1
             && desc.mips == 1
@@ -1618,12 +1102,9 @@ impl Staging {
         // write to the same pages through another view) is still found by
         // the hash, which is taken every eighth frame only, by the
         // texture's address, so the textures take turns.
-        // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
-        static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
         if !alone
-            && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
             const HASH_EVERY: u64 = 8;
@@ -1638,7 +1119,7 @@ impl Staging {
             if last.hot_until == 0 {
                 last.hot_until = frame + HOT_FRAMES;
             }
-            let hot = hot_textures() && frame < last.hot_until;
+            let hot = frame < last.hot_until;
             if !exact && unwritten && !turn && !hot {
                 return 0;
             }
@@ -1646,7 +1127,7 @@ impl Staging {
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
-            if blind && hot_textures() {
+            if blind {
                 last.hot_until = crate::frame::current() + HOT_FRAMES;
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHot, 1);
@@ -1706,22 +1187,6 @@ impl Staging {
             }
             return size;
         }
-        if through_copy() {
-            return with_title(self.memory, size, |tiled| {
-                let hash = digest(tiled);
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-                if last.hash == Some(hash) {
-                    return size;
-                }
-                last.hash = Some(hash);
-                found_blind(last);
-                self.detile(tiled);
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
-                size
-            });
-        }
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
@@ -1762,7 +1227,7 @@ impl Staging {
         if read {
             UNLOCKED[0].fetch_add(1, Relaxed);
             size
-        } else if last.hash.is_none() && fill_unlocked() {
+        } else if last.hash.is_none() {
             self.fill(last, size)
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
@@ -1814,20 +1279,6 @@ impl Staging {
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
-        // Levels on demand: which levels are the title's is judged here,
-        // once, for what the staging buffer holds from now on. The step
-        // that gives levels their memory goes by this answer.
-        let held = if self.on_demand {
-            use std::sync::atomic::Ordering::Relaxed;
-            let judged = self.judgement();
-            self.judged[0].store(judged[0], Relaxed);
-            self.judged[1].store(judged[1], Relaxed);
-            let held = self.held_levels(judged);
-            self.detiled.store(held, Relaxed);
-            held
-        } else {
-            u32::MAX
-        };
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -1849,11 +1300,6 @@ impl Staging {
             let linear = unsafe {
                 std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
             };
-            if mip < 32 && held & (1 << mip) == 0 {
-                // Not the title's: zeros, not what lies in that memory.
-                linear.fill(0);
-                continue;
-            }
             if let Err(e) =
                 self.layout
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
@@ -1938,12 +1384,8 @@ fn staged_from(resource: This) -> u32 {
 /// from the bytes title memory holds now: an upload would bring nothing new.
 /// (Of 787 repeated uploads of a frame that streams 398 were equal in every
 /// byte, and a texture uploaded again costs a staging buffer, a detiling and
-/// a copy more than this look.) `VICTORY_TEXTURE_SAME=0`: not asked.
+/// a copy more than this look.)
 pub(crate) fn unchanged(resource: This, first: u32) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAME").is_none_or(|v| v != "0")) {
-        return false;
-    }
     let Some(copy) = crate::resource::made_copy(resource) else {
         return false;
     };
@@ -1997,39 +1439,21 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
-    if by_query() {
-        return committed_by_query(at, len);
-    }
     if len == 0 {
         return true;
     }
-    let (there, of) = readable(at as usize, len, true);
+    let (there, of) = readable(at as usize, len);
     there == of
 }
 
-/// Whether the two questions above and below are put to `VirtualQuery`, as
-/// they were (`VICTORY_COMMITTED_QUERY=1`). `VirtualQuery` answers with the
-/// length of the run of pages in the same state, which it finds by walking
-/// the page tables to the run's end: 8.8 ms for one question in the title's
-/// 1.1 GB block (round 6). The pass over the heap's views asks three or
-/// more of them for every texture slot that is due, 3,000 slots a frame
-/// when the card has no room (run 75): that pass then ran 208-264 ms, and
-/// while it ran the submitting thread's write-watch askings waited behind
-/// the walks (run 76: 8-22 askings a frame of 6-21 ms each, 46-172 ms).
-fn by_query() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COMMITTED_QUERY").is_some_and(|v| v == "1"))
-}
-
 /// Of the kernel's pages that hold `[at, at + len)` (`len > 0`): how many
-/// can be read, and how many there are; with `all`, it stops at the first
-/// that cannot. One question to the kernel for up to 256 pages at once
+/// can be read, and how many there are; it stops at the first that cannot. One question to the kernel for up to 256 pages at once
 /// (`QueryWorkingSetEx`: the state of each page asked about, no walk); a
 /// page not in the working set may still be there (never touched, or
 /// trimmed), and a one-byte read through the kernel says.
 /// A page that is committed and may not be read counts as not there, which
 /// is what the callers ask for: they read or write the memory next.
-fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
+fn readable(at: usize, len: usize) -> (usize, usize) {
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const KERNEL_PAGE: usize = 4096;
@@ -2059,31 +1483,13 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             let mut byte = [0u8];
             if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
                 there += 1;
-            } else if all {
+            } else {
                 return (there, of);
             }
         }
         page += n;
     }
     (there, of)
-}
-
-fn committed_by_query(at: *const u8, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION};
-    use crate::native::VirtualQuery;
-    let mut p = at as usize;
-    let end = p + len;
-    while p < end {
-        // SAFETY: plain data filled in by the query.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
-        if n == 0 || info.State != MEM_COMMIT {
-            return false;
-        }
-        p = info.BaseAddress as usize + info.RegionSize;
-    }
-    true
 }
 
 /// How many bytes of `[at, at + len)` are committed memory: all of a
@@ -2093,8 +1499,6 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
 /// answer is none without a look at the pages between (two queries for the
 /// slots whose texture is away, which are asked again and again).
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION};
-    use crate::native::VirtualQuery;
     if len == 0 {
         return 0;
     }
@@ -2103,57 +1507,29 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     // Streamed textures lie in views of physical pages, of which the runtime
     // knows which are there: one look, where the host was asked for every
     // 64 KiB of the texture (and once more for each that is not there).
-    // `VICTORY_MAPPED_BY_VIEWS=0`: the host is asked, as before.
-    static BY_VIEWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *BY_VIEWS.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_VIEWS").is_none_or(|v| v != "0"))
-        && let Some(there) = crate::inplace::shown_bytes(start, len)
-    {
+    if let Some(there) = crate::inplace::shown_bytes(start, len) {
         return there;
     }
     if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
         return 0;
     }
-    if !by_query() {
-        static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1")) {
-            // By page, without the walk: whole pages, cut to the range.
-            let (there, _) = readable(start, len, false);
-            return (there as u64 * 4096).min(len as u64);
+    // By 64 KiB block, one page asked of each: the title's memory is
+    // mapped in blocks of that size (the console's page), and the answer
+    // is a measure of how much of a texture has arrived, not a promise that
+    // every byte can be read (the upload reads through the kernel). By
+    // page, a texture half there cost a failed kernel read for each of its
+    // missing pages, every frame it stayed due: 1,663 textures "uploaded in
+    // part" kept the pass over the heap's views at 90-160 ms a frame (run
+    // 81).
+    const BLOCK: usize = 64 << 10;
+    let mut there = 0u64;
+    let mut block = start & !(BLOCK - 1);
+    while block < end {
+        let (lo, hi) = (block.max(start), block.saturating_add(BLOCK).min(end));
+        if readable(lo, 1).0 == 1 {
+            there += (hi - lo) as u64;
         }
-        // By 64 KiB block, one page asked of each: the title's memory is
-        // mapped in blocks of that size (the console's page), and the
-        // answer is a measure of how much of a texture has arrived, not a
-        // promise that every byte can be read (the upload reads through the
-        // kernel). By page, a texture half there cost a failed kernel read
-        // for each of its missing pages, every frame it stayed due: 1,663
-        // textures "uploaded in part" kept the pass over the heap's views at
-        // 90-160 ms a frame (run 81). `VICTORY_MAPPED_BY_PAGE=1`: by page.
-        const BLOCK: usize = 64 << 10;
-        let mut there = 0u64;
-        let mut block = start & !(BLOCK - 1);
-        while block < end {
-            let (lo, hi) = (block.max(start), block.saturating_add(BLOCK).min(end));
-            if readable(lo, 1, true).0 == 1 {
-                there += (hi - lo) as u64;
-            }
-            block = block.saturating_add(BLOCK);
-        }
-        return there;
-    }
-    let (mut p, mut there) = (start, 0u64);
-    while p < end {
-        // SAFETY: plain data filled in by the query.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
-        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
-        if n == 0 || next <= p {
-            break;
-        }
-        if info.State == MEM_COMMIT {
-            there += (next - p) as u64;
-        }
-        p = next;
+        block = block.saturating_add(BLOCK);
     }
     there
 }
@@ -2161,9 +1537,6 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
-    // Asked before the table is locked: the sweep lets go of a staging
-    // buffer with its texture's host side locked, in that order.
-    let on_demand = crate::resource::host_tiled(resource).is_some();
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     if let Some(s) = map.get(&(resource as usize))
@@ -2242,8 +1615,6 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         _piece: piece,
         #[cfg(feature = "diagnostics")]
         size: total,
-        #[cfg(feature = "diagnostics")]
-        picked: PICKING.get().is_some(),
         data,
         footprints,
         rows,
@@ -2252,10 +1623,9 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         first,
         level0,
         read,
-        reduced: copy.reduced,
         serial: copy.serial,
         holds: copy.holds.clone(),
-        once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
+        once: std::sync::atomic::AtomicBool::new(PICKING.get().is_some()),
         bytes: total,
         memory,
         last: Mutex::default(),
@@ -2263,125 +1633,11 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         uploaded: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
-        on_demand,
-        detiled: std::sync::atomic::AtomicU32::new(0),
-        judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
-        waiting: std::sync::atomic::AtomicU64::new(0),
+        on_demand: false,
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
-}
-
-#[cfg(test)]
-mod title_memory_tests {
-    use super::with_title;
-
-    /// Title memory whose tail is reserved and not committed reads through
-    /// the copy as its bytes and then zeros, without a fault; so does
-    /// memory a page of which is taken away between two reads, and the
-    /// zeros are zeros whatever the read buffer held before.
-    #[test]
-    fn an_uncommitted_tail_reads_as_zeros() {
-        use windows_sys::Win32::System::Memory::*;
-        const HEAD: usize = 0xb_0000;
-        const SIZE: usize = 0x20_0000;
-        // SAFETY: a private reservation of our own; only committed pages
-        // are written in place, and nothing else reads them in place.
-        unsafe {
-            // The read buffer holds something else first.
-            let other = vec![0x77u8; SIZE];
-            with_title(other.as_ptr(), SIZE, |bytes| assert!(bytes.iter().all(|&b| b == 0x77)));
-            let base = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
-            assert!(!base.is_null());
-            assert_eq!(VirtualAlloc(base.cast(), HEAD, MEM_COMMIT, PAGE_READWRITE), base.cast());
-            base.write_bytes(0x5a, HEAD);
-            with_title(base, SIZE, |bytes| {
-                assert!(bytes[..HEAD].iter().all(|&b| b == 0x5a), "what is mapped");
-                assert!(bytes[HEAD..].iter().all(|&b| b == 0), "what is not: zeros");
-            });
-            // The title takes a page in the middle away: zeros from then
-            // on, the rest as before.
-            assert_ne!(VirtualFree(base.add(0x4_0000).cast(), 0x1_0000, MEM_DECOMMIT), 0);
-            with_title(base, SIZE, |bytes| {
-                assert!(bytes[..0x4_0000].iter().all(|&b| b == 0x5a));
-                assert!(bytes[0x4_0000..0x5_0000].iter().all(|&b| b == 0));
-                assert!(bytes[0x5_0000..HEAD].iter().all(|&b| b == 0x5a));
-                assert!(bytes[HEAD..].iter().all(|&b| b == 0));
-            });
-            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
-        }
-    }
-
-    /// The texture both device-loss runs named last (16 texels wide, 4 or 8
-    /// high, format 10, layout 0x100, console flags 0x300000; its memory
-    /// began 0x300 into a page in run 73 and 0x700 in run 72, and here also
-    /// 0xf00, so that a page line runs through it): what the detiling is
-    /// given and what it writes are the same read in place and read through
-    /// the copy, and the rows it writes end where the staging buffer the
-    /// host sizes for it ends (896 bytes for 4 rows of 128 bytes 256 apart,
-    /// 1,920 for 8).
-    #[test]
-    fn the_small_texture_of_runs_72_and_73_detiles_the_same_both_ways() {
-        use windows_sys::Win32::System::Memory::*;
-        for (height, within) in [(4u32, 0x300usize), (8, 0x700), (4, 0xf00), (8, 0xf00)] {
-            // The description as the log printed it, word for word.
-            let words: [u32; 14] = [3, 0, 0, 0, 16, 0, height, 65537, 10, 1, 0, 256, 3_145_728, 0];
-            // SAFETY: fourteen words are a resource description (56 bytes,
-            // plain numbers).
-            let desc: crate::resource::ResourceDesc = unsafe { std::mem::transmute(words) };
-            let layout = crate::resource::texture_layout(&desc)
-                .expect("a console layout")
-                .planes[0]
-                .layout
-                .clone();
-            let size = layout.size as usize;
-            let (row, pitch) = (16 * 8, 256usize);
-            assert!(size >= row * height as usize, "the layout holds every texel");
-            // Committed pages and a reserved one after them; the texture
-            // begins `within` bytes into the first, as the title placed it.
-            // SAFETY: our own reservation; the committed part is written
-            // and read in place, by this thread alone.
-            unsafe {
-                let pages = size.div_ceil(4096) + 1;
-                let base = VirtualAlloc(std::ptr::null(), (pages + 1) * 4096, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
-                assert!(!base.is_null());
-                assert_eq!(VirtualAlloc(base.cast(), pages * 4096, MEM_COMMIT, PAGE_READWRITE), base.cast());
-                for i in 0..pages * 4096 {
-                    base.add(i).write((i * 7 + i / 251) as u8);
-                }
-                let memory = base.add(within);
-                let in_place = std::slice::from_raw_parts(memory, size);
-                // The bytes: the same in place and through the copy.
-                with_title(memory, size, |copied| assert_eq!(copied, in_place));
-                // What the detiling writes: the same, and inside the bytes
-                // the host's staging buffer for this texture has.
-                let staged = (height as usize - 1) * pitch + row;
-                assert_eq!(staged, if height == 4 { 896 } else { 1920 });
-                let detile = |tiled: &[u8]| {
-                    // The slice `Staging::detile` hands over: whole rows.
-                    let mut linear = vec![0xeeu8; pitch * height as usize];
-                    layout
-                        .detile(tiled, 0, 0, &mut linear, pitch, pitch * height as usize)
-                        .expect("detiled");
-                    linear
-                };
-                let direct = detile(in_place);
-                let through = with_title(memory, size, |copied| detile(copied));
-                assert_eq!(direct, through);
-                for y in 0..height as usize {
-                    assert!(direct[y * pitch..][..row].iter().any(|&b| b != 0xee), "row {y} written");
-                    assert!(direct[y * pitch + row..(y + 1) * pitch].iter().all(|&b| b == 0xee), "nothing past row {y}");
-                }
-                // A buffer of exactly the staged bytes is enough.
-                let mut exact = vec![0u8; staged];
-                layout
-                    .detile(in_place, 0, 0, &mut exact, pitch, pitch * height as usize)
-                    .expect("the staging buffer's bytes are enough");
-                assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
-            }
-        }
-    }
 }
 
 /// How long this PC's card takes to make the allocations a staged texture needs, for
@@ -2508,8 +1764,7 @@ mod allocation_costs {
     /// What a texture met for the first time costs, by step, in
     /// milliseconds a megabyte on one thread: for whether a store of
     /// detiled copies on disk could be worth it (its key is a hash of the
-    /// title's bytes, so reading and hashing them stay; `VICTORY_BENCH_FILE`
-    /// is a big file to read past the system's cache).
+    /// title's bytes, so reading and hashing them stay).
     #[test]
     #[ignore = "a measurement, not a check"]
     fn cold_texture_costs() {
@@ -2551,20 +1806,6 @@ mod allocation_costs {
             }
         });
         timed("copied into upload memory", &mut || up[..size].copy_from_slice(&title));
-        if let Some(file) = std::env::var_os("VICTORY_BENCH_FILE") {
-            use std::os::windows::fs::{FileExt, OpenOptionsExt};
-            const NO_BUFFERING: u32 = 0x2000_0000;
-            let file = std::fs::OpenOptions::new().read(true).custom_flags(NO_BUFFERING).open(file).unwrap();
-            let len = file.metadata().unwrap().len();
-            let mut block = vec![0u8; size + 4096];
-            let skew = block.as_ptr().align_offset(4096);
-            let n = size / 4096 * 4096;
-            let mut at = 0u64;
-            timed("read from the disk, one request at a time", &mut || {
-                at = (at + 7919 * 4096 * 64) % (len - n as u64) / 4096 * 4096;
-                file.seek_read(&mut block[skew..skew + n], at).unwrap();
-            });
-        }
     }
 
     #[test]

@@ -66,22 +66,8 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_WIDE",
             "VICTORY_WAVE_WIDE_SKIP",
             "VICTORY_WAVE_FAR_EXITS",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-            "VICTORY_SINGLE_LATCH",
-            "VICTORY_THREAD_TICKET",
-            // node tests answer no hit unless the builder runs (intersect.rs)
+            // node tests answer no hit (intersect.rs)
             "VICTORY_BVH_NO_HIT",
-            "VICTORY_BVH_BUILDER",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
