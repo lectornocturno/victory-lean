@@ -716,6 +716,11 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     list.fill_scratch(address as *const u8, len)
 }
 
+/// Bench: table entries a shader uses that held no view (each time one is
+/// met; the warning is given once).
+#[cfg(feature = "diagnostics")]
+pub(crate) static TABLE_ENTRIES_WITHOUT_VIEW: AtomicU64 = AtomicU64::new(0);
+
 macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -3306,6 +3311,8 @@ impl State {
                     None => {
                         host.make_null(index);
                         if used.is_some() {
+                            #[cfg(feature = "diagnostics")]
+                            TABLE_ENTRIES_WITHOUT_VIEW.fetch_add(1, Ordering::Relaxed);
                             once!(slot, "a table entry without a view");
                         }
                     }

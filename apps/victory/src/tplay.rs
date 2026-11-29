@@ -82,7 +82,10 @@ pub(crate) fn run(options: Tplay) -> Result<()> {
     victory_loader::report_crashes();
     let ok = play::play(play::Options { capture: options.capture, out: options.out, frames, journal_only: options.journal_only, targets: options.targets, keep_card_writes: options.keep_card_writes, serial: options.serial })?;
     if !ok {
-        bail!("the play did not reach the end without a device error (play.txt)");
+        bail!(
+            "the play did not reach the end in order: a device error, a title fence wait given up, or a wait \
+             for the translator at its cap (play.txt)"
+        );
     }
     Ok(())
 }

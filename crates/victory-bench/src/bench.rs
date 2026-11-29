@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::compare::{Comparison, REFERENCE_DB, compare_dirs, db, read_floor, read_reference_db};
+use crate::play::Play;
 
 /// One entry of the known-failure list.
 #[derive(Clone, Debug, Deserialize)]
@@ -72,11 +73,81 @@ pub struct CheckResult {
     pub detail: String,
 }
 
+/// The window frames the player is asked for (`tplay --frames`): `a..b`
+/// (1-based, inclusive), one number, or `all`. A play of `a..b` also plays
+/// the frames before `a`, so it produces presents 1 to `b`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frames {
+    text: String,
+    /// The last frame asked for; `None`: all of the capture's window.
+    last: Option<u32>,
+}
+
+impl Default for Frames {
+    /// Window frame 1 only.
+    fn default() -> Self {
+        Frames { text: "1..1".into(), last: Some(1) }
+    }
+}
+
+impl Frames {
+    pub fn parse(text: &str) -> Result<Self> {
+        let text = text.trim();
+        if text == "all" {
+            return Ok(Frames { text: text.into(), last: None });
+        }
+        let (a, b) = text.split_once("..").unwrap_or((text, text));
+        let number = |v: &str| v.parse::<u32>().with_context(|| format!("frames {text:?}: want a..b, a number or all"));
+        let (a, b) = (number(a)?, number(b)?);
+        if a == 0 || b < a {
+            bail!("frames {text:?}: want 1 <= a <= b");
+        }
+        Ok(Frames { text: text.into(), last: Some(b) })
+    }
+
+    /// As given to the player.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The last present a play of these frames must produce (`None`: every
+    /// present of the capture's window).
+    pub fn last(&self) -> Option<u32> {
+        self.last
+    }
+}
+
+/// What a play was asked for, and so what its output must hold.
+#[derive(Clone, Debug, Default)]
+pub struct Asked {
+    pub frames: Frames,
+    /// The fewest presents the play must produce; `None`: the capture's
+    /// reference presents within `frames` (all of them for `all`; the last
+    /// frame's number otherwise, or the reference's count if that is less).
+    pub min_presents: Option<u32>,
+}
+
+impl Asked {
+    /// The fewest presents the play must produce, for a capture whose
+    /// reference holds `reference` presents (0: no readable reference).
+    pub fn need(&self, reference: u32) -> u32 {
+        self.min_presents.unwrap_or(match self.frames.last {
+            None => reference.max(1),
+            Some(last) if reference > 0 => last.min(reference),
+            Some(last) => last,
+        })
+    }
+}
+
 pub struct Options {
     pub captures: Vec<PathBuf>,
-    /// The player command; `{capture}` and `{out}` in any word are
-    /// replaced by the capture folder and the output folder.
+    /// The player command; `{capture}`, `{out}` and `{frames}` in any word
+    /// are replaced by the capture folder, the output folder and the frames
+    /// asked for (`asked.frames`, as `tplay --frames` takes them).
     pub player: Vec<String>,
+    /// What the player is asked to play. A player command without
+    /// `{frames}` must play these frames by itself.
+    pub asked: Asked,
     pub known: Vec<Known>,
     /// The last good run's `--out` folder (`<last>/<capture name>/`).
     pub last: Option<PathBuf>,
@@ -117,10 +188,12 @@ fn find_known<'a>(known: &'a [Known], capture: &Path, check: &str) -> Option<&'a
 }
 
 /// Runs the player for one capture into `out`; `(passed, detail, card lost)`.
-fn play(player: &[String], capture: &Path, out: &Path) -> Result<(bool, String, bool)> {
+fn play(player: &[String], frames: &Frames, capture: &Path, out: &Path) -> Result<(bool, String, bool)> {
     let Some((program, args)) = player.split_first() else { bail!("empty player command") };
     let fill = |w: &str| {
-        w.replace("{capture}", &capture.to_string_lossy()).replace("{out}", &out.to_string_lossy())
+        w.replace("{capture}", &capture.to_string_lossy())
+            .replace("{out}", &out.to_string_lossy())
+            .replace("{frames}", frames.text())
     };
     let log = std::fs::File::create(out.join("player.log"))?;
     let status = Command::new(fill(program))
@@ -188,14 +261,17 @@ fn compared(kind: &str, cmp: &Result<Comparison>, floor: f64, note: &str) -> [(S
 }
 
 /// The checks of one capture whose player output is already in `out`:
-/// against the reference with a sanity threshold (`reference_db`, else the
-/// capture's `reference-db.txt`, else [`REFERENCE_DB`]) over the presents
-/// the play produced; against the last good run with the capture's floor
-/// (`floor.txt`; none = exact).
+/// the play itself, which also fails when it produced fewer presents than
+/// asked for ([`Asked::need`]); against the reference with a sanity
+/// threshold (`reference_db`, else the capture's `reference-db.txt`, else
+/// [`REFERENCE_DB`]) over the reference presents within the frames asked
+/// for, each of which must have been played; against the last good run with
+/// the capture's floor (`floor.txt`; none = exact).
 pub fn check_capture(
     capture: &Path,
     out: &Path,
     played: (bool, String),
+    asked: &Asked,
     last: Option<&Path>,
     known: &[Known],
     reference_db: Option<f64>,
@@ -208,17 +284,26 @@ pub fn check_capture(
         Some(v) => v,
         None => read_reference_db(capture)?.unwrap_or(REFERENCE_DB),
     };
+    let count = |dir: &Path| Play::read(dir).map_or(0, |p| p.presents.len() as u32);
+    let (produced, need) = (count(out), asked.need(count(&capture.join("reference"))));
     let mut rows = vec![(
         "play".to_owned(),
-        if played.0 { Outcome::Pass } else { Outcome::Fail },
-        played.1,
+        if played.0 && produced >= need { Outcome::Pass } else { Outcome::Fail },
+        format!(
+            "{}; {produced} present(s), {need} needed (frames {}){}",
+            played.1,
+            asked.frames.text(),
+            if produced < need { ": too few" } else { "" }
+        ),
     )];
     let mut reference = compare_dirs(out, &capture.join("reference"));
     let mut reference_note = format!("threshold {} dB", db(reference_db));
     if let Ok(c) = &mut reference {
-        let unplayed = c.retain_played();
-        if unplayed > 0 {
-            reference_note += &format!(", {unplayed} reference present(s) not played");
+        // Reference presents after the last frame asked for are not the
+        // play's to produce; one within the frames stays, as a failure.
+        let beyond = c.retain_asked(asked.frames.last());
+        if beyond > 0 {
+            reference_note += &format!(", {beyond} reference present(s) after frames {} not compared", asked.frames.text());
         }
     }
     rows.extend(compared("reference", &reference, reference_db, &reference_note));
@@ -259,7 +344,8 @@ pub fn run(options: &Options) -> Result<Bench> {
         let attempts = options.attempts.max(1);
         for attempt in 1..=attempts {
             fresh_dir(&out)?;
-            let (ok, detail, lost) = play(&options.player, capture, &out).unwrap_or_else(|e| (false, format!("{e:#}"), false));
+            let (ok, detail, lost) = play(&options.player, &options.asked.frames, capture, &out)
+                .unwrap_or_else(|e| (false, format!("{e:#}"), false));
             if lost {
                 // Kept beside the next attempt's output.
                 let _ = std::fs::copy(out.join("player.log"), options.out.join(format!("{name}.loss-{attempt}.log")));
@@ -275,7 +361,15 @@ pub fn run(options: &Options) -> Result<Bench> {
             played = (ok, if attempt > 1 { format!("{detail} (attempt {attempt})") } else { detail });
             break;
         }
-        results.extend(check_capture(capture, &out, played, options.last.as_deref(), &options.known, options.reference_db)?);
+        results.extend(check_capture(
+            capture,
+            &out,
+            played,
+            &options.asked,
+            options.last.as_deref(),
+            &options.known,
+            options.reference_db,
+        )?);
     }
     let bench = Bench { results };
     std::fs::write(options.out.join("bench-result.tsv"), bench.tsv())?;

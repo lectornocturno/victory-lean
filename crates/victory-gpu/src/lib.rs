@@ -187,6 +187,26 @@ pub fn settle() -> bool {
     }
     false
 }
+/// The title-capture player: whether every list call handed to the
+/// translating threads is translated (none waits, none is being run). What
+/// an open list has not handed over yet does not count, so this does not
+/// wait for lists the title still records.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn translator_idle() -> bool {
+    list::thin::idle()
+}
+
+/// The title-capture player: table entries a shader used that held no view,
+/// and constant buffer views refused for their alignment on the host, since
+/// the start.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn view_faults() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        draw::TABLE_ENTRIES_WITHOUT_VIEW.load(Relaxed),
+        descriptor::host::CONSTANT_VIEWS_REFUSED.load(Relaxed),
+    )
+}
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]

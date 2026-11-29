@@ -208,8 +208,9 @@ mod tests {
         let mut images = clean();
         images[2].data.iter_mut().for_each(|v| *v = 0);
         write_play(&out, &images, None);
+        let asked = bench::Asked { frames: bench::Frames::parse("all").unwrap(), min_presents: None };
 
-        let none = bench::check_capture(&capture, &out, (true, "exit 0".into()), None, &[], None).unwrap();
+        let none = bench::check_capture(&capture, &out, (true, "exit 0".into()), &asked, None, &[], None).unwrap();
         let by = |rows: &[bench::CheckResult], c: &str| rows.iter().find(|r| r.check == c).unwrap().outcome.clone();
         assert_eq!(by(&none, "play"), Outcome::Pass);
         assert_eq!(by(&none, "reference.presents"), Outcome::Fail);
@@ -220,14 +221,14 @@ mod tests {
             "[[known]]\ncapture = \"cap-a\"\ncheck = \"reference.presents\"\nreason = \"history effect\"\n",
         )
         .unwrap();
-        let rows = bench::check_capture(&capture, &out, (true, "exit 0".into()), None, &known, None).unwrap();
+        let rows = bench::check_capture(&capture, &out, (true, "exit 0".into()), &asked, None, &known, None).unwrap();
         assert_eq!(by(&rows, "reference.presents"), Outcome::Known("history effect".into()));
         let b = bench::Bench { results: rows };
         assert_eq!(b.unknown_failures(), 0);
         assert!(b.tsv().contains("cap-a\treference.presents\tknown\t"));
 
         // The same entry does not cover a failing play.
-        let rows = bench::check_capture(&capture, &out, (false, "exit 3".into()), None, &known, None).unwrap();
+        let rows = bench::check_capture(&capture, &out, (false, "exit 3".into()), &asked, None, &known, None).unwrap();
         assert_eq!(by(&rows, "play"), Outcome::Fail);
         assert_eq!(bench::Bench { results: rows }.unknown_failures(), 1);
     }
@@ -244,12 +245,13 @@ mod tests {
         write_play(&out, &[noisy(&clean()[0], 7)], None);
         let last = t.path().join("last");
         write_play(&last.join("cap-r"), &clean()[..1], None);
+        let asked = bench::Asked::default();
         let by = |rows: &[bench::CheckResult], c: &str| rows.iter().find(|r| r.check == c).unwrap().clone();
 
-        let rows = bench::check_capture(&capture, &out, (true, "exit 0".into()), Some(&last), &[], None).unwrap();
+        let rows = bench::check_capture(&capture, &out, (true, "exit 0".into()), &asked, Some(&last), &[], None).unwrap();
         let reference = by(&rows, "reference.presents");
         assert_eq!(reference.outcome, Outcome::Pass, "{}", reference.detail);
-        assert!(reference.detail.contains("threshold 30.00 dB, 2 reference present(s) not played"), "{}", reference.detail);
+        assert!(reference.detail.contains("threshold 30.00 dB, 2 reference present(s) after frames 1..1 not compared"), "{}", reference.detail);
         // No floor.txt: the last run must be exact, and noise is not.
         let last_row = by(&rows, "last.presents");
         assert_eq!(last_row.outcome, Outcome::Fail);
@@ -258,16 +260,77 @@ mod tests {
         // A threshold above the noise fails the reference: per capture, then
         // overridden for the run.
         std::fs::write(compare::reference_db_file(&capture), "# test\n90\n").unwrap();
-        let rows = bench::check_capture(&capture, &out, (true, "exit 0".into()), Some(&last), &[], None).unwrap();
+        let rows = bench::check_capture(&capture, &out, (true, "exit 0".into()), &asked, Some(&last), &[], None).unwrap();
         assert_eq!(by(&rows, "reference.presents").outcome, Outcome::Fail);
-        let rows = bench::check_capture(&capture, &out, (true, "exit 0".into()), Some(&last), &[], Some(30.0)).unwrap();
+        let rows = bench::check_capture(&capture, &out, (true, "exit 0".into()), &asked, Some(&last), &[], Some(30.0)).unwrap();
         assert_eq!(by(&rows, "reference.presents").outcome, Outcome::Pass);
 
-        // A play with no presents fails the reference.
+        // A play with no presents fails the reference, and the play check.
         let empty = t.path().join("empty");
         write_play(&empty, &[], None);
-        let rows = bench::check_capture(&capture, &empty, (true, "exit 0".into()), None, &[], None).unwrap();
+        let rows = bench::check_capture(&capture, &empty, (true, "exit 0".into()), &asked, None, &[], None).unwrap();
         assert_eq!(by(&rows, "reference.presents").outcome, Outcome::Fail);
+        assert_eq!(by(&rows, "play").outcome, Outcome::Fail);
+    }
+
+    #[test]
+    fn frames_are_read_as_the_player_reads_them() {
+        let last = |t: &str| bench::Frames::parse(t).unwrap().last();
+        assert_eq!((last("all"), last("1..1"), last("2..3"), last("2")), (None, Some(1), Some(3), Some(2)));
+        assert_eq!(bench::Frames::default(), bench::Frames::parse("1..1").unwrap());
+        for bad in ["", "0..1", "3..2", "1..", "some"] {
+            assert!(bench::Frames::parse(bad).is_err(), "{bad}");
+        }
+        let asked = |t: &str, min| bench::Asked { frames: bench::Frames::parse(t).unwrap(), min_presents: min };
+        // (reference presents) -> presents needed.
+        assert_eq!((asked("all", None).need(3), asked("all", None).need(0)), (3, 1));
+        assert_eq!((asked("1..2", None).need(3), asked("1..5", None).need(3), asked("1..2", None).need(0)), (2, 3, 2));
+        assert_eq!(asked("all", Some(1)).need(3), 1);
+    }
+
+    /// A play that stops short of the frames asked for fails `play` and
+    /// `reference.presents`, however good the presents it did produce.
+    #[test]
+    fn a_play_short_of_the_frames_asked_fails() {
+        let t = tempfile::tempdir().unwrap();
+        let capture = t.path().join("cap-s");
+        write_play(&capture.join("reference"), &clean(), None);
+        // Present 1 only, equal to the reference's.
+        let out = t.path().join("out");
+        write_play(&out, &clean()[..1], None);
+        let by = |rows: &[bench::CheckResult], c: &str| rows.iter().find(|r| r.check == c).unwrap().clone();
+        let check = |frames: &str, min_presents| {
+            let asked = bench::Asked { frames: bench::Frames::parse(frames).unwrap(), min_presents };
+            let rows = bench::check_capture(&capture, &out, (true, "exit 0".into()), &asked, None, &[], None).unwrap();
+            (by(&rows, "play"), by(&rows, "reference.presents"))
+        };
+
+        // Asked for frame 1: both pass, the rest of the reference is noted.
+        let (play, reference) = check("1..1", None);
+        assert_eq!((play.outcome, reference.outcome), (Outcome::Pass, Outcome::Pass));
+        assert!(play.detail.contains("1 present(s), 1 needed"), "{}", play.detail);
+        assert!(reference.detail.contains("2 reference present(s) after frames 1..1 not compared"), "{}", reference.detail);
+
+        // Asked for all three, or for two: both fail, the missing present named.
+        for (frames, need) in [("all", 3), ("1..2", 2), ("2..2", 2)] {
+            let (play, reference) = check(frames, None);
+            assert_eq!((play.outcome, reference.outcome), (Outcome::Fail, Outcome::Fail), "{frames}");
+            assert!(play.detail.contains(&format!("1 present(s), {need} needed (frames {frames}): too few")), "{}", play.detail);
+            assert!(reference.detail.contains("first difference: present 2 (missing in a)"), "{}", reference.detail);
+        }
+
+        // --min-presents moves the play check only: the reference presents
+        // within the frames asked for must still all be played.
+        let (play, reference) = check("all", Some(1));
+        assert_eq!((play.outcome, reference.outcome), (Outcome::Pass, Outcome::Fail));
+        let (play, reference) = check("1..1", Some(2));
+        assert_eq!((play.outcome, reference.outcome), (Outcome::Fail, Outcome::Pass));
+
+        // The whole window played: all pass.
+        write_play(&out, &clean(), None);
+        let (play, reference) = check("all", None);
+        assert_eq!((play.outcome, reference.outcome), (Outcome::Pass, Outcome::Pass), "{}", reference.detail);
+        assert!(!reference.detail.contains("not compared"), "{}", reference.detail);
     }
 
     #[test]
@@ -295,15 +358,17 @@ mod tests {
             write_play(&cap.join("canned"), &images, None);
         }
         let player = t.path().join("player.sh");
-        std::fs::write(&player, "#!/bin/sh\ncp \"$1\"/canned/* \"$2\"/\n").unwrap();
+        // (Refuses to play unless it is given the frames asked for.)
+        std::fs::write(&player, "#!/bin/sh\n[ \"$3\" = all ] || exit 9\ncp \"$1\"/canned/* \"$2\"/\n").unwrap();
         std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut options = bench::Options {
             captures: vec![good.clone(), bad.clone()],
-            player: vec![player.to_string_lossy().into(), "{capture}".into(), "{out}".into()],
+            player: vec![player.to_string_lossy().into(), "{capture}".into(), "{out}".into(), "{frames}".into()],
             known: vec![],
             last: None,
             out: t.path().join("run1"),
+            asked: bench::Asked { frames: bench::Frames::parse("all").unwrap(), min_presents: None },
             attempts: 3,
             reference_db: None,
         };
@@ -352,6 +417,7 @@ mod tests {
             known: vec![],
             last: None,
             out: t.join("run"),
+            asked: bench::Asked { frames: bench::Frames::parse("all").unwrap(), min_presents: None },
             attempts: 3,
             reference_db: None,
         };

@@ -5,7 +5,7 @@
 //! the title's threads could have had), objects at new addresses mapped from
 //! the recorded ones.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -22,6 +22,93 @@ use victory_hle::tcapture::read::{self, Call, Record, Return, SlotView};
 const PAGE: u64 = 64 << 10;
 /// Largest array or byte run the recorder copies.
 const MAX_COPY: usize = 256 << 20;
+/// Seconds a title fence wait goes on with nothing moving (no job begun by
+/// the core's line, the translator idle, the fence where it was) before it
+/// is given up.
+const FENCE_QUIET_S: u64 = 60;
+/// Seconds any one wait of the play lasts at most.
+const WAIT_CAP_S: u64 = 300;
+/// Title fence waits given up after which the play is ended (it is out of
+/// order from the first on, and each further one waits as long again).
+const FENCE_GIVE_UPS: u64 = 3;
+
+/// Test switches (environment), read once at the play's start: each turns
+/// one thing the player does off, to compare two plays.
+struct Switches {
+    /// `TPLAY_OPEN_BEFORE_IMAGE`: the open lists replayed where the capture
+    /// names them, before the start image (the old order).
+    open_before_image: bool,
+    /// Not `TPLAY_NO_CALL_VIEWS`: render target and depth views written
+    /// from the view a list call was recorded with.
+    call_views: bool,
+    /// Not `TPLAY_NO_XLAT_WAIT`: descriptor state left alone until the
+    /// core has translated what it was handed.
+    xlat_wait: bool,
+    /// Not `TPLAY_NO_POLL_HOLD`: fence polls held behind an earlier
+    /// submission or queue signal that has not returned.
+    poll_hold: bool,
+    /// Not `TPLAY_NO_TOKEN_GUARD`: card-written tokens left out of CPU
+    /// writes.
+    token_guard: bool,
+    /// `TPLAY_PREROLL_VIEWS` (or the old order): the pre-roll's own view
+    /// writes played in the journal pass.
+    preroll_views: bool,
+    /// `TPLAY_NO_PRELOAD`: title texture objects (hex) not preloaded, and
+    /// `targets`: every texture a present of the window shows.
+    no_preload: Vec<u64>,
+    no_preload_targets: bool,
+}
+
+impl Switches {
+    fn read() -> Self {
+        let set = |k: &str| std::env::var_os(k).is_some();
+        let preload = std::env::var("TPLAY_NO_PRELOAD").unwrap_or_default();
+        let open_before_image = set("TPLAY_OPEN_BEFORE_IMAGE");
+        Switches {
+            open_before_image,
+            call_views: !set("TPLAY_NO_CALL_VIEWS"),
+            xlat_wait: !set("TPLAY_NO_XLAT_WAIT"),
+            poll_hold: !set("TPLAY_NO_POLL_HOLD"),
+            // (TPLAY_TOKEN_GUARD turned it on when it was off by default.)
+            token_guard: !set("TPLAY_NO_TOKEN_GUARD"),
+            preroll_views: open_before_image || set("TPLAY_PREROLL_VIEWS"),
+            no_preload: preload
+                .split(',')
+                .filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+                .collect(),
+            no_preload_targets: preload.split(',').any(|v| v.trim() == "targets"),
+        }
+    }
+
+    /// The switches that are not at their default, for the summary.
+    fn text(&self) -> String {
+        let mut on = Vec::new();
+        for (name, set) in [
+            ("TPLAY_OPEN_BEFORE_IMAGE", self.open_before_image),
+            ("TPLAY_NO_CALL_VIEWS", !self.call_views),
+            ("TPLAY_NO_XLAT_WAIT", !self.xlat_wait),
+            ("TPLAY_NO_POLL_HOLD", !self.poll_hold),
+            ("TPLAY_NO_TOKEN_GUARD", !self.token_guard),
+            ("TPLAY_PREROLL_VIEWS", self.preroll_views),
+            ("TPLAY_NO_PRELOAD", self.no_preload_targets || !self.no_preload.is_empty()),
+        ] {
+            if set {
+                on.push(name);
+            }
+        }
+        if on.is_empty() { "none".into() } else { on.join(" ") }
+    }
+}
+
+/// A fence call kept back ([`Player::returned`]).
+struct HeldCall {
+    fence: u64,
+    /// A poll (it waits for the earlier submissions); else a later call on
+    /// a fence with held calls.
+    poll: bool,
+    call: Call,
+    ret: Return,
+}
 
 /// What to play.
 pub(crate) struct Options {
@@ -209,6 +296,29 @@ struct Counts {
     heap_clipped: [u64; 5],
     write_bytes: u64,
     memory_failures: u64,
+    /// Target views written from the views list calls carry; views of
+    /// such calls not written (not known to the recorder, or of a
+    /// resource the play has not).
+    call_views: (u64, u64),
+    /// Waits for the core's translator: how many, their microseconds, and
+    /// how many reached the cap.
+    xlat_waits: (u64, u64, u64),
+    /// Fence polls held for an earlier submission; later calls on those
+    /// fences held behind them; held calls the play ended without.
+    polls_held: (u64, u64, u64),
+    /// Events asked for at a fence value no signal played so far gives:
+    /// not waited on (the title set them and went on).
+    events_ahead: u64,
+    /// View-writing device calls of the pre-roll not played (the start
+    /// image's slot table has their outcome).
+    preroll_views_left: u64,
+    /// Slots made empty: of the start image, of the window's records.
+    slots_cleared: (u64, u64),
+    /// Lists submitted with no call recorded on them since they were last
+    /// submitted.
+    lists_submitted_empty: u64,
+    /// Textures not preloaded (`TPLAY_NO_PRELOAD`).
+    preload_skipped: u64,
 }
 
 struct Player {
@@ -270,6 +380,27 @@ struct Player {
     frame: u32,
     calls_played: u64,
     last_call: String,
+    sw: Switches,
+    /// The play's descriptor heaps the start image names: start, end, D3D12
+    /// heap type.
+    slot_heaps: Vec<(u64, u64, u32)>,
+    /// Submissions and queue signals read whose return is still to come
+    /// (by sequence number).
+    pending_subs: BTreeSet<u64>,
+    /// Fence calls kept back, in the order their returns came.
+    held_calls: Vec<HeldCall>,
+    /// The highest value given to each fence (the run's object) so far: the
+    /// start image's, and every signal played.
+    announced: HashMap<u64, u64>,
+    /// Lists (the run's objects) with a call recorded since they were last
+    /// submitted.
+    list_calls: HashSet<u64>,
+    /// What the window's presents name as their planes' resources.
+    present_planes: Vec<u64>,
+    /// The first pre-roll call's sequence number.
+    preroll_from: Option<u64>,
+    /// Why the play is ended before the capture's end.
+    stop: Option<String>,
 }
 
 /// Whether an `XMemVirtualAlloc` kind is a pool placeholder (64 KiB pages,
@@ -290,6 +421,29 @@ struct First {
     /// Where list commands write values from the card (fence-like
     /// tokens other work waits on).
     value_targets: Vec<(u64, u64)>,
+    /// The resources (objects or addresses, as recorded) the window's
+    /// presents name as their planes'.
+    present_planes: Vec<u64>,
+}
+
+/// The resources a present's planes name (the recorder's copies: the planes
+/// as argument 2, then each plane's resource array).
+fn plane_resources(c: &Call) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut blobs = c.blobs.iter();
+    let Some((_, planes)) = blobs.find(|(t, _)| *t == 2) else { return out };
+    for plane in planes.chunks_exact(schema::PLANE.size) {
+        if word(plane, 16) == 0 || word32(plane, 8) == 0 {
+            continue;
+        }
+        match blobs.next() {
+            Some((schema::TAG_BYTES, b)) => {
+                out.extend(b.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())));
+            }
+            _ => break,
+        }
+    }
+    out
 }
 
 fn first_pass(path: &Path) -> Result<First> {
@@ -299,6 +453,12 @@ fn first_pass(path: &Path) -> Result<First> {
     let value32 = ix("list.69 WriteValueBottomOfPipe32X");
     let value64 = ix("list.70 WriteValueBottomOfPipe64X");
     let mut value_targets: Vec<(u64, u64)> = Vec::new();
+    let presents: Vec<u16> = (0..rd.methods.len())
+        .filter(|&i| rd.methods[i].1.is_some_and(|m| m.class == schema::Class::Present))
+        .map(|i| i as u16)
+        .collect();
+    let mut present_planes: Vec<u64> = Vec::new();
+    let mut in_window = false;
     let start = ix("descriptor_heap.9 GetCPUDescriptorHandleForHeapStart");
     let mut views: Vec<(u64, u64)> = Vec::new();
     let mut allocated = Vec::new();
@@ -319,6 +479,13 @@ fn first_pass(path: &Path) -> Result<First> {
                     value_targets.push((c.args[1], len));
                 }
             }
+            Record::Call(c) if in_window && presents.contains(&c.ix) => {
+                for r in plane_resources(&c) {
+                    if r != 0 && !present_planes.contains(&r) {
+                        present_planes.push(r);
+                    }
+                }
+            }
             Record::Call(c) if Some(c.ix) == create || Some(c.ix) == start => {
                 waiting.insert(c.seq, (c.ix, c.args.first().copied().unwrap_or(0)));
             }
@@ -333,7 +500,7 @@ fn first_pass(path: &Path) -> Result<First> {
                     }
                 }
             }
-            Record::Mark(m) if m.kind == MARK_START => {}
+            Record::Mark(m) if m.kind == MARK_START => in_window = true,
             _ => {}
         }
     }
@@ -341,7 +508,7 @@ fn first_pass(path: &Path) -> Result<First> {
         // Format 2: every reservation named.
         let pools = reserved.iter().filter(|r| r.2 && r.3).map(|r| (r.0, r.0 + r.1)).collect();
         let allocated = reserved.iter().filter(|r| !r.2).map(|r| (r.0, r.0 + r.1)).collect();
-        return Ok(First { pools, allocated, heap_start, reserved_notes: true, value_targets });
+        return Ok(First { pools, allocated, heap_start, reserved_notes: true, value_targets, present_planes });
     }
     // Pools: runs of views no more than 1 GiB apart, on 2 MiB bounds.
     views.sort_unstable();
@@ -363,7 +530,7 @@ fn first_pass(path: &Path) -> Result<First> {
         }
     }
     pools.retain(|p| p.1 > p.0);
-    Ok(First { pools, allocated, heap_start, reserved_notes: false, value_targets })
+    Ok(First { pools, allocated, heap_start, reserved_notes: false, value_targets, present_planes })
 }
 
 impl Player {
@@ -598,18 +765,27 @@ impl Player {
         *self.counts.skipped.entry(format!("{key}: {why}")).or_default() += 1;
     }
 
+    /// Applies the records of the point taken before call `seq`, if it has
+    /// any left (title memory, slots, uploads, what the card wrote).
+    fn apply_point(&mut self, seq: u64) {
+        let Some(list) = self.before.remove(&seq) else { return };
+        // What the core was handed read first: it reads descriptor
+        // tables when it translates a draw, some time after the call,
+        // and the title leaves them alone until the list has run.
+        self.wait_translated("before a point's records");
+        // The card done with what it was given before the title's
+        // memory changes under it (`--serial`).
+        if self.serial && !victory_hle::settle() {
+            self.counts.unsettled_points += 1;
+        }
+        for rec in list {
+            self.apply(rec);
+        }
+    }
+
     fn exec(&mut self, c: Call, r: Return) {
         PROGRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(list) = self.before.remove(&c.seq) {
-            // The card done with what it was given before the title's
-            // memory changes under it (`--serial`).
-            if self.serial && !victory_hle::settle() {
-                self.counts.unsettled_points += 1;
-            }
-            for rec in list {
-                self.apply(rec);
-            }
-        }
+        self.apply_point(c.seq);
         let entry = self.methods.get(c.ix as usize);
         let Some(m) = entry.and_then(|e| e.1) else {
             let key = entry.map_or_else(|| format!("table {} slot {}", c.table, c.slot), |e| e.0.clone());
@@ -617,6 +793,20 @@ impl Player {
             return;
         };
         let key = m.key();
+        // Lists with calls since they were last submitted.
+        if m.family.starts_with("list") && m.slot >= 8 {
+            self.list_calls.insert(c.args.first().copied().unwrap_or(0));
+        }
+        if m.class == schema::Class::Submit
+            && let Some((_, lists)) = c.blobs.iter().find(|(t, _)| *t == 2)
+        {
+            for l in lists.chunks_exact(8) {
+                let l = u64::from_le_bytes(l.try_into().unwrap());
+                if l != 0 && !self.list_calls.remove(&l) {
+                    self.counts.lists_submitted_empty += 1;
+                }
+            }
+        }
         if matches!(m.class, schema::Class::Submit | schema::Class::Present)
             || matches!((m.family, m.name), ("queue", "Signal" | "Wait" | "SignalX") | ("fence", "Signal"))
         {
@@ -641,12 +831,20 @@ impl Player {
             // reached a value: the play waits the same, so that what it
             // does next (a CPU signal another queue waits on, memory it
             // writes) does not run ahead of the card.
+            // An event only asks: the title may set one for a value whose
+            // signal it gives later (from another thread). The play has one
+            // thread, so such a wait could never end: it waits only for a
+            // value some signal played so far gives.
             ("fence", "SetEventOnCompletion") => {
                 let value = c.args.get(1).copied().unwrap_or(0);
-                return self.wait_fence(&key, c.args.first().copied().unwrap_or(0), value);
+                return self.wait_fence(&key, c.args.first().copied().unwrap_or(0), value, true);
             }
             ("fence", "GetCompletedValue") => {
-                return self.wait_fence(&key, c.args.first().copied().unwrap_or(0), r.rax);
+                return self.wait_fence(&key, c.args.first().copied().unwrap_or(0), r.rax, false);
+            }
+            ("fence", "Signal") => self.announce(c.args.first().copied().unwrap_or(0), c.args.get(1).copied().unwrap_or(0)),
+            ("queue", "Signal" | "SignalX") => {
+                self.announce(c.args.get(1).copied().unwrap_or(0), c.args.get(2).copied().unwrap_or(0));
             }
             (_, "Release") => return self.release(&key, m, &c, &r),
             _ => {}
@@ -654,6 +852,12 @@ impl Player {
         if let Err(Skip(why)) = self.generic(&key, m, &c, &r) {
             self.skip(&key, &why);
         }
+    }
+
+    /// A signal played: `fence` (the run's object) is to reach `value`.
+    fn announce(&mut self, fence: u64, value: u64) {
+        let v = self.announced.entry(fence).or_default();
+        *v = (*v).max(value);
     }
 
     /// The memory waits the play gave the core whose value is not there now.
@@ -683,23 +887,151 @@ impl Player {
         println!("memory waits not met {when}: {n} of {}", self.value_waits.len());
     }
 
-    /// Waits until the play's fence for `rec` has reached `value` (10 s at
-    /// most: a value the play never reaches is counted).
-    fn wait_fence(&mut self, key: &str, rec: u64, value: u64) {
+    /// A call whose return was read: played now, or kept back. A fence poll
+    /// (the title asked for a fence's value, or for an event at one) is not
+    /// played while a submission or a queue signal the title began before
+    /// it has not returned: the capture has calls in the order they
+    /// returned, a submission takes long in a recorded run, and a poll
+    /// played before the work that produces its value waits for nothing.
+    /// Later calls on a fence with a held poll wait behind it.
+    fn returned(&mut self, c: Call, r: Return) {
+        let blocker = self.pending_subs.remove(&c.seq);
+        let m = self.methods.get(c.ix as usize).and_then(|e| e.1);
+        if self.sw.poll_hold
+            && let Some(m) = m
+            && m.family == "fence"
+        {
+            let fence = c.args.first().copied().unwrap_or(0);
+            let poll = matches!(m.name, "GetCompletedValue" | "SetEventOnCompletion");
+            let earlier = poll && self.pending_subs.first().is_some_and(|&s| s < c.seq);
+            // (A call the title began before every held call on its fence
+            // is not behind them: a signal that took long to return gives
+            // the value a held poll may wait for.)
+            if earlier || self.held_calls.iter().any(|h| h.fence == fence && h.call.seq < c.seq) {
+                if earlier {
+                    self.counts.polls_held.0 += 1;
+                } else {
+                    self.counts.polls_held.1 += 1;
+                }
+                // Its point's records are not held with it: they are the
+                // title's memory at this place in the order, and the calls
+                // played meanwhile need them (and must not have them put
+                // back over later points' records).
+                self.apply_point(c.seq);
+                self.held_calls.push(HeldCall { fence, poll, call: c, ret: r });
+                // (A fence signal held behind a poll no longer holds the
+                // polls of other fences.)
+                if blocker {
+                    self.release_held();
+                }
+                return;
+            }
+        }
+        self.exec(c, r);
+        if blocker {
+            self.release_held();
+        }
+    }
+
+    /// Whether a call holds fence polls begun after it back until it has
+    /// returned: a submission, a queue's signal or a fence's CPU signal (the
+    /// recorder takes a point before it, so it is long too). Not a present,
+    /// not a pre-roll call, which is not played at its return.
+    fn holds_polls(&self, c: &Call) -> bool {
+        c.flags & schema::FLAG_PREROLL == 0
+            && self.methods.get(c.ix as usize).and_then(|e| e.1).is_some_and(|m| {
+                m.class == schema::Class::Submit
+                    || (m.family.starts_with("queue") && matches!(m.name, "Signal" | "SignalX"))
+                    || (m.family == "fence" && m.name == "Signal")
+            })
+    }
+
+    /// Plays the held fence calls nothing holds any more, in their order.
+    fn release_held(&mut self) {
+        let first = self.pending_subs.first().copied().unwrap_or(u64::MAX);
+        let mut blocked: Vec<u64> = Vec::new();
+        let mut keep = Vec::new();
+        for h in std::mem::take(&mut self.held_calls) {
+            if blocked.contains(&h.fence) || (h.poll && first < h.call.seq) {
+                blocked.push(h.fence);
+                keep.push(h);
+            } else {
+                self.exec(h.call, h.ret);
+            }
+        }
+        self.held_calls = keep;
+    }
+
+    /// Waits until the core has translated every list call it was handed
+    /// (`what`: where the play is, for the message). The watchdog is kept
+    /// quiet meanwhile: first binds and cold pipelines take minutes. At the
+    /// cap the play is ended as failed.
+    fn wait_translated(&mut self, what: &str) {
+        if !self.sw.xlat_wait || self.stop.is_some() || victory_hle::translator_idle() {
+            return;
+        }
+        let began = Instant::now();
+        self.counts.xlat_waits.0 += 1;
+        while !victory_hle::translator_idle() {
+            PROGRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if began.elapsed().as_secs() >= WAIT_CAP_S {
+                self.counts.xlat_waits.2 += 1;
+                println!("the core's translator not idle after {WAIT_CAP_S} s ({what}; {})", self.last_call);
+                self.stop = Some(format!("a wait for the translator reached {WAIT_CAP_S} s ({what})"));
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        self.counts.xlat_waits.1 += began.elapsed().as_micros() as u64;
+    }
+
+    /// Waits until the play's fence for `rec` has reached `value`, as long
+    /// as the core moves (a job begun by its line, its translator at work,
+    /// the fence's value changed): given up after [`FENCE_QUIET_S`] with
+    /// nothing moving, or [`WAIT_CAP_S`] in all. A wait given up is an
+    /// error of the play: what comes after is out of order.
+    /// `event`: the title asked for an event at the value, which is no
+    /// wait when nothing played so far gives the fence that value.
+    fn wait_fence(&mut self, key: &str, rec: u64, value: u64, event: bool) {
         let Some(fence) = self.obj(rec).filter(|&f| f != 0) else {
             return self.skip(key, "object not made");
         };
+        // SAFETY: a fence of the core; slot 8 is GetCompletedValue.
+        if event && value > self.announced.get(&rec).copied().unwrap_or(0) && unsafe { call(fence, 8, &[]) } < value {
+            self.counts.events_ahead += 1;
+            *self.counts.played.entry(key.to_owned()).or_default() += 1;
+            self.calls_played += 1;
+            return;
+        }
+        self.wait_translated("before a fence wait");
         let began = Instant::now();
+        let mut moved = Instant::now();
+        let mut seen = (u64::MAX, u64::MAX);
         loop {
             // SAFETY: a fence of the core; slot 8 is GetCompletedValue.
             let done = unsafe { call(fence, 8, &[]) };
             if done >= value {
                 break;
             }
-            if began.elapsed().as_secs() >= 10 {
+            let now = (victory_hle::submit_progress().1, done);
+            if now != seen || !victory_hle::translator_idle() {
+                seen = now;
+                moved = Instant::now();
+                // (A wait the core is working on is no lost card.)
+                PROGRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if moved.elapsed().as_secs() >= FENCE_QUIET_S || began.elapsed().as_secs() >= WAIT_CAP_S {
                 self.counts.fence_timeouts += 1;
-                println!("a title fence wait not reached in 10 s: {key} wants {value}, the fence is at {done}");
+                println!(
+                    "a title fence wait given up after {} s ({} s with nothing moving): {key} wants {value}, the fence is at {done} ({})",
+                    began.elapsed().as_secs(),
+                    moved.elapsed().as_secs(),
+                    self.last_call
+                );
                 self.unmet_value_waits("at the fence wait");
+                if self.counts.fence_timeouts >= FENCE_GIVE_UPS {
+                    self.stop = Some(format!("{FENCE_GIVE_UPS} title fence waits given up"));
+                }
                 break;
             }
             std::thread::sleep(std::time::Duration::from_micros(200));
@@ -707,6 +1039,36 @@ impl Player {
         self.counts.fence_wait_us += began.elapsed().as_micros() as u64;
         *self.counts.played.entry(key.to_owned()).or_default() += 1;
         self.calls_played += 1;
+    }
+
+    /// The render target and depth views a list call was recorded with
+    /// (`schema::TAG_VIEW` items), written at their handles through the
+    /// device before the call: the core copies a target's view at the call,
+    /// so the call has its targets whatever order the slots were written in.
+    fn write_call_views(&mut self, views: &[u8]) {
+        let dev = self.device;
+        for v in views.chunks_exact(schema::VIEW_BYTES) {
+            let (handle, found, kind) = (word(v, 0), word32(v, 8), word32(v, 12));
+            if handle == 0 {
+                continue;
+            }
+            let described = word32(v, 24) != 0;
+            // (No resource and no description is no view the device makes.)
+            let resource = self.obj(word(v, 16)).filter(|&r| r != 0 || described);
+            let (Some(resource), true) = (resource, found != 0 && dev != 0 && matches!(kind, 2 | 3)) else {
+                self.counts.call_views.1 += 1;
+                continue;
+            };
+            let mut desc = [0u64; 3];
+            // SAFETY: 24 bytes of the item into 24 bytes of ours.
+            unsafe { std::ptr::copy_nonoverlapping(v[28..52].as_ptr(), desc.as_mut_ptr().cast::<u8>(), 24) };
+            let d = if described { desc.as_ptr() as u64 } else { 0 };
+            // SAFETY: the device's create-view methods (20 render target,
+            // 21 depth) with a description in the API's layout (or none)
+            // and a handle in a live heap.
+            unsafe { call(dev, if kind == 2 { 20 } else { 21 }, &[resource, d, self.tr(handle)]) };
+            self.counts.call_views.0 += 1;
+        }
     }
 
     fn release(&mut self, key: &str, m: &Method, c: &Call, r: &Return) {
@@ -734,6 +1096,7 @@ impl Player {
         }
         if freeing && self.objs.get(&rec) == Some(&this) {
             self.objs.remove(&rec);
+            self.announced.remove(&rec);
         }
         *self.counts.played.entry(key.to_owned()).or_default() += 1;
         self.calls_played += 1;
@@ -744,6 +1107,8 @@ impl Player {
         let mut args = [0u64; 16];
         let mut outs = [0u64; 16];
         let mut this = 0u64;
+        // The views its target handles were recorded with.
+        let mut views: Vec<u8> = Vec::new();
         let all = &c.blobs;
         // A committed resource in title memory: at its address again.
         let placed_at = r.out(read::OUT_GPU_ADDRESS).filter(|&a| {
@@ -824,7 +1189,7 @@ impl Player {
                     }
                 }
                 A::Rtv | A::Dsv => {
-                    nest.blobs.expect(schema::TAG_VIEW)?;
+                    views.extend_from_slice(nest.blobs.expect(schema::TAG_VIEW)?);
                     nest.p.tr(v)
                 }
                 A::RtvArray => {
@@ -837,7 +1202,7 @@ impl Player {
                             h.copy_from_slice(&n.to_le_bytes());
                         }
                         let at = b.as_ptr() as u64;
-                        nest.blobs.expect(schema::TAG_VIEW)?;
+                        views.extend_from_slice(nest.blobs.expect(schema::TAG_VIEW)?);
                         at
                     } else {
                         v
@@ -847,7 +1212,7 @@ impl Player {
                     let blob = nest.blobs.expect(tag)?;
                     let h = nest.p.tr(word(blob, 0));
                     let at = nest.arena.put(&h.to_le_bytes(), 0).as_ptr() as u64;
-                    nest.blobs.expect(schema::TAG_VIEW)?;
+                    views.extend_from_slice(nest.blobs.expect(schema::TAG_VIEW)?);
                     at
                 }
                 _ => v,
@@ -863,7 +1228,15 @@ impl Player {
         if let Some(a) = placed_at {
             NEXT_RESOURCE_AT.store(a, std::sync::atomic::Ordering::Relaxed);
         }
-        // A present shows the frame's work: the core's line drained first.
+        if nest.p.sw.call_views && !views.is_empty() {
+            nest.p.write_call_views(&views);
+        }
+        // A present shows the frame's work: the core's line drained first
+        // (and before that, what it was handed translated: the drain waits
+        // for that too, and this wait is counted and capped).
+        if m.class == schema::Class::Present {
+            nest.p.wait_translated("before a present");
+        }
         let unsettled = m.class == schema::Class::Present && !victory_hle::settle();
         // SAFETY: the method with arguments built as the title passed them.
         let rax = unsafe { victory_tplay_call(f, args.as_ptr()) };
@@ -1090,6 +1463,9 @@ impl Player {
             self.give_preroll_signals();
         }
         self.counts.preroll = (total as u64, played, lists.len() as u64);
+        // The lists read (as far as they were handed over) before what they
+        // name is released and before descriptor state changes under them.
+        self.wait_translated("after the pre-roll's lists");
         for (c, r, then) in std::mem::take(&mut self.preroll_releases) {
             let rec = c.args.first().copied().unwrap_or(0);
             let key = self.methods.get(c.ix as usize).map_or_else(String::new, |e| e.0.clone());
@@ -1131,6 +1507,7 @@ impl Player {
                 let len = u64::from(h.count) * u64::from(h.increment);
                 self.range(h.start, start, len);
                 self.heap_ranges.push((start, start + len));
+                self.slot_heaps.push((start, start + len, h.kind));
             }
             let len = u64::from(h.count) * u64::from(h.increment);
             self.heap_ranges.push((h.start, h.start + len));
@@ -1182,6 +1559,9 @@ impl Player {
         let mut fences = 0;
         self.fence_values = Some(img.fences.iter().map(|f| (f.object, f.value)).collect());
         for f in &img.fences {
+            self.announce(f.object, f.value);
+        }
+        for f in &img.fences {
             if let Some(new) = self.obj(f.object).filter(|&n| n != 0) {
                 // SAFETY: a fence of the core; slot 10 is its CPU signal.
                 unsafe { call(new, 10, &[f.value]) };
@@ -1191,21 +1571,37 @@ impl Player {
         self.give_preroll_signals();
         let slots = img.slots.len();
         for slot in &img.slots {
-            self.write_slot(slot);
+            self.write_slot(slot, true);
         }
         // Textures the card wrote: their texels into the core's host copies.
         let (mut subs, mut sub_failed, mut tex_bytes) = (0u64, 0u64, 0u64);
         let mut first_failures: Vec<String> = Vec::new();
         // TPLAY_NO_PRELOAD=<title object>[,...] (hex): test-only, those
         // textures keep what the player's card has (to see whether a
-        // picture is the play's own work or the start image's).
-        let skip: Vec<u64> = std::env::var("TPLAY_NO_PRELOAD")
-            .unwrap_or_default()
-            .split(',')
-            .filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
-            .collect();
+        // picture is the play's own work or the start image's). `targets`
+        // in the list: every texture a present of the window shows (a
+        // plane names its resource by object, or by an address in one).
+        let mut skip = self.sw.no_preload.clone();
+        if self.sw.no_preload_targets {
+            for &v in &self.present_planes {
+                let object = if img.textures.iter().any(|t| t.object == v) {
+                    Some(v)
+                } else {
+                    img.objects
+                        .iter()
+                        .find(|o| o.kind == read::OBJ_RESOURCE && v >= o.address && v < o.address + o.bytes.max(1))
+                        .map(|o| o.object)
+                };
+                match object {
+                    Some(o) if !skip.contains(&o) => skip.push(o),
+                    Some(_) => {}
+                    None => println!("a present plane's resource is no object of the start image"),
+                }
+            }
+        }
         for (t, tex) in img.textures.iter().enumerate() {
             if skip.contains(&tex.object) {
+                self.counts.preload_skipped += 1;
                 println!("preload skipped (TPLAY_NO_PRELOAD): one texture, {} subresources", tex.subs.len());
                 continue;
             }
@@ -1230,6 +1626,13 @@ impl Player {
             }
         }
         self.counts.preloaded = (img.textures.len() as u64, subs, sub_failed, tex_bytes, flushed);
+        if self.sw.no_preload_targets || !self.sw.no_preload.is_empty() {
+            println!(
+                "preload skipped (TPLAY_NO_PRELOAD): {} textures ({} resources named by the window's presents)",
+                self.counts.preload_skipped,
+                self.present_planes.len()
+            );
+        }
         for e in first_failures {
             println!("preload failed: {e}");
         }
@@ -1328,7 +1731,7 @@ impl Player {
             }
             Record::Slots(sl) => {
                 for slot in &sl.slots {
-                    self.write_slot(slot);
+                    self.write_slot(slot, false);
                 }
             }
             _ => {}
@@ -1339,8 +1742,40 @@ impl Player {
         *self.counts.slots_skipped.entry(why.to_owned()).or_default() += 1;
     }
 
-    /// One descriptor slot, through the core's create call for its kind.
-    fn write_slot(&mut self, slot: &read::Slot) {
+    /// Makes the play's slot at `handle` (`recorded` in the run) hold
+    /// nothing, so that the core reads no descriptor there as the run's
+    /// core did: a copy of an empty slot over it through the device (the
+    /// core's own way to change a slot, which tells its host heap too), or
+    /// zero bytes where the play does not know the heap's type.
+    fn clear_slot(&mut self, handle: u64, recorded: u64, image: bool) {
+        let zeros = [0u64; 32];
+        if let Some(&(_, _, kind)) = self.slot_heaps.iter().find(|h| handle >= h.0 && handle < h.1) {
+            // SAFETY: the device's CopyDescriptorsSimple (slot 24): one
+            // slot of the heap's type from 256 zero bytes of ours to a
+            // slot of a live heap.
+            unsafe { call(self.device, 24, &[1, handle, zeros.as_ptr() as u64, u64::from(kind)]) };
+        } else if handle != recorded || self.in_title(handle, 16) {
+            // SAFETY: a slot (16 bytes at least) of a heap the core put
+            // elsewhere than the run's, or one in title memory.
+            unsafe {
+                let s = std::slice::from_raw_parts_mut(handle as *mut u8, 16);
+                if s.iter().any(|&b| b != 0) {
+                    s.fill(0);
+                }
+            }
+        } else {
+            return self.slot_skip("to be emptied, in no heap the play knows");
+        }
+        if image {
+            self.counts.slots_cleared.0 += 1;
+        } else {
+            self.counts.slots_cleared.1 += 1;
+        }
+    }
+
+    /// One descriptor slot, through the core's create call for its kind
+    /// (`image`: of the start image, else a record of the window).
+    fn write_slot(&mut self, slot: &read::Slot, image: bool) {
         let handle = self.tr(slot.handle);
         let dev = self.device;
         if dev == 0 {
@@ -1355,10 +1790,13 @@ impl Player {
         // SAFETY (each call): the device's own create-view methods with
         // descriptions in the API's layout and a handle in a live heap.
         match &slot.view {
-            SlotView::Empty => return self.slot_skip("empty (left as the image has it)"),
-            SlotView::Stale { .. } => return self.slot_skip("stale (a released resource)"),
+            // Nothing the run's core could read (zero bytes, a view of a
+            // resource released since, other data): nothing here either,
+            // whatever the slot held before.
+            SlotView::Empty | SlotView::Stale { .. } | SlotView::Null(_) => {
+                return self.clear_slot(handle, slot.handle, image);
+            }
             SlotView::Unknown(_) => return self.slot_skip("unknown encoding"),
-            SlotView::Null(_) => return self.slot_skip("null (no old-core record: left as the image has it)"),
             SlotView::Constant { address, size } => {
                 let a = self.tr(*address);
                 let p = words(&[a as u32, (a >> 32) as u32, *size, 0], 0);
@@ -1659,8 +2097,26 @@ fn summary(
     let _ = writeln!(s, "memory failures\t{}", p.counts.memory_failures);
     let _ = writeln!(s, "start image ms\t{t_image}");
     let _ = writeln!(s, "CPU writes applied\t{} ({:.1} MB; {} runs outside memory the player holds; {:.1} MB the run's card wrote left to this card)", p.counts.writes_applied, p.counts.write_bytes as f64 / 1e6, p.counts.write_refused, p.counts.card_bytes_left as f64 / 1e6);
-    let _ = writeln!(s, "title fence waits\t{} ms waited, {} not reached in 10 s", p.counts.fence_wait_us / 1000, p.counts.fence_timeouts);
-    let _ = writeln!(s, "card-written tokens left to this card\t{} bytes of CPU writes ({} token places)", p.counts.token_bytes_left, p.value_targets.len());
+    let _ = writeln!(s, "test switches set\t{}", p.sw.text());
+    if let Some(why) = &p.stop {
+        let _ = writeln!(s, "ended early\t{why}");
+    }
+    let _ = writeln!(s, "title fence waits\t{} ms waited, {} given up (an error: {FENCE_QUIET_S} s with nothing moving, or {WAIT_CAP_S} s)", p.counts.fence_wait_us / 1000, p.counts.fence_timeouts);
+    let (xn, xus, xcap) = p.counts.xlat_waits;
+    let _ = writeln!(s, "translation waits ms\t{} ({xn} waits, {xcap} at the {WAIT_CAP_S} s cap: an error)", xus / 1000);
+    let (held, behind, left) = p.counts.polls_held;
+    let _ = writeln!(s, "fence polls held for an earlier submission\t{held} ({behind} later calls on those fences held behind them; {left} never played)");
+    let _ = writeln!(s, "events asked for at a value not yet signalled\t{} (not waited on)", p.counts.events_ahead);
+    let (written, unknown) = p.counts.call_views;
+    let _ = writeln!(s, "target views written from calls\t{written} ({unknown} not written: no view recorded, or its resource not made or null without a description; a view whose resource the title freed and whose pointer was used again is written over the new object)");
+    let _ = writeln!(s, "pre-roll view writes left to the image\t{}", p.counts.preroll_views_left);
+    let _ = writeln!(s, "slots made empty\t{} of the start image, {} of the window's records", p.counts.slots_cleared.0, p.counts.slots_cleared.1);
+    let (no_view, refused) = victory_hle::view_faults();
+    let _ = writeln!(s, "table entries used without a view\t{no_view}");
+    let _ = writeln!(s, "constant buffer views refused\t{refused}");
+    let _ = writeln!(s, "submitted lists with no recorded calls\t{}", p.counts.lists_submitted_empty);
+    let _ = writeln!(s, "textures not preloaded (TPLAY_NO_PRELOAD)\t{}", p.counts.preload_skipped);
+    let _ = writeln!(s, "card-written tokens left to this card\t{} bytes of CPU writes ({} token places; guard {})", p.counts.token_bytes_left, p.value_targets.len(), if p.sw.token_guard { "on" } else { "off" });
     let _ = writeln!(s, "serial\t{} ({} points applied before the card went idle)", o.serial, p.counts.unsettled_points);
     let (pt, pp, pl) = p.counts.preroll;
     let _ = writeln!(s, "pre-roll\t{pt} calls kept, {pp} replayed for {pl} lists open at the window's start; {} signals above the image's fence values given", p.counts.preroll_signals);
@@ -1741,6 +2197,8 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     let held_early = hold_resource_memory(&o.capture);
     let first = first_pass(&o.capture)?;
     let t_first = t0.elapsed();
+    let sw = Switches::read();
+    println!("test switches set: {}", sw.text());
     // The player's own image must not lie where the run had title memory
     // (a game run has victory.exe at its default base, title memory right
     // after it).
@@ -1765,9 +2223,19 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         preroll: Vec::new(),
         preroll_releases: Vec::new(),
         heap_ranges: Vec::new(),
-        // Behind a switch since the capture's card ranges carry the card's
-        // token writes (R_CARD).
-        value_targets: if std::env::var_os("TPLAY_TOKEN_GUARD").is_some() { first.value_targets.clone() } else { Vec::new() },
+        // A point's pages repeat the run's card's token values (the card
+        // ranges name them at one point only): left to this play's card, or
+        // waits on them pass before its own card wrote them.
+        value_targets: if sw.token_guard { first.value_targets.clone() } else { Vec::new() },
+        sw,
+        slot_heaps: Vec::new(),
+        pending_subs: BTreeSet::new(),
+        held_calls: Vec::new(),
+        announced: HashMap::new(),
+        list_calls: HashSet::new(),
+        present_planes: first.present_planes.clone(),
+        preroll_from: None,
+        stop: None,
         extra_refs: HashMap::new(),
         value_waits: Vec::new(),
         preroll_signals: Vec::new(),
@@ -1826,6 +2294,9 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         match r {
             Record::Call(c) => {
                 *p.in_call.entry(c.thread).or_default() += 1;
+                if p.sw.poll_hold && p.holds_polls(&c) {
+                    p.pending_subs.insert(c.seq);
+                }
                 p.pending.insert(c.seq, c);
             }
             Record::Return(r) => {
@@ -1836,7 +2307,22 @@ pub(crate) fn play(o: Options) -> Result<bool> {
                 // The pre-roll frame: kept until the window names the lists
                 // to replay from it (R_OPEN).
                 if c.flags & schema::FLAG_PREROLL != 0 {
+                    p.preroll_from = Some(p.preroll_from.map_or(c.seq, |f| f.min(c.seq)));
                     p.preroll.push((c, r));
+                    continue;
+                }
+                // The pre-roll's own view writes (unflagged journal calls):
+                // the start image's slot table has every slot as the window
+                // found it, and is written whole; these would leave older
+                // views in slots the image has empty.
+                if !p.sw.preroll_views
+                    && !p.window
+                    && p.preroll_from.is_some_and(|f| c.seq > f)
+                    && p.methods.get(c.ix as usize).and_then(|e| e.1).is_some_and(|m| {
+                        m.family == "device" && matches!(m.slot, 17..=24 | 61 | 70 | 71)
+                    })
+                {
+                    p.counts.preroll_views_left += 1;
                     continue;
                 }
                 // Releases during the pre-roll wait for its lists' replay:
@@ -1850,7 +2336,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
                     p.preroll_releases.push((c, r, now));
                     continue;
                 }
-                p.exec(c, r);
+                p.returned(c, r);
             }
             Record::Note(n) => p.note(n.thread, n.kind, [n.a, n.b, n.c, n.d]),
             Record::Image(i) => {
@@ -1867,11 +2353,13 @@ pub(crate) fn play(o: Options) -> Result<bool> {
                 p.before.entry(seq).or_default().push(r);
             }
             Record::Open(ref open) => {
-                // At once, before the start image: the core writes list calls
-                // down as they come and reads descriptor state then; the
-                // start image is the window's state, after the pre-roll.
-                // (Played after the image, frame 1 came out one flat colour.)
-                if image_loaded || std::env::var_os("TPLAY_OPEN_AFTER_IMAGE").is_none() {
+                // After the start image (whichever comes first in the
+                // capture): the core copies a list call's target views at
+                // the call and reads its tables when it translates, and the
+                // slots the open lists name are the image's. Before it, the
+                // heaps are empty and the lists draw nothing.
+                // TPLAY_OPEN_BEFORE_IMAGE: at once, as the player did.
+                if image_loaded || p.sw.open_before_image {
                     let lists = open.lists.clone();
                     p.replay_preroll(&lists);
                 } else {
@@ -1920,6 +2408,10 @@ pub(crate) fn play(o: Options) -> Result<bool> {
             },
             _ => {}
         }
+        if let Some(why) = &p.stop {
+            println!("the play is ended here: {why}");
+            break;
+        }
         if last_progress.elapsed().as_secs() >= 5 {
             last_progress = Instant::now();
             if let Some(out) = &o.out {
@@ -1939,6 +2431,8 @@ pub(crate) fn play(o: Options) -> Result<bool> {
             );
         }
     }
+    // Held fence calls whose submission never returned in what was played.
+    p.counts.polls_held.2 = p.held_calls.len() as u64;
     // TPLAY_HOLD=<s>: stay that long after the last call (to see whether
     // the card is still at work on what the play gave it).
     if let Some(h) = std::env::var("TPLAY_HOLD").ok().and_then(|v| v.parse::<u64>().ok()) {
@@ -1974,5 +2468,10 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     if p.pending.len() > 64 {
         bail!("{} calls without a return", p.pending.len());
     }
-    Ok(reached_end && p.counts.errors.values().sum::<u64>() == 0)
+    // A fence wait given up or a translator wait at its cap: the play was
+    // not the title's order to its end.
+    Ok(reached_end
+        && p.counts.errors.values().sum::<u64>() == 0
+        && p.counts.fence_timeouts == 0
+        && p.counts.xlat_waits.2 == 0)
 }

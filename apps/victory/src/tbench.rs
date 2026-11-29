@@ -17,11 +17,22 @@ pub(crate) struct Tbench {
     /// `bench-report.txt`.
     #[arg(long)]
     out: PathBuf,
-    /// The player command, words split on spaces; `{capture}` and `{out}`
-    /// are replaced (default: this exe's `tplay {capture} --out {out}`,
-    /// under the caller's environment).
+    /// The player command, words split on spaces; `{capture}`, `{out}` and
+    /// `{frames}` are replaced (default: this exe's `tplay {capture} --out
+    /// {out} --frames {frames}`, under the caller's environment).
     #[arg(long)]
     player: Option<String>,
+    /// Window frames each play is asked for, `a..b` (1-based, inclusive) or
+    /// `all` (default `1..1`; `all` with a `--player` that does not hold
+    /// `{frames}`). Every reference present within them must be played: one
+    /// that is not fails `reference.presents`.
+    #[arg(long)]
+    frames: Option<String>,
+    /// The fewest presents a play must produce, else its `play` check fails
+    /// (default: the capture's reference presents with `--frames all`, else
+    /// the last frame asked for, or the reference's count if that is less).
+    #[arg(long)]
+    min_presents: Option<u32>,
     /// The known-failure list (default: `bench/known-failures.toml` if it
     /// is there).
     #[arg(long)]
@@ -41,8 +52,22 @@ pub(crate) struct Tbench {
 }
 
 pub(crate) fn run(options: Tbench) -> Result<()> {
-    let player = match &options.player {
-        Some(template) => template.split_whitespace().map(str::to_owned).collect(),
+    let frames = match (&options.frames, &options.player) {
+        (Some(text), _) => bench::Frames::parse(text)?,
+        // A player that is not told the frames is held to the whole window:
+        // nothing it left unplayed is dropped from the checks.
+        (None, Some(template)) if !template.contains("{frames}") => bench::Frames::parse("all")?,
+        (None, _) => bench::Frames::default(),
+    };
+    let player: Vec<String> = match &options.player {
+        Some(template) => {
+            // The checks follow --frames: a player that is not told them
+            // would be measured against frames it did not play.
+            if options.frames.is_some() && !template.contains("{frames}") {
+                anyhow::bail!("--frames with --player: the player command must hold {{frames}} (e.g. `--frames {{frames}}`)");
+            }
+            template.split_whitespace().map(str::to_owned).collect()
+        }
         None => {
             let exe = std::env::current_exe().context("finding this exe")?;
             // The player needs a build linked at a high base (a game run
@@ -56,7 +81,8 @@ pub(crate) fn run(options: Tbench) -> Result<()> {
                      use a player build (EXTRA_RUSTFLAGS=\"-C link-arg=/BASE:0x7ff700000000\") or --player"
                 );
             }
-            vec![exe.to_string_lossy().into_owned(), "tplay".into(), "{capture}".into(), "--out".into(), "{out}".into()]
+            let words = ["tplay", "{capture}", "--out", "{out}", "--frames", "{frames}"];
+            std::iter::once(exe.to_string_lossy().into_owned()).chain(words.map(str::to_owned)).collect()
         }
     };
     let default_known = Path::new("bench/known-failures.toml");
@@ -68,6 +94,7 @@ pub(crate) fn run(options: Tbench) -> Result<()> {
     let result = bench::run(&bench::Options {
         captures: options.captures,
         player,
+        asked: bench::Asked { frames, min_presents: options.min_presents },
         known,
         last: options.last,
         out: options.out.clone(),

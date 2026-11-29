@@ -115,10 +115,49 @@ subresources, 1.69 GB; 3.4 s, start stall 7.1 s (3.6 s without). Reader: `Image:
    through the OS layer's own paths.
 2. Create the device through the outward surface; run the journal (objects at their recorded addresses, released
    ones released). Calls whose objects are gone before the start point are skipped as a block.
-3. Load the start image; preload flushed texture contents; write descriptor slots.
-4. Run the frame calls in sequence order on one thread, applying the CPU writes before each submission / signal.
-   Title fences are waited on as the title did (the capture holds the values).
-5. Output: each present's picture (PNG + hash), optional resource checksums at points, the core's own timing lines.
+3. Load the start image; preload flushed texture contents; write descriptor slots (a slot the run's core read as
+   nothing, kinds empty / null / stale, is made empty through the device, not left as it was). The pre-roll's own
+   view-writing device calls are not played: the image's slot table is their outcome.
+4. Replay the open lists' pre-roll calls (OPEN) **after** the image, then wait until the core has translated them,
+   then play the releases recorded during the pre-roll.
+5. Run the frame calls on one thread, each when its return record comes, applying the CPU writes before each
+   submission / signal. Title fences are waited on as the title did (the capture holds the values).
+6. Output: each present's picture (PNG + hash), optional resource checksums at points, the core's own timing lines.
+
+Order rules of the play (each counted in `play.txt`; the switch in brackets turns one off for a comparison play; all
+are read once at the start, and `play.txt` lists the ones set):
+
+- Open lists after the image (`TPLAY_OPEN_BEFORE_IMAGE`: where the capture names them, the old order, which also
+  plays the pre-roll's view writes). The old core copies target views at the list call; with empty heaps every
+  target was dropped.
+- Target views from the call (`TPLAY_NO_CALL_VIEWS`): a list call that names a render target or depth handle carries
+  the view the handle held; the player writes it at the handle (`CreateRenderTargetView` / `CreateDepthStencilView`)
+  right before the call.
+- Translator idle before descriptor state changes (`TPLAY_NO_XLAT_WAIT`): the old core reads table entries when its
+  thread translates a draw, after the call. The player waits for `victory_gpu::translator_idle()` (nothing handed
+  over waits or runs; an open list's last piece does not count) after the pre-roll replay, before a point's records
+  (WRITES, SLOTS, UPLOAD, CARD), before a fence wait and before a present. 300 s cap: the play ends, failed.
+- Fence polls behind earlier submissions (`TPLAY_NO_POLL_HOLD`): a fence `GetCompletedValue` /
+  `SetEventOnCompletion` is held while an `ExecuteCommandLists*`, a queue `Signal*` or a fence `Signal` with a
+  smaller sequence number has not returned, and later calls on that fence behind it; played right after that call.
+  Not behind a present. A held call's point records (WRITES, SLOTS, ...) are applied where its return was read, not
+  where it is played.
+- `SetEventOnCompletion` is waited on only for a value the start image or a signal played so far gives the fence;
+  an event for a later value is counted ("events asked for at a value not yet signalled") and not waited on.
+- Fence waits go on while the core moves (a job begun by its line, the translator at work, the fence's value
+  changed); given up after 60 s with nothing moving or 300 s in all. A wait given up is an error (the play goes on,
+  ends after the third, and fails).
+- Token guard (`TPLAY_NO_TOKEN_GUARD`): places lists write bottom-of-pipe values to are left out of WRITES pages,
+  for this play's card to write.
+- `TPLAY_PREROLL_VIEWS`: play the pre-roll's view writes in the journal pass as before.
+- `TPLAY_NO_PRELOAD=targets` (own-work probe; also a list of title objects in hex): the textures the window's
+  presents show are not preloaded, so a picture can only come from the play's own work.
+
+A play fails (exit status) on a device error, a fence wait given up, or a translator wait at its cap. `play.txt`
+also counts table entries used without a view, constant buffer views refused for alignment (the core's counters,
+`victory_gpu::view_faults()`), and submitted lists with no recorded call.
+Not covered: a slot the title fills by CPU copy inside the window (SLOTS) is written at the next point, so a piece
+of a list the core translates before that point reads the slot as it was.
 
 Player builds are separate from game-run builds: linked at a high image base
 (`EXTRA_RUSTFLAGS="-C link-arg=/BASE:0x7ff700000000" scripts/build-victory.sh <tree> <name> diag`). A game run has
@@ -144,14 +183,28 @@ it passes, with the player's submissions, written through so a loss leaves the l
 - Built (crate `victory-bench`, host-tested; the app's commands are thin front ends):
   `victory tcompare <a> <b> [--floor <dB>]`, `victory tcompare --floor-from <c> <d> [--set-floor <capture>]`
   (floor = lowest PSNR of two plays minus 1 dB, written to `<capture>/floor.txt`; no file = exact), and
-  `victory tbench <captures...> --out <dir> [--player "<cmd> {capture} {out}"] [--known <toml>] [--last <dir>]
-  [--reference-db <dB>]` (checks: play, reference.presents/.checksums, last.presents/.checksums; writes
+  `victory tbench <captures...> --out <dir> [--frames <a..b|all>] [--min-presents <n>]
+  [--player "<cmd> {capture} {out} {frames}"] [--known <toml>] [--last <dir>] [--reference-db <dB>]` (checks: play, reference.presents/.checksums, last.presents/.checksums; writes
   `bench-result.tsv` and `bench-report.txt`; exit 1 on any unknown failure).
 - Thresholds: plays of one capture are compared with each other at the floor (`floor.txt`; none = exact), and so is
   `last.*` (the last good play of the same core). The reference comes from the live title run, whose timing differs
   from a play's, so `reference.presents` is a sanity check: PSNR at least 30 dB (`--reference-db` for the run, else
-  `<capture>/reference-db.txt`, else 30), over the presents the play produced (a frame-1 play is compared with
-  reference present 1 only; the detail line counts the reference presents not played).
+  `<capture>/reference-db.txt`, else 30), over the reference presents within the frames asked for.
+- Frames: `--frames` (default `1..1`) is given to the player (`tplay --frames`; a `--player` command takes it as
+  `{frames}`, and must hold that word when `--frames` is given; a `--player` without it and without `--frames` is
+  held to `all`). A play of `a..b` produces presents 1 to `b`. Every
+  reference present up to `b` (all of them with `all`) must have been played: one that was not fails
+  `reference.presents` ("missing in a"); only reference presents after `b` are left out, counted in the detail
+  line. The `play` check also fails when the play produced fewer presents than `--min-presents` (default: the
+  capture's reference presents with `--frames all`, else `b`, or the reference's count if that is less), whatever
+  its exit status. So a play that stops after present 1 cannot pass a bench asked for more.
+- A broken core for the "broken build is caught" check, without a patched tree: `VICTORY_BENCH_BREAK=draws` in the
+  play's environment (test only, read once, off by default; `crates/victory-gpu/src/bench.rs`) leaves out every
+  second draw and dispatch of the translated lists; `draws:<n>` starts at the n-th picture. Present 1 is the start
+  image's preloaded picture on some captures, so the check needs a play of at least two frames
+  (`--frames all`).
+- Wrappers, versioned: `scripts/p1/tplay.sh`, `tbench.sh`, `vtool.sh` (lock, card filter, memory fence through
+  `scripts/heavy.sh`); `tbench.sh` passes its arguments to `tbench` unchanged.
 
 ## Milestones (each with its check)
 

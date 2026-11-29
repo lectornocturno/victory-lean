@@ -45,6 +45,19 @@
 //! unreadable file leaves the level as it is), so the rig can be switched on in a scene and off again. Each
 //! change is logged with the present count. Once a level >= 1 was on, fences
 //! never move back for the rest of the run.
+//!
+//! `VICTORY_BENCH_BREAK=draws`, read once: a deliberately broken core, for
+//! the title-capture bench's own check that a broken build is caught
+//! (`docs/title-capture.md`, milestone 4). Every second draw and every
+//! second dispatch of the lists translated from recordings
+//! (`crate::list::thin`) is left out, counted over all lists together.
+//! `draws:<n>` starts at the n-th picture: nothing is left out of the lists
+//! translated before the title's present n-1 (a list still being translated
+//! at that present can fall on either side). With more than one translation
+//! thread, which draws are left out differs from play to play: two broken
+//! plays need not match each other.
+//! Unset, or any other value: off, nothing is left out. Never for a game
+//! run.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
@@ -157,6 +170,34 @@ pub(crate) fn at_present() {
             ranges.push(".ranges");
             crate::shadow::gate0_dump(std::path::Path::new(&ranges));
         }
+    }
+}
+
+/// `VICTORY_BENCH_BREAK`: the present the break starts at, `None` when off.
+fn break_from() -> Option<u64> {
+    static FROM: OnceLock<Option<u64>> = OnceLock::new();
+    *FROM.get_or_init(|| {
+        let value = std::env::var("VICTORY_BENCH_BREAK").ok()?;
+        let from = match value.trim().strip_prefix("draws") {
+            Some("") => Some(1),
+            Some(rest) => rest.strip_prefix(':').and_then(|n| n.parse().ok()),
+            None => None,
+        };
+        match from {
+            Some(from) => tracing::warn!(from, "VICTORY_BENCH_BREAK: every second draw and dispatch of the translated lists left out from this present on (broken on purpose, test only; nothing is left out where lists are not translated from recordings)"),
+            None => tracing::warn!(value = %value, "VICTORY_BENCH_BREAK: not understood (want draws or draws:<n>), off"),
+        }
+        from
+    })
+}
+
+/// Whether this draw or dispatch is left out (`VICTORY_BENCH_BREAK=draws`:
+/// every second one). Always false without the variable.
+pub(crate) fn break_draw() -> bool {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    match break_from() {
+        None => false,
+        Some(from) => PRESENTS.load(Relaxed) + 1 >= from && COUNT.fetch_add(1, Relaxed) % 2 == 1,
     }
 }
 

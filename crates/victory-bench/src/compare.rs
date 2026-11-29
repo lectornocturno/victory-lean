@@ -207,11 +207,14 @@ pub fn compare_dirs(a: &Path, b: &Path) -> Result<Comparison> {
 }
 
 impl Comparison {
-    /// Drops the presents the play (side a) did not produce, as a play of
-    /// fewer frames than the reference holds; returns how many.
-    pub fn retain_played(&mut self) -> usize {
+    /// Drops the presents after `last` that the play (side a) did not
+    /// produce, as a play asked for fewer frames than the reference holds;
+    /// returns how many. One missing at or before `last` stays (a
+    /// failure); `None`: every present was asked for, nothing is dropped.
+    pub fn retain_asked(&mut self, last: Option<u32>) -> usize {
+        let Some(last) = last else { return 0 };
         let before = self.presents.len();
-        self.presents.retain(|p| p.problem.as_deref() != Some("missing in a"));
+        self.presents.retain(|p| p.n <= last || p.problem.as_deref() != Some("missing in a"));
         before - self.presents.len()
     }
 

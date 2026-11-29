@@ -304,12 +304,22 @@ fn start() {
                     let mut ready = held(&READY);
                     loop {
                         match ready.pop_front() {
-                            Some(r) => break r,
+                            Some(r) => {
+                                // (Counted while the line is still held: [`idle`]
+                                // never sees it neither waiting nor running.)
+                                #[cfg(feature = "diagnostics")]
+                                RUNNING.fetch_add(1, Relaxed);
+                                break r;
+                            }
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
                     }
                 };
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+                let panicked =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err();
+                #[cfg(feature = "diagnostics")]
+                RUNNING.fetch_sub(1, Relaxed);
+                if panicked {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
             }
@@ -345,6 +355,20 @@ pub(crate) fn translated() -> (u64, u64) {
 }
 #[cfg(feature = "diagnostics")]
 static LINES: AtomicU64 = AtomicU64::new(0);
+
+/// Threads of ours translating a recording now (bench).
+#[cfg(feature = "diagnostics")]
+static RUNNING: AtomicU64 = AtomicU64::new(0);
+
+/// Bench (the title-capture player): whether everything handed over is
+/// translated: no recording waits for a thread and none is being run. Words
+/// a list still holds (an open list's last piece) are not handed over and
+/// do not count.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn idle() -> bool {
+    let ready = held(&READY);
+    ready.is_empty() && RUNNING.load(Relaxed) == 0
+}
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
@@ -727,6 +751,22 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 Plain::SYNC as u64,
             ]
             .contains(&op)
+        {
+            continue;
+        }
+        // Test only (`VICTORY_BENCH_BREAK=draws`): a core broken on purpose
+        // leaves out every second draw and dispatch. Off: one check per draw.
+        if [
+            Plain::DRAW as u64,
+            Plain::DRAW_INDEXED as u64,
+            Plain::DISPATCH as u64,
+            Plain::DISPATCH_X as u64,
+            Plain::DISPATCH_MESH as u64,
+            Plain::DISPATCH_MESH_X as u64,
+            Plain::EXECUTE_INDIRECT as u64,
+        ]
+        .contains(&op)
+            && crate::bench::break_draw()
         {
             continue;
         }

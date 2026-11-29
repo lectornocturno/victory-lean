@@ -28,7 +28,9 @@ pub use victory_gpu::replay;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::tcapture;
 #[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::{PresentHook, settle, take_presents, waitlog_note};
+pub use victory_gpu::{
+    PresentHook, settle, submit_progress, take_presents, translator_idle, view_faults, waitlog_note,
+};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::pipeline::wait_for_every_pipeline;
 #[cfg(all(windows, feature = "diagnostics"))]

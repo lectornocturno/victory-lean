@@ -3316,6 +3316,12 @@ fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
     })
 }
 
+/// Bench: constant buffer views not made because the host needs them
+/// 256-byte aligned (each time; the warning is given once).
+#[cfg(feature = "diagnostics")]
+pub(crate) static CONSTANT_VIEWS_REFUSED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Logs `what` the first time it happens.
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -3976,6 +3982,8 @@ fn make_twinned(
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
+                #[cfg(feature = "diagnostics")]
+                CONSTANT_VIEWS_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 once!(
                     address = format_args!("{address:#x}"),
                     "constant buffer not 256-byte aligned on the host"
