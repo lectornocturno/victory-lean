@@ -279,7 +279,7 @@ mod sites {
 }
 
 /// Memory the host does not know as it is (natively mapped title pages on
-/// Linux, `VICTORY_NATIVE_REMAP=1`): the runtime's own answer for an address
+/// Linux): the runtime's own answer for an address
 /// there, `None` elsewhere. Set once by the runtime.
 static MEMORY_QUERY: std::sync::OnceLock<fn(usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION>> =
     std::sync::OnceLock::new();

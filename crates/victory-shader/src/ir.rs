@@ -753,18 +753,6 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     Some(rename(blocks, p.wave64, p.vgprs))
 }
 
-/// `VICTORY_WAVE_FAR_EXITS=1`: the far form of an early-out ([`early_out_continuation`]) is
-/// left out too, and `deep` skips follow scalar phis that pass one value through
-/// ([`copy_through_phis`]): wave64 programs stopped where not every lane runs on a 32-lane
-/// host then translate exactly. Off by default: today's forms. Always on in tests.
-fn far_exits() -> bool {
-    if cfg!(test) {
-        return true;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_WAVE_FAR_EXITS").is_ok_and(|v| v == "1"))
-}
-
 /// Whether block `b` only ends the program.
 fn ends_program(p: &Program, b: usize) -> bool {
     p.blocks[b].exit == Exit::End
@@ -796,8 +784,7 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
         // (Only forward over the jump: a loop's latch before a far end of the
         // program would become an unconditional jump back.)
         "s_cbranch_execnz"
-            if far_exits()
-                && far_jump_to_end(p, not_taken)
+            if far_jump_to_end(p, not_taken)
                 && p.blocks[taken].offset > p.blocks[not_taken].offset =>
         {
             Some(taken)
@@ -877,7 +864,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             }
         }
     }
-    if deep && far_exits() {
+    if deep {
         copy_through_phis(p, &mut copy);
     }
     let root = |v: Value| if deep { follow(&copy, v) } else { v };

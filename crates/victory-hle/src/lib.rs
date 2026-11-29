@@ -22,6 +22,7 @@ pub mod runtime;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
+pub use victory_gpu::dxgi;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 

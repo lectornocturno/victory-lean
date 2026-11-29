@@ -121,27 +121,15 @@ pub use shader::{
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
-/// The loop limit without an override: 2^20.
+/// The iteration count after which a translated loop is left, per lane and
+/// per entry into the loop (`lower::LOOP_LIMIT`).
+// LEAN-SWEEP: only `victory-gpu`'s shader cache reads these two.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
-/// The iteration count after which a translated loop is left, per lane and
-/// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
-///
-/// With the `diagnostics` feature, `VICTORY_SHADER_LOOP_LIMIT` (decimal or
-/// `0x` hex, at least 1) sets it instead. A loop that hits the limit in
-/// every lane of a full-screen pass still runs for seconds (2^20 times a
-/// 4K screen is about 10^13 iterations); a much lower limit shows whether
-/// such loops are what makes a frame slow. The value is part of the
-/// translation, so the shader cache must key on it (`victory-gpu`'s does).
+/// [`DEFAULT_LOOP_LIMIT`].
+// LEAN-SWEEP
 pub fn loop_limit() -> u32 {
-    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        if cfg!(feature = "diagnostics") {
-            parse_loop_limit(std::env::var("VICTORY_SHADER_LOOP_LIMIT").ok().as_deref())
-        } else {
-            lower::LOOP_LIMIT
-        }
-    })
+    lower::LOOP_LIMIT
 }
 
 /// The clean-up passes that run over a translated program before it is written
@@ -166,48 +154,6 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
-}
-
-/// Everything a translation depends on besides the container: the
-/// translator's own source (hashed at build time), the value of every
-/// `VICTORY_*` switch it reads, the host facts the device hands it (widest
-/// wave, view heap limit) and the settings above. The shader cache keys on
-/// this instead of on the whole executable, so a rebuild that leaves the
-/// translator alone keeps its translations. Call it after the device is made.
-pub fn translation_fingerprint() -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
-    out.push(u8::from(cfg!(feature = "diagnostics")));
-    out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
-    }
-    out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
-    out.extend_from_slice(&lower::host_rdna().to_le_bytes());
-    out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
-    out.extend_from_slice(&shader::raw_views().to_le_bytes());
-    out.extend_from_slice(&loop_limit().to_le_bytes());
-    out
-}
-
-/// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
-/// unreadable or 0. Pure, for testing.
-fn parse_loop_limit(value: Option<&str>) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    match parsed {
-        Some(n) if n > 0 => n,
-        _ => lower::LOOP_LIMIT,
-    }
 }
 
 /// A translated shader and what the host binds for it.
@@ -361,31 +307,9 @@ pub fn emit(
                 }
             }
         }
-        // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
-        // waves: this form puts group barriers inside branches and loops, and runs 121-124
-        // lost the card in a submission of two programs that had just moved to it
-        // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
-        // has no barrier, stays on.
-        let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
-        // Both archived kernels use one logical wave per group and have
-        // validated wave32 PSOs on RTX. Explicit policy wins.
-        let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
-            && matches!(
-                c.digest,
-                [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
-                    | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
-            );
-        // `VICTORY_WAVE_WIDE_SKIP` ([`wide_skipped`]): programs named there never take this
-        // form, whatever the switch says.
-        let wide_on = !wide_skipped(&c.digest) && wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
-        // A single guest wave can iterate an active-lane loop until both host
-        // halves have finished. The precise latch and convergence conditions
-        // for the driver compute route are checked by widen().
-        let driver_loop = wide_option.is_none()
-            && c.part(FourCC::DXIL).is_none()
-            && c.part(FourCC::ACCC).is_some()
-            && matches!(&original, Err(ShaderError::Unsupported { what, .. })
-                if *what == lower::DIVERGENT_MASK_EXCHANGE);
+        // For a console wave run as two host waves this form puts group barriers inside
+        // branches and loops; the programs in [`WIDE_SKIPPED`] never take it.
+        let wide_on = !wide_skipped(&c.digest);
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -404,7 +328,7 @@ pub fn emit(
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
-                if wide_on || driver_loop {
+                if wide_on {
                     let bases = [
                         deep.as_ref().map(|f| &f.0),
                         forms[1].as_ref().map(|f| &f.0),
@@ -412,7 +336,7 @@ pub fn emit(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, driver_loop);
+                        let again = widen(c, native, base);
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
                         }
@@ -460,11 +384,9 @@ pub fn emit(
     // lowering has named the skipped blocks).
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
-            if native.stage == HwStage::Cs
-                && what == lower::LANE_MASK
-                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
+            if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
         {
-            let again = widen(c, native, p, false);
+            let again = widen(c, native, p);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -499,35 +421,19 @@ pub fn emit(
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
 }
 
-/// `VICTORY_WAVE_WIDE_SKIP=<hex>[,<hex>...]`: whether the container's digest (the 16 bytes
-/// after `DXBC`, in hex) starts with one of the listed prefixes (8 hex digits at least; shorter
-/// ones are ignored). Such a program does not take the wave-wide form ([`widen`]) even with
-/// `VICTORY_WAVE_WIDE=1`, and keeps the form it has without the switch: a way to keep a
-/// program that loses the card in that form out of it while the others take it. Part of the
-/// translation: the shader cache keys on it.
+/// Programs kept out of the wave-wide form ([`widen`]) by the first 8 bytes of their
+/// container's digest (the 16 bytes after `DXBC`): the two particle light-atlas programs that
+/// lost the card in it upstream, and the hair-only shadow-mask pass (42 ms a frame of card
+/// time in that form).
+const WIDE_SKIPPED: [[u8; 8]; 3] = [
+    [0x92, 0x32, 0x87, 0x56, 0x09, 0x1f, 0x4d, 0xd7],
+    [0xcb, 0xa7, 0x9e, 0xd7, 0xe1, 0xb4, 0xe5, 0x27],
+    [0xee, 0x48, 0xbc, 0xb1, 0xaa, 0xc8, 0x5b, 0x7a],
+];
+
+/// Whether the container's digest starts with one of [`WIDE_SKIPPED`].
 fn wide_skipped(digest: &[u8; 16]) -> bool {
-    static SKIP: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let skip = SKIP.get_or_init(|| parse_wide_skip(std::env::var("VICTORY_WAVE_WIDE_SKIP").ok().as_deref()));
-    digest_listed(skip, digest)
-}
-
-/// [`wide_skipped`]'s list: lower-case hex prefixes of 8 digits or more. Pure, for testing.
-fn parse_wide_skip(value: Option<&str>) -> Vec<String> {
-    value
-        .unwrap_or("")
-        .split([',', ' ', ';'])
-        .map(|v| v.trim().to_ascii_lowercase().trim_start_matches("0x").to_string())
-        .filter(|v| v.len() >= 8 && v.len() <= 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-        .collect()
-}
-
-/// Whether `digest` in hex starts with one of `list`. Pure, for testing.
-fn digest_listed(list: &[String], digest: &[u8; 16]) -> bool {
-    if list.is_empty() {
-        return false;
-    }
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    list.iter().any(|p| hex.starts_with(p.as_str()))
+    WIDE_SKIPPED.iter().any(|prefix| digest.starts_with(prefix))
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -541,7 +447,6 @@ fn widen(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
-    active_loop_only: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -576,30 +481,6 @@ fn widen(
             .collect();
         if more.is_empty() {
             return r;
-        }
-        if active_loop_only {
-            // Only a single backward branch on the SCC just set by
-            // s_andn2_wrexec_b64. This instruction restricts EXEC to the
-            // unfinished lanes. The guest repeats the loop if *either*
-            // half still has work, while individual vector writes retain
-            // their EXEC predicates.
-            let [latch] = more.as_slice() else {
-                return r;
-            };
-            let block = &p.blocks[*latch];
-            let [.., update, branch] = block.insts.as_slice() else {
-                return r;
-            };
-            if !wide.is_empty()
-                || update.name() != "s_andn2_wrexec_b64"
-                || branch.name() != "s_cbranch_scc1"
-                || !matches!(
-                    block.exit,
-                    ir::Exit::Branch { taken, not_taken } if taken <= *latch && not_taken > *latch
-                )
-            {
-                return r;
-            }
         }
         wide.extend(more);
     }
@@ -870,8 +751,6 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 #[cfg(test)]
 mod tests {
     use super::bitcode::Attr;
-    use super::lower::LOOP_LIMIT;
-    use super::parse_loop_limit;
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.
@@ -991,34 +870,6 @@ mod tests {
         assert!(!low.contains("dx.op.unary.f32(i32 7"));
     }
 
-    #[test]
-    fn the_loop_limit_switch_parses_or_falls_back() {
-        assert_eq!(parse_loop_limit(None), LOOP_LIMIT);
-        assert_eq!(parse_loop_limit(Some("4096")), 4096);
-        assert_eq!(parse_loop_limit(Some(" 0x1000 ")), 4096);
-        assert_eq!(parse_loop_limit(Some("1")), 1);
-        for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
-            assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn the_wave_wide_skip_list_matches_digest_prefixes_only() {
-        let digest = [
-            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0, 0, 0, 0, 0, 0, 0, 0x42,
-        ];
-        assert!(parse_wide_skip(None).is_empty());
-        assert!(!digest_listed(&parse_wide_skip(None), &digest));
-        // too short, not hex, or too long: ignored
-        assert!(parse_wide_skip(Some("0123,zz234567,0123456789abcdef0000000000000000042")).is_empty());
-        let list = parse_wide_skip(Some(" 0x012345AB , ffffffff;89abcdef"));
-        assert_eq!(list, ["012345ab", "ffffffff", "89abcdef"]);
-        assert!(!digest_listed(&list, &digest));
-        assert!(digest_listed(&parse_wide_skip(Some("ffffffff,0X01234567")), &digest));
-        // a prefix, not anywhere in the digest
-        assert!(!digest_listed(&parse_wide_skip(Some("89abcdef")), &digest));
-        assert!(digest_listed(&parse_wide_skip(Some("0123456789abcdef0000000000000042")), &digest));
-    }
     use super::container::SigElement;
     use super::shader::Shader;
     use super::*;

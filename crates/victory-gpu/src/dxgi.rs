@@ -227,17 +227,24 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The size of the display the console reports: 2560x1440 with the 1440p
-/// output (`VICTORY_RENDER_1080P=1`: the runner set `VICTORY_DISPLAY_MODE` to
-/// that for it, as a console reports the television it is plugged into),
-/// else 3840x2160.
+/// The display size the runner asked for ([`set_display_size`]).
+static ASKED_SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// Sets the size of the display the console reports, before the title
+/// starts: the runner's 1440p output of the Series X profile.
+pub fn set_display_size(width: u32, height: u32) {
+    let _ = ASKED_SIZE.set((width, height));
+}
+
+/// The size of the display the console reports: what the runner set
+/// ([`set_display_size`]), as a console reports the television it is
+/// plugged into, else 3840x2160.
 /// shortcut: not yet the host display's own size by default; make it so
 /// once a title is seen to render for the mode it is given.
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let native_1440p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
-        let size = if native_1440p { (2560, 1440) } else { (3840, 2160) };
+        let size = ASKED_SIZE.get().copied().unwrap_or((3840, 2160));
         tracing::info!(width = size.0, height = size.1, "display mode reported to the title");
         size
     })

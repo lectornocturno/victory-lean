@@ -166,14 +166,13 @@ pub struct Resources {
 pub enum BvhNodes {
     /// A buffer of the host: the descriptor is loaded from a table (it is
     /// among [`Resources::descriptors`]), and node pointers count from the
-    /// buffer's start. Its flags are not known to the shader: boxes are
-    /// sorted and triangles return barycentrics, as every descriptor
-    /// the title builds asks.
+    /// buffer's start. Its flags are not known to the shader: triangles
+    /// return barycentrics, as every descriptor the title builds asks.
     Resource,
     /// Title memory by address: the code makes the descriptor from numbers
     /// (the title: the whole address space, or one structure's address in
-    /// dword 0). Dwords 1 and 3, which hold its flags.
-    Memory { word1: u32, word3: u32 },
+    /// dword 0). Dword 3, which holds the triangle return mode.
+    Memory { word3: u32 },
 }
 
 /// Waterfall loops over descriptors that differ between lanes: each pass
@@ -272,10 +271,10 @@ pub fn track(
                         _ => None,
                     };
                     match (word(1), word(3)) {
-                        (Some(Term::Const(word1)), Some(Term::Const(word3)))
+                        (Some(Term::Const(_)), Some(Term::Const(word3)))
                             if word3 >> 28 == crate::bvh::DESCRIPTOR_TYPE =>
                         {
-                            out.bvh.push((site, BvhNodes::Memory { word1, word3 }));
+                            out.bvh.push((site, BvhNodes::Memory { word3 }));
                         }
                         _ => {
                             descriptor(rsrc, Role::Resource)?;

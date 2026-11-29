@@ -1,5 +1,5 @@
-//! Linux only, off unless the runtime turns it on (`VICTORY_NATIVE_REMAP=1`,
-//! `victory-hle` xmem): the title's physical-page views in its pool
+//! Linux only, on once the runtime turns it on (`victory-hle` xmem: under
+//! Wine, with the helper there): the title's physical-page views in its pool
 //! reservations are mapped by the native helper (`mmap(MAP_FIXED|MAP_SHARED)`
 //! of the section's file inside the placeholder Wine reserved once), not by
 //! Wine. Wine then still sees its placeholder there: it refuses

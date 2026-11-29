@@ -53,38 +53,26 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
-    // A 1440p output instead of the Series X's 4K one (`native_1440p`), with
-    // a 1080p scene: the patched image goes to a folder of its own, beside
-    // the stock one.
-    let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
-    // The interface on a 3840x2160 plane of its own over the 1440p scene
-    // (`VICTORY_UI_PLANE=1`, off; with the 1440p output only).
-    let ui_plane = std::env::var("VICTORY_UI_PLANE").as_deref() == Ok("1");
-    if ui_plane && !render_1080p {
-        println!("display        VICTORY_UI_PLANE=1 ignored: it needs the 1440p output");
-    }
-    let images = if render_1080p {
-        anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
-        let (w, h) = native_1440p::prepare(&mut prepared, ui_plane)?;
-        // SAFETY: nothing else runs yet; the title and the display mode list
-        // read these later (the 1440p output's own settings for the GPU and
-        // interface code, not switches of the user's).
-        unsafe {
-            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{}x{}", native_1440p::WIDTH, native_1440p::HEIGHT));
-            std::env::set_var("VICTORY_NATIVE_1440P", "1");
-        }
-        println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
-        if ui_plane {
+    // The Series X profile presents at 2560x1440 instead of the console's
+    // 3840x2160, its scene drawn at 1920x1080 and its interface on a
+    // 3840x2160 plane of its own (`native_1440p`); the patched image goes to
+    // a folder of its own, beside the stock one. The Series S profile runs
+    // the stock image at the console's own mode.
+    let images = match console {
+        Console::SeriesX => {
+            let (w, h) = native_1440p::prepare(&mut prepared)?;
+            // The display mode the title is told of, as a console reports
+            // the television it is plugged into.
+            victory_hle::dxgi::set_display_size(native_1440p::WIDTH, native_1440p::HEIGHT);
+            println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
             println!(
                 "display        interface on its own 3840x2160 plane over the {}x{} scene",
                 native_1440p::WIDTH,
                 native_1440p::HEIGHT
             );
+            cfg.cache_subdir("images/1080p-to-1440p-sdr-ui-plane")?
         }
-        let ui = if ui_plane { "-ui-plane" } else { "" };
-        cfg.cache_subdir(&format!("images/1080p-to-1440p-sdr{ui}"))?
-    } else {
-        cfg.cache_subdir("images")?
+        Console::SeriesS => cfg.cache_subdir("images")?,
     };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;

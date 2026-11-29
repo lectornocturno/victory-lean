@@ -69,9 +69,6 @@ cargo build --locked --profile diag -p victory --features diagnostics
 scripts\play.ps1 -Exe <path of your copy's executable>
 ```
 
-`scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
-something is wrong.
-
 Before the first run, ahead of time (both can be stopped and go on later):
 
 ```powershell
@@ -87,15 +84,15 @@ described in a comment where it is read.
 
 In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).
 
-- **List calls are written down, not carried out, on the title's threads**
-  (`VICTORY_THIN`): eight threads of ours translate them.
-- **Submissions are prepared by a thread of ours and joined**
-  (`VICTORY_ASYNC_SUBMIT`, `VICTORY_JOIN_PARTS`), with what can be spread over
-  threads spread: refreshes, compares (AVX2), descriptor records, landings.
+- **List calls are written down, not carried out, on the title's threads**:
+  eight threads of ours translate them.
+- **Submissions are prepared by a thread of ours and joined**, with what can be
+  spread over threads spread: refreshes, compares (AVX2), descriptor records,
+  landings.
 - **What shaders wrote comes back beside the write guards**, by the dwords that
-  changed, on a thread of its own (`VICTORY_RELAY`).
+  changed, on a thread of its own.
 - **Buffer fills that need bytes still on the card are done on the card**
-  (`VICTORY_CARD_STEPS`) instead of waiting for it.
+  instead of waiting for it.
 - **The title's writes are caught more cheaply**: one view opened at a fault,
   blocks that rest, places in the title's code that look before they write.
 - **Textures go up on a copy queue of their own** and a slot shows one only after
