@@ -9,7 +9,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-use crate::compare::{Comparison, compare_dirs, db, read_floor};
+use crate::compare::{Comparison, REFERENCE_DB, compare_dirs, db, read_floor, read_reference_db};
 
 /// One entry of the known-failure list.
 #[derive(Clone, Debug, Deserialize)]
@@ -83,6 +83,9 @@ pub struct Options {
     pub out: PathBuf,
     /// Play attempts per capture when the card is lost (at least 1).
     pub attempts: u32,
+    /// The reference threshold (dB) for every capture; `None`: the
+    /// capture's `reference-db.txt`, else [`REFERENCE_DB`].
+    pub reference_db: Option<f64>,
 }
 
 /// Exit codes of a player whose card was lost: the core's device-removed
@@ -159,7 +162,7 @@ fn fresh_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))
 }
 
-fn compared(kind: &str, cmp: &Result<Comparison>, floor: f64) -> [(String, Outcome, String); 2] {
+fn compared(kind: &str, cmp: &Result<Comparison>, floor: f64, note: &str) -> [(String, Outcome, String); 2] {
     match cmp {
         Err(e) => [
             (format!("{kind}.presents"), Outcome::Fail, format!("{e:#}")),
@@ -169,7 +172,7 @@ fn compared(kind: &str, cmp: &Result<Comparison>, floor: f64) -> [(String, Outco
             (
                 format!("{kind}.presents"),
                 if c.presents_pass(floor) { Outcome::Pass } else { Outcome::Fail },
-                c.present_detail(floor),
+                format!("{note}; {}", c.present_detail(floor)),
             ),
             (
                 format!("{kind}.checksums"),
@@ -184,20 +187,45 @@ fn compared(kind: &str, cmp: &Result<Comparison>, floor: f64) -> [(String, Outco
     }
 }
 
-/// The checks of one capture whose player output is already in `out`.
-pub fn check_capture(capture: &Path, out: &Path, played: (bool, String), last: Option<&Path>, known: &[Known]) -> Result<Vec<CheckResult>> {
+/// The checks of one capture whose player output is already in `out`:
+/// against the reference with a sanity threshold (`reference_db`, else the
+/// capture's `reference-db.txt`, else [`REFERENCE_DB`]) over the presents
+/// the play produced; against the last good run with the capture's floor
+/// (`floor.txt`; none = exact).
+pub fn check_capture(
+    capture: &Path,
+    out: &Path,
+    played: (bool, String),
+    last: Option<&Path>,
+    known: &[Known],
+    reference_db: Option<f64>,
+) -> Result<Vec<CheckResult>> {
     let name = capture_name(capture);
     let floor = read_floor(capture)?;
     let floor_note = floor.map_or("floor exact (no floor.txt)".into(), |f| format!("floor {} dB", db(f)));
     let floor = floor.unwrap_or(f64::INFINITY);
+    let reference_db = match reference_db {
+        Some(v) => v,
+        None => read_reference_db(capture)?.unwrap_or(REFERENCE_DB),
+    };
     let mut rows = vec![(
         "play".to_owned(),
         if played.0 { Outcome::Pass } else { Outcome::Fail },
         played.1,
     )];
-    rows.extend(compared("reference", &compare_dirs(out, &capture.join("reference")), floor));
+    let mut reference = compare_dirs(out, &capture.join("reference"));
+    let mut reference_note = format!("threshold {} dB", db(reference_db));
+    if let Ok(c) = &mut reference {
+        let unplayed = c.retain_played();
+        if unplayed > 0 {
+            reference_note += &format!(", {unplayed} reference present(s) not played");
+        }
+    }
+    rows.extend(compared("reference", &reference, reference_db, &reference_note));
     match last.map(|l| l.join(&name)) {
-        Some(dir) if dir.join("presents.tsv").exists() => rows.extend(compared("last", &compare_dirs(out, &dir), floor)),
+        Some(dir) if dir.join("presents.tsv").exists() => {
+            rows.extend(compared("last", &compare_dirs(out, &dir), floor, &floor_note));
+        }
         _ => {
             for check in ["last.presents", "last.checksums"] {
                 rows.push((check.into(), Outcome::Skip, "no last good run".into()));
@@ -207,9 +235,6 @@ pub fn check_capture(capture: &Path, out: &Path, played: (bool, String), last: O
     Ok(rows
         .into_iter()
         .map(|(check, outcome, mut detail)| {
-            if check.ends_with(".presents") {
-                detail = format!("{floor_note}; {detail}");
-            }
             let entry = find_known(known, capture, &check);
             let outcome = match (outcome, entry) {
                 (Outcome::Fail, Some(k)) => Outcome::Known(k.reason.clone()),
@@ -250,7 +275,7 @@ pub fn run(options: &Options) -> Result<Bench> {
             played = (ok, if attempt > 1 { format!("{detail} (attempt {attempt})") } else { detail });
             break;
         }
-        results.extend(check_capture(capture, &out, played, options.last.as_deref(), &options.known)?);
+        results.extend(check_capture(capture, &out, played, options.last.as_deref(), &options.known, options.reference_db)?);
     }
     let bench = Bench { results };
     std::fs::write(options.out.join("bench-result.tsv"), bench.tsv())?;

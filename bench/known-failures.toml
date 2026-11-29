@@ -15,3 +15,10 @@
 #
 # Hard rule: reasons name no game data (no addresses, offsets, strings or
 # shader names); counts and check names are fine.
+
+# Known, not listed (tbench has no per-entry player options, and an entry for
+# check "play" would also hide a failing frame-1 play):
+#   capture house6, check "play" with the player given `--frames all`: the
+#   play loses the card after present 1. The player runs the title's queues
+#   one after another where the title ran them side by side; unsolved. The
+#   bench plays window frame 1 only (tplay's default).

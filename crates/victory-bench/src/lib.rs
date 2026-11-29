@@ -209,7 +209,7 @@ mod tests {
         images[2].data.iter_mut().for_each(|v| *v = 0);
         write_play(&out, &images, None);
 
-        let none = bench::check_capture(&capture, &out, (true, "exit 0".into()), None, &[]).unwrap();
+        let none = bench::check_capture(&capture, &out, (true, "exit 0".into()), None, &[], None).unwrap();
         let by = |rows: &[bench::CheckResult], c: &str| rows.iter().find(|r| r.check == c).unwrap().outcome.clone();
         assert_eq!(by(&none, "play"), Outcome::Pass);
         assert_eq!(by(&none, "reference.presents"), Outcome::Fail);
@@ -220,16 +220,54 @@ mod tests {
             "[[known]]\ncapture = \"cap-a\"\ncheck = \"reference.presents\"\nreason = \"history effect\"\n",
         )
         .unwrap();
-        let rows = bench::check_capture(&capture, &out, (true, "exit 0".into()), None, &known).unwrap();
+        let rows = bench::check_capture(&capture, &out, (true, "exit 0".into()), None, &known, None).unwrap();
         assert_eq!(by(&rows, "reference.presents"), Outcome::Known("history effect".into()));
         let b = bench::Bench { results: rows };
         assert_eq!(b.unknown_failures(), 0);
         assert!(b.tsv().contains("cap-a\treference.presents\tknown\t"));
 
         // The same entry does not cover a failing play.
-        let rows = bench::check_capture(&capture, &out, (false, "exit 3".into()), None, &known).unwrap();
+        let rows = bench::check_capture(&capture, &out, (false, "exit 3".into()), None, &known, None).unwrap();
         assert_eq!(by(&rows, "play"), Outcome::Fail);
         assert_eq!(bench::Bench { results: rows }.unknown_failures(), 1);
+    }
+
+    /// The reference is checked with the sanity threshold over the presents
+    /// the play produced; the last good run with the floor (exact here).
+    #[test]
+    fn reference_uses_the_threshold_and_last_the_floor() {
+        let t = tempfile::tempdir().unwrap();
+        let capture = t.path().join("cap-r");
+        write_play(&capture.join("reference"), &clean(), None);
+        // A play of the first present only, off by noise (well above 30 dB).
+        let out = t.path().join("out");
+        write_play(&out, &[noisy(&clean()[0], 7)], None);
+        let last = t.path().join("last");
+        write_play(&last.join("cap-r"), &clean()[..1], None);
+        let by = |rows: &[bench::CheckResult], c: &str| rows.iter().find(|r| r.check == c).unwrap().clone();
+
+        let rows = bench::check_capture(&capture, &out, (true, "exit 0".into()), Some(&last), &[], None).unwrap();
+        let reference = by(&rows, "reference.presents");
+        assert_eq!(reference.outcome, Outcome::Pass, "{}", reference.detail);
+        assert!(reference.detail.contains("threshold 30.00 dB, 2 reference present(s) not played"), "{}", reference.detail);
+        // No floor.txt: the last run must be exact, and noise is not.
+        let last_row = by(&rows, "last.presents");
+        assert_eq!(last_row.outcome, Outcome::Fail);
+        assert!(last_row.detail.starts_with("floor exact"), "{}", last_row.detail);
+
+        // A threshold above the noise fails the reference: per capture, then
+        // overridden for the run.
+        std::fs::write(compare::reference_db_file(&capture), "# test\n90\n").unwrap();
+        let rows = bench::check_capture(&capture, &out, (true, "exit 0".into()), Some(&last), &[], None).unwrap();
+        assert_eq!(by(&rows, "reference.presents").outcome, Outcome::Fail);
+        let rows = bench::check_capture(&capture, &out, (true, "exit 0".into()), Some(&last), &[], Some(30.0)).unwrap();
+        assert_eq!(by(&rows, "reference.presents").outcome, Outcome::Pass);
+
+        // A play with no presents fails the reference.
+        let empty = t.path().join("empty");
+        write_play(&empty, &[], None);
+        let rows = bench::check_capture(&capture, &empty, (true, "exit 0".into()), None, &[], None).unwrap();
+        assert_eq!(by(&rows, "reference.presents").outcome, Outcome::Fail);
     }
 
     #[test]
@@ -267,6 +305,7 @@ mod tests {
             last: None,
             out: t.path().join("run1"),
             attempts: 3,
+            reference_db: None,
         };
         let first = bench::run(&options).unwrap();
         assert_eq!(first.unknown_failures(), 1, "{}", first.report());
@@ -314,6 +353,7 @@ mod tests {
             last: None,
             out: t.join("run"),
             attempts: 3,
+            reference_db: None,
         };
         let b = bench::run(&options).unwrap();
         assert_eq!(b.unknown_failures(), 0, "{}", b.report());
