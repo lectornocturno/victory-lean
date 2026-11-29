@@ -217,6 +217,10 @@ struct Player {
     card: Vec<(u64, u64)>,
     keep_card_writes: bool,
     serial: bool,
+    /// Releases recorded during the pre-roll, played after its replay.
+    preroll_releases: Vec<(Call, Return)>,
+    /// References the play took for an object beyond its making.
+    extra_refs: HashMap<u64, u32>,
     /// Calls of the pre-roll frame (with their returns), in return order.
     preroll: Vec<(Call, Return)>,
     /// Upload memory this play's core handed out, by the AllocateUploadX
@@ -593,7 +597,7 @@ impl Player {
             }
             ("allocator", "SetAllocationCallbackX") => return self.skip(&key, "a title callback"),
             ("fence", "SetEventOnCompletion") => return self.skip(&key, "a title event"),
-            (_, "Release") => return self.release(&key, m, &c),
+            (_, "Release") => return self.release(&key, m, &c, &r),
             _ => {}
         }
         if let Err(Skip(why)) = self.generic(&key, m, &c, &r) {
@@ -601,12 +605,17 @@ impl Player {
         }
     }
 
-    fn release(&mut self, key: &str, m: &Method, c: &Call) {
+    fn release(&mut self, key: &str, m: &Method, c: &Call, r: &Return) {
         let rec = c.args.first().copied().unwrap_or(0);
         let Some(this) = self.obj(rec).filter(|&t| t != 0) else {
             return self.skip(key, "object not made");
         };
-        let times = if OWNED.contains(&m.family) { 64 } else { 1 };
+        // A release that did not free it in the run: one reference, as the
+        // title gave back. One that freed it: the references the play took
+        // for it (made, and handed out again by the journal's calls), never
+        // more: the core's own references keep what its work still uses.
+        let freeing = r.rax as u32 == 0;
+        let times = if !freeing || !OWNED.contains(&m.family) { 1 } else { 1 + self.extra_refs.remove(&this).unwrap_or(0) };
         for _ in 0..times {
             let args = [this; 16];
             // SAFETY: a live object of the core; slot 2 is its Release.
@@ -615,7 +624,9 @@ impl Player {
                 break;
             }
         }
-        self.objs.remove(&rec);
+        if freeing {
+            self.objs.remove(&rec);
+        }
         *self.counts.played.entry(key.to_owned()).or_default() += 1;
         self.calls_played += 1;
     }
@@ -806,6 +817,11 @@ impl Player {
                 let len = self.res_size.get(&c.args[0]).copied().unwrap_or(1);
                 self.range(rec, new, len);
             } else {
+                // Handed out again (an interface asked for): one more
+                // reference the title gives back unrecorded.
+                if self.objs.get(&rec) == Some(&new) {
+                    *self.extra_refs.entry(new).or_default() += 1;
+                }
                 self.objs.insert(rec, new);
                 // Sizes the player maps addresses with.
                 match m.name {
@@ -923,6 +939,9 @@ impl Player {
             }
         }
         self.counts.preroll = (total as u64, played, lists.len() as u64);
+        for (c, r) in std::mem::take(&mut self.preroll_releases) {
+            self.exec(c, r);
+        }
     }
 
     /// The start image of window `w`: title memory as it was, the fences'
@@ -1478,6 +1497,8 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         card: Vec::new(),
         uploads: HashMap::new(),
         preroll: Vec::new(),
+        preroll_releases: Vec::new(),
+        extra_refs: HashMap::new(),
         keep_card_writes: o.keep_card_writes,
         serial: o.serial,
         folder,
@@ -1522,6 +1543,8 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     let mut last_report = Instant::now();
     let mut last_progress = Instant::now();
     let mut t_image = 0u128;
+    let mut image_loaded = false;
+    let mut open_lists: Option<Vec<(u64, u8, u64)>> = None;
     while let Some((_, r)) = rd.next() {
         let Ok(r) = r else {
             p.counts.memory_failures += 0;
@@ -1543,6 +1566,12 @@ pub(crate) fn play(o: Options) -> Result<bool> {
                     p.preroll.push((c, r));
                     continue;
                 }
+                // Releases during the pre-roll wait for its lists' replay:
+                // in the run those lists named the objects before they went.
+                if !p.preroll.is_empty() && p.methods.get(c.ix as usize).and_then(|e| e.1).is_some_and(|m| m.name == "Release") {
+                    p.preroll_releases.push((c, r));
+                    continue;
+                }
                 p.exec(c, r);
             }
             Record::Note(n) => p.note(n.thread, n.kind, [n.a, n.b, n.c, n.d]),
@@ -1550,14 +1579,24 @@ pub(crate) fn play(o: Options) -> Result<bool> {
                 let t = Instant::now();
                 p.load_image(i.window)?;
                 t_image = t.elapsed().as_millis();
+                image_loaded = true;
+                if let Some(lists) = open_lists.take() {
+                    p.replay_preroll(&lists);
+                }
             }
             Record::Writes(ref w) => {
                 let seq = w.call_seq;
                 p.before.entry(seq).or_default().push(r);
             }
             Record::Open(ref open) => {
-                let lists = open.lists.clone();
-                p.replay_preroll(&lists);
+                // After the start image: the lists' calls name its slots and
+                // memory.
+                if image_loaded {
+                    let lists = open.lists.clone();
+                    p.replay_preroll(&lists);
+                } else {
+                    open_lists = Some(open.lists.clone());
+                }
             }
             Record::Uploads(ref u) => {
                 let seq = u.call_seq;
