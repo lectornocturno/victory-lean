@@ -863,7 +863,9 @@ impl Player {
             // committed (a commit in a reservation commits again).
             12 if v[2] as u32 & 0x4000 == 0 => {
                 let ok = if placeholder(v[2] as u32) {
-                    v[2] >> 63 == 0 || xmem::player_pool(v[0] as usize, v[1] as usize)
+                    const PAGES_64K: u32 = 0x2000_0000 | 0x40_0000;
+                    let raw = v[2] as u32 & PAGES_64K != PAGES_64K;
+                    v[2] >> 63 == 0 || xmem::player_pool(v[0] as usize, v[1] as usize, raw)
                 } else {
                     xmem::player_reserve(v[0] as usize, v[1] as usize)
                 };
@@ -1473,7 +1475,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     let mut pools_ok = 0;
     // Format 2 reserves them in order with the rest (notes `reserved`).
     for &(s, e) in first.pools.iter().filter(|_| !first.reserved_notes) {
-        if xmem::player_pool(s as usize, (e - s) as usize) {
+        if xmem::player_pool(s as usize, (e - s) as usize, false) {
             pools_ok += 1;
             p.held.push((s, e));
         }

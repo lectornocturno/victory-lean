@@ -1517,9 +1517,11 @@ pub fn player_reserve(at: usize, len: usize) -> bool {
     true
 }
 
-/// The player: a pool of 64 KiB pages (a placeholder) at the title's
-/// address, its views mapped later by [`XMemMapPhysicalPages`].
-pub fn player_pool(at: usize, len: usize) -> bool {
+/// The player: a placeholder at the title's address, its views mapped
+/// later by [`XMemMapPhysicalPages`]: a pool of 64 KiB pages (`raw` false),
+/// or a plain host placeholder the title asked for itself (`raw`), which
+/// [`XMemVirtualAlloc`] tells the GPU side of as allocated memory.
+pub fn player_pool(at: usize, len: usize, raw: bool) -> bool {
     // SAFETY: a placeholder at a fixed address of our own process.
     let got = unsafe {
         VirtualAlloc2(
@@ -1536,7 +1538,9 @@ pub fn player_pool(at: usize, len: usize) -> bool {
         tracing::warn!(at = format_args!("{at:#x}"), len, error = %std::io::Error::last_os_error(), "player: pool not reserved at its address");
         return false;
     }
-    if native_remap() {
+    if raw {
+        victory_gpu::title_memory_allocated(at, len);
+    } else if native_remap() {
         victory_gpu::native::reserve(at, len);
     }
     true
