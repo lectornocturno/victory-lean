@@ -31,6 +31,7 @@ pub(crate) struct Options {
     pub journal_only: bool,
     pub targets: bool,
     pub keep_card_writes: bool,
+    pub serial: bool,
 }
 
 // One call of the core with sixteen arguments: the first four in both the
@@ -193,6 +194,7 @@ struct Counts {
     objects_elsewhere: u64,
     placed_resources: u64,
     unsettled_presents: u64,
+    unsettled_points: u64,
     /// Textures, subresources preloaded, failed, bytes; flushed buffer bytes.
     preloaded: (u64, u64, u64, u64, u64),
     write_bytes: u64,
@@ -212,6 +214,7 @@ struct Player {
     /// The ranges the run's card wrote before the next CPU-write point.
     card: Vec<(u64, u64)>,
     keep_card_writes: bool,
+    serial: bool,
     /// Upload memory this play's core handed out, by the AllocateUploadX
     /// call's sequence number.
     uploads: HashMap<u64, u64>,
@@ -557,6 +560,11 @@ impl Player {
 
     fn exec(&mut self, c: Call, r: Return) {
         if let Some(list) = self.before.remove(&c.seq) {
+            // The card done with what it was given before the title's
+            // memory changes under it (`--serial`).
+            if self.serial && !victory_hle::settle() {
+                self.counts.unsettled_points += 1;
+            }
             for rec in list {
                 self.apply(rec);
             }
@@ -1283,6 +1291,7 @@ fn summary(
     let _ = writeln!(s, "memory failures\t{}", p.counts.memory_failures);
     let _ = writeln!(s, "start image ms\t{t_image}");
     let _ = writeln!(s, "CPU writes applied\t{} ({:.1} MB; {} runs outside memory the player holds; {:.1} MB the run's card wrote left to this card)", p.counts.writes_applied, p.counts.write_bytes as f64 / 1e6, p.counts.write_refused, p.counts.card_bytes_left as f64 / 1e6);
+    let _ = writeln!(s, "serial\t{} ({} points applied before the card went idle)", o.serial, p.counts.unsettled_points);
     let _ = writeln!(s, "upload memory written\t{:.1} KB", p.counts.upload_bytes as f64 / 1e3);
     let _ = writeln!(s, "resources not at their recorded GPU address\t{} (mapped by range)", p.counts.objects_elsewhere);
     let _ = writeln!(s, "descriptor slots written\t{}", p.counts.slots_written);
@@ -1374,6 +1383,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         card: Vec::new(),
         uploads: HashMap::new(),
         keep_card_writes: o.keep_card_writes,
+        serial: o.serial,
         folder,
         objs: HashMap::new(),
         ranges: BTreeMap::new(),

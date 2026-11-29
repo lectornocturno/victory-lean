@@ -34,6 +34,10 @@ pub(crate) struct Tplay {
     /// wrote (by default those parts are left to this play's card).
     #[arg(long)]
     keep_card_writes: bool,
+    /// Drain the core's line and let the card go idle before each point's
+    /// CPU writes, slots and upload memory are applied.
+    #[arg(long)]
+    serial: bool,
     /// The console the capture's run was (`series-x`: 2560x1440 display).
     #[arg(long, default_value = "series-x")]
     console: String,
@@ -67,7 +71,7 @@ pub(crate) fn run(options: Tplay) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     victory_loader::report_crashes();
-    let ok = play::play(play::Options { capture: options.capture, out: options.out, frames, journal_only: options.journal_only, targets: options.targets, keep_card_writes: options.keep_card_writes })?;
+    let ok = play::play(play::Options { capture: options.capture, out: options.out, frames, journal_only: options.journal_only, targets: options.targets, keep_card_writes: options.keep_card_writes, serial: options.serial })?;
     if !ok {
         bail!("the play did not reach the end without a device error (play.txt)");
     }
