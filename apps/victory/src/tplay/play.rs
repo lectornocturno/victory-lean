@@ -1196,7 +1196,19 @@ impl Player {
         // Textures the card wrote: their texels into the core's host copies.
         let (mut subs, mut sub_failed, mut tex_bytes) = (0u64, 0u64, 0u64);
         let mut first_failures: Vec<String> = Vec::new();
+        // TPLAY_NO_PRELOAD=<title object>[,...] (hex): test-only, those
+        // textures keep what the player's card has (to see whether a
+        // picture is the play's own work or the start image's).
+        let skip: Vec<u64> = std::env::var("TPLAY_NO_PRELOAD")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+            .collect();
         for (t, tex) in img.textures.iter().enumerate() {
+            if skip.contains(&tex.object) {
+                println!("preload skipped (TPLAY_NO_PRELOAD): one texture, {} subresources", tex.subs.len());
+                continue;
+            }
             let Some(new) = self.obj(tex.object).filter(|&n| n != 0) else {
                 sub_failed += tex.subs.len() as u64;
                 continue;
