@@ -111,6 +111,13 @@ subresources, 1.69 GB; 3.4 s, start stall 7.1 s (3.6 s without). Reader: `Image:
    Title fences are waited on as the title did (the capture holds the values).
 5. Output: each present's picture (PNG + hash), optional resource checksums at points, the core's own timing lines.
 
+Player builds are separate from game-run builds: linked at a high image base
+(`EXTRA_RUSTFLAGS="-C link-arg=/BASE:0x7ff700000000" scripts/build-victory.sh <tree> <name> diag`). A game run has
+`victory.exe` at the default base (0x140000000) and title memory starts right after its image, so a player at the
+default base sits on the first pool. `tplay` refuses to play when its image overlaps captured title memory; `tbench`
+refuses a default-base exe; game runs keep the default base. The wrapper `p1/tplay.sh` (lock, 4070 filters, memory
+cap, card-lost watch) runs from a scratch folder so vkd3d-proton's pipeline cache never lands in a source tree.
+
 ## Bench tools on top
 
 - **Compare** `victory tcompare <a> <b>`: per present exact hash and PSNR; per checkpoint resource checksums;
