@@ -1659,6 +1659,8 @@ fn begin_window(cap: &Capture) {
         flush_textures = stats.flush.textures,
         flush_texture_mb = format_args!("{:.1}", stats.flush.texture_bytes as f64 / 1e6),
         flush_skipped = stats.flush.skipped,
+        flush_stale_pages = stats.flush.stale_pages,
+        flush_heap_card_dwords = stats.flush.heap_card_dwords,
         flush_ms = format_args!("{:.1}", stats.flush.us as f64 / 1e3),
         idle,
         rounds,
@@ -1688,11 +1690,13 @@ fn summary(cap: &Capture, out: &mut Out) {
         let fl = i.flush;
         let _ = writeln!(
             s,
-            "flush: {} copies looked at ({:.1} MB), {} pages differ ({:.1} MB); {} textures ({:.1} MB); {} not read; {:.1} ms",
+            "flush: {} copies looked at ({:.1} MB), {} pages the card wrote ({:.1} MB); {} pages of PC-memory copies differ (stale or written, not stored); {} card-written dwords in descriptor heaps (not stored); {} textures ({:.1} MB); {} not read; {:.1} ms",
             fl.buffers,
             fl.buffer_bytes as f64 / 1e6,
             fl.buffer_pages,
             fl.buffer_pages as f64 * 4096.0 / 1e6,
+            fl.stale_pages,
+            fl.heap_card_dwords,
             fl.textures,
             fl.texture_bytes as f64 / 1e6,
             fl.skipped,

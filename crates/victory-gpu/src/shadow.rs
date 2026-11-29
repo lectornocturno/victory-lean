@@ -4380,6 +4380,21 @@ impl Shadow {
     pub(crate) fn tcapture_mapped(&self) -> Option<*const u8> {
         self.card.is_none().then_some(self.data.cast_const())
     }
+
+    /// For the flush, of a copy in the card's memory: its CPU side (what the
+    /// card side was last known to hold, or newer where `dirty` says), and
+    /// the offsets changed on the CPU side not sent to the card yet.
+    pub(crate) fn tcapture_card_reference(&self) -> Option<(*const u8, Vec<(usize, usize)>)> {
+        let card = self.card.as_ref()?;
+        let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Some((self.data.cast_const(), dirty))
+    }
+
+    /// For the flush's log: a copy of memory outside buffers, reached by
+    /// address.
+    pub(crate) fn tcapture_window(&self) -> bool {
+        self.window
+    }
 }
 
 /// Copies of title memory outside buffers, by (start, length).

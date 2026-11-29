@@ -93,9 +93,9 @@ one of them); 7 descriptor heaps (object, kind u32, count u32, flags u32, increm
 memory bytes); 11 unreadable ranges (at, len, reason u32); 12 texture (milestone 3, below). Unknown tags: skip.
 
 Descriptor heap memory travels as slots only: no memory chunk (any origin) and no WRITES run covers a 4 KiB page
-that holds any of a descriptor heap (edge pages included). Milestone 3 (flush), in the image after the memory chunks: memory chunks of origin 3 = buffer pages where the old
-core's host copy (copies shaders were declared to write, and copies reached by address) differs from title memory
-after the settle; apply after the others. Chunk 12, one per texture the old core never fills from title memory
+that holds any of a descriptor heap (edge pages included). Milestone 3 (flush), in the image after the memory chunks: memory chunks of origin 3 = title pages with the dwords the card wrote and title memory
+does not have yet, overlaid (from copies in the card's memory: card side against CPU side, minus what the CPU side has
+newer; copies in the PC's memory cannot tell stale from written and are not used); apply after the others. Chunk 12, one per texture the old core never fills from title memory
 (render target, depth, unordered access) that has a host copy: object u64, title format u32, host format u32,
 dimension u32, width u64, height u32, depth/array u32, mips u32, base u32 (title level of host level 0), nsub u32;
 nsub × (level (title's), slice, plane, width, height, depth, row_bytes, rows per slice, 0, bytes u64); then each
