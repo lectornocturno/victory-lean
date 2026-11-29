@@ -197,6 +197,7 @@ struct Counts {
     unsettled_points: u64,
     fence_wait_us: u64,
     fence_timeouts: u64,
+    token_bytes_left: u64,
     /// Pre-roll calls kept, replayed; lists named open.
     preroll: (u64, u64, u64),
     /// Textures, subresources preloaded, failed, bytes; flushed buffer bytes.
@@ -227,6 +228,9 @@ struct Player {
     preroll_releases: Vec<(Call, Return, u64)>,
     /// Descriptor heaps: where the run had them and where the play has them.
     heap_ranges: Vec<(u64, u64)>,
+    /// Card-written tokens (see [`First::value_targets`]): CPU writes leave
+    /// them to this play's card.
+    value_targets: Vec<(u64, u64)>,
     /// Memory waits played: address, comparison, reference, 64-bit, frame.
     value_waits: Vec<(u64, u32, u64, bool, u32)>,
     /// References the play took for an object beyond its making.
@@ -277,12 +281,18 @@ struct First {
     allocated: Vec<(u64, u64)>,
     heap_start: HashMap<u64, u64>,
     reserved_notes: bool,
+    /// Where list commands write values from the card (fence-like
+    /// tokens other work waits on).
+    value_targets: Vec<(u64, u64)>,
 }
 
 fn first_pass(path: &Path) -> Result<First> {
     let mut rd = read::open(path).map_err(anyhow::Error::msg)?;
     let ix = |key: &str| rd.methods.iter().position(|m| m.0 == key).map(|i| i as u16);
     let create = ix("device.14 CreateDescriptorHeap");
+    let value32 = ix("list.69 WriteValueBottomOfPipe32X");
+    let value64 = ix("list.70 WriteValueBottomOfPipe64X");
+    let mut value_targets: Vec<(u64, u64)> = Vec::new();
     let start = ix("descriptor_heap.9 GetCPUDescriptorHandleForHeapStart");
     let mut views: Vec<(u64, u64)> = Vec::new();
     let mut allocated = Vec::new();
@@ -297,6 +307,12 @@ fn first_pass(path: &Path) -> Result<First> {
             Record::Note(n) if n.kind == 9 => views.push((n.a, n.b)),
             Record::Note(n) if n.kind == 1 => allocated.push((n.a, n.a + n.b)),
             Record::Note(n) if n.kind == 12 && n.c as u32 & 0x4000 == 0 => reserved.push((n.a, n.b, placeholder(n.c as u32), n.c >> 63 != 0)),
+            Record::Call(c) if (Some(c.ix) == value32 || Some(c.ix) == value64) && c.args.len() > 1 => {
+                let len = if Some(c.ix) == value64 { 8 } else { 4 };
+                if !value_targets.contains(&(c.args[1], len)) {
+                    value_targets.push((c.args[1], len));
+                }
+            }
             Record::Call(c) if Some(c.ix) == create || Some(c.ix) == start => {
                 waiting.insert(c.seq, (c.ix, c.args.first().copied().unwrap_or(0)));
             }
@@ -311,7 +327,7 @@ fn first_pass(path: &Path) -> Result<First> {
                     }
                 }
             }
-            Record::Mark(m) if m.kind == MARK_START => break,
+            Record::Mark(m) if m.kind == MARK_START => {}
             _ => {}
         }
     }
@@ -319,7 +335,7 @@ fn first_pass(path: &Path) -> Result<First> {
         // Format 2: every reservation named.
         let pools = reserved.iter().filter(|r| r.2 && r.3).map(|r| (r.0, r.0 + r.1)).collect();
         let allocated = reserved.iter().filter(|r| !r.2).map(|r| (r.0, r.0 + r.1)).collect();
-        return Ok(First { pools, allocated, heap_start, reserved_notes: true });
+        return Ok(First { pools, allocated, heap_start, reserved_notes: true, value_targets });
     }
     // Pools: runs of views no more than 1 GiB apart, on 2 MiB bounds.
     views.sort_unstable();
@@ -341,7 +357,7 @@ fn first_pass(path: &Path) -> Result<First> {
         }
     }
     pools.retain(|p| p.1 > p.0);
-    Ok(First { pools, allocated, heap_start, reserved_notes: false })
+    Ok(First { pools, allocated, heap_start, reserved_notes: false, value_targets })
 }
 
 impl Player {
@@ -1222,6 +1238,34 @@ impl Player {
                             parts.push((from, len));
                         }
                     }
+                    // Tokens the card writes (memory waits watch them): this
+                    // play's card writes them; the run's values would undo
+                    // or run ahead of it.
+                    let parts: Vec<(u64, u64)> = parts
+                        .into_iter()
+                        .flat_map(|(a, e)| {
+                            let mut out = Vec::new();
+                            let mut from = a;
+                            let mut cuts: Vec<(u64, u64)> = self
+                                .value_targets
+                                .iter()
+                                .filter(|&&(t, l)| t < at + e && t + l > at + a)
+                                .map(|&(t, l)| (t.max(at + a) - at, (t + l).min(at + e) - at))
+                                .collect();
+                            cuts.sort_unstable();
+                            for (cs, ce) in cuts {
+                                if cs > from {
+                                    out.push((from, cs));
+                                }
+                                self.counts.token_bytes_left += ce - cs;
+                                from = from.max(ce);
+                            }
+                            if from < e {
+                                out.push((from, e));
+                            }
+                            out
+                        })
+                        .collect();
                     for (a, e) in parts {
                         let (copied, clipped) = self.copy_clipped(at + a, to + a, &b[a as usize..e as usize]);
                         self.counts.write_bytes += copied;
@@ -1527,6 +1571,7 @@ fn summary(
     let _ = writeln!(s, "start image ms\t{t_image}");
     let _ = writeln!(s, "CPU writes applied\t{} ({:.1} MB; {} runs outside memory the player holds; {:.1} MB the run's card wrote left to this card)", p.counts.writes_applied, p.counts.write_bytes as f64 / 1e6, p.counts.write_refused, p.counts.card_bytes_left as f64 / 1e6);
     let _ = writeln!(s, "title fence waits\t{} ms waited, {} not reached in 10 s", p.counts.fence_wait_us / 1000, p.counts.fence_timeouts);
+    let _ = writeln!(s, "card-written tokens left to this card\t{} bytes of CPU writes ({} token places)", p.counts.token_bytes_left, p.value_targets.len());
     let _ = writeln!(s, "serial\t{} ({} points applied before the card went idle)", o.serial, p.counts.unsettled_points);
     let (pt, pp, pl) = p.counts.preroll;
     let _ = writeln!(s, "pre-roll\t{pt} calls kept, {pp} replayed for {pl} lists open at the window's start");
@@ -1629,6 +1674,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         preroll: Vec::new(),
         preroll_releases: Vec::new(),
         heap_ranges: Vec::new(),
+        value_targets: first.value_targets.clone(),
         extra_refs: HashMap::new(),
         value_waits: Vec::new(),
         keep_card_writes: o.keep_card_writes,
