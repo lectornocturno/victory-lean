@@ -195,6 +195,8 @@ struct Counts {
     placed_resources: u64,
     unsettled_presents: u64,
     unsettled_points: u64,
+    fence_wait_us: u64,
+    fence_timeouts: u64,
     /// Pre-roll calls kept, replayed; lists named open.
     preroll: (u64, u64, u64),
     /// Textures, subresources preloaded, failed, bytes; flushed buffer bytes.
@@ -602,13 +604,47 @@ impl Player {
                 return self.skip(&key, "frame pacing (answered from the capture)");
             }
             ("allocator", "SetAllocationCallbackX") => return self.skip(&key, "a title callback"),
-            ("fence", "SetEventOnCompletion") => return self.skip(&key, "a title event"),
+            // The title waited here (an event, or polling) until the card
+            // reached a value: the play waits the same, so that what it
+            // does next (a CPU signal another queue waits on, memory it
+            // writes) does not run ahead of the card.
+            ("fence", "SetEventOnCompletion") => {
+                let value = c.args.get(1).copied().unwrap_or(0);
+                return self.wait_fence(&key, c.args.first().copied().unwrap_or(0), value);
+            }
+            ("fence", "GetCompletedValue") => {
+                return self.wait_fence(&key, c.args.first().copied().unwrap_or(0), r.rax);
+            }
             (_, "Release") => return self.release(&key, m, &c, &r),
             _ => {}
         }
         if let Err(Skip(why)) = self.generic(&key, m, &c, &r) {
             self.skip(&key, &why);
         }
+    }
+
+    /// Waits until the play's fence for `rec` has reached `value` (10 s at
+    /// most: a value the play never reaches is counted).
+    fn wait_fence(&mut self, key: &str, rec: u64, value: u64) {
+        let Some(fence) = self.obj(rec).filter(|&f| f != 0) else {
+            return self.skip(key, "object not made");
+        };
+        let began = Instant::now();
+        loop {
+            // SAFETY: a fence of the core; slot 8 is GetCompletedValue.
+            let done = unsafe { call(fence, 8, &[]) };
+            if done >= value {
+                break;
+            }
+            if began.elapsed().as_secs() >= 10 {
+                self.counts.fence_timeouts += 1;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        self.counts.fence_wait_us += began.elapsed().as_micros() as u64;
+        *self.counts.played.entry(key.to_owned()).or_default() += 1;
+        self.calls_played += 1;
     }
 
     fn release(&mut self, key: &str, m: &Method, c: &Call, r: &Return) {
@@ -1455,6 +1491,7 @@ fn summary(
     let _ = writeln!(s, "memory failures\t{}", p.counts.memory_failures);
     let _ = writeln!(s, "start image ms\t{t_image}");
     let _ = writeln!(s, "CPU writes applied\t{} ({:.1} MB; {} runs outside memory the player holds; {:.1} MB the run's card wrote left to this card)", p.counts.writes_applied, p.counts.write_bytes as f64 / 1e6, p.counts.write_refused, p.counts.card_bytes_left as f64 / 1e6);
+    let _ = writeln!(s, "title fence waits\t{} ms waited, {} not reached in 10 s", p.counts.fence_wait_us / 1000, p.counts.fence_timeouts);
     let _ = writeln!(s, "serial\t{} ({} points applied before the card went idle)", o.serial, p.counts.unsettled_points);
     let (pt, pp, pl) = p.counts.preroll;
     let _ = writeln!(s, "pre-roll\t{pt} calls kept, {pp} replayed for {pl} lists open at the window's start");
@@ -1724,6 +1761,13 @@ pub(crate) fn play(o: Options) -> Result<bool> {
                 p.calls_played
             );
         }
+    }
+    // TPLAY_HOLD=<s>: stay that long after the last call (to see whether
+    // the card is still at work on what the play gave it).
+    if let Some(h) = std::env::var("TPLAY_HOLD").ok().and_then(|v| v.parse::<u64>().ok()) {
+        println!("holding {h} s after the last call");
+        std::thread::sleep(std::time::Duration::from_secs(h));
+        println!("held {h} s: the card {}", if victory_hle::settle() { "is idle" } else { "is not idle" });
     }
     // Let the core finish what it was given: every present played read
     // back (the core presents from its own thread).
