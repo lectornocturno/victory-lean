@@ -63,6 +63,11 @@ struct Switches {
     /// `TPLAY_NO_HEAP_DATA`: the capture's other heap page data left out
     /// (as a capture from before it plays).
     no_heap_data: bool,
+    /// `TPLAY_COMPARE_TEXTURES=<n>`: before the n-th present of the
+    /// window, every texture of the start image (its first subresource)
+    /// is read back and compared with the image's texels: which targets
+    /// the play's own frame left unlike the run's frame before.
+    compare_textures: u32,
     /// `TPLAY_NULL_BYTES`: slots the capture holds as no descriptor get
     /// the 16 bytes it kept of them written raw.
     null_bytes: bool,
@@ -91,6 +96,7 @@ impl Switches {
             preroll_views: open_before_image || set("TPLAY_PREROLL_VIEWS"),
             slots_ahead: !set("TPLAY_NO_SLOTS_AHEAD"),
             null_bytes: set("TPLAY_NULL_BYTES"),
+            compare_textures: std::env::var("TPLAY_COMPARE_TEXTURES").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             heap_data_ahead: set("TPLAY_HEAP_DATA_AHEAD"),
             no_heap_data: set("TPLAY_NO_HEAP_DATA"),
             skip_draws: std::env::var("TPLAY_SKIP_DRAWS")
@@ -122,6 +128,7 @@ impl Switches {
             ("TPLAY_NO_SLOTS_AHEAD", !self.slots_ahead),
             ("TPLAY_SKIP_DRAWS", !self.skip_draws.is_empty()),
             ("TPLAY_NULL_BYTES", self.null_bytes),
+            ("TPLAY_COMPARE_TEXTURES", self.compare_textures != 0),
             ("TPLAY_HEAP_DATA_AHEAD", self.heap_data_ahead),
             ("TPLAY_NO_HEAP_DATA", self.no_heap_data),
             ("TPLAY_NO_PRELOAD", self.no_preload_targets || !self.no_preload.is_empty()),
@@ -1380,6 +1387,9 @@ impl Player {
         // for that too, and this wait is counted and capped).
         if m.class == schema::Class::Present {
             nest.p.wait_translated("before a present");
+            if nest.p.sw.compare_textures == nest.p.frame + 1 {
+                nest.p.compare_textures();
+            }
         }
         let unsettled = m.class == schema::Class::Present && !victory_hle::settle();
         // SAFETY: the method with arguments built as the title passed them.
@@ -1888,6 +1898,47 @@ impl Player {
             }
             Record::HeapData(d) => self.write_heap_data(&d.runs, 1),
             _ => {}
+        }
+    }
+
+    /// `TPLAY_COMPARE_TEXTURES`: one line per texture of the start image:
+    /// how its first subresource in the play now differs from the image's
+    /// (bytes that differ, mean byte difference, zero bytes in each).
+    fn compare_textures(&mut self) {
+        let Ok(img) = read::image(&self.folder, 1) else { return };
+        victory_hle::settle();
+        println!("texcmp\tobject\tformat\tsize\tmips\tdiffer %\tmean diff\tzero % play\tzero % image");
+        for (t, tex) in img.textures.iter().enumerate() {
+            let Some(new) = self.obj(tex.object).filter(|&n| n != 0) else { continue };
+            let Some(sub) = tex.subs.first() else { continue };
+            let Ok(theirs) = img.texture_sub(t, 0) else { continue };
+            let ours = match victory_hle::tcapture::read_texture(new as usize, sub.level, sub.slice, sub.plane) {
+                Ok(o) => o.3,
+                Err(e) => {
+                    println!("texcmp\t{:#x}\t{}\t{}x{}\t{}\tnot read: {e}", tex.object, tex.format, tex.width, tex.height, tex.mips);
+                    continue;
+                }
+            };
+            let n = ours.len().min(theirs.len()).max(1);
+            let (mut differ, mut sum, mut z0, mut z1) = (0u64, 0u64, 0u64, 0u64);
+            for (a, b) in ours.iter().zip(&theirs) {
+                differ += u64::from(a != b);
+                sum += u64::from(a.abs_diff(*b));
+                z0 += u64::from(*a == 0);
+                z1 += u64::from(*b == 0);
+            }
+            println!(
+                "texcmp\t{:#x}\t{}\t{}x{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}",
+                tex.object,
+                tex.format,
+                tex.width,
+                tex.height,
+                tex.mips,
+                differ as f64 * 100.0 / n as f64,
+                sum as f64 / n as f64,
+                z0 as f64 * 100.0 / n as f64,
+                z1 as f64 * 100.0 / n as f64
+            );
         }
     }
 

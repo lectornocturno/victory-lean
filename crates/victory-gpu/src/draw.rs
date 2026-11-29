@@ -1876,6 +1876,11 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let refreshed = crate::clock::Instant::now();
         let _ = self.heap_textures(list, heap, host, None);
+        if crate::bench::textures_now() {
+            // The uploads run and the slots show their textures now, not
+            // at the next frame's pass.
+            self.flush_for_bake(list, host, None);
+        }
         #[cfg(feature = "diagnostics")]
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -2267,6 +2272,14 @@ impl State {
             let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
             due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
         }
+        // Bench (`crate::bench::textures_now`): every queued slot, whenever
+        // it is due.
+        let bench_now = crate::bench::textures_now();
+        if bench_now {
+            let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
+            let (ahead, _) = host.texture_slots_due(frame + 1_000_000, 1 << 20);
+            due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
+        }
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
             count.store(now, Ordering::Relaxed);
@@ -2312,7 +2325,9 @@ impl State {
         };
         // Apply the shared frame ceiling after early-pass and catch-up budgets.
         // A bake samples its inputs immediately and cannot retry that draw.
-        let bytes_at_most = if required {
+        let (span, bytes_at_most) =
+            if bench_now { (std::time::Duration::from_secs(600), u64::MAX) } else { (span, bytes_at_most) };
+        let bytes_at_most = if required || bench_now {
             bytes_at_most
         } else {
             crate::residency::prefetch_limit(

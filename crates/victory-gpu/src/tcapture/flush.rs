@@ -435,3 +435,56 @@ pub fn preload_texture(
     });
     if ok { Ok(()) } else { Err("no list".into()) }
 }
+
+/// Bench only (the title-side capture's player): the linear texels of
+/// subresource (`level` as the title counts it, `slice`, `plane`) of title
+/// texture `resource`'s host copy as they are once what was submitted has
+/// run, rows packed (bytes per row, rows per depth slice, depth slices,
+/// texels): what [`preload_texture`] takes. To compare a play's targets
+/// with a start image's.
+pub fn read_texture(resource: usize, level: u32, slice: u32, plane: u32) -> Result<(usize, u32, u32, Vec<u8>), String> {
+    let host = crate::host::host().ok_or("no host device")?;
+    let copy = crate::resource::host_copy(resource as This).ok_or("no host copy (a buffer, or refused)")?;
+    // SAFETY: a live texture.
+    let desc = unsafe { copy.texture.GetDesc() };
+    if desc.SampleDesc.Count > 1 {
+        return Err("multisampled".into());
+    }
+    let mips = u32::from(desc.MipLevels.max(1));
+    let array = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+    let mip = level.checked_sub(copy.base).filter(|&m| m < mips).ok_or("level not in the host copy")?;
+    if slice >= array || plane >= planes(desc.Format.0) {
+        return Err("slice or plane out of range".into());
+    }
+    let sub = mip + slice * mips + plane * mips * array;
+    let (layouts, rows, sizes, total) = footprints(&host.device, &desc, sub, 1);
+    if total == 0 || total == u64::MAX {
+        return Err("no footprint".into());
+    }
+    let l = layouts[0];
+    let rb = readback(&host.device, total, false).ok_or("no readback buffer")?;
+    let ok = run(|list| {
+        const COPY_SOURCE: u32 = 0x800;
+        list.transition(resource as This, COPY_SOURCE);
+        let dst = location(&rb, None, Some(D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, ..l }));
+        let src = location(&copy.texture, Some(sub), None);
+        // SAFETY: a live texture and buffer; the footprint is the runtime's.
+        unsafe { list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None) };
+    });
+    if !ok {
+        return Err("no list".into());
+    }
+    let row = sizes[0] as usize;
+    let fp = l.Footprint;
+    mapped(&rb, total as usize, |all| {
+        let mut data = Vec::with_capacity(row * rows[0] as usize * fp.Depth as usize);
+        for z in 0..fp.Depth as usize {
+            for y in 0..rows[0] as usize {
+                let at = (z * rows[0] as usize + y) * fp.RowPitch as usize;
+                data.extend_from_slice(&all[at..at + row]);
+            }
+        }
+        (row, rows[0], fp.Depth, data)
+    })
+    .ok_or_else(|| "readback not mapped".into())
+}

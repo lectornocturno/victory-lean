@@ -64,6 +64,13 @@ pub(crate) fn run(options: Tplay) -> Result<()> {
     // One list-translation thread unless asked otherwise: with the core's
     // eight, plays lost the card intermittently (6 of 9 two-frame plays);
     // with one, three of three played clean and alike.
+    // A play has two frames; the core takes many to bring the textures
+    // shaders pick by index to the card (`victory_gpu::bench`): at once
+    // here, unless `TPLAY_NO_TEXTURES_NOW` (or the variable is given).
+    if std::env::var_os("VICTORY_BENCH_TEXTURES_NOW").is_none() && std::env::var_os("TPLAY_NO_TEXTURES_NOW").is_none() {
+        // SAFETY: before any thread of the play is started.
+        unsafe { std::env::set_var("VICTORY_BENCH_TEXTURES_NOW", "1") };
+    }
     if std::env::var_os("VICTORY_THIN_THREADS").is_none() {
         // SAFETY: no other thread of ours runs yet.
         unsafe { std::env::set_var("VICTORY_THIN_THREADS", "1") };

@@ -169,6 +169,16 @@ are read once at the start, and `play.txt` lists the ones set):
 - `TPLAY_SKIP_DRAWS=<a>-<b>[,...]` (test only): draws and dispatches with a recorded sequence number in a range are
   left out, to find the pass a wrong picture comes from. `TPLAY_NULL_BYTES` (test only): slots held as "null" get the
   16 bytes the capture kept of them written raw.
+- Textures picked by index at once (`TPLAY_NO_TEXTURES_NOW`): `tplay` sets `VICTORY_BENCH_TEXTURES_NOW=1` for the
+  core (bench only, `crates/victory-gpu/src/bench.rs`). The old core brings the textures shaders pick by index to
+  the card over many frames (a slot is due 4 to 8 frames after it was written, a pass uploads within a budget, a slot
+  shows its texture a pass later); a game run has had those frames when a capture starts, a play has not, and its
+  surfaces read no texture (black geometry under a right sky). With the switch the first pass takes every queued
+  slot and the slots show their textures before it ends.
+- `TPLAY_COMPARE_TEXTURES=<n>` (test only): before the window's n-th present every texture of the start image is
+  read back (`victory_gpu::tcapture::read_texture`) and compared with the image's texels, one `texcmp` line each
+  (bytes that differ, mean byte difference, zero bytes in the play and in the image): which targets the play's own
+  frame left unlike the run's frame before.
 - `TPLAY_NO_PRELOAD=targets` (own-work probe; also a list of title objects in hex): the textures the window's
   presents show are not preloaded, so a picture can only come from the play's own work.
 
@@ -181,6 +191,13 @@ so the point is in time; `TPLAY_HEAP_DATA_AHEAD` also writes it ahead with the s
 out). Bytes in a heap go where the play's heap is; bytes beside a heap only into title memory the player holds
 (counted as refused otherwise). With such a capture, a slot the player makes empty keeps what lies behind its
 record's place. Captures before house8 lack this data: views that read heap memory read nothing in their plays.
+Open: state of the old core's own that a play starts without. The stand-in for the indirect light
+(`crates/victory-gpu/src/ambient.rs`) keeps the light of visible surfaces from the frame before and a slow mean in
+buffers of its own; a play's first frame has neither, so its indirect light is missing or low (walls in shade dark)
+and the second frame is closer. The capture carries what crosses the title's boundary, not this.
+The table entries without a view a two-frame play still counts are of lists recorded after the window's last
+point (the next frame's, never submitted in the window): their slots would come with a point the capture does not
+have.
 
 Player builds are separate from game-run builds: linked at a high image base
 (`EXTRA_RUSTFLAGS="-C link-arg=/BASE:0x7ff700000000" scripts/build-victory.sh <tree> <name> diag`). A game run has

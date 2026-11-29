@@ -136,7 +136,7 @@ pub const NOTE_NAMES: [&str; 14] = [
     "released",
 ];
 
-pub use flush::preload_texture;
+pub use flush::{preload_texture, read_texture};
 
 /// Whether the capture is on (`VICTORY_TCAPTURE`).
 #[inline]

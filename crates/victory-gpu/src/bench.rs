@@ -58,6 +58,16 @@
 //! plays need not match each other.
 //! Unset, or any other value: off, nothing is left out. Never for a game
 //! run.
+//!
+//! `VICTORY_BENCH_TEXTURES_NOW=1`, read once: for the title-capture player.
+//! The core brings textures shaders pick by index to the card over many
+//! frames (a slot is due some frames after it was written, a pass uploads
+//! within a budget, and a slot shows its texture a pass after the upload).
+//! A game run has had those frames by the time a capture starts; a play
+//! starts with every slot of the start image just written and plays two
+//! frames, so its surfaces read no texture. With the switch the first pass
+//! takes every slot in the queue whenever it is due, without the budgets,
+//! and the slots show their textures before the pass ends. Unset: off.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
@@ -241,4 +251,17 @@ pub(crate) fn light_translation() -> bool {
 /// The title's frame waits end at once (the `c` flag).
 pub(crate) fn free_clock() -> bool {
     FLAGS.load(Relaxed) & FREE_CLOCK != 0
+}
+
+/// `VICTORY_BENCH_TEXTURES_NOW`: textures picked by index are all brought
+/// to the card by the pass that finds them queued.
+pub(crate) fn textures_now() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_BENCH_TEXTURES_NOW").is_ok_and(|v| v == "1");
+        if on {
+            tracing::warn!("VICTORY_BENCH_TEXTURES_NOW: textures picked by index are uploaded at once, without the frames' budgets (bench only)");
+        }
+        on
+    })
 }
