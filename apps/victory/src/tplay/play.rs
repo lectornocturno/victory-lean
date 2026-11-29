@@ -53,6 +53,16 @@ struct Switches {
     /// `TPLAY_PREROLL_VIEWS` (or the old order): the pre-roll's own view
     /// writes played in the journal pass.
     preroll_views: bool,
+    /// Not `TPLAY_NO_SLOTS_AHEAD`: a point's descriptor slots also
+    /// written where the stretch of calls they were found after begins.
+    slots_ahead: bool,
+    /// `TPLAY_NULL_BYTES`: slots the capture holds as no descriptor get
+    /// the 16 bytes it kept of them written raw.
+    null_bytes: bool,
+    /// `TPLAY_SKIP_DRAWS=<a>-<b>[,...]`: draws and dispatches whose
+    /// recorded sequence number lies in a range (ends included) are left
+    /// out, to find the pass a wrong picture comes from.
+    skip_draws: Vec<(u64, u64)>,
     /// `TPLAY_NO_PRELOAD`: title texture objects (hex) not preloaded, and
     /// `targets`: every texture a present of the window shows.
     no_preload: Vec<u64>,
@@ -72,6 +82,16 @@ impl Switches {
             // (TPLAY_TOKEN_GUARD turned it on when it was off by default.)
             token_guard: !set("TPLAY_NO_TOKEN_GUARD"),
             preroll_views: open_before_image || set("TPLAY_PREROLL_VIEWS"),
+            slots_ahead: !set("TPLAY_NO_SLOTS_AHEAD"),
+            null_bytes: set("TPLAY_NULL_BYTES"),
+            skip_draws: std::env::var("TPLAY_SKIP_DRAWS")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|r| {
+                    let (a, b) = r.trim().split_once('-')?;
+                    Some((a.parse().ok()?, b.parse().ok()?))
+                })
+                .collect(),
             no_preload: preload
                 .split(',')
                 .filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
@@ -90,6 +110,9 @@ impl Switches {
             ("TPLAY_NO_POLL_HOLD", !self.poll_hold),
             ("TPLAY_NO_TOKEN_GUARD", !self.token_guard),
             ("TPLAY_PREROLL_VIEWS", self.preroll_views),
+            ("TPLAY_NO_SLOTS_AHEAD", !self.slots_ahead),
+            ("TPLAY_SKIP_DRAWS", !self.skip_draws.is_empty()),
+            ("TPLAY_NULL_BYTES", self.null_bytes),
             ("TPLAY_NO_PRELOAD", self.no_preload_targets || !self.no_preload.is_empty()),
         ] {
             if set {
@@ -314,6 +337,9 @@ struct Counts {
     preroll_views_left: u64,
     /// Slots made empty: of the start image, of the window's records.
     slots_cleared: (u64, u64),
+    /// Slots of a later point's record written ahead: written, made
+    /// empty, left (their skips are counted with an "ahead: " key).
+    slots_ahead: (u64, u64, u64),
     /// Lists submitted with no call recorded on them since they were last
     /// submitted.
     lists_submitted_empty: u64,
@@ -328,6 +354,12 @@ struct Player {
     /// The capture names every reservation (format 2): allocations are
     /// played from those.
     reserved_notes: bool,
+    /// The window's slot records to write ahead (`First::slots_ahead`).
+    slots_ahead: HashMap<u64, Vec<read::Slot>>,
+    /// Slots are being written ahead (for the counters).
+    ahead_now: bool,
+    /// The summary file is to be written again (a point was applied).
+    snapshot: bool,
     /// CPU writes and descriptor slots to apply before a call (by its
     /// sequence number).
     before: HashMap<u64, Vec<Record>>,
@@ -424,6 +456,9 @@ struct First {
     /// The resources (objects or addresses, as recorded) the window's
     /// presents name as their planes'.
     present_planes: Vec<u64>,
+    /// The window's slot records by the point before theirs (the call it
+    /// comes before; 0 for the window's first stretch).
+    slots_ahead: HashMap<u64, Vec<read::Slot>>,
 }
 
 /// The resources a present's planes name (the recorder's copies: the planes
@@ -467,9 +502,26 @@ fn first_pass(path: &Path) -> Result<First> {
     let mut waiting: HashMap<u64, (u16, u64)> = HashMap::new();
     let mut made: HashMap<u64, u64> = HashMap::new();
     let mut reserved: Vec<(u64, u64, bool, bool)> = Vec::new();
+    let mut slots_ahead: HashMap<u64, Vec<read::Slot>> = HashMap::new();
+    // The point whose records are being read, and the one before it.
+    let (mut point, mut point_before) = (0u64, 0u64);
     while let Some((_, r)) = rd.next() {
         let Ok(r) = r else { continue };
+        let at = match &r {
+            Record::Writes(w) => Some(w.call_seq),
+            Record::Uploads(u) => Some(u.call_seq),
+            Record::CardWrote(c) => Some(c.call_seq),
+            Record::Slots(s) => Some(s.call_seq),
+            _ => None,
+        };
+        if let Some(at) = at
+            && at != point
+        {
+            point_before = point;
+            point = at;
+        }
         match r {
+            Record::Slots(s) => slots_ahead.entry(point_before).or_default().extend(s.slots),
             Record::Note(n) if n.kind == 9 => views.push((n.a, n.b)),
             Record::Note(n) if n.kind == 1 => allocated.push((n.a, n.a + n.b)),
             Record::Note(n) if n.kind == 12 && n.c as u32 & 0x4000 == 0 => reserved.push((n.a, n.b, placeholder(n.c as u32), n.c >> 63 != 0)),
@@ -508,7 +560,7 @@ fn first_pass(path: &Path) -> Result<First> {
         // Format 2: every reservation named.
         let pools = reserved.iter().filter(|r| r.2 && r.3).map(|r| (r.0, r.0 + r.1)).collect();
         let allocated = reserved.iter().filter(|r| !r.2).map(|r| (r.0, r.0 + r.1)).collect();
-        return Ok(First { pools, allocated, heap_start, reserved_notes: true, value_targets, present_planes });
+        return Ok(First { pools, allocated, heap_start, reserved_notes: true, value_targets, present_planes, slots_ahead });
     }
     // Pools: runs of views no more than 1 GiB apart, on 2 MiB bounds.
     views.sort_unstable();
@@ -530,7 +582,7 @@ fn first_pass(path: &Path) -> Result<First> {
         }
     }
     pools.retain(|p| p.1 > p.0);
-    Ok(First { pools, allocated, heap_start, reserved_notes: false, value_targets, present_planes })
+    Ok(First { pools, allocated, heap_start, reserved_notes: false, value_targets, present_planes, slots_ahead })
 }
 
 impl Player {
@@ -781,6 +833,38 @@ impl Player {
         for rec in list {
             self.apply(rec);
         }
+        self.snapshot = true;
+    }
+
+    /// Writes the slots the title's own code changed between the point
+    /// before call `point` (0: the window's start) and the next one, now,
+    /// before the calls of that stretch are played: where the call of
+    /// `point` is read, not where it is played (it is played when it
+    /// returns, and other threads' list calls of the stretch return before
+    /// a submission does). The capture finds such
+    /// changes only at the next point, but the title made them before the
+    /// list calls that name the slots (as tables), and the core reads a
+    /// table when it translates the draw: written at their point only, the
+    /// draws of the stretch read what the slots held before. The record is
+    /// still applied at its own point (a slot a device call of the stretch
+    /// wrote in between ends as the title left it).
+    fn apply_slots_ahead(&mut self, point: u64) {
+        let Some(slots) = self.slots_ahead.remove(&point) else { return };
+        if !self.sw.slots_ahead {
+            return;
+        }
+        let before = (self.counts.slots_written, self.counts.slots_cleared.1);
+        self.ahead_now = true;
+        for slot in &slots {
+            self.write_slot(slot, false);
+        }
+        self.ahead_now = false;
+        let (w, c) = (self.counts.slots_written - before.0, self.counts.slots_cleared.1 - before.1);
+        self.counts.slots_written = before.0;
+        self.counts.slots_cleared.1 = before.1;
+        self.counts.slots_ahead.0 += w;
+        self.counts.slots_ahead.1 += c;
+        self.counts.slots_ahead.2 += slots.len() as u64 - w - c;
     }
 
     fn exec(&mut self, c: Call, r: Return) {
@@ -820,6 +904,13 @@ impl Player {
         if c.flags & (schema::FLAG_MISSING | schema::FLAG_NO_SCHEMA) != 0 {
             self.skip(&key, "a slot the core has not written");
             return;
+        }
+        if !self.sw.skip_draws.is_empty()
+            && m.family.starts_with("list")
+            && (m.name.starts_with("Draw") || m.name.starts_with("Dispatch") || m.name == "ExecuteIndirect")
+            && self.sw.skip_draws.iter().any(|&(a, b)| c.seq >= a && c.seq <= b)
+        {
+            return self.skip(&key, "left out (TPLAY_SKIP_DRAWS)");
         }
         match (m.family, m.name) {
             ("exports", _) if c.slot >= 2 => return self.skip(&key, "a root signature blob (CreateRootSignature carries the bytes)"),
@@ -1466,6 +1557,9 @@ impl Player {
         // The lists read (as far as they were handed over) before what they
         // name is released and before descriptor state changes under them.
         self.wait_translated("after the pre-roll's lists");
+        // (The window's first stretch: what the title wrote before its
+        // first point.)
+        self.apply_slots_ahead(0);
         for (c, r, then) in std::mem::take(&mut self.preroll_releases) {
             let rec = c.args.first().copied().unwrap_or(0);
             let key = self.methods.get(c.ix as usize).map_or_else(String::new, |e| e.0.clone());
@@ -1739,7 +1833,8 @@ impl Player {
     }
 
     fn slot_skip(&mut self, why: &str) {
-        *self.counts.slots_skipped.entry(why.to_owned()).or_default() += 1;
+        let why = if self.ahead_now { format!("ahead: {why}") } else { why.to_owned() };
+        *self.counts.slots_skipped.entry(why).or_default() += 1;
     }
 
     /// Makes the play's slot at `handle` (`recorded` in the run) hold
@@ -1793,6 +1888,18 @@ impl Player {
             // Nothing the run's core could read (zero bytes, a view of a
             // resource released since, other data): nothing here either,
             // whatever the slot held before.
+            SlotView::Null(b) if self.sw.null_bytes => {
+                // Test only: the 16 bytes the capture kept of a slot that
+                // held no descriptor (title data lying in heap memory),
+                // put back where they were. Half of the slot: evidence,
+                // not a repair.
+                self.clear_slot(handle, slot.handle, image);
+                if self.slot_heaps.iter().any(|h| handle >= h.0 && handle < h.1) {
+                    // SAFETY: 16 bytes of a slot of a live heap of the play.
+                    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), handle as *mut u8, 16) };
+                }
+                return;
+            }
             SlotView::Empty | SlotView::Stale { .. } | SlotView::Null(_) => {
                 return self.clear_slot(handle, slot.handle, image);
             }
@@ -2123,6 +2230,11 @@ fn summary(
     let _ = writeln!(s, "upload memory written\t{:.1} KB", p.counts.upload_bytes as f64 / 1e3);
     let _ = writeln!(s, "resources not at their recorded GPU address\t{} (mapped by range)", p.counts.objects_elsewhere);
     let _ = writeln!(s, "descriptor slots written\t{}", p.counts.slots_written);
+    let _ = writeln!(
+        s,
+        "slots of the next point written ahead\t{} written, {} made empty, {} left",
+        p.counts.slots_ahead.0, p.counts.slots_ahead.1, p.counts.slots_ahead.2
+    );
     let h = p.counts.heap_clipped;
     let _ = writeln!(s, "descriptor heap bytes left out\treservation {} object {} mapping {} flush {} CPU writes {}", h[0], h[1], h[2], h[3], h[4]);
     let (t, ok, bad, tb, fb) = p.counts.preloaded;
@@ -2195,7 +2307,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     // memory: the play's own allocations took those addresses otherwise.
     let guards = guard_reservations(&o.capture);
     let held_early = hold_resource_memory(&o.capture);
-    let first = first_pass(&o.capture)?;
+    let mut first = first_pass(&o.capture)?;
     let t_first = t0.elapsed();
     let sw = Switches::read();
     println!("test switches set: {}", sw.text());
@@ -2228,6 +2340,9 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         // waits on them pass before its own card wrote them.
         value_targets: if sw.token_guard { first.value_targets.clone() } else { Vec::new() },
         sw,
+        slots_ahead: std::mem::take(&mut first.slots_ahead),
+        ahead_now: false,
+        snapshot: false,
         slot_heaps: Vec::new(),
         pending_subs: BTreeSet::new(),
         held_calls: Vec::new(),
@@ -2293,6 +2408,11 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         };
         match r {
             Record::Call(c) => {
+                if p.slots_ahead.contains_key(&c.seq) {
+                    // (What was handed over so far read first.)
+                    p.wait_translated("before slots written ahead");
+                    p.apply_slots_ahead(c.seq);
+                }
                 *p.in_call.entry(c.thread).or_default() += 1;
                 if p.sw.poll_hold && p.holds_polls(&c) {
                     p.pending_subs.insert(c.seq);
@@ -2412,7 +2532,9 @@ pub(crate) fn play(o: Options) -> Result<bool> {
             println!("the play is ended here: {why}");
             break;
         }
-        if last_progress.elapsed().as_secs() >= 5 {
+        // (Also after every point: a play that loses the card leaves its
+        // counters as of the last submission.)
+        if last_progress.elapsed().as_secs() >= 5 || std::mem::take(&mut p.snapshot) {
             last_progress = Instant::now();
             if let Some(out) = &o.out {
                 let mut text = String::from("# in progress (the play has not ended)\n");

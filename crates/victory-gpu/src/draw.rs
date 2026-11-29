@@ -3312,7 +3312,18 @@ impl State {
                         host.make_null(index);
                         if used.is_some() {
                             #[cfg(feature = "diagnostics")]
-                            TABLE_ENTRIES_WITHOUT_VIEW.fetch_add(1, Ordering::Relaxed);
+                            if TABLE_ENTRIES_WITHOUT_VIEW.fetch_add(1, Ordering::Relaxed) < 400 {
+                                // Bench: the first few by place (the
+                                // capture names what the run had there).
+                                tracing::warn!(
+                                    handle = format_args!("{:#x}", table + u64::from(k) * 32),
+                                    slot,
+                                    entry = k,
+                                    compute,
+                                    pipeline = format_args!("{:#x}", self.pipeline),
+                                    "bench: table entry without a view"
+                                );
+                            }
                             once!(slot, "a table entry without a view");
                         }
                     }
