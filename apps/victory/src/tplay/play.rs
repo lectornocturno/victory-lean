@@ -1,0 +1,1009 @@
+//! The player: a title capture fed to the core through its outward surface
+//! (`docs/title-capture.md`, "Player"). The title's memory at its own
+//! addresses first (through the OS layer, `xmem`), then the journal and the
+//! frame calls, each executed when its return record comes (so in an order
+//! the title's threads could have had), objects at new addresses mapped from
+//! the recorded ones.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{Result, bail};
+use victory_hle::modules::xmem;
+use victory_hle::tcapture::schema::{self, A, Method, Nested, St};
+use victory_hle::tcapture::{MARK_END, MARK_PRESENT, MARK_START};
+
+use super::rec::{Call, Header, Reader, Rec, Return};
+
+/// Bytes per page of the title's physical memory.
+const PAGE: u64 = 64 << 10;
+/// Largest array or byte run the recorder copies.
+const MAX_COPY: usize = 256 << 20;
+
+/// What to play.
+pub(crate) struct Options {
+    pub capture: PathBuf,
+    pub out: Option<PathBuf>,
+    pub frames: Option<(u32, u32)>,
+    /// Stop at the window's start (the journal alone).
+    pub journal_only: bool,
+}
+
+// One call of the core with sixteen arguments: the first four in both the
+// integer and the vector registers (a method reads one or the other), the
+// rest on the stack.
+std::arch::global_asm!(
+    ".p2align 4",
+    ".globl victory_tplay_call",
+    "victory_tplay_call:",
+    ".seh_proc victory_tplay_call",
+    "sub rsp, 0x88",
+    ".seh_stackalloc 0x88",
+    ".seh_endprologue",
+    "mov r10, rcx",
+    "mov r11, rdx",
+    "mov rax, qword ptr [r11+0x20]",
+    "mov qword ptr [rsp+0x20], rax",
+    "mov rax, qword ptr [r11+0x28]",
+    "mov qword ptr [rsp+0x28], rax",
+    "mov rax, qword ptr [r11+0x30]",
+    "mov qword ptr [rsp+0x30], rax",
+    "mov rax, qword ptr [r11+0x38]",
+    "mov qword ptr [rsp+0x38], rax",
+    "mov rax, qword ptr [r11+0x40]",
+    "mov qword ptr [rsp+0x40], rax",
+    "mov rax, qword ptr [r11+0x48]",
+    "mov qword ptr [rsp+0x48], rax",
+    "mov rax, qword ptr [r11+0x50]",
+    "mov qword ptr [rsp+0x50], rax",
+    "mov rax, qword ptr [r11+0x58]",
+    "mov qword ptr [rsp+0x58], rax",
+    "mov rax, qword ptr [r11+0x60]",
+    "mov qword ptr [rsp+0x60], rax",
+    "mov rax, qword ptr [r11+0x68]",
+    "mov qword ptr [rsp+0x68], rax",
+    "mov rax, qword ptr [r11+0x70]",
+    "mov qword ptr [rsp+0x70], rax",
+    "mov rax, qword ptr [r11+0x78]",
+    "mov qword ptr [rsp+0x78], rax",
+    "mov rcx, qword ptr [r11]",
+    "mov rdx, qword ptr [r11+0x08]",
+    "mov r8, qword ptr [r11+0x10]",
+    "mov r9, qword ptr [r11+0x18]",
+    "movq xmm0, rcx",
+    "movq xmm1, rdx",
+    "movq xmm2, r8",
+    "movq xmm3, r9",
+    "call r10",
+    "add rsp, 0x88",
+    "ret",
+    ".seh_endproc",
+);
+
+unsafe extern "C" {
+    fn victory_tplay_call(f: usize, args: *const u64) -> u64;
+}
+
+fn word(b: &[u8], at: usize) -> u64 {
+    b.get(at..at + 8).map_or(0, |w| u64::from_le_bytes(w.try_into().unwrap()))
+}
+
+fn word32(b: &[u8], at: usize) -> u32 {
+    b.get(at..at + 4).map_or(0, |w| u32::from_le_bytes(w.try_into().unwrap()))
+}
+
+fn set(b: &mut [u8], at: usize, v: u64) {
+    if let Some(w) = b.get_mut(at..at + 8) {
+        w.copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// A pipeline stream subobject's size and whether it is a shader (the
+/// core's table, `pipeline::subobject`).
+fn subobject(kind: u32) -> Option<(usize, bool)> {
+    Some(match kind {
+        1..=6 | 23 | 24 => (24, true),
+        0 | 17 => (16, false),
+        12 | 19 => (24, false),
+        7 | 15 => (40, false),
+        8 => (336, false),
+        10 => (48, false),
+        11 => (56, false),
+        21 => (64, false),
+        22 => (32, false),
+        9 | 13 | 14 | 16 | 18 | 20 => (8, false),
+        _ => return None,
+    })
+}
+
+/// Memory for one call's arguments, 8-byte aligned, zero past what is
+/// copied (a reader of a longer form sees zeros), alive until the call
+/// returns.
+#[derive(Default)]
+struct Arena {
+    bufs: Vec<Box<[u64]>>,
+}
+
+impl Arena {
+    fn put(&mut self, bytes: &[u8], extra: usize) -> &mut [u8] {
+        let words = (bytes.len() + extra).div_ceil(8).max(1);
+        self.bufs.push(vec![0u64; words].into_boxed_slice());
+        let last = self.bufs.last_mut().unwrap();
+        // SAFETY: the box's own bytes.
+        let b = unsafe { std::slice::from_raw_parts_mut(last.as_mut_ptr().cast::<u8>(), words * 8) };
+        b[..bytes.len()].copy_from_slice(bytes);
+        b
+    }
+}
+
+/// Why a call was not played.
+#[derive(Debug)]
+struct Skip(String);
+
+/// The blobs of one call, in the recorder's order.
+struct Blobs<'a> {
+    all: &'a [(u16, Vec<u8>)],
+    next: usize,
+}
+
+impl<'a> Blobs<'a> {
+    fn expect(&mut self, tag: u16) -> Result<&'a [u8], Skip> {
+        let Some((t, b)) = self.all.get(self.next) else {
+            return Err(Skip(format!("blob {tag:#x} missing")));
+        };
+        if *t != tag {
+            return Err(Skip(format!("blob {tag:#x} expected, {t:#x} found")));
+        }
+        self.next += 1;
+        Ok(b)
+    }
+}
+
+#[derive(Default)]
+struct Counts {
+    played: BTreeMap<String, u64>,
+    skipped: BTreeMap<String, u64>,
+    errors: BTreeMap<String, u64>,
+    first_errors: Vec<String>,
+    notes_played: [u64; 12],
+    notes_ignored: [u64; 12],
+    memory_failures: u64,
+}
+
+struct Player {
+    hdr: Header,
+    folder: PathBuf,
+    objs: HashMap<u64, u64>,
+    /// Recorded address ranges the core chose (descriptor heaps it
+    /// allocated, fence addresses, committed and upload memory): start →
+    /// (length, new start).
+    ranges: BTreeMap<u64, (u64, u64)>,
+    pending: HashMap<u64, Call>,
+    in_call: HashMap<u32, u32>,
+    sections: HashMap<u64, Vec<usize>>,
+    /// Title memory: allocations and pools (start, end).
+    title: Vec<(u64, u64)>,
+    /// From the first pass: a descriptor heap's start, by its creating
+    /// call's sequence number.
+    heap_start: HashMap<u64, u64>,
+    res_size: HashMap<u64, u64>,
+    heap_size: HashMap<u64, u64>,
+    shader_cache: HashMap<[u8; 32], std::sync::Arc<Vec<u8>>>,
+    counts: Counts,
+    window: bool,
+    frame: u32,
+    calls_played: u64,
+}
+
+/// The first pass: the pools (from the views mapped in them), the title's
+/// allocations, the descriptor heaps' starts.
+struct First {
+    pools: Vec<(u64, u64)>,
+    allocated: Vec<(u64, u64)>,
+    heap_start: HashMap<u64, u64>,
+}
+
+fn first_pass(path: &Path) -> Result<First> {
+    let (mut rd, hdr) = Reader::open(path)?;
+    let ix = |key: &str| hdr.methods.iter().position(|m| m.0 == key).map(|i| i as u16);
+    let create = ix("device.14 CreateDescriptorHeap");
+    let start = ix("descriptor_heap.9 GetCPUDescriptorHandleForHeapStart");
+    let mut views: Vec<(u64, u64)> = Vec::new();
+    let mut allocated = Vec::new();
+    let mut heap_start = HashMap::new();
+    // Calls waiting for their return: (method index, this).
+    let mut waiting: HashMap<u64, (u16, u64)> = HashMap::new();
+    let mut made: HashMap<u64, u64> = HashMap::new();
+    while let Some(r) = rd.next() {
+        match r {
+            Rec::Note { kind: 9, v, .. } => views.push((v[0], v[1])),
+            Rec::Note { kind: 1, v, .. } => allocated.push((v[0], v[0] + v[1])),
+            Rec::Call(c) if Some(c.ix) == create || Some(c.ix) == start => {
+                waiting.insert(c.seq, (c.ix, c.args.first().copied().unwrap_or(0)));
+            }
+            Rec::Return(r) => {
+                if let Some((ix, this)) = waiting.remove(&r.seq) {
+                    if Some(ix) == create {
+                        if let Some(&(_, heap)) = r.outs.first() {
+                            made.insert(heap, r.seq);
+                        }
+                    } else if let Some(&seq) = made.get(&this) {
+                        heap_start.entry(seq).or_insert(r.rax);
+                    }
+                }
+            }
+            Rec::Mark { kind: MARK_START, .. } => break,
+            _ => {}
+        }
+    }
+    // Pools: runs of views no more than 1 GiB apart, on 2 MiB bounds.
+    views.sort_unstable();
+    let mut pools: Vec<(u64, u64)> = Vec::new();
+    for (at, len) in views {
+        let (s, e) = (at & !(2 * 1024 * 1024 - 1), (at + len).next_multiple_of(2 * 1024 * 1024));
+        match pools.last_mut() {
+            Some(p) if s <= p.1 + (1 << 30) => p.1 = p.1.max(e),
+            _ => pools.push((s, e)),
+        }
+    }
+    // Not over an allocation.
+    for p in &mut pools {
+        for &(a, b) in &allocated {
+            if a < p.1 && b > p.0 {
+                println!("player: an inferred pool meets an allocation; cut");
+                if a > p.0 { p.1 = a } else { p.0 = b }
+            }
+        }
+    }
+    pools.retain(|p| p.1 > p.0);
+    Ok(First { pools, allocated, heap_start })
+}
+
+impl Player {
+    fn tr(&self, v: u64) -> u64 {
+        match self.ranges.range(..=v).next_back() {
+            Some((&s, &(len, new))) if v < s + len => new + (v - s),
+            _ => v,
+        }
+    }
+
+    fn obj(&self, v: u64) -> Option<u64> {
+        if v == 0 { Some(0) } else { self.objs.get(&v).copied() }
+    }
+
+    /// Recorded object pointers and core-chosen addresses in `b` (every
+    /// aligned word) made the player's.
+    fn words(&self, b: &mut [u8]) {
+        for w in b.chunks_exact_mut(8) {
+            let v = u64::from_le_bytes((&*w).try_into().unwrap());
+            if v == 0 {
+                continue;
+            }
+            let n = self.objs.get(&v).copied().unwrap_or_else(|| self.tr(v));
+            if n != v {
+                w.copy_from_slice(&n.to_le_bytes());
+            }
+        }
+    }
+
+    fn range(&mut self, rec: u64, new: u64, len: u64) {
+        if rec != 0 && new != 0 && rec != new {
+            self.ranges.insert(rec, (len.max(1), new));
+        }
+    }
+
+    fn in_title(&self, at: u64, len: u64) -> bool {
+        self.title.iter().any(|&(s, e)| at >= s && at + len <= e)
+    }
+
+    fn shader(&mut self, hash: &[u8]) -> Result<std::sync::Arc<Vec<u8>>, Skip> {
+        let key: [u8; 32] = hash[..32].try_into().unwrap();
+        if let Some(s) = self.shader_cache.get(&key) {
+            return Ok(s.clone());
+        }
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        let p = self.folder.join("blobs").join(format!("{hex}.bin"));
+        let b = std::fs::read(&p).map_err(|e| Skip(format!("shader blob {hex}: {e}")))?;
+        let b = std::sync::Arc::new(b);
+        if self.shader_cache.len() < 4096 {
+            self.shader_cache.insert(key, b.clone());
+        }
+        Ok(b)
+    }
+}
+
+/// Rebuilds what a structure points at (the recorder's `Enc::nested`
+/// backwards): each pointer now at a copy in `arena`.
+struct Nest<'p, 'b> {
+    p: &'p mut Player,
+    blobs: Blobs<'b>,
+    arena: &'p mut Arena,
+}
+
+impl Nest<'_, '_> {
+    fn shader(&mut self, b: &mut [u8], at_ptr: usize, at_len: usize) -> Result<(), Skip> {
+        let (p, len) = (word(b, at_ptr), word(b, at_len));
+        if p == 0 || len == 0 || len as usize > MAX_COPY {
+            return Ok(());
+        }
+        let blob = self.blobs.expect(schema::TAG_SHADER)?;
+        let code = self.p.shader(blob)?;
+        if code.len() as u64 != len {
+            return Err(Skip("shader blob of another length".into()));
+        }
+        let at = self.arena.put(&code, 0).as_ptr() as u64;
+        set(b, at_ptr, at);
+        Ok(())
+    }
+
+    fn string(&mut self, p: u64) -> Result<u64, Skip> {
+        if p == 0 {
+            return Ok(0);
+        }
+        let s = self.blobs.expect(schema::TAG_STRING)?;
+        Ok(self.arena.put(s, 1).as_ptr() as u64)
+    }
+
+    /// An array the recorder copied: its copy, words made the player's when
+    /// its items are 8 bytes or more.
+    fn array(&mut self, b: &mut [u8], at_ptr: usize, count: usize, size: usize) -> Result<Option<*mut u8>, Skip> {
+        let p = word(b, at_ptr);
+        if p == 0 || count == 0 || count * size > MAX_COPY {
+            return Ok(None);
+        }
+        let bytes = self.blobs.expect(schema::TAG_BYTES)?;
+        let copy = self.arena.put(bytes, 0);
+        if size >= 8 {
+            self.p.words(copy);
+        }
+        let at = copy.as_mut_ptr();
+        set(b, at_ptr, at as u64);
+        Ok(Some(at))
+    }
+
+    fn stream_output(&mut self, so: &mut [u8]) -> Result<(), Skip> {
+        let n = word32(so, 8) as usize;
+        if let Some(e) = self.array(so, 0, n, schema::SO_ENTRY)? {
+            // SAFETY: the copy just made, `n` entries.
+            let entries = unsafe { std::slice::from_raw_parts_mut(e, n * schema::SO_ENTRY) };
+            for e in entries.chunks_mut(schema::SO_ENTRY) {
+                let s = self.string(word(e, 8))?;
+                set(e, 8, s);
+            }
+        }
+        let n = word32(so, 24) as usize;
+        self.array(so, 16, n, 4)?;
+        Ok(())
+    }
+
+    fn input_layout(&mut self, il: &mut [u8]) -> Result<(), Skip> {
+        let n = word32(il, 8) as usize;
+        if let Some(e) = self.array(il, 0, n, schema::INPUT_ELEMENT)? {
+            // SAFETY: the copy just made.
+            let elements = unsafe { std::slice::from_raw_parts_mut(e, n * schema::INPUT_ELEMENT) };
+            for e in elements.chunks_mut(schema::INPUT_ELEMENT) {
+                let s = self.string(word(e, 0))?;
+                set(e, 0, s);
+            }
+        }
+        Ok(())
+    }
+
+    fn nested(&mut self, st: &St, b: &mut [u8]) -> Result<(), Skip> {
+        match st.nested {
+            Nested::No => {}
+            Nested::Graphics => {
+                for k in 0..5 {
+                    self.shader(b, 8 + 16 * k, 16 + 16 * k)?;
+                }
+                self.stream_output(&mut b[88..120])?;
+                self.input_layout(&mut b[552..568])?;
+                let n = word(b, 640) as usize;
+                self.array(b, 632, n, 1)?;
+            }
+            Nested::Compute => {
+                self.shader(b, 8, 16)?;
+                let n = word(b, 48) as usize;
+                self.array(b, 40, n, 1)?;
+            }
+            Nested::Stream => {
+                let size = word(b, 0) as usize;
+                let Some(s) = self.array(b, 8, size, 1)? else { return Ok(()) };
+                // SAFETY: the copy just made, `size` bytes.
+                let stream = unsafe { std::slice::from_raw_parts_mut(s, size) };
+                let mut at = 0;
+                while at + 8 <= size {
+                    let kind = word32(stream, at);
+                    let Some((len, shader)) = subobject(kind) else { break };
+                    let end = (at + len).min(size);
+                    let sub = &mut stream[at..end];
+                    if shader {
+                        self.shader(sub, 8, 16)?;
+                    }
+                    match kind {
+                        0 => {
+                            let r = word(sub, 8);
+                            let n = self.p.obj(r).ok_or_else(|| Skip("root signature not made".into()))?;
+                            set(sub, 8, n);
+                        }
+                        7 if sub.len() >= 40 => self.stream_output(&mut sub[8..40])?,
+                        12 if sub.len() >= 24 => self.input_layout(&mut sub[8..24])?,
+                        19 => {
+                            let n = word(sub, 16) as usize;
+                            self.array(sub, 8, n, 1)?;
+                        }
+                        22 => {
+                            let n = word32(sub, 8) as usize;
+                            self.array(sub, 16, n, 8)?;
+                        }
+                        _ => {}
+                    }
+                    at += len;
+                }
+            }
+            Nested::Signature => {
+                let n = word32(b, 4) as usize;
+                self.array(b, 8, n, schema::SIGNATURE_ARG)?;
+            }
+            Nested::Plane => {
+                let n = word32(b, 8) as usize;
+                self.array(b, 16, n, 8)?;
+            }
+            Nested::PageBatch => {
+                let n = word32(b, 8) as usize;
+                self.array(b, 16, n, schema::PAGE_RANGE)?;
+            }
+            Nested::BarrierGroup => {
+                if let Some(&size) = schema::GROUP_BARRIER.get(word32(b, 0) as usize) {
+                    let n = word32(b, 4) as usize;
+                    self.array(b, 8, n, size)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The method an export slot names in `d3d12_xs.dll`.
+fn export(slot: u16) -> Option<usize> {
+    let name = match slot {
+        0 => "D3D12ConfigureVirtualMemoryX",
+        1 => "D3D12XboxCreateDevice",
+        _ => return None,
+    };
+    victory_hle::registry()
+        .iter()
+        .filter(|m| m.serves("d3d12_xs.dll"))
+        .flat_map(|m| m.exports.iter())
+        .find(|e| e.name == name)
+        .map(|e| e.address)
+}
+
+/// Families whose objects a freeing `Release` is played until they are
+/// gone (references the journal does not show are taken back too).
+const OWNED: [&str; 11] = [
+    "resource", "heap", "pipeline", "allocator", "list", "descriptor_heap", "root_signature", "query_heap",
+    "command_signature", "fence", "queue",
+];
+
+impl Player {
+    fn skip(&mut self, key: &str, why: &str) {
+        *self.counts.skipped.entry(format!("{key}: {why}")).or_default() += 1;
+    }
+
+    fn exec(&mut self, c: Call, r: Return) {
+        let entry = self.hdr.methods.get(c.ix as usize);
+        let Some(m) = entry.and_then(|e| e.1) else {
+            let key = entry.map_or_else(|| format!("table {} slot {}", c.table, c.slot), |e| e.0.clone());
+            self.skip(&key, "no schema");
+            return;
+        };
+        let key = m.key();
+        if c.flags & (schema::FLAG_MISSING | schema::FLAG_NO_SCHEMA) != 0 {
+            self.skip(&key, "a slot the core has not written");
+            return;
+        }
+        match (m.family, m.name) {
+            ("exports", _) if c.slot >= 2 => return self.skip(&key, "a root signature blob (CreateRootSignature carries the bytes)"),
+            ("device", "WaitFrameEventX" | "GetFrameStatisticsX" | "ScheduleFrameEventX") => {
+                return self.skip(&key, "frame pacing (answered from the capture)");
+            }
+            ("allocator", "SetAllocationCallbackX") => return self.skip(&key, "a title callback"),
+            ("fence", "SetEventOnCompletion") => return self.skip(&key, "a title event"),
+            (_, "Release") => return self.release(&key, m, &c),
+            _ => {}
+        }
+        if let Err(Skip(why)) = self.generic(&key, m, &c, &r) {
+            self.skip(&key, &why);
+        }
+    }
+
+    fn release(&mut self, key: &str, m: &Method, c: &Call) {
+        let rec = c.args.first().copied().unwrap_or(0);
+        let Some(this) = self.obj(rec).filter(|&t| t != 0) else {
+            return self.skip(key, "object not made");
+        };
+        let times = if OWNED.contains(&m.family) { 64 } else { 1 };
+        for _ in 0..times {
+            let args = [this; 16];
+            // SAFETY: a live object of the core; slot 2 is its Release.
+            let left = unsafe { victory_tplay_call(*(*(this as *const *const usize)).add(2), args.as_ptr()) } as u32;
+            if left == 0 {
+                break;
+            }
+        }
+        self.objs.remove(&rec);
+        *self.counts.played.entry(key.to_owned()).or_default() += 1;
+        self.calls_played += 1;
+    }
+
+    fn generic(&mut self, key: &str, m: &'static Method, c: &Call, r: &Return) -> Result<(), Skip> {
+        let mut arena = Arena::default();
+        let mut args = [0u64; 16];
+        let mut outs = [0u64; 16];
+        let mut this = 0u64;
+        let all = &c.blobs;
+        let mut nest = Nest { p: self, blobs: Blobs { all, next: 0 }, arena: &mut arena };
+        if m.args.len() > 16 || c.args.len() != m.args.len() {
+            return Err(Skip("argument count".into()));
+        }
+        for (i, a) in m.args.iter().enumerate() {
+            let v = c.args[i];
+            let tag = i as u16;
+            args[i] = match *a {
+                A::This => {
+                    this = nest.p.obj(v).filter(|&t| t != 0).ok_or_else(|| Skip("object not made".into()))?;
+                    this
+                }
+                A::Obj => nest.p.obj(v).ok_or_else(|| Skip("an argument object not made".into()))?,
+                A::W => nest.p.tr(v),
+                A::F => v,
+                A::Ign => nest.arena.put(&[], 4096).as_ptr() as u64,
+                A::Iid if v != 0 => nest.arena.put(nest.blobs.expect(tag)?, 0).as_ptr() as u64,
+                A::Name if v != 0 => nest.arena.put(nest.blobs.expect(tag)?, 2).as_ptr() as u64,
+                A::Out | A::Out4 if v != 0 => (&raw mut outs[i]) as u64,
+                A::S(st) if v != 0 => {
+                    let blob = nest.blobs.expect(tag)?;
+                    let b = {
+                        let t = nest.arena.put(blob, 256);
+                        // SAFETY: the arena's box outlives the call; the
+                        // slice is used apart from `nest`.
+                        unsafe { std::slice::from_raw_parts_mut(t.as_mut_ptr(), t.len()) }
+                    };
+                    nest.p.words(&mut b[..blob.len()]);
+                    // A descriptor heap the title placed in its memory.
+                    if std::ptr::eq(st, &schema::DH_DESC) && blob.len() == 16 {
+                        let (kind, count) = (word32(b, 0), word32(b, 4).max(1));
+                        let size = u64::from([32u32, 16, 128, 128].get(kind as usize).copied().unwrap_or(0)) * u64::from(count);
+                        if let Some(&start) = nest.p.heap_start.get(&c.seq)
+                            && nest.p.in_title(start, size)
+                        {
+                            set(b, 16, start);
+                            set(b, 24, size);
+                        }
+                    }
+                    nest.nested(st, b)?;
+                    b.as_ptr() as u64
+                }
+                A::N(st, n) => {
+                    let count = c.args[n as usize] as u32 as usize;
+                    if v != 0 && count > 0 && count * st.size <= MAX_COPY {
+                        let blob = nest.blobs.expect(tag)?;
+                        let b = {
+                            let t = nest.arena.put(blob, 64);
+                            // SAFETY: as above.
+                            unsafe { std::slice::from_raw_parts_mut(t.as_mut_ptr(), t.len()) }
+                        };
+                        if st.size >= 8 {
+                            nest.p.words(&mut b[..blob.len()]);
+                        }
+                        if st.nested != Nested::No {
+                            for item in b[..blob.len()].chunks_mut(st.size) {
+                                nest.nested(st, item)?;
+                            }
+                        }
+                        b.as_ptr() as u64
+                    } else {
+                        v
+                    }
+                }
+                A::Bytes(n) | A::InOut(n) => {
+                    let len = c.args[n as usize] as usize;
+                    if v != 0 && len > 0 && len <= MAX_COPY {
+                        nest.arena.put(nest.blobs.expect(tag)?, 0).as_ptr() as u64
+                    } else if v != 0 {
+                        nest.arena.put(&[], 64).as_ptr() as u64
+                    } else {
+                        0
+                    }
+                }
+                A::Rtv | A::Dsv => {
+                    nest.blobs.expect(schema::TAG_VIEW)?;
+                    nest.p.tr(v)
+                }
+                A::RtvArray => {
+                    let count = c.args[1] as u32 as usize;
+                    if v != 0 && count > 0 && count <= 8 {
+                        let blob = nest.blobs.expect(tag)?;
+                        let b = nest.arena.put(blob, 0);
+                        for h in b.chunks_exact_mut(8) {
+                            let n = nest.p.tr(u64::from_le_bytes((&*h).try_into().unwrap()));
+                            h.copy_from_slice(&n.to_le_bytes());
+                        }
+                        let at = b.as_ptr() as u64;
+                        nest.blobs.expect(schema::TAG_VIEW)?;
+                        at
+                    } else {
+                        v
+                    }
+                }
+                A::DsvPtr if v != 0 => {
+                    let blob = nest.blobs.expect(tag)?;
+                    let h = nest.p.tr(word(blob, 0));
+                    let at = nest.arena.put(&h.to_le_bytes(), 0).as_ptr() as u64;
+                    nest.blobs.expect(schema::TAG_VIEW)?;
+                    at
+                }
+                _ => v,
+            };
+        }
+        let f = if m.family == "exports" {
+            export(c.slot).ok_or_else(|| Skip("export not found".into()))?
+        } else {
+            // SAFETY: a live object of the core; its table has the slot the
+            // title called (same layout: same device interface).
+            unsafe { *(*(this as *const *const usize)).add(c.slot as usize) }
+        };
+        // SAFETY: the method with arguments built as the title passed them.
+        let rax = unsafe { victory_tplay_call(f, args.as_ptr()) };
+        drop(nest);
+        self.calls_played += 1;
+        *self.counts.played.entry(key.to_owned()).or_default() += 1;
+        // An error the run did not have.
+        let creates = m.args.iter().any(|a| matches!(a, A::Out));
+        if creates && (r.rax as i32) >= 0 && (rax as i32) < 0 {
+            *self.counts.errors.entry(key.to_owned()).or_default() += 1;
+            if self.counts.first_errors.len() < 20 {
+                self.counts.first_errors.push(format!("seq {}: {key} returned {:#010x} (run: {:#010x})", c.seq, rax as u32, r.rax as u32));
+            }
+        }
+        for &(i, rec) in &r.outs {
+            let i = i as usize;
+            if i >= 16 || !matches!(m.args.get(i), Some(A::Out)) {
+                continue;
+            }
+            let new = outs[i];
+            if rec == 0 || new == 0 {
+                continue;
+            }
+            if m.name == "Map" {
+                let len = self.res_size.get(&c.args[0]).copied().unwrap_or(1);
+                self.range(rec, new, len);
+            } else {
+                self.objs.insert(rec, new);
+                // Sizes the player maps addresses with.
+                match m.name {
+                    "CreateCommittedResource" | "CreateCommittedResourceX" | "CreatePlacedResource"
+                    | "CreateResourceAtAddressX" | "CreateCommittedResource3" => {
+                        let at = m.args.iter().position(|a| matches!(a, A::S(s) if s.name.starts_with("D3D12_RESOURCE_DESC")));
+                        if let Some((_, b)) = at.and_then(|at| c.blobs.iter().find(|(t, _)| *t == at as u16)) {
+                            self.res_size.insert(rec, word(b, 16));
+                        }
+                    }
+                    "CreateDescriptorHeap" => {
+                        if let Some((_, b)) = c.blobs.iter().find(|(t, _)| *t == 1) {
+                            let (kind, count) = (word32(b, 0), word32(b, 4).max(1));
+                            let size = u64::from([32u32, 16, 128, 128].get(kind as usize).copied().unwrap_or(0)) * u64::from(count);
+                            self.heap_size.insert(rec, size);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match (m.family, m.name) {
+            ("descriptor_heap", "GetCPUDescriptorHandleForHeapStart" | "GetGPUDescriptorHandleForHeapStart") => {
+                let len = self.heap_size.get(&c.args[0]).copied().unwrap_or(1);
+                self.range(r.rax, rax, len);
+            }
+            ("fence", "GetGPUAddressX") => self.range(r.rax, rax, 8),
+            ("resource", "GetGPUVirtualAddress") => {
+                let len = self.res_size.get(&c.args[0]).copied().unwrap_or(1);
+                self.range(r.rax, rax, len);
+            }
+            ("list+", "AllocateUploadX") => self.range(r.rax, rax, c.args[1]),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// A title memory notification outside the core's calls: the same
+    /// change made through the OS layer.
+    fn note(&mut self, thread: u32, kind: u8, v: [u64; 4]) {
+        let k = (kind as usize).min(11);
+        if self.in_call.get(&thread).copied().unwrap_or(0) > 0 {
+            // The core's own doing (a page-mapping copy): it does it again.
+            self.counts.notes_ignored[k] += 1;
+            return;
+        }
+        let ok = match kind {
+            1 => xmem::player_reserve(v[0] as usize, v[1] as usize),
+            7 => {
+                let mut n = (v[1] / PAGE) as usize;
+                let mut pages = vec![0usize; n];
+                let ok = xmem::XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()) != 0;
+                self.sections.insert(v[0], pages);
+                ok
+            }
+            9 => {
+                let n = (v[1] / PAGE) as usize;
+                let first = (v[3] / PAGE) as usize;
+                match self.sections.get(&v[2]).and_then(|p| p.get(first..first + n)) {
+                    Some(pages) => !xmem::XMemMapPhysicalPages(v[0] as *mut _, n, pages.as_ptr()).is_null(),
+                    None => false,
+                }
+            }
+            5 => !xmem::XMemMapPhysicalPages(v[0] as *mut _, (v[1] / PAGE) as usize, std::ptr::null()).is_null(),
+            _ => {
+                self.counts.notes_ignored[k] += 1;
+                return;
+            }
+        };
+        self.counts.notes_played[k] += 1;
+        if !ok {
+            self.counts.memory_failures += 1;
+        }
+    }
+}
+
+/// Where presents go, for the core's hook.
+struct Sink {
+    out: Option<PathBuf>,
+    n: u32,
+    tsv: String,
+}
+
+static SINK: std::sync::Mutex<Option<Sink>> = std::sync::Mutex::new(None);
+
+fn presented(frame: u64, w: u32, h: u32, format: u32, pitch: usize, rows: &[u8]) {
+    let mut sink = SINK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = sink.as_mut() else { return };
+    s.n += 1;
+    let bpp = match format {
+        2 => 16,
+        10 => 8,
+        _ => 4,
+    };
+    let row = w as usize * bpp;
+    let mut hasher = blake3::Hasher::new();
+    for y in 0..h as usize {
+        hasher.update(&rows[y * pitch..y * pitch + row]);
+    }
+    let hash = hasher.finalize().to_hex();
+    let _ = writeln!(s.tsv, "{}\t{frame}\t{w}\t{h}\t{format}\t{hash}", s.n);
+    println!("present {} (core frame {frame}): {w}x{h} format {format} hash {}", s.n, &hash[..16]);
+    if let Some(out) = &s.out {
+        if let Some(rgb) = to_rgb(w, h, format, pitch, rows) {
+            let _ = std::fs::write(out.join(format!("present-{:04}.png", s.n)), png(w, h, &rgb));
+        }
+        let _ = std::fs::write(out.join("presents.tsv"), format!("# hash=blake3\nn\tframe\tw\th\tformat\thash\n{}", s.tsv));
+    }
+}
+
+/// 8-bit RGB of the formats a present has.
+fn to_rgb(w: u32, h: u32, format: u32, pitch: usize, rows: &[u8]) -> Option<Vec<u8>> {
+    let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
+    for y in 0..h as usize {
+        let row = &rows[y * pitch..];
+        for x in 0..w as usize {
+            let p = &row[x * 4..x * 4 + 4];
+            match format {
+                27..=29 => rgb.extend_from_slice(&p[..3]),
+                87 | 88 | 90 | 91 => rgb.extend([p[2], p[1], p[0]]),
+                24 | 25 => {
+                    let v = u32::from_le_bytes(p.try_into().unwrap());
+                    rgb.extend([(v >> 2) as u8, (v >> 12) as u8, (v >> 22) as u8]);
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(rgb)
+}
+
+fn png(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
+    let row = w as usize * 3;
+    let mut raw = Vec::with_capacity((row + 1) * h as usize);
+    for line in rgb.chunks_exact(row.max(1)) {
+        raw.push(0);
+        raw.extend_from_slice(line);
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend(w.to_be_bytes());
+    header.extend(h.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &header);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let (idat, _) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    png.extend((data.len() as u32).to_be_bytes());
+    let start = png.len();
+    png.extend(kind);
+    png.extend(data);
+    let mut crc = !0u32;
+    for &b in &png[start..] {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    png.extend((!crc).to_be_bytes());
+}
+
+fn peak_memory() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (c.PeakPagefileUsage as u64, c.PeakWorkingSetSize as u64)
+}
+
+pub(crate) fn play(o: Options) -> Result<bool> {
+    let t0 = Instant::now();
+    if let Some(out) = &o.out {
+        std::fs::create_dir_all(out)?;
+    }
+    *SINK.lock().unwrap() = Some(Sink { out: o.out.clone(), n: 0, tsv: String::new() });
+    victory_hle::take_presents(presented);
+    let first = first_pass(&o.capture)?;
+    let t_first = t0.elapsed();
+    let folder = if o.capture.is_dir() { o.capture.clone() } else { o.capture.parent().unwrap_or(Path::new(".")).to_owned() };
+    let (mut rd, hdr) = Reader::open(&o.capture)?;
+    let mut p = Player {
+        hdr,
+        folder,
+        objs: HashMap::new(),
+        ranges: BTreeMap::new(),
+        pending: HashMap::new(),
+        in_call: HashMap::new(),
+        sections: HashMap::new(),
+        title: first.allocated.iter().chain(&first.pools).copied().collect(),
+        heap_start: first.heap_start,
+        res_size: HashMap::new(),
+        heap_size: HashMap::new(),
+        shader_cache: HashMap::new(),
+        counts: Counts::default(),
+        window: false,
+        frame: 0,
+        calls_played: 0,
+    };
+    let mut pools_ok = 0;
+    for &(s, e) in &first.pools {
+        if xmem::player_pool(s as usize, (e - s) as usize) {
+            pools_ok += 1;
+        }
+    }
+    println!(
+        "first pass {:.1} s: {} pools ({pools_ok} reserved, {:.1} GiB), {} allocations, {} descriptor heap starts",
+        t_first.as_secs_f64(),
+        first.pools.len(),
+        first.pools.iter().map(|p| p.1 - p.0).sum::<u64>() as f64 / (1u64 << 30) as f64,
+        first.allocated.len(),
+        p.heap_start.len()
+    );
+    let (lo, hi) = o.frames.unwrap_or((1, u32::MAX));
+    let mut t_window = None;
+    let mut reached_end = false;
+    let mut last_report = Instant::now();
+    while let Some(r) = rd.next() {
+        match r {
+            Rec::Call(c) => {
+                *p.in_call.entry(c.thread).or_default() += 1;
+                p.pending.insert(c.seq, c);
+            }
+            Rec::Return(r) => {
+                let Some(c) = p.pending.remove(&r.seq) else { continue };
+                if let Some(n) = p.in_call.get_mut(&c.thread) {
+                    *n = n.saturating_sub(1);
+                }
+                let in_frames = !p.window || (p.frame + 1 >= lo && p.frame < hi);
+                if in_frames {
+                    p.exec(c, r);
+                }
+            }
+            Rec::Note { thread, kind, v } => p.note(thread, kind, v),
+            Rec::Mark { kind, window, .. } => match kind {
+                MARK_START if !p.window => {
+                    println!(
+                        "window {window} starts after {:.1} s: {} calls played, {} objects live",
+                        t0.elapsed().as_secs_f64(),
+                        p.calls_played,
+                        p.objs.len()
+                    );
+                    if o.journal_only {
+                        reached_end = true;
+                        break;
+                    }
+                    p.window = true;
+                    t_window = Some(Instant::now());
+                }
+                MARK_PRESENT if p.window => {
+                    p.frame += 1;
+                    if p.frame >= hi {
+                        reached_end = true;
+                        break;
+                    }
+                }
+                MARK_END if p.window => {
+                    reached_end = true;
+                    break;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        if last_report.elapsed().as_secs() >= 30 {
+            last_report = Instant::now();
+            println!(
+                "... {:.0} s: {:.1} of {:.1} GB read, {} calls played",
+                t0.elapsed().as_secs_f64(),
+                rd.pos as f64 / 1e9,
+                rd.total as f64 / 1e9,
+                p.calls_played
+            );
+        }
+    }
+    // Let the core finish what it was given.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let t_play = t0.elapsed();
+    let (peak_commit, peak_ws) = peak_memory();
+    let presents = SINK.lock().unwrap().as_ref().map_or(0, |s| s.n);
+    let errors: u64 = p.counts.errors.values().sum();
+    let mut s = String::new();
+    let _ = writeln!(s, "capture\t{}", o.capture.display());
+    let _ = writeln!(s, "build\t{}", std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default());
+    let _ = writeln!(s, "frames\t{} played (window frames {lo}..{})", p.frame.min(hi), if hi == u32::MAX { "end".into() } else { hi.to_string() });
+    let _ = writeln!(s, "reached end\t{reached_end}");
+    let _ = writeln!(s, "calls played\t{}", p.calls_played);
+    let _ = writeln!(s, "presents\t{presents}");
+    let _ = writeln!(s, "objects live\t{}", p.objs.len());
+    let _ = writeln!(s, "device errors\t{errors}");
+    let _ = writeln!(s, "memory failures\t{}", p.counts.memory_failures);
+    let _ = writeln!(s, "play ms\t{} (first pass {}, window {})", t_play.as_millis(), t_first.as_millis(), t_window.map_or(0, |t| t.elapsed().as_millis()));
+    let _ = writeln!(s, "peak memory\tcommit {:.2} GB, working set {:.2} GB", peak_commit as f64 / 1e9, peak_ws as f64 / 1e9);
+    let names = victory_hle::tcapture::NOTE_NAMES;
+    let _ = writeln!(s, "notes played\t{}", (1..12).filter(|&k| p.counts.notes_played[k] > 0).map(|k| format!("{} {}", names[k], p.counts.notes_played[k])).collect::<Vec<_>>().join(", "));
+    let _ = writeln!(s, "notes left\t{}", (1..12).filter(|&k| p.counts.notes_ignored[k] > 0).map(|k| format!("{} {}", names[k], p.counts.notes_ignored[k])).collect::<Vec<_>>().join(", "));
+    let _ = writeln!(s, "calls by method:");
+    for (k, n) in &p.counts.played {
+        let _ = writeln!(s, "  {n:10}  {k}");
+    }
+    let _ = writeln!(s, "skipped calls by method:");
+    for (k, n) in &p.counts.skipped {
+        let _ = writeln!(s, "  {n:10}  {k}");
+    }
+    let _ = writeln!(s, "device errors by method:");
+    for (k, n) in &p.counts.errors {
+        let _ = writeln!(s, "  {n:10}  {k}");
+    }
+    for e in &p.counts.first_errors {
+        let _ = writeln!(s, "  {e}");
+    }
+    print!("{s}");
+    if let Some(out) = &o.out {
+        std::fs::write(out.join("play.txt"), &s)?;
+    }
+    if p.pending.len() > 64 {
+        bail!("{} calls without a return", p.pending.len());
+    }
+    Ok(reached_end && errors == 0)
+}

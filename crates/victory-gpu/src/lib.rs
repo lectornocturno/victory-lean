@@ -109,6 +109,8 @@ pub fn tap_export(slot: usize, f: usize) -> usize {
 pub use host::on_failure;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use capture::ask as capture_next_frame;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use capture::{PresentHook, take_presents};
 
 /// Jobs put in the submission line and jobs begun by our thread, for the
 /// stall watch (diagnostics).

@@ -27,6 +27,8 @@ pub use victory_gpu::dxgi;
 pub use victory_gpu::replay;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::tcapture;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use victory_gpu::{PresentHook, take_presents};
 
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;

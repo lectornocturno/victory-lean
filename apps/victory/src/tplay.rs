@@ -1,6 +1,9 @@
-//! `victory tplay`: a title-side capture played through the core. So far
-//! only `--dry`: every record read, every call that cannot be read named,
-//! per-frame call counts.
+//! `victory tplay`: a title-side capture played through the core
+//! (`docs/title-capture.md`, "Player"). `--dry` only reads it: every record
+//! read, every call that cannot be read named, per-frame call counts.
+
+mod play;
+mod rec;
 
 use std::path::PathBuf;
 
@@ -14,16 +17,52 @@ pub(crate) struct Tplay {
     /// Only read the capture; nothing is played.
     #[arg(long)]
     dry: bool,
+    /// Where each present's picture goes (`present-<n>.png`, `presents.tsv`)
+    /// and the summary (`play.txt`).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Window frames to play, `a..b` (1-based, inclusive).
+    #[arg(long)]
+    frames: Option<String>,
+    /// Play the journal only (up to the window's start).
+    #[arg(long)]
+    journal_only: bool,
+    /// The console the capture's run was (`series-x`: 2560x1440 display).
+    #[arg(long, default_value = "series-x")]
+    console: String,
 }
 
 pub(crate) fn run(options: Tplay) -> Result<()> {
-    if !options.dry {
-        bail!("only `--dry` is written so far (milestone 1)");
+    if options.dry {
+        let dry = victory_hle::tcapture::read::dry(&options.capture).map_err(anyhow::Error::msg)?;
+        print!("{}", dry.text);
+        if dry.unread > 0 {
+            bail!("{} calls could not be read", dry.unread);
+        }
+        return Ok(());
     }
-    let dry = victory_hle::tcapture::read::dry(&options.capture).map_err(anyhow::Error::msg)?;
-    print!("{}", dry.text);
-    if dry.unread > 0 {
-        bail!("{} calls could not be read", dry.unread);
+    let frames = match &options.frames {
+        None => None,
+        Some(f) => {
+            let (a, b) = f.split_once("..").unwrap_or((f, f));
+            Some((a.parse()?, b.parse()?))
+        }
+    };
+    // As `victory run` sets up the core for the title.
+    match options.console.as_str() {
+        "series-x" => {
+            victory_hle::console::set(victory_hle::console::Console::SeriesX);
+            victory_hle::dxgi::set_display_size(2560, 1440);
+        }
+        "series-s" => victory_hle::console::set(victory_hle::console::Console::SeriesS),
+        other => bail!("unknown console {other}"),
+    }
+    let cfg = victory_core::Config::load()?;
+    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    victory_loader::report_crashes();
+    let ok = play::play(play::Options { capture: options.capture, out: options.out, frames, journal_only: options.journal_only })?;
+    if !ok {
+        bail!("the play did not reach the end without a device error (play.txt)");
     }
     Ok(())
 }

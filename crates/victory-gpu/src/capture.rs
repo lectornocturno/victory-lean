@@ -86,9 +86,20 @@ fn takes_request(n: u64) -> bool {
     false
 }
 
+/// What the title-capture player (`victory tplay`) is handed for each
+/// presented frame, whole: frame, width, height, DXGI format, row pitch,
+/// the rows.
+pub type PresentHook = fn(u64, u32, u32, u32, usize, &[u8]);
+static PRESENT_HOOK: std::sync::OnceLock<PresentHook> = std::sync::OnceLock::new();
+
+/// Every presented frame read back and handed to `hook` (the player).
+pub fn take_presents(hook: PresentHook) {
+    let _ = PRESENT_HOOK.set(hook);
+}
+
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
-    folder().is_some() && (n.is_power_of_two() || listed(n) || takes_request(n))
+    PRESENT_HOOK.get().is_some() || folder().is_some() && (n.is_power_of_two() || listed(n) || takes_request(n))
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
@@ -260,6 +271,20 @@ pub(crate) fn save_read_back(
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
+    if let Some(hook) = PRESENT_HOOK.get() {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: as below.
+        unsafe {
+            if buffer.Map(0, None, Some(&mut data)).is_ok() {
+                let len = f.RowPitch as usize * f.Height as usize;
+                hook(frame, f.Width, f.Height, f.Format.0 as u32, f.RowPitch as usize, std::slice::from_raw_parts(data.cast::<u8>(), len));
+                buffer.Unmap(0, None);
+            }
+        }
+        if folder().is_none() {
+            return;
+        }
+    }
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,

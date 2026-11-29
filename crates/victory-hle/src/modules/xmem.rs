@@ -1484,6 +1484,61 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+/// The title-capture player (`victory tplay`): the title's memory at the
+/// address it had in the captured run, read-write and committed, written
+/// pages watched as [`XMemVirtualAlloc`] does for memory at an address of
+/// its choice, and the GPU side told. False if the host refuses the address.
+pub fn player_reserve(at: usize, len: usize) -> bool {
+    // SAFETY: a reservation at a fixed address of our own process.
+    let mut got = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            at as *mut c_void,
+            len,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if got.is_null() {
+        // Reserved already (a commit of part of an earlier reservation).
+        // SAFETY: as above.
+        got = unsafe { VirtualAlloc(at as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) };
+    }
+    if got as usize != at {
+        tracing::warn!(at = format_args!("{at:#x}"), len, error = %std::io::Error::last_os_error(), "player: title memory not reserved at its address");
+        return false;
+    }
+    victory_gpu::title_memory_allocated(at, len);
+    true
+}
+
+/// The player: a pool of 64 KiB pages (a placeholder) at the title's
+/// address, its views mapped later by [`XMemMapPhysicalPages`].
+pub fn player_pool(at: usize, len: usize) -> bool {
+    // SAFETY: a placeholder at a fixed address of our own process.
+    let got = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            at as *mut c_void,
+            len,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if got as usize != at {
+        tracing::warn!(at = format_args!("{at:#x}"), len, error = %std::io::Error::last_os_error(), "player: pool not reserved at its address");
+        return false;
+    }
+    if native_remap() {
+        victory_gpu::native::reserve(at, len);
+    }
+    true
+}
+
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
