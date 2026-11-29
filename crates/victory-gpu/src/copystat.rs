@@ -986,7 +986,6 @@ fn micros(t: windows_sys::Win32::Foundation::FILETIME) -> u64 {
     (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10
 }
 
-
 /// The process's processor time so far (user, kernel), in microseconds.
 fn process_times() -> (u64, u64) {
     use windows_sys::Win32::Foundation::FILETIME;

@@ -314,7 +314,6 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// below 1 GiB (the compare counts in 32 bits), the host has what it takes
 /// (`Host::card_ready`), and the card has room.
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-
     let (least, most) = card_limits();
     if size < least || size >= 1 << 30 {
         return None;
@@ -2229,7 +2228,6 @@ impl Drop for Shadow {
         }
     }
 }
-
 
 /// The 64 KiB pieces, cut at multiples of 64 KiB of title memory, that
 /// hold offsets `[from, to)` of a copy of memory from `start` on
