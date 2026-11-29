@@ -1,5 +1,5 @@
-//! Diagnostics: the run's numbers on the picture (`VICTORY_PANEL=1`; off by
-//! default; F3 shows and hides it while our window has the focus): white
+//! Diagnostics: the run's numbers on the picture (hidden at the start; F3
+//! shows and hides it while our window has the focus): white
 //! text on a black box in the upper left corner of what is shown, so that a
 //! screenshot carries them, with what it costs itself on the submitting
 //! thread. Made again twice a second from the counters of
@@ -8,7 +8,6 @@
 //! buffer, behind the title's picture: saved frames and the frame recorder
 //! see the title's own.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use crate::clock::Instant;
@@ -35,15 +34,10 @@ const RIM: u32 = 3;
 /// at most half a second old.
 const UPLOADS: usize = 4;
 
-fn asked() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
-}
-
 /// Whether it is shown now.
 fn shown() -> &'static AtomicBool {
-    static SHOWN: OnceLock<AtomicBool> = OnceLock::new();
-    SHOWN.get_or_init(|| AtomicBool::new(asked()))
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    &SHOWN
 }
 
 /// F3 was pressed since the last call, with one of our windows in front.

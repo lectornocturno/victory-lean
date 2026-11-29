@@ -1,6 +1,5 @@
 //! What goes up to copies in the card's memory goes up as it was when its
-//! submission was prepared (`VICTORY_SEND_OWN`, on by default; `0`: as
-//! before).
+//! submission was prepared.
 //!
 //! The sends were copies out of the copies' CPU sides, which the card makes
 //! when it comes to the submission. By then later submissions are prepared
@@ -22,11 +21,6 @@
 use super::*;
 use crate::shadow::Shadow;
 
-pub(super) fn own() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
-}
-
 /// Runs up to this many bytes go as pairs.
 const SHORT: usize = 256;
 
@@ -38,12 +32,11 @@ fn short(at: usize, len: usize) -> bool {
 /// Whether a run of `len` bytes at offset `at` of a copy in the card's memory
 /// is no copy command of its own, but pairs of one dispatch.
 pub(crate) fn goes_as_words(at: usize, len: usize) -> bool {
-    own() && short(at, len)
+    short(at, len)
 }
 
-/// Whether the title's bytes that go in under flights' writes
-/// (`Shadow::merge_under_writes`) go in by whole words
-/// (`VICTORY_UNDER_WORDS=0`: by the bytes that changed, as before).
+/// The title's bytes that go in under flights' writes
+/// (`Shadow::merge_under_writes`) go in by whole words: always. LEAN-SWEEP
 ///
 /// By bytes nearly every run (a float's three low bytes) was a copy command
 /// of its own, and a submission with more than 4,096 of them stood until the
@@ -56,8 +49,7 @@ pub(crate) fn goes_as_words(at: usize, len: usize) -> bool {
 /// byte, that byte is as it was before the flight. The landing rests on the
 /// same ([`crate::shadow::exact_back`]).
 pub(crate) fn words_under() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| own() && std::env::var_os("VICTORY_UNDER_WORDS").is_none_or(|v| v != "0"))
+    true
 }
 
 const SCATTER: &str = r#"
@@ -118,22 +110,8 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
-fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
-}
-
-/// Whether the memory lies in the card's memory, written by the CPU through
-/// the bus (`VICTORY_SEND_BAR=1`): the copies on the card's drawing queue, which
-/// nothing overlaps, then cross no bus. In a captured frame they took 5.4 ms of
-/// the card's 30 (342 copies), and take 0.4 this way; but filling it takes the
-/// submitting thread 8-9 ms a frame instead of 3 (73-93 MB, run card-3 against
-/// card-1), so it is a loss while the card waits for that thread: off by
-/// default.
-fn on_card() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
-}
+/// At most this much is kept.
+const KEPT: u64 = 768 << 20;
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
@@ -146,13 +124,8 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let kind = if mapped.is_some() { crate::memcount::Kind::SendMapped } else { crate::memcount::Kind::SendUpload };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host.upload_buffer(size)?,
-    };
-    crate::memcount::tag(&buffer, kind, size);
+    let (buffer, data) = host.upload_buffer(size)?;
+    crate::memcount::tag(&buffer, crate::memcount::Kind::SendUpload, size);
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
         buffer,
@@ -166,7 +139,7 @@ pub(super) fn give_back(memory: Memory) {
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
+    while spare.iter().map(|m| m.size).sum::<u64>() > KEPT {
         spare.remove(0);
     }
 }
@@ -256,9 +229,8 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
 }
 
 impl Own {
-    /// Records the sends into `list`; the copies that `looked` says are in
-    /// `COPY_DEST`, the others in the common state. Those with a "before" are
-    /// left readable by compute shaders.
+    /// Records the sends into `list`; the copies are in the common state.
+    /// Those with a "before" are left readable by compute shaders.
     ///
     /// # Safety
     /// An open list of ours, whose compute state is set anew behind this.
@@ -267,7 +239,6 @@ impl Own {
         host: &Host,
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
-        looked: impl Fn(&Shadow) -> bool,
     ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -278,7 +249,7 @@ impl Own {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
             }
-            let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
+            let mut state = (!copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));

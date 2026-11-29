@@ -667,8 +667,6 @@ impl Written {
                 static START: std::sync::OnceLock<crate::clock::Instant> = std::sync::OnceLock::new();
                 let elapsed = START.get_or_init(crate::clock::Instant::now).elapsed();
                 let now = (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64;
-                #[cfg(all(windows, feature = "diagnostics"))]
-                crate::host::spans::stamped(at as usize, now);
                 if at as usize & 8 != 0 { now.max(1) } else { now }
             }
             Written::SystemTimestamp => system_timestamp(),

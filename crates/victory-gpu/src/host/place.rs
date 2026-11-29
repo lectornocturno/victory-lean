@@ -1,6 +1,4 @@
-//! The title's buffer copies, done on the card at their place in the list
-//! (`VICTORY_COPIES_IN_PLACE`, on by default; `0`: all at submission, on the
-//! CPU, as before).
+//! The title's buffer copies, done on the card at their place in the list.
 //!
 //! A buffer copy was done in title memory when its list was submitted, before
 //! any draw of the submission ran, and the host copies refreshed after it.
@@ -37,11 +35,6 @@
 
 use super::*;
 use crate::shadow::Shadow;
-
-pub(super) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COPIES_IN_PLACE").is_none_or(|v| v != "0"))
-}
 
 /// The most bytes copied out of memory shaders do not write.
 const MOST: usize = 8 << 20;
@@ -205,9 +198,6 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
-        if !on() {
-            return false;
-        }
         let Some(host) = host() else {
             return false;
         };
@@ -275,9 +265,6 @@ impl HostList {
     /// copies) that holds what shaders wrote there, at this place of the list.
     /// `None` where shaders do not write it.
     pub(crate) fn place_source(&self, src: usize, len: usize) -> Option<ID3D12Resource> {
-        if !on() {
-            return None;
-        }
         let host = host()?;
         let from = shaders_own(src, len)?;
         let between = self.between(host, len as u64)?;
