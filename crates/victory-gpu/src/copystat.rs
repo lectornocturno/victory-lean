@@ -1,7 +1,6 @@
 //! Diagnostics: where the submission copies of title memory go (which
 //! ranges, how often, of what memory) and what limits their rate, logged
-//! with the frame-rate line. `VICTORY_COPY_MODE=plain` copies without the
-//! mapped-page guard, `none` skips the copies (both for timing only).
+//! with the frame-rate line.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -173,14 +172,9 @@ fn taken(i: usize) -> u64 {
     COUNT.iter().map(|b| b.0[i].swap(0, Relaxed)).sum()
 }
 
-/// How copies run: 0 guarded (as always), 1 plain, 2 not at all.
+/// How copies run: 0 guarded (`VICTORY_COPY_MODE` cut). // LEAN-SWEEP
 pub(crate) fn mode() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_COPY_MODE").as_deref() {
-        Ok("plain") => 1,
-        Ok("none") => 2,
-        _ => 0,
-    })
+    0
 }
 
 /// Per source range (start, length): copies, bytes, microseconds, memory type.
@@ -209,33 +203,9 @@ static LONGEST: Mutex<(u64, String)> = Mutex::new((0, String::new()));
 /// pipelines): how many, and their microseconds.
 static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(None);
 
-/// With `VICTORY_GPU_TIMING`: the commands' time on the card since the last
-/// line by what they ran (a pipeline, or the kind of command): how many,
-/// their microseconds, and the longest one's.
-static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
-
-/// A command took `ms` on the card (timing run). `op` is its note: the
-/// kind and size first, then the pipeline in brackets, then what it binds.
-pub(crate) fn command_took(op: &str, ms: f64) {
-    let us = (ms * 1e3) as u64;
-    let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-    let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
-    e.0 += 1;
-    e.1 += us;
-    e.2 = e.2.max(us);
-}
-
-/// What a command's note is summed under: its pipeline (`[compute ...]`,
-/// `[mesh ..., pixel ...]`) with the command's first word, or without a
-/// pipeline its first two words.
-fn command_key(op: &str) -> String {
-    let head = op.split(" | ").next().unwrap_or(op);
-    let word = head.split(' ').next().unwrap_or("");
-    match (head.find('['), head.find(']')) {
-        (Some(a), Some(b)) if a < b => format!("{word} {}", &head[a..=b]),
-        _ => head.split(' ').take(2).collect::<Vec<_>>().join(" "),
-    }
-}
+/// A command took `ms` on the card (`VICTORY_GPU_TIMING` cut: never
+/// called). // LEAN-SWEEP
+pub(crate) fn command_took(_op: &str, _ms: f64) {}
 
 /// The card was waited for `us` for a submission; `what` names it if it is
 /// the longest since the last line.
@@ -264,35 +234,10 @@ pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
     }
 }
 
-/// Whether an experiment on barriers is on (`VICTORY_BARRIER_TEST`): bit 0
-/// for `groups` (the title's barrier groups record no wait for earlier
-/// shader writes), bit 1 for `indirect` (the pass that bounds an indirect
-/// command runs without its two such waits; its state changes stay), both
-/// bits for `both`. For timing only: without the waits a shader may read
-/// what another has not finished writing.
-/// `alt`: both, in every second period (`crate::alt`), the changes said.
+/// Whether an experiment on barriers is on: no (`VICTORY_BARRIER_TEST`
+/// cut). // LEAN-SWEEP
 pub(crate) fn barrier_test() -> u8 {
-    static TEST: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    let test = *TEST.get_or_init(|| match std::env::var("VICTORY_BARRIER_TEST").as_deref() {
-        Ok("groups") => 1,
-        Ok("indirect") => 2,
-        Ok("both") => 3,
-        Ok("alt") => 4,
-        _ => 0,
-    });
-    if test != 4 {
-        return test;
-    }
-    let on = crate::alt::on("VICTORY_BARRIER_TEST");
-    static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-    if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
-        tracing::info!(
-            "the waits for every earlier shader write of the title's barrier groups and of the clamps from now \
-             (VICTORY_BARRIER_TEST=alt): {}",
-            if on { "ON (left out)" } else { "off, as usual" }
-        );
-    }
-    if on { 3 } else { 0 }
+    0
 }
 
 /// Per range compared after a submission (start, length): times, and the
@@ -445,26 +390,6 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 static HEAP: Counting = Counting;
 
 #[cfg(test)]
-mod command_tests {
-    /// Commands are summed by pipeline and first word; those without a
-    /// pipeline by their first two words.
-    #[test]
-    fn commands_are_named_by_their_pipeline() {
-        use super::command_key;
-        assert_eq!(
-            command_key("dispatch 182x1x1 [compute 24f989b98dcb03f0] | 24f989b98dcb03f0: u4=0xa6b080 [heap 341380: x]"),
-            "dispatch [compute 24f989b98dcb03f0]"
-        );
-        assert_eq!(
-            command_key("indirect kind 10 max 1 at 0xd9358fce0 [mesh 0750cb2d975c7563, pixel 085d374c5a795549] | t"),
-            "indirect [mesh 0750cb2d975c7563, pixel 085d374c5a795549]"
-        );
-        assert_eq!(command_key("texture upload 0x271b61c28b0 (2048x2048x1 f99 mips 10) sub 0"), "texture upload");
-        assert_eq!(command_key("alias copy of 0x26f66aca780 into 0x26fbdc93890"), "alias copy");
-    }
-}
-
-#[cfg(test)]
 mod own_tests {
     use super::{block_class, owned};
     use std::sync::atomic::Ordering::Relaxed;
@@ -537,14 +462,6 @@ fn system_memory() -> (u64, u64) {
     // SAFETY: a sized structure.
     unsafe { GlobalMemoryStatusEx(&mut m) };
     (m.ullAvailPhys, m.ullAvailPageFile)
-}
-
-/// Whether the address space is walked for the memory map line
-/// ([`log_memory_map`]). On by default (this module is in diagnostics
-/// builds only); `VICTORY_MEMORY_MAP=0` leaves the walk out.
-fn memory_map() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_MAP").is_none_or(|v| v != "0"))
 }
 
 /// Asks which of the pages in `asked` (address, answer) are in physical
@@ -820,7 +737,7 @@ fn log_memory() {
     // sixth line; and what the shader table and the pipeline library keep.
     static LINES: AtomicU64 = AtomicU64::new(0);
     static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if memory_map() && LINES.fetch_add(1, Relaxed) % 6 == 5 && !WALKING.swap(true, Relaxed) {
+    if LINES.fetch_add(1, Relaxed) % 6 == 5 && !WALKING.swap(true, Relaxed) {
         let walk = std::thread::Builder::new().name("victory-memory-map".into()).spawn(|| {
             log_memory_map();
             WALKING.store(false, Relaxed);
@@ -885,15 +802,12 @@ fn log_memory() {
             mb(gone[4..8].iter().sum()),
         );
         let why: Vec<u64> = crate::resource::ROOM_WHY.iter().map(|k| k.load(Relaxed)).collect();
-        let checks: Vec<u64> = crate::texture::ROOM_CHECKS.iter().map(|k| k.load(Relaxed)).collect();
         tracing::info!(
             "room, not reducible since the start: no held levels {}, shape {}, not placed {}, alias {}, not block-compressed {}, \
-             no whole level {}, host copy made already {}; slots made as their host copy holds the view (VICTORY_ROOM=2) {}; copies made smaller grown back {}; room checks (VICTORY_ROOM_CHECK): {} recorded, {} compared, {} alike, \
-             {} differ, {} differ with the title's memory changed since",
+             no whole level {}, host copy made already {}; slots made as their host copy holds the view (VICTORY_ROOM=2) {}; copies made smaller grown back {}",
             why[0], why[1], why[2], why[3], why[4], why[5], why[6],
             room[7],
             room[8],
-            checks[0], checks[1], checks[2], checks[3], checks[4],
         );
     }
     {
@@ -957,7 +871,7 @@ fn log_memory() {
         mb(made[5]),
     );
     tracing::info!(
-        "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
+        "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key)",
         crate::resource::placed_filler_twins()
     );
     // What the line above leaves open: what is alive of the buffers "made
@@ -1055,36 +969,10 @@ static SUBMITTED_AT: AtomicU64 = AtomicU64::new(0);
 static RECORDED_SINCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static SUBMITTED_SINCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// What a thread that submits did between its submissions and in them
-/// (microseconds; list calls in nanoseconds).
-#[derive(Default, Clone, Copy)]
-struct Submitter {
-    submissions: u64,
-    /// From a submission's return to the next one's call: wall time, of it
-    /// the thread running (user, kernel), and inside our list calls.
-    between: u64,
-    between_user: u64,
-    between_kernel: u64,
-    between_ours: u64,
-    /// Waiting for the submission lock; running inside submissions.
-    lock: u64,
-    inside_user: u64,
-    inside_kernel: u64,
-}
-
-/// By thread: the submitting threads, and list-call time (nanoseconds,
-/// calls) of every recording thread.
-static SUBMITTERS: Mutex<Vec<(u32, Submitter)>> = Mutex::new(Vec::new());
+/// By thread: list-call time (nanoseconds, calls) of every recording thread.
 static RECORDERS: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
 
 thread_local! {
-    /// This thread's last submission: when it returned ([`now_us`]) and the
-    /// thread's processor time then (user, kernel).
-    static LEFT: std::cell::Cell<Option<(u64, u64, u64)>> = const { std::cell::Cell::new(None) };
-    /// The thread's processor time when its running submission was called.
-    static ENTERED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
-    /// List-call nanoseconds of this thread since its last submission.
-    static OURS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// List-call time not yet added to `RECORDERS` (nanoseconds, calls).
     static UNSENT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -1098,16 +986,6 @@ fn micros(t: windows_sys::Win32::Foundation::FILETIME) -> u64 {
     (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10
 }
 
-/// This thread's processor time so far (user, kernel), in microseconds.
-fn thread_times() -> (u64, u64) {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
-    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-    // SAFETY: our own thread and four valid out pointers.
-    unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
-    (micros(user), micros(kernel))
-}
 
 /// The process's processor time so far (user, kernel), in microseconds.
 fn process_times() -> (u64, u64) {
@@ -1118,17 +996,6 @@ fn process_times() -> (u64, u64) {
     // SAFETY: our own process and four valid out pointers.
     unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
     (micros(user), micros(kernel))
-}
-
-fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
-    let at = match all.iter().position(|s| s.0 == id) {
-        Some(at) => at,
-        None => {
-            all.push((id, Submitter::default()));
-            all.len() - 1
-        }
-    };
-    &mut all[at].1
 }
 
 /// A list call on this thread that began at `started` has returned.
@@ -1142,7 +1009,6 @@ pub(crate) fn recorded(started: crate::clock::Instant) {
         let began = now_us().saturating_sub(ns / 1000);
         add(C::UntilRecordUs, began.saturating_sub(PRESENTED_AT.load(Relaxed)));
     }
-    OURS.with(|o| o.set(o.get() + ns));
     let (unsent, calls) = UNSENT.with(|u| u.get());
     let (unsent, calls) = (unsent + ns, calls + 1);
     // By thread, a couple of milliseconds at a time.
@@ -1161,56 +1027,20 @@ pub(crate) fn recorded(started: crate::clock::Instant) {
 
 /// A submission is called on this thread (before it waits for the
 /// submission lock).
-/// Whether each submission asks the system for its thread's processor times
-/// (`VICTORY_SUBMIT_TIMES=1`; off by default): the log's "thread .. submitted"
-/// lines. Two such asks a submission cost the submitting thread ~1.6 ms a frame
-/// under Wine (run fps-rc1), so a play build does without them.
-fn submit_times() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_TIMES").is_some_and(|v| v == "1"))
-}
-
 pub(crate) fn submission_begins() {
     let now = now_us();
     INSIDE.fetch_add(1, Relaxed);
     if !SUBMITTED_SINCE.load(Relaxed) && !SUBMITTED_SINCE.swap(true, Relaxed) {
         add(C::UntilSubmitUs, now.saturating_sub(PRESENTED_AT.load(Relaxed)));
     }
-    if !submit_times() {
-        return;
-    }
-    let (user, kernel) = thread_times();
-    ENTERED.with(|e| e.set((user, kernel)));
-    let ours = OURS.with(|o| o.replace(0));
-    if let Some((left, u, k)) = LEFT.with(|l| l.get()) {
-        let mut all = SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner());
-        let s = submitter(&mut all, thread_id());
-        s.between += now.saturating_sub(left);
-        s.between_user += user.saturating_sub(u);
-        s.between_kernel += kernel.saturating_sub(k);
-        s.between_ours += ours;
-    }
 }
 
 /// The submission returns; it waited `lock` microseconds for the
 /// submission lock.
-pub(crate) fn submission_ends(lock: u64) {
+pub(crate) fn submission_ends(_lock: u64) {
     let now = now_us();
     INSIDE.fetch_sub(1, Relaxed);
     SUBMITTED_AT.store(now, Relaxed);
-    if !submit_times() {
-        return;
-    }
-    let (user, kernel) = thread_times();
-    let (u, k) = ENTERED.with(|e| e.get());
-    LEFT.with(|l| l.set(Some((now, user, kernel))));
-    OURS.with(|o| o.set(0));
-    let mut all = SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner());
-    let s = submitter(&mut all, thread_id());
-    s.submissions += 1;
-    s.lock += lock;
-    s.inside_user += user.saturating_sub(u);
-    s.inside_kernel += kernel.saturating_sub(k);
 }
 
 /// The submissions being prepared now.
@@ -1341,8 +1171,8 @@ pub(crate) fn log(frames: f64) {
     let [copies, blocks, opened, stores, unknown, full, stayed, copied_same, records] =
         [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|n| crate::titlewrite::DONE[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
-        "the title's writes beside the guards, since the start: {copies} copies (VICTORY_COPY_BESIDE=1), {blocks} blocks, {opened} opened; \
-         {stores} stores (VICTORY_STORE_BESIDE=1), {unknown} not understood, {full} blocks opened for too many; left out for changing nothing: {stayed} stores, {copied_same} parts of copies, {records} copies of descriptors; \
+        "the title's writes beside the guards, since the start: {copies} copies, {blocks} blocks, {opened} opened; \
+         {stores} stores, {unknown} not understood, {full} blocks opened for too many; left out for changing nothing: {stayed} stores, {copied_same} parts of copies, {records} copies of descriptors; \
          the busiest stores (left out/changed): {}",
         crate::titlewrite::busiest()
     );
@@ -1432,49 +1262,13 @@ pub(crate) fn log(frames: f64) {
             what.chars().take(700).collect::<String>()
         );
     }
-    let by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let mut by: Vec<_> = by.into_iter().flatten().collect();
-    by.sort_by_key(|&(_, (_, us, _))| std::cmp::Reverse(us));
-    // All of them together, and by their first word: the forty lines below
-    // are the heaviest only (100 of 226 ms waited in run 102), and what the
-    // commands do not account for is the layer's own lists (the card
-    // copies' passes, preludes) and the waits themselves.
-    if !by.is_empty() {
-        let mut kinds: Vec<(String, u64, u64)> = Vec::new();
-        for (what, (n, us, _)) in &by {
-            let word = what.split(' ').next().unwrap_or("").to_owned();
-            match kinds.iter_mut().find(|k| k.0 == word) {
-                Some(k) => (k.1, k.2) = (k.1 + n, k.2 + us),
-                None => kinds.push((word, *n, *us)),
-            }
-        }
-        kinds.sort_by_key(|k| std::cmp::Reverse(k.2));
-        let all: u64 = kinds.iter().map(|k| k.2).sum();
-        let text: Vec<String> =
-            kinds.iter().map(|(word, n, us)| format!("{word} {:.1} ms in {:.0}", *us as f64 / 1e3 / frames, *n as f64 / frames)).collect();
-        tracing::info!(
-            "  the card's time by command (timing run), all {} kinds together: {:.1} ms a frame; by first word: {}",
-            by.len(),
-            all as f64 / 1e3 / frames,
-            text.join(", ")
-        );
-    }
-    for (what, (n, us, longest)) in by.into_iter().take(40) {
-        tracing::info!(
-            "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
-            us as f64 / 1e3 / frames,
-            n as f64 / frames,
-            longest as f64 / 1e3
-        );
-    }
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
-         such waits each); barrier experiment {}",
+         such waits each)",
         c[C::WaitsForGroups as usize],
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
-        barrier_test()
     );
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.
@@ -1488,24 +1282,6 @@ pub(crate) fn log(frames: f64) {
             n as f64 / frames,
             (len as u64 * n) as f64 / 1e6 / frames,
             written as f64 / 1e6 / frames
-        );
-    }
-    let mut submitters = std::mem::take(&mut *SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner()));
-    submitters.sort_by_key(|s| std::cmp::Reverse(s.1.submissions));
-    for (id, s) in submitters.into_iter().take(4) {
-        let per = |v: u64| v as f64 / 1e3 / frames;
-        tracing::info!(
-            "  thread {id} submitted {:.1}x/frame: between its submissions {:.1} ms (running \
-             {:.1} ms user + {:.1} ms kernel; {:.1} ms in list calls), in them running {:.1} ms \
-             user + {:.1} ms kernel, {:.1} ms waiting for the submission lock",
-            s.submissions as f64 / frames,
-            per(s.between),
-            per(s.between_user),
-            per(s.between_kernel),
-            s.between_ours as f64 / 1e6 / frames,
-            per(s.inside_user),
-            per(s.inside_kernel),
-            per(s.lock),
         );
     }
     let mut recorders = std::mem::take(&mut *RECORDERS.lock().unwrap_or_else(|e| e.into_inner()));

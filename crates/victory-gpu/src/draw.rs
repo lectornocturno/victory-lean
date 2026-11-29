@@ -912,7 +912,6 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // it is named below.
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
-    let mut unordered = Vec::new();
     /// The title's heap, for the threads that look.
     struct Shared<'a>(&'a crate::descriptor::Heap);
     // SAFETY: a heap is free-threaded (its methods are called by any thread of
@@ -939,8 +938,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
         }
-        let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
-        Some(((shadow, address, address + len), written))
+        Some((shadow, address, address + len))
     };
     // Some slots at a time, on several threads.
     const AT_A_TIME: usize = 256;
@@ -963,17 +961,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         let _ = found[n].set(looked);
     });
-    for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
-        let range = shows.map(|(range, written)| {
-            if written {
-                unordered.push(range.clone());
-            }
-            range
-        });
+    for (index, range) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
         ranges.set(index, range);
-    }
-    if crate::picked::on() {
-        crate::picked::shown(unordered, all);
     }
     #[cfg(feature = "diagnostics")]
     let looked = crate::clock::Instant::now();
@@ -1170,8 +1159,6 @@ impl State {
                 continue;
             };
             self.targets.push(record.resource as usize);
-            #[cfg(feature = "diagnostics")]
-            crate::capture::note_target(record.resource);
             views.push((Some(texture), record.desc()));
             keys.push((texture.as_raw() as usize, record.key()));
         }
@@ -1184,8 +1171,6 @@ impl State {
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
-            #[cfg(feature = "diagnostics")]
-            crate::capture::note_target(record.resource);
             Some((texture, record))
         });
         #[cfg(feature = "diagnostics")]
@@ -1659,9 +1644,6 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
-            if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
-                crate::picked::runs_in(list);
-            }
             let made = self.tables(list, &t.tables, compute);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
@@ -4970,23 +4952,12 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 // Read through the written texture (`crate::cast`): its
                 // copy only when asked for, it in a state shaders read.
                 if crate::cast::reads_source(*resource, source as usize) {
-                    #[cfg(feature = "diagnostics")]
-                    let check = crate::cast::check_now();
-                    #[cfg(not(feature = "diagnostics"))]
-                    let check = false;
                     // (As the copy alone was made: at the list's first read
                     // and after the written texture was used in another way.)
                     let read_already = list.is_in(source, SHADER_RESOURCE);
-                    #[cfg(feature = "diagnostics")]
-                    if check && read_already {
-                        crate::cast::check_skipped();
-                    }
-                    let copy = (crate::cast::copies_too() || check) && !read_already;
-                    if copy && crate::texture::alias(list, *resource as This, source) {
-                        #[cfg(feature = "diagnostics")]
-                        if check {
-                            crate::cast::check(list, *resource as This, source);
-                        }
+                    let copy = crate::cast::copies_too() && !read_already;
+                    if copy {
+                        crate::texture::alias(list, *resource as This, source);
                     }
                     crate::cast::read(copy);
                     // A draw that also writes it (a view of it with unordered
@@ -5048,8 +5019,6 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             }
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
-            #[cfg(feature = "diagnostics")]
-            crate::capture::note_target(*resource as This);
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
             crate::cast::written(*resource);
