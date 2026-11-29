@@ -87,6 +87,7 @@ pub(crate) extern "system" fn completed(this: This) -> u64 {
 }
 /// The title's `GetCompletedValue`.
 extern "system" fn completed_called(this: This) -> u64 {
+    crate::bench::POLLS.fetch_add(1, Ordering::Relaxed);
     completed(this)
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {

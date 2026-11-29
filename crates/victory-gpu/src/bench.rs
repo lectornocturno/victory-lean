@@ -16,6 +16,13 @@
 //!   Black picture; read backs stay stale. Not meant to be switched off again.
 //! - `4`: as `3`, and fences are told at submission as with `1`.
 //!
+//! Flags after the digit in the switch file: `p` a present does not wait for
+//! the line (as `2`; the line stays bounded by its room for submissions,
+//! whose wait is timed); `c` the frame clock is released: the title's frame
+//! waits end at once instead of on its 33.3 ms ticks, so a title faster than
+//! its own pacing shows. E.g. `3pc`; flags also work at level `0` (`0c`: the
+//! normal build without the title's pacing).
+//!
 //! Unset or `0`: off, the normal build.
 //!
 //! `VICTORY_BENCH_SWITCH=<file>` (Windows path): the level is instead read
@@ -30,6 +37,12 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 static LEVEL: AtomicU8 = AtomicU8::new(0);
 static EVER_ON: AtomicBool = AtomicBool::new(false);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+/// Flags of the switch file: [`NO_PRESENT_WAIT`], [`FREE_CLOCK`].
+static FLAGS: AtomicU8 = AtomicU8::new(0);
+const NO_PRESENT_WAIT: u8 = 1;
+const FREE_CLOCK: u8 = 2;
+/// The title's fence polls (`GetCompletedValue`) since the last report.
+pub(crate) static POLLS: AtomicU64 = AtomicU64::new(0);
 
 fn switch_file() -> Option<&'static std::path::PathBuf> {
     static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
@@ -43,13 +56,20 @@ fn switch_file() -> Option<&'static std::path::PathBuf> {
     .as_ref()
 }
 
-fn set_level(level: u8) {
+fn set_level(level: u8, flags: u8) {
     let old = LEVEL.swap(level, Relaxed);
+    let old_flags = FLAGS.swap(flags, Relaxed);
     if level >= 1 {
         EVER_ON.store(true, Relaxed);
     }
-    if old != level {
-        tracing::warn!(level, presents = PRESENTS.load(Relaxed), "VICTORY_BENCH rig level now (timing rig, picture may be wrong)");
+    if old != level || old_flags != flags {
+        tracing::warn!(
+            level,
+            no_present_wait = flags & NO_PRESENT_WAIT != 0,
+            free_clock = flags & FREE_CLOCK != 0,
+            presents = PRESENTS.load(Relaxed),
+            "VICTORY_BENCH rig level now (timing rig, picture may be wrong)"
+        );
     }
 }
 
@@ -62,7 +82,7 @@ fn init() {
         let level = std::env::var("VICTORY_BENCH_EARLY_FENCES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
         if level > 0 {
             tracing::warn!(level, "VICTORY_BENCH_EARLY_FENCES: fences told at submission (timing rig, picture may be wrong)");
-            set_level(level);
+            set_level(level, 0);
         }
     });
 }
@@ -70,19 +90,35 @@ fn init() {
 /// Called at each present: with a switch file, takes its level.
 pub(crate) fn at_present() {
     init();
-    PRESENTS.fetch_add(1, Relaxed);
+    let presents = PRESENTS.fetch_add(1, Relaxed) + 1;
+    if presents % 150 == 0 {
+        tracing::info!(
+            polls = POLLS.swap(0, Relaxed) as f64 / 150.0,
+            level = LEVEL.load(Relaxed),
+            flags = FLAGS.load(Relaxed),
+            "gate0 title fence polls per frame (GetCompletedValue), over the last 150 presents"
+        );
+    }
     if let Some(file) = switch_file() {
-        let level = match std::fs::read(file) {
-            Ok(b) => match b.first() {
-                Some(b'1') => 1,
-                Some(b'2') => 2,
-                Some(b'3') => 3,
-                Some(b'4') => 4,
-                _ => 0,
-            },
-            Err(_) => 0,
+        let (level, flags) = match std::fs::read(file) {
+            Ok(b) => {
+                let level = match b.first() {
+                    Some(&d @ b'1'..=b'4') => d - b'0',
+                    _ => 0,
+                };
+                let mut flags = 0;
+                for c in b.iter().skip(1) {
+                    match c {
+                        b'p' => flags |= NO_PRESENT_WAIT,
+                        b'c' => flags |= FREE_CLOCK,
+                        _ => {}
+                    }
+                }
+                (level, flags)
+            }
+            Err(_) => (0, 0),
         };
-        set_level(level);
+        set_level(level, flags);
     }
 }
 
@@ -104,8 +140,13 @@ pub(crate) fn fences_never_back() -> bool {
     EVER_ON.load(Relaxed)
 }
 
-/// A present does not wait for the line.
+/// A present does not wait for the line (level 2, or the `p` flag).
 pub(crate) fn no_present_wait() -> bool {
     init();
-    LEVEL.load(Relaxed) == 2
+    LEVEL.load(Relaxed) == 2 || FLAGS.load(Relaxed) & NO_PRESENT_WAIT != 0
+}
+
+/// The title's frame waits end at once (the `c` flag).
+pub(crate) fn free_clock() -> bool {
+    FLAGS.load(Relaxed) & FREE_CLOCK != 0
 }
