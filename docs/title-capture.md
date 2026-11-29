@@ -43,6 +43,48 @@ its own CPU code. A new core may encode differently. So descriptor heap memory i
 recorder keeps an encoding → description table for every descriptor it wrote, and title CPU copies into descriptor
 heaps are stored decoded. The player writes each slot through the core under test (create-view calls at the handle).
 
+## Format (milestone 2, format 2)
+
+Files in the capture folder: `calls.bin` (record stream), `image-<w>.bin` (start image of window `w`), `blobs/<blake3>.bin`
+(shader containers), `reference/present-<nnnn>.png` + `reference/presents.tsv`, `window-<w>.txt` (recorder's counts).
+Reader: `victory_gpu::tcapture::read` (`victory_hle::tcapture::read`): `open(dir)` → `Reader` (`methods`, `tables`,
+`next()` → `Record`), `image(dir, w)` → `Image` (`chunk_runs(i)` for bytes), `references(dir)`, `dry(dir)`.
+
+`calls.bin`: header (`VTCAP002`, version, method keys, tables), then records `u32 len | u8 type | u64 seq | ...`
+(little endian; `seq` is one global order):
+
+| type | body after seq | meaning |
+|---|---|---|
+| 1 CALL | thread u32, table u16, slot u16, method u16, flags u8, nargs u8, args u64[], nblobs u16, (tag u16, len u32, bytes)[] | as M1 (`schema.rs`); `CreateDescriptorHeap` copies 32 B (description + placement) |
+| 2 RETURN | (no seq: the call's) rax u64, nouts u8, (arg u8, value u64)[], blobs | out `0xfe` = GPU address of a resource made, `0xfd` = fence value address |
+| 3 NOTE | thread u32, kind u8, a..d u64 | `Note` in `tcapture.rs`; 12 `reserved` = every `XMemVirtualAlloc` (pool placeholders too): at, len, kind / protect (bit 63: no address passed), flags; 13 `released` = the title's `VirtualFree` |
+| 4 MARK | kind u8, window u32, frame u32, core u64[4], time_ns u64, core_frame u64 | start / present / end of a window |
+| 5 DIRTY | window u32, frame u32, pages u64, parts u64 | the core's own count (M1), before each submission |
+| 6 IMAGE | window u32, bytes u64, stall_us u64 | `image-<w>.bin` written; comes right after MARK start |
+| 7 WRITES | call_seq u64, thread u32, window u32, frame u32, why u8 (1 submit, 2 CPU fence signal), n u32, (address u64, len u32, bytes)[] | title memory that changed since the last point, whole 4 KiB pages; apply before call `call_seq` |
+| 8 SLOTS | call_seq u64, thread u32, window u32, frame u32, n u32, slot records | descriptor slots changed by title CPU code, decoded; write before `call_seq` |
+
+Slot record (`slot.rs`): handle u64, kind u8, payload: 1 CBV (address u64, size u32), 2 SRV (resource u64, has u8, desc
+u32[10]), 3 UAV (resource, counter u64, has, desc u32[10]), 4 sampler u32[13], 5 console sampler u32[27], 6 placed view
+(unordered u8, resource desc u32[14], view desc u32[16]), 7 RTV / 8 DSV (resource u64, has u8, desc u32[6]), 0 empty,
+0xfe stale (named a released resource), 0xff unknown (must not occur).
+
+Outside windows the journal no longer has view writes (`Create*View`, samplers, `CopyDescriptors*`), `Map`, nor
+repeated `GetGPUAddressX` of one fence: the start image's slot table and fence table carry their state.
+
+`image-<w>.bin`: `VTIMG001`, u32 version, then chunks `tag u32 | len u64 | body`, ending with tag 0. 1 info (window,
+core_frame, time_ns, stall_us, idle u8, rounds u32, queued u64); 2 reservations (at, len, kind u32, protect u32, flags
+u64, placeholder u8); 6 committed ranges (at, len, protect u32); 3 sections (id, bytes); 4 page mappings (at, len,
+section, offset); 5 memory (at u64, pages u32 of 4 KiB, origin u8 (0 reservation, 1 resource/heap memory, 2 page
+mapping), bitmap, the bytes of the pages set in it; a section page shown at several addresses is stored once, at
+one of them); 7 descriptor heaps (object, kind u32, count u32, flags u32, increment u32, start u64); 8 slot table
+(n u32, slot records); 9 fences (object, address, value); 10 resources/heaps (object, kind u8, GPU address, core
+memory bytes); 11 unreadable ranges (at, len, reason u32). Unknown tags: skip.
+
+`reference/presents.tsv`: `# hash=blake3`, header `n frame w h format hash`; one line per present of the window
+(n 1-based, frame = core present count, format = DXGI number); hash over the read-back pixels with rows packed
+(`w * bytes per pixel`, no pitch padding). PNG: 8-bit RGB, full size (8-bit and 10:10:10:2 formats).
+
 ## Player
 
 `victory tplay <capture> [--frames a..b] [--out <dir>]` (core chosen at build time, as the core itself):

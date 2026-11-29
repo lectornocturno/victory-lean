@@ -117,7 +117,9 @@ pub static ROOT_VDESC: St = st("D3D12_VERSIONED_ROOT_SIGNATURE_DESC", 48);
 pub static QUEUE_DESC: St = st("D3D12_COMMAND_QUEUE_DESC", 16);
 pub static QUEUE_DESC_X: St = st("console queue description", 16);
 pub static LIST_DESC: St = st("console list description", 16);
-pub static DH_DESC: St = st("D3D12_DESCRIPTOR_HEAP_DESC", 16);
+/// The description and the placement the title passes after it (address,
+/// bytes).
+pub static DH_DESC: St = st("D3D12_DESCRIPTOR_HEAP_DESC + placement", 32);
 pub static HEAP_DESC: St = st("D3D12_HEAP_DESC", 48);
 pub static HEAP_PROPS: St = st("D3D12_HEAP_PROPERTIES", 20);
 pub static RES_DESC: St = st("D3D12_RESOURCE_DESC", 56);

@@ -145,6 +145,7 @@ pub extern "system" fn XMemVirtualAlloc(
         },
     };
     let asked = protect;
+    let title_kind = kind;
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
         p => p,
@@ -158,6 +159,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
+            victory_gpu::title_vm_reserved(base as usize, size, kind, asked, flags, false);
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -228,6 +230,7 @@ pub extern "system" fn XMemVirtualAlloc(
         victory_gpu::native::reserve(at as usize, size);
     }
     note_protection(asked, kind, flags, at as usize, size);
+    victory_gpu::title_vm_reserved(at as usize, size, title_kind, asked, flags, constrained);
     at
 }
 
@@ -1488,6 +1491,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    victory_gpu::title_vm_released(address as usize, size, kind);
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
