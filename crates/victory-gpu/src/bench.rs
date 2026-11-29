@@ -8,11 +8,18 @@
 //!   moves back while this is on).
 //! - `2`: as `1`, and a present does not wait for the line either. The line
 //!   may grow without bound: cap the run's memory.
+//! - `3`: no card work. A submission's lists are not sent: in the line's
+//!   order their bottom-of-pipe writes are done on the CPU and they are
+//!   recycled; fences are set when the line reaches their signal. Nothing
+//!   runs on the card, so nothing the title reuses can fault it. The title's
+//!   calls into our layer and the translation of its lists stay as they are.
+//!   Black picture; read backs stay stale. Not meant to be switched off again.
+//! - `4`: as `3`, and fences are told at submission as with `1`.
 //!
 //! Unset or `0`: off, the normal build.
 //!
 //! `VICTORY_BENCH_SWITCH=<file>` (Windows path): the level is instead read
-//! from that file at each present (first byte `0`, `1` or `2`; a missing file
+//! from that file at each present (first byte `0` to `4`; a missing file
 //! is `0`), so the rig can be switched on in a scene and off again. Each
 //! change is logged with the present count. Once a level >= 1 was on, fences
 //! never move back for the rest of the run.
@@ -69,6 +76,8 @@ pub(crate) fn at_present() {
             Ok(b) => match b.first() {
                 Some(b'1') => 1,
                 Some(b'2') => 2,
+                Some(b'3') => 3,
+                Some(b'4') => 4,
                 _ => 0,
             },
             Err(_) => 0,
@@ -80,7 +89,13 @@ pub(crate) fn at_present() {
 /// Fences are told at submission.
 pub(crate) fn early_fences() -> bool {
     init();
-    LEVEL.load(Relaxed) >= 1
+    matches!(LEVEL.load(Relaxed), 1 | 2 | 4)
+}
+
+/// Submissions are not sent to the card (levels 3 and 4).
+pub(crate) fn drop_card() -> bool {
+    init();
+    LEVEL.load(Relaxed) >= 3
 }
 
 /// A fence's landing must not move it back (a level >= 1 was on at some point).
@@ -92,5 +107,5 @@ pub(crate) fn fences_never_back() -> bool {
 /// A present does not wait for the line.
 pub(crate) fn no_present_wait() -> bool {
     init();
-    LEVEL.load(Relaxed) >= 2
+    LEVEL.load(Relaxed) == 2
 }

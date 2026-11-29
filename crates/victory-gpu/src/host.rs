@@ -2738,6 +2738,18 @@ pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool 
 /// A fence signal on a queue: goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
+/// Gate 0 rig, no card work ([`crate::bench::drop_card`]): a submission's
+/// lists are not sent; their bottom-of-pipe writes are done now, in order,
+/// and the lists are recycled as if they had run.
+pub(crate) fn bench_drop(lists: Vec<crate::list::Detached>, order: Vec<usize>) {
+    for &i in &order {
+        for &(at, what, bytes) in &lists[i].host().deferred().writes {
+            what.write(at as *mut u8, bytes);
+        }
+    }
+    crate::list::recycle(lists, &order);
+}
+
 pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     let mut line = line();
     if line.line.is_empty() && !line.settling {

@@ -607,6 +607,18 @@ impl Work for Job {
         match self {
             // (A folded one is unfolded, never done.)
             Job::Wait(..) | Job::Value(..) | Job::Lists(..) => {}
+            Job::Run(_, lists, order) if crate::bench::drop_card() => {
+                crate::host::bench_drop(lists, order);
+                QUEUED.fetch_sub(1, Relaxed);
+            }
+            Job::Joined(_, lists, order, parts, signals) if crate::bench::drop_card() => {
+                crate::host::bench_drop(lists, order);
+                QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
+                for (fence, value) in signals {
+                    crate::fence::set(fence as This, value);
+                }
+            }
+            Job::Signal(fence, value) if crate::bench::drop_card() => crate::fence::set(fence as This, value),
             Job::Run(queue, lists, order) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
