@@ -257,7 +257,14 @@ impl<W: Work> Lane<W> {
 
     /// Does what is free to run of the entries before number `limit`.
     pub(super) fn look(&self, limit: u64) {
-        while self.step(limit) {}
+        loop {
+            let began = Instant::now();
+            let more = self.step(limit);
+            LOOKED_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            if !more {
+                break;
+            }
+        }
     }
 
     /// The parts of `entry`, which stands for them, in place `at`.
@@ -725,6 +732,11 @@ mod note {
     }
 }
 
+/// Gate 0: microseconds the thread serving the line spent in its steps (the
+/// jobs' own time, `STATS[BUSY]`, is inside): the rest is gate checks,
+/// ordering and folding, and any wait for the card inside a value check.
+static LOOKED_US: AtomicU64 = AtomicU64::new(0);
+
 /// Submissions and presents in the line that have not been given to the host
 /// yet.
 static QUEUED: AtomicU64 = AtomicU64::new(0);
@@ -1007,6 +1019,14 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
+    {
+        let looked = LOOKED_US.swap(0, Relaxed) as f64;
+        tracing::info!(
+            "gate0 line per frame: {:.2} ms in its steps outside the jobs (gate checks, ordering, folding, and any card wait in a value check), of {:.2} ms in steps",
+            (looked - s[BUSY]).max(0.0) / 1000.0 / frames,
+            looked / 1000.0 / frames
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         let j: Vec<f64> = JOIN_STOPS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
