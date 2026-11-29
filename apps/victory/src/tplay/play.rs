@@ -611,6 +611,11 @@ impl Player {
             return;
         };
         let key = m.key();
+        if matches!(m.class, schema::Class::Submit | schema::Class::Present)
+            || matches!((m.family, m.name), ("queue", "Signal" | "Wait" | "SignalX") | ("fence", "Signal"))
+        {
+            victory_hle::waitlog_note(&format!("call\tseq {}\t{key}\tthis {:#x}\targs {:x?}", c.seq, c.args.first().copied().unwrap_or(0), &c.args[1..c.args.len().min(4)]));
+        }
         if m.name.starts_with("WaitOnMemory") && c.args.len() >= 4 {
             let wide = m.name.contains("64");
             self.value_waits.push((self.tr(c.args[1]), c.args[2] as u32, c.args[3], wide, self.frame + 1));

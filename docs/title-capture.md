@@ -130,6 +130,9 @@ cap, card-lost watch) runs from a scratch folder so vkd3d-proton's pipeline cach
 intermittently (the old core's own fault), with one they played clean and bit-identical. A play that makes no
 progress for 120 s ends with `DXGI_ERROR_DEVICE_HUNG`; `tbench` retries a play whose card was lost (`--attempts`,
 default 3) and lists each loss as `play.attempt-<n>  loss`, apart from picture failures.
+`tplay` plays window frame 1 by default (`--frames all` or `a..b` for more): later frames still lose the card on
+the old core. `VICTORY_WAITLOG=<file>` writes every wait and signal of the title queues' line as it is queued and as
+it passes, with the player's submissions, written through so a loss leaves the last wait that never passed.
 
 ## Bench tools on top
 
