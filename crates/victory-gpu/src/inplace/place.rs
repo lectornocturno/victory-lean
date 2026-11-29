@@ -56,7 +56,7 @@ const REASONS: [&str; 12] = [
     "a section's file unknown",
     "mirror refused",
     "the host refused the open",
-    "over the pin budget (VICTORY_INPLACE_MB)",
+    "over the pin budget",
     "the memory changed while it was opened",
     "failed a moment ago",
 ];
@@ -105,11 +105,6 @@ impl Held {
         now[0].fetch_add(1, Ordering::Relaxed);
         now[1].fetch_add(bytes, Ordering::Relaxed);
         Held { bias, class, at, bytes, id, written: Default::default(), _keep: keep }
-    }
-
-    /// Whether the card wrote it (for the check).
-    pub(super) fn written_flag(&self) -> Arc<AtomicBool> {
-        self.written.clone()
     }
 
     /// The card writes this region (declared by a list): counted once.
@@ -225,15 +220,6 @@ pub(crate) fn changed_since(since: u64, at: u64, len: u64) -> bool {
     c.blocks.range(first..=last).any(|(_, e)| e.0 >= since)
 }
 
-/// Whether title memory `[at, at + len)` changed in the last second (the
-/// check counts regions placed again right after a remap apart).
-fn recently_changed(at: u64, len: u64) -> bool {
-    let now = crate::host::now_ms();
-    let c = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    let (first, last) = (at / K64 as u64, (at + len.max(1) - 1) / K64 as u64);
-    c.blocks.range(first..=last).any(|(_, e)| now < e.1 + 1000)
-}
-
 /// Title memory `[at, at + len)` is about to show something else, or the
 /// title is about to decommit, free or protect it: the change is noted and
 /// what is in place there is let go (the tables forget it; its heap goes
@@ -335,7 +321,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
 /// Whether [`place_for`] could say yes for a window (a cheap look, so that
 /// the caller drops its lock only when it is worth it).
 pub(crate) fn wanted(window: bool) -> bool {
-    window && kinds().1
+    window && on()
 }
 
 /// A window of private title memory `[start, start + len)` in place, if
@@ -368,7 +354,6 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     let host = crate::host::host()?;
     match place_part(&host.device, start, len) {
         Ok(placed) => {
-            check::queue(&placed, at, vec![0, bytes - K64], false, since, false);
             Some(placed)
         }
         Err(e) => {
@@ -432,7 +417,7 @@ static SECTION_MAPS: std::sync::RwLock<BTreeMap<usize, Arc<SectionMap>>> = std::
 
 /// Whether asks for view memory are placed in place at all.
 pub(crate) fn runs_wanted() -> bool {
-    kinds().0 && startup::facts().is_some_and(|f| f.mirrors && f.slab > 0)
+    on() && startup::facts().is_some_and(|f| f.mirrors && f.slab > 0)
 }
 
 fn mirror_why(e: backing::NoMirror) -> Why {
@@ -657,7 +642,6 @@ pub(crate) fn place_run(address: u64, end: u64, unsized_ask: bool) -> Option<(u6
     if !runs_wanted() {
         return None;
     }
-    let since = changes();
     let facts = startup::facts()?;
     let end = if unsized_ask { address + 1 } else { end.max(address + 1) };
     let (at, len, section, offset) = run_around(address as usize, end as usize, facts.slab)?;
@@ -668,8 +652,6 @@ pub(crate) fn place_run(address: u64, end: u64, unsized_ask: bool) -> Option<(u6
         return turned_down(Why::HostRefused);
     };
     let placed = placed(buffer, Held::new(Keep::Slab { _slab: slab }, Class::Run, at as u64, len as u64, 0));
-    let after = recently_changed(at as u64, len as u64);
-    check::queue(&placed, at, if len > K64 { vec![0, len - K64] } else { vec![0] }, true, since, after);
     Some((at as u64, len as u64, placed))
 }
 
@@ -718,10 +700,7 @@ pub(crate) fn place_ask(address: u64, end: u64) -> Option<(u64, u64, Placed)> {
             opening.1.set(true);
             drop(opening);
         }
-        let pages = if bytes > K64 as u64 { vec![0, bytes as usize - K64] } else { vec![0] };
-        let placed = placed(buffer, Held::new(Keep::Own { _heap: heap, _mirror: Some(mirror) }, Class::Ask, at, bytes, 0));
-        check::queue(&placed, at as usize, pages, true, since, recently_changed(at, bytes));
-        Ok(placed)
+        Ok(placed(buffer, Held::new(Keep::Own { _heap: heap, _mirror: Some(mirror) }, Class::Ask, at, bytes, 0)))
     })();
     match result {
         Ok(placed) => Some((at, bytes, placed)),
@@ -789,7 +768,7 @@ pub(super) fn say() {
     let v = |i: usize| VERIFY[i].load(Ordering::Relaxed);
     tracing::info!(
         "title memory in place: {}; slabs open {} ({} MB), opened {} times ({:.1} ms each), let go idle {}; slab read-backs: {} the title's bytes, \
-         {} only zeros, {} other bytes{}; pin budget {} MB; copies instead, since the start: {}; {} let go because their memory changed; {}",
+         {} only zeros, {} other bytes{}; pin budget {} MB; copies instead, since the start: {}; {} let go because their memory changed",
         classes.join(", "),
         s(0),
         s(1) >> 20,
@@ -802,7 +781,6 @@ pub(super) fn say() {
         ask_opens_line(),
         limits::most() >> 20,
         if down.is_empty() { "none".to_owned() } else { down.join(", ") },
-        LET_GO.load(Ordering::Relaxed),
-        check::line()
+        LET_GO.load(Ordering::Relaxed)
     );
 }
