@@ -349,10 +349,9 @@ const QUADS: i32 = 32;
 /// as root descriptors, which have no size: a mesh shader's vertex fetch
 /// has no record limit, and a read past the copy reaches whatever the host
 /// placed after it (memory it has freed: the device is removed, upstream
-/// PR #493). `VICTORY_ROOT_SRV_DIRECT=1` goes back to root descriptors.
+/// PR #493). Always. LEAN-SWEEP
 pub(crate) fn bounded_root_srvs() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_SRV_DIRECT").is_none())
+    true
 }
 
 /// One stage of a host pipeline and where its bindings go.
@@ -363,8 +362,7 @@ pub(crate) struct Stage {
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
-    /// Root UAVs: one-view tables like the SRVs (or root descriptors with
-    /// `VICTORY_ROOT_SRV_DIRECT=1`).
+    /// Root UAVs: one-view tables like the SRVs.
     pub(crate) root_uavs: Vec<(u8, u32)>,
 }
 
@@ -527,7 +525,7 @@ impl HostPipeline {
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
                     };
-                    if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
+                    if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours {
                         // A one-view table: the view's size bounds the
                         // reads (and a root UAV's writes), which a root
                         // descriptor leaves unbounded.
@@ -1083,13 +1081,9 @@ mod tests {
         }";
     const PS: &str = "float4 main() : SV_Target { return 1; }";
 
-    /// The PC `dxc.exe` (`VICTORY_PC_DXC`, else the newest Windows SDK's).
+    /// The PC `dxc.exe`: the newest Windows SDK's.
     fn dxc() -> Option<PathBuf> {
-        let dxc = match std::env::var_os("VICTORY_PC_DXC") {
-            Some(p) => PathBuf::from(p),
-            None => victory_shader::emit::validator::Validator::default_path()?
-                .with_file_name("dxc.exe"),
-        };
+        let dxc = victory_shader::emit::validator::Validator::default_path()?.with_file_name("dxc.exe");
         dxc.exists().then_some(dxc)
     }
 
