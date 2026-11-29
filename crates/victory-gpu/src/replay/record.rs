@@ -55,11 +55,18 @@ pub enum At {
 }
 
 impl Settings {
-    /// From `VICTORY_RECORD`: one frame, when a file named `go` appears in
+    /// From `VICTORY_RECORD`: one frame (`VICTORY_RECORD_FRAMES`: that many
+    /// in a row), when a file named `go` appears in
     /// the folder, lists recorded once a capture is near.
     pub fn from_env() -> Option<Settings> {
         let folder = PathBuf::from(std::env::var_os("VICTORY_RECORD").filter(|v| !v.is_empty())?);
-        Some(Settings { folder, at: At::Trigger, frames: 1, always: false })
+        // VICTORY_RECORD_FRAMES: frames in a row (default 1).
+        let frames = std::env::var("VICTORY_RECORD_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &u32| n >= 1)
+            .unwrap_or(1);
+        Some(Settings { folder, at: At::Trigger, frames, always: false })
     }
 }
 
