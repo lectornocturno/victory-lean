@@ -32,6 +32,8 @@ use super::wire::{
 pub mod diverge;
 pub mod look;
 mod merge;
+mod inplace;
+use inplace::InPlace;
 pub mod pixel;
 mod queues;
 mod upcopies;
@@ -781,6 +783,7 @@ impl Player {
                 .filter(|id| !textures.contains(id))
                 .collect()
         };
+        let inplace = InPlace::of(&self.frame);
         // VICTORY_REPLAY_HEAPS=<kinds>[,min=<bytes>][,max=<bytes>] (kinds: Cached, Combined, separated by '+'):
         // heaps that hold only buffers and whose CPU view is one of the kinds go to the card's memory, whatever
         // --buffers says. A note counts the heaps by CPU view, contents and size.
@@ -824,6 +827,10 @@ impl Player {
             if to_card {
                 heap_moved = (heap_moved.0 + 1, heap_moved.1 + h.size);
             }
+            // Its buffers all go where their title memory is.
+            if inplace.empties(h.id) {
+                continue;
+            }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: h.size,
                 Properties: if to_card {
@@ -839,6 +846,33 @@ impl Player {
             unsafe { self.device.CreateHeap(&desc, &mut heap) }
                 .with_context(|| format!("heap {}", h.id))?;
             self._heaps.extend(heap.map(|heap| (h.id, heap)));
+        }
+        // A heap for each stretch of title memory that buffers in place
+        // over it share.
+        let heap_of: HashMap<u32, &wire::Heap> = self.frame.heaps.iter().map(|h| (h.id, h)).collect();
+        for (i, c) in inplace.stretches.iter().enumerate() {
+            let h = heap_of[&c.heap];
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: c.end - c.start,
+                Properties: props(&h.props, only.is_empty()),
+                Alignment: h.alignment.max(64 << 10),
+                Flags: D3D12_HEAP_FLAGS(h.flags & !DROP),
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            unsafe { self.device.CreateHeap(&desc, &mut heap) }
+                .with_context(|| format!("heap of title memory {:#x}+{:#x}", c.start, c.end - c.start))?;
+            self._heaps.extend(heap.map(|heap| (InPlace::heap_id(i), heap)));
+        }
+        if !inplace.stretches.is_empty() {
+            let bytes: u64 = inplace.stretches.iter().map(|c| c.end - c.start).sum();
+            self.notes.push(format!(
+                "buffers in place: {} placed by their title address, in {} heaps ({} MB); the recorder had them in {} heaps (VICTORY_REPLAY_INPLACE=recorded: as recorded)",
+                inplace.at.len(),
+                inplace.stretches.len(),
+                bytes >> 20,
+                inplace.recorded_heaps
+            ));
         }
         self.notes.push(format!(
             "heaps by CPU view/contents/size (count, MB): {:?}; moved to the card by VICTORY_REPLAY_HEAPS: {} heaps, {} MB",
@@ -864,8 +898,12 @@ impl Player {
             });
             let clear = clear.as_ref().map(|c| c as *const _);
             // SAFETY: plain creation from a description the host took.
+            let place = match inplace.at.get(&r.id) {
+                Some(&(i, offset)) => Place::Placed { heap: InPlace::heap_id(i), offset },
+                None => r.place.clone(),
+            };
             let result = unsafe {
-                match &r.place {
+                match &place {
                     Place::Placed { heap, offset } => match self._heaps.get(heap) {
                         Some(h) => self.device.CreatePlacedResource(
                             h,
@@ -1632,7 +1670,116 @@ impl Player {
             .filter(|r| matches!(&r.place, Place::Committed { props, .. } if props.kind == D3D12_HEAP_TYPE_UPLOAD.0))
             .map(|r| r.id)
             .collect();
-        let mut first = of(&self.frame.submits[0]);
+        // VICTORY_REPLAY_DELTAS (diagnostics, comma separated): `nohoist`
+        // (nothing of later submissions goes to the start), `first` (bytes
+        // of a page already put by an earlier submission are left out),
+        // `upto=<n>` (no deltas after submission n), `stats` (a note of
+        // pages put by more than one submission, by resource).
+        let flags: Vec<String> = std::env::var("VICTORY_REPLAY_DELTAS")
+            .map(|v| v.split(',').map(str::to_owned).collect())
+            .unwrap_or_default();
+        let has = |f: &str| flags.iter().any(|x| x == f);
+        let upto: Option<usize> = flags
+            .iter()
+            .find_map(|f| f.strip_prefix("upto=").and_then(|n| n.parse().ok()));
+        let mut submits_deltas: Vec<Vec<Delta>> = self.frame.submits.iter().map(&of).collect();
+        if let Some(n) = upto {
+            submits_deltas.iter_mut().skip(n + 1).for_each(Vec::clear);
+        }
+        // `freeze=<text>`: no deltas after the first submission for
+        // resources whose name has the text in it; `only=<text>`: the same
+        // for all others.
+        let named_as = |key: &str| -> Vec<String> {
+            flags.iter().filter_map(|f| f.strip_prefix(key).map(str::to_owned)).collect()
+        };
+        let (freeze, keep) = (named_as("freeze="), named_as("only="));
+        if !freeze.is_empty() || !keep.is_empty() {
+            let names: HashMap<u32, &str> =
+                self.frame.resources.iter().map(|r| (r.id, r.name.as_str())).collect();
+            let mut cut = 0u64;
+            for ds in submits_deltas.iter_mut().skip(1) {
+                ds.retain(|d| {
+                    let name = names.get(&d.res).copied().unwrap_or("");
+                    let frozen = freeze.iter().any(|t| name.contains(t.as_str()))
+                        || (!keep.is_empty() && !keep.iter().any(|t| name.contains(t.as_str())));
+                    if frozen {
+                        cut += d.len;
+                    }
+                    !frozen
+                });
+            }
+            self.notes.push(format!("deltas: {} KB after the first submission left out (freeze/only)", cut >> 10));
+        }
+        if has("stats") || has("first") {
+            let mut put: HashMap<(u32, u64), Vec<usize>> = HashMap::new();
+            for (i, ds) in submits_deltas.iter().enumerate() {
+                for d in ds {
+                    for p in d.at / 4096..(d.at + d.len).div_ceil(4096) {
+                        let v = put.entry((d.res, p)).or_default();
+                        if v.last() != Some(&i) {
+                            v.push(i);
+                        }
+                    }
+                }
+            }
+            if has("stats") {
+                let names: HashMap<u32, &str> =
+                    self.frame.resources.iter().map(|r| (r.id, r.name.as_str())).collect();
+                let mut by: BTreeMap<u32, (u64, BTreeMap<usize, u64>)> = BTreeMap::new();
+                for ((res, _), subs) in put.iter().filter(|(_, s)| s.len() > 1) {
+                    let e = by.entry(*res).or_default();
+                    e.0 += 1;
+                    for s in subs {
+                        *e.1.entry(*s).or_default() += 1;
+                    }
+                }
+                let mut all: Vec<_> = by.into_iter().collect();
+                all.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+                let total: u64 = all.iter().map(|(_, (n, _))| n).sum();
+                self.notes.push(format!(
+                    "deltas: {total} pages put by more than one submission, in {} resources",
+                    all.len()
+                ));
+                for (res, (n, subs)) in all.iter().take(40) {
+                    let name = names.get(res).copied().unwrap_or("");
+                    let subs: Vec<String> = subs.iter().map(|(s, c)| format!("{s}:{c}")).collect();
+                    self.notes.push(format!(
+                        "deltas:   #{res} '{}' {n} pages; by submission {}",
+                        name.chars().take(48).collect::<String>(),
+                        subs.join(" ")
+                    ));
+                }
+            }
+            if has("first") {
+                let mut cut = 0u64;
+                for (i, ds) in submits_deltas.iter_mut().enumerate() {
+                    let mut out = Vec::new();
+                    for d in ds.drain(..) {
+                        let mut at = d.at;
+                        while at < d.at + d.len {
+                            let page = at / 4096;
+                            let end = ((page + 1) * 4096).min(d.at + d.len);
+                            if put[&(d.res, page)][0] == i {
+                                out.push(Delta {
+                                    res: d.res,
+                                    at,
+                                    len: end - at,
+                                    file: d.file + (at - d.at),
+                                });
+                            } else {
+                                cut += end - at;
+                            }
+                            at = end;
+                        }
+                    }
+                    *ds = out;
+                }
+                self.notes.push(format!("deltas: {} MB put again left out (VICTORY_REPLAY_DELTAS=first)", cut >> 20));
+            }
+        }
+        let hoist = !has("nohoist");
+        let mut hoisted = (0u64, 0u64);
+        let mut first = std::mem::take(&mut submits_deltas[0]);
         let mut seen: HashSet<(u32, u64)> = HashSet::new();
         let pages = |d: &Delta| {
             (d.at / 4096..(d.at + d.len).div_ceil(4096))
@@ -1641,13 +1788,22 @@ impl Player {
         };
         first.iter().for_each(|d| seen.extend(pages(d)));
         let mut rest: Vec<Vec<Delta>> = vec![Vec::new()];
-        for s in self.frame.submits.iter().skip(1) {
-            let (early, late): (Vec<Delta>, Vec<Delta>) = of(s).into_iter().partition(|d| {
-                upload.contains(&d.res) && pages(d).iter().all(|p| !seen.contains(p))
+        for ds in submits_deltas.into_iter().skip(1) {
+            let (early, late): (Vec<Delta>, Vec<Delta>) = ds.into_iter().partition(|d| {
+                hoist && upload.contains(&d.res) && pages(d).iter().all(|p| !seen.contains(p))
             });
+            hoisted.0 += early.len() as u64;
+            hoisted.1 += early.iter().map(|d| d.len).sum::<u64>();
             early.iter().for_each(|d| seen.extend(pages(d)));
             first.extend(early);
             rest.push(late);
+        }
+        if !flags.is_empty() {
+            self.notes.push(format!(
+                "deltas: {} of later submissions put at the start ({} MB)",
+                hoisted.0,
+                hoisted.1 >> 20
+            ));
         }
         let first: Vec<(Delta, u64, u64)> = first
             .into_iter()
