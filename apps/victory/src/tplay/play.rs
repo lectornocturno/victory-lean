@@ -199,6 +199,9 @@ struct Counts {
     preroll: (u64, u64, u64),
     /// Textures, subresources preloaded, failed, bytes; flushed buffer bytes.
     preloaded: (u64, u64, u64, u64, u64),
+    /// Bytes left out because they lie in a descriptor heap, by image
+    /// origin (reservation, object, mapping, flush) and CPU writes.
+    heap_clipped: [u64; 5],
     write_bytes: u64,
     memory_failures: u64,
 }
@@ -217,8 +220,11 @@ struct Player {
     card: Vec<(u64, u64)>,
     keep_card_writes: bool,
     serial: bool,
-    /// Releases recorded during the pre-roll, played after its replay.
-    preroll_releases: Vec<(Call, Return)>,
+    /// Releases recorded during the pre-roll, played after its replay,
+    /// with the object as it was when the release was read.
+    preroll_releases: Vec<(Call, Return, u64)>,
+    /// Descriptor heaps: where the run had them and where the play has them.
+    heap_ranges: Vec<(u64, u64)>,
     /// References the play took for an object beyond its making.
     extra_refs: HashMap<u64, u32>,
     /// Calls of the pre-roll frame (with their returns), in return order.
@@ -610,11 +616,15 @@ impl Player {
         let Some(this) = self.obj(rec).filter(|&t| t != 0) else {
             return self.skip(key, "object not made");
         };
+        self.release_object(key, m, rec, this, r.rax as u32 == 0);
+    }
+
+    /// A release of the play's object `this` (`rec` in the run).
+    fn release_object(&mut self, key: &str, m: &Method, rec: u64, this: u64, freeing: bool) {
         // A release that did not free it in the run: one reference, as the
         // title gave back. One that freed it: the references the play took
         // for it (made, and handed out again by the journal's calls), never
         // more: the core's own references keep what its work still uses.
-        let freeing = r.rax as u32 == 0;
         let times = if !freeing || !OWNED.contains(&m.family) { 1 } else { 1 + self.extra_refs.remove(&this).unwrap_or(0) };
         for _ in 0..times {
             let args = [this; 16];
@@ -624,7 +634,7 @@ impl Player {
                 break;
             }
         }
-        if freeing {
+        if freeing && self.objs.get(&rec) == Some(&this) {
             self.objs.remove(&rec);
         }
         *self.counts.played.entry(key.to_owned()).or_default() += 1;
@@ -923,6 +933,39 @@ impl Player {
 }
 
 impl Player {
+    /// Copies the run's bytes recorded at `at` to `to`, leaving out what
+    /// lies in a descriptor heap (the run's place or the play's): bytes
+    /// copied, bytes left out.
+    fn copy_clipped(&self, at: u64, to: u64, b: &[u8]) -> (u64, u64) {
+        let len = b.len() as u64;
+        // Cuts, as offsets into `b`, from both the recorded and the play's
+        // heap ranges.
+        let mut cuts: Vec<(u64, u64)> = Vec::new();
+        for &(s, e) in &self.heap_ranges {
+            for base in [at, to] {
+                if s < base + len && e > base {
+                    cuts.push((s.max(base) - base, e.min(base + len) - base));
+                }
+            }
+        }
+        if cuts.is_empty() {
+            // SAFETY: memory the caller checked the player holds.
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), to as *mut u8, b.len()) };
+            return (len, 0);
+        }
+        cuts.sort_unstable();
+        let (mut from, mut copied) = (0u64, 0u64);
+        for (a, e) in cuts.into_iter().chain([(len, len)]) {
+            if a > from {
+                // SAFETY: as above, a part of the run.
+                unsafe { std::ptr::copy_nonoverlapping(b.as_ptr().add(from as usize), (to + from) as *mut u8, (a - from) as usize) };
+                copied += a - from;
+            }
+            from = from.max(e);
+        }
+        (copied, len - copied)
+    }
+
     /// The lists the window found open (or closed and not yet submitted):
     /// their pre-roll calls from their reset on, in order, before the
     /// window's own calls; the rest of the pre-roll is left out.
@@ -939,8 +982,13 @@ impl Player {
             }
         }
         self.counts.preroll = (total as u64, played, lists.len() as u64);
-        for (c, r) in std::mem::take(&mut self.preroll_releases) {
-            self.exec(c, r);
+        for (c, r, then) in std::mem::take(&mut self.preroll_releases) {
+            let rec = c.args.first().copied().unwrap_or(0);
+            let key = self.methods.get(c.ix as usize).map_or_else(String::new, |e| e.0.clone());
+            match self.methods.get(c.ix as usize).and_then(|e| e.1) {
+                Some(m) if then != 0 => self.release_object(&key, m, rec, then, r.rax as u32 == 0),
+                _ => self.skip(&key, "object not made"),
+            }
         }
     }
 
@@ -955,8 +1003,12 @@ impl Player {
             if let Some(new) = self.obj(h.object).filter(|&n| n != 0) {
                 // SAFETY: a descriptor heap of the core; slot 9 is its start.
                 let start = unsafe { call(new, 9, &[]) };
-                self.range(h.start, start, u64::from(h.count) * u64::from(h.increment));
+                let len = u64::from(h.count) * u64::from(h.increment);
+                self.range(h.start, start, len);
+                self.heap_ranges.push((start, start + len));
             }
+            let len = u64::from(h.count) * u64::from(h.increment);
+            self.heap_ranges.push((h.start, h.start + len));
         }
         for o in &img.objects {
             if o.kind == read::OBJ_RESOURCE
@@ -991,12 +1043,14 @@ impl Player {
                     refused += 1;
                     continue;
                 }
-                // SAFETY: title memory the player reserved and mapped as the
-                // run had it (or the core's memory for the object).
-                unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), to as *mut u8, b.len()) };
-                bytes += b.len() as u64;
+                // Descriptor memory reaches the core only through its own
+                // create calls (`write_slot`): the run's bytes there are the
+                // recording core's records.
+                let (copied, clipped) = self.copy_clipped(at, to, &b);
+                self.counts.heap_clipped[usize::from(origin).min(3)] += clipped;
+                bytes += copied;
                 if origin == read::ORIGIN_FLUSH {
-                    flushed += b.len() as u64;
+                    flushed += copied;
                 }
             }
         }
@@ -1095,10 +1149,9 @@ impl Player {
                         }
                     }
                     for (a, e) in parts {
-                        // SAFETY: title memory (or upload memory of the core)
-                        // the title wrote at this point of the run.
-                        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr().add(a as usize), (to + a) as *mut u8, (e - a) as usize) };
-                        self.counts.write_bytes += e - a;
+                        let (copied, clipped) = self.copy_clipped(at + a, to + a, &b[a as usize..e as usize]);
+                        self.counts.write_bytes += copied;
+                        self.counts.heap_clipped[4] += clipped;
                     }
                 }
                 self.counts.writes_applied += 1;
@@ -1405,6 +1458,8 @@ fn summary(
     let _ = writeln!(s, "upload memory written\t{:.1} KB", p.counts.upload_bytes as f64 / 1e3);
     let _ = writeln!(s, "resources not at their recorded GPU address\t{} (mapped by range)", p.counts.objects_elsewhere);
     let _ = writeln!(s, "descriptor slots written\t{}", p.counts.slots_written);
+    let h = p.counts.heap_clipped;
+    let _ = writeln!(s, "descriptor heap bytes left out\treservation {} object {} mapping {} flush {} CPU writes {}", h[0], h[1], h[2], h[3], h[4]);
     let (t, ok, bad, tb, fb) = p.counts.preloaded;
     let _ = writeln!(s, "flush\t{:.1} MB of card-written buffers; {t} textures, {ok} subresources preloaded ({:.1} MB), {bad} failed", fb as f64 / 1e6, tb as f64 / 1e6);
     let _ = writeln!(s, "committed resources at the run's address\t{} of {}", PLACED_COUNT.load(std::sync::atomic::Ordering::Relaxed), p.counts.placed_resources);
@@ -1498,6 +1553,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         uploads: HashMap::new(),
         preroll: Vec::new(),
         preroll_releases: Vec::new(),
+        heap_ranges: Vec::new(),
         extra_refs: HashMap::new(),
         keep_card_writes: o.keep_card_writes,
         serial: o.serial,
@@ -1568,8 +1624,13 @@ pub(crate) fn play(o: Options) -> Result<bool> {
                 }
                 // Releases during the pre-roll wait for its lists' replay:
                 // in the run those lists named the objects before they went.
-                if !p.preroll.is_empty() && p.methods.get(c.ix as usize).and_then(|e| e.1).is_some_and(|m| m.name == "Release") {
-                    p.preroll_releases.push((c, r));
+                if p.preroll.first().is_some_and(|f| c.seq > f.0.seq)
+                    && p.methods.get(c.ix as usize).and_then(|e| e.1).is_some_and(|m| m.name == "Release")
+                {
+                    // Its object now: the recorded pointer may name a new
+                    // object by the time the release is played.
+                    let now = p.obj(c.args.first().copied().unwrap_or(0)).unwrap_or(0);
+                    p.preroll_releases.push((c, r, now));
                     continue;
                 }
                 p.exec(c, r);
