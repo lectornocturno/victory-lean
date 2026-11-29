@@ -49,7 +49,7 @@ It started at 280 ms a frame in the same scenes two days earlier.
 What is known to be wrong:
 
 - Trees, plants and far buildings flicker outdoors in some places.
-- Rooms with little direct light are too dark without `-RayTracing`.
+- Rooms with little direct light are too dark (the title's ray-traced indirect light does not run).
 - Textures of what just came into view appear late while the title streams.
 - The first run with a new driver or a new build stutters while the driver makes
   pipelines (`victory warm` makes them ahead).
@@ -70,7 +70,7 @@ scripts\play.ps1 -Exe <path of your copy's executable>
 ```
 
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
-something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
+something is wrong.
 
 Before the first run, ahead of time (both can be stopped and go on later):
 
@@ -93,7 +93,7 @@ In short; the reasons and the measurements are in [docs/findings.md](docs/findin
   (`VICTORY_ASYNC_SUBMIT`, `VICTORY_JOIN_PARTS`), with what can be spread over
   threads spread: refreshes, compares (AVX2), descriptor records, landings.
 - **What shaders wrote comes back beside the write guards**, by the dwords that
-  changed, on a thread of its own (`VICTORY_RELAY`, `VICTORY_LAND`).
+  changed, on a thread of its own (`VICTORY_RELAY`).
 - **Buffer fills that need bytes still on the card are done on the card**
   (`VICTORY_CARD_STEPS`) instead of waiting for it.
 - **The title's writes are caught more cheaply**: one view opened at a fault,
