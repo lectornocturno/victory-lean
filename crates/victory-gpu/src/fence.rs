@@ -152,6 +152,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 }
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::waitlog::line(format_args!("fence-set\tfence {:#x}\tvalue {value}", this as usize));
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if crate::bench::fences_never_back() {

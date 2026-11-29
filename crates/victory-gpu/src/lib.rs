@@ -19,6 +19,14 @@ mod alt;
 mod bench;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod benchread;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod waitlog;
+
+/// Bench: a line of the caller's in the wait log (`VICTORY_WAITLOG`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn waitlog_note(what: &str) {
+    waitlog::line(format_args!("{what}"));
+}
 #[allow(dead_code)]
 mod clock;
 mod trim;

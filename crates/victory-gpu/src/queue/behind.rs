@@ -593,6 +593,23 @@ impl Work for Job {
             ONCE.call_once(|| tracing::warn!("a queue still stood at a wait at a present: it was not met"));
         }
         #[cfg(all(windows, feature = "diagnostics"))]
+        if crate::waitlog::on() {
+            let queue = GOING.with(std::cell::Cell::get);
+            match &self {
+                &Job::Wait(fence, value) => crate::waitlog::line(format_args!("wait-passed\tqueue {queue:#x}\tfence {fence:#x}\tvalue {value}\tforced {forced}")),
+                Job::Value(wait) => crate::waitlog::line(format_args!("value-passed\tqueue {queue:#x}\t{wait:?}\tforced {forced}")),
+                &Job::Signal(fence, value) => crate::waitlog::line(format_args!("signal-go\tqueue {queue:#x}\tfence {fence:#x}\tvalue {value}")),
+                Job::Run(q, _, order) => crate::waitlog::line(format_args!("run\tqueue {q:#x}\tlists {}", order.len())),
+                Job::Joined(q, _, order, parts, signals) => crate::waitlog::line(format_args!(
+                    "run-joined\tqueue {q:#x}\tparts {}\tlists {}\tsignals {signals:?}",
+                    1 + parts.len(),
+                    order.len()
+                )),
+                Job::Present(..) => crate::waitlog::line(format_args!("present")),
+                Job::Lists(..) => {}
+            }
+        }
+        #[cfg(all(windows, feature = "diagnostics"))]
         {
             let queue = GOING.with(std::cell::Cell::get);
             let how = if forced { note::How::Forced } else { note::How::Line };
@@ -930,6 +947,12 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
     }
     if first < lists.len() {
         for (waits, taken, order) in crate::list::detach_parts(&lists[first..]) {
+            #[cfg(all(windows, feature = "diagnostics"))]
+            if crate::waitlog::on() {
+                for w in &waits {
+                    crate::waitlog::line(format_args!("value-in\tqueue {queue:#x}\t{w:?}\tmet {}", w.met()));
+                }
+            }
             jobs.extend(waits.into_iter().map(Job::Value));
             jobs.push(Job::Run(queue, taken, order));
         }
@@ -946,6 +969,8 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
         // sets it again in order.
         crate::fence::set(fence as This, value);
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::waitlog::line(format_args!("signal-in\tqueue {:#x}\tfence {fence:#x}\tvalue {value}", this as usize));
     let mut at_once = false;
     LANE.push_behind(this as usize, false, Job::Signal(fence, value), || {
         at_once = true;
@@ -969,6 +994,13 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
 /// the fence is there already.
 pub(super) fn wait(this: This, fence: This, value: u64) {
     let always = crate::fence::completed(fence) < value;
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::waitlog::line(format_args!(
+        "wait-in\tqueue {:#x}\tfence {:#x}\tvalue {value}\tcompleted {}",
+        this as usize,
+        fence as usize,
+        crate::fence::completed(fence)
+    ));
     let mut at_once = false;
     LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || at_once = true);
     #[cfg(all(windows, feature = "diagnostics"))]

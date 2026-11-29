@@ -20,9 +20,11 @@ pub(crate) struct Tplay {
     /// and the summary (`play.txt`).
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Window frames to play, `a..b` (1-based, inclusive).
-    #[arg(long)]
-    frames: Option<String>,
+    /// Window frames to play, `a..b` (1-based, inclusive), or `all`. Default
+    /// `1..1`: later frames lose the card on the old core so far (decision
+    /// of 2026-11-29; the bench plays what completes).
+    #[arg(long, default_value = "1..1")]
+    frames: String,
     /// Play the journal only (up to the window's start).
     #[arg(long)]
     journal_only: bool,
@@ -52,9 +54,9 @@ pub(crate) fn run(options: Tplay) -> Result<()> {
         }
         return Ok(());
     }
-    let frames = match &options.frames {
-        None => None,
-        Some(f) => {
+    let frames = match options.frames.as_str() {
+        "all" => None,
+        f => {
             let (a, b) = f.split_once("..").unwrap_or((f, f));
             Some((a.parse()?, b.parse()?))
         }
