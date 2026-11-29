@@ -3541,11 +3541,18 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            let frontend = if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None };
+            if let Some(viewport) = frontend {
+                viewports(list, &[viewport]);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if frontend.is_some() {
+                viewports(list, &self.viewports);
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -3560,6 +3567,72 @@ impl State {
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+    }
+
+    /// With the 1440p output (the runner sets it up whenever
+    /// `VICTORY_RENDER_1080P=1`, as the best build does): the frontend's last triangle is drawn
+    /// in output pixels, but some screens project it against the legacy
+    /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
+    /// the projection lands on the 2560x1440 target. The scissor and target
+    /// stay 1440p. From DexNom's fork (`State::native_frontend_viewport`,
+    /// GPL-3.0-or-later).
+    fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
+        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        if !pipeline.stages.iter().any(|stage| stage.shader.hash == "0602c2384acbb3b2")
+            || !pipeline.stages.iter().any(|stage| stage.shader.hash == "a78d088fa55aa495")
+        {
+            return None;
+        }
+        // Why a frontend draw is left as it is: the first 40 said.
+        // Why a frontend draw is left as it is: each different reason said once.
+        static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let why = |text: String| {
+            let mut said = SAID.lock().unwrap();
+            if said.len() < 200 && said.insert(text.clone()) {
+                tracing::info!("frontend draw left as it is: {text}");
+            }
+        };
+        if self.depth != 0 {
+            why("a depth target is bound".into());
+            return None;
+        }
+        let [viewport] = self.viewports.as_slice() else {
+            why(format!("{} viewports", self.viewports.len()));
+            return None;
+        };
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+            why(format!("viewport {} {} {}x{}", viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height));
+            return None;
+        }
+        let Some(Root::Table(table)) = self.roots_ref(false).first() else {
+            why("root 0 is no table".into());
+            return None;
+        };
+        let at = crate::descriptor::view(table.checked_add(64)?);
+        let Some(View::Constant(address, size)) = at else {
+            why(format!("no constant view at the table's 64: {at:?}; at 0: {:?}", crate::descriptor::view(*table)));
+            return None;
+        };
+        let mut matrix = [0u8; 64];
+        if size < 128 || !crate::host::read_into(address.checked_add(64)? as *const u8, &mut matrix) {
+            why(format!("constant view of {size} bytes not read"));
+            return None;
+        }
+        #[rustfmt::skip]
+        let legacy_projection: [f32; 16] = [
+            2.0 / 3840.0, 0.0, 0.0, 0.0,
+            0.0, -2.0 / 2160.0, 0.0, 0.0,
+            0.0, 0.0, -1.0, 0.0,
+            -1.0, 1.0, 0.0, 1.0,
+        ];
+        let words: Vec<f32> = matrix.as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect();
+        if words != legacy_projection {
+            why(format!("constant view of {size} bytes, projection {words:?}"));
+            return None;
+        }
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("the frontend's legacy 4K projection drawn on the 1440p target (constant view of {size} bytes)"));
+        Some(D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..*viewport })
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
