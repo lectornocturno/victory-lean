@@ -2353,7 +2353,7 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
-const WHY_SYNC: usize = 2;
+pub(crate) const WHY_SYNC: usize = 2;
 const WHY_CARD_DONE: usize = 3;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
@@ -2858,6 +2858,14 @@ pub(crate) fn settle_now(why: usize) {
     };
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     host.settle(&mut submitted, why);
+}
+
+/// For the title-side capture's start image: no flight in the air and
+/// none being landed.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn card_idle() -> bool {
+    let line = line();
+    line.line.is_empty() && !line.settling
 }
 
 /// [`settle_now`] for a fence the title blocks on.
@@ -7819,7 +7827,9 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             #[cfg(feature = "diagnostics")]
-            let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+            let reference = crate::tcapture::reference_index(frame);
+            #[cfg(feature = "diagnostics")]
+            let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || reference.is_some();
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
             let slot = if !read_now {
@@ -7915,7 +7925,7 @@ impl Host {
                 list.CopyResource(&back, texture);
             }
             #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
+            let capture = (crate::capture::wanted(frame) || reference.is_some())
                 .then(|| {
                     if composed {
                         list.ResourceBarrier(&[transition(
@@ -7970,7 +7980,12 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
+                if crate::capture::wanted(frame) {
+                    crate::capture::save_read_back(frame, &buffer, &footprint);
+                }
+                if let Some(n) = reference {
+                    crate::capture::reference_read_back(n, frame, &buffer, &footprint);
+                }
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);

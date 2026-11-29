@@ -2533,6 +2533,26 @@ impl Resource {
     }
 }
 
+/// For the title-side capture: resource `this`'s GPU address, and the
+/// memory the core gave it (start, bytes) if it is committed.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn tcapture_resource(this: This) -> (u64, Option<(u64, u64)>) {
+    let r = resource(this);
+    let memory = match r.backing {
+        Backing::Committed(ref m) => Some((m.ptr.as_ptr() as u64, m.layout.size() as u64)),
+        _ => None,
+    };
+    (r.data() as u64, memory)
+}
+
+/// For the title-side capture: memory heap `this`'s memory (start, bytes).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn tcapture_heap(this: This) -> (u64, u64) {
+    // SAFETY: a heap object handed out by `create_heap`.
+    let h = unsafe { &*this.cast::<Heap>() };
+    (h.memory.ptr.as_ptr() as u64, h.memory.layout.size() as u64)
+}
+
 fn resource<'a>(this: This) -> &'a Resource {
     // SAFETY: called from resource methods only.
     unsafe { &*this.cast::<Resource>() }

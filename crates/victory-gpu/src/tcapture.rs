@@ -22,6 +22,7 @@
 //! last one (to size the memory image of milestone 2). Each window ends with
 //! `window-<n>.txt`: per-frame counts beside the core's own counters.
 
+mod mem;
 pub mod read;
 pub mod schema;
 pub mod slot;
@@ -32,8 +33,8 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::mem::offset_of;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use crate::object::{self, This};
 use schema::{A, Class, Layout, Method, Nested, St};
@@ -167,6 +168,21 @@ struct Capture {
     out: Mutex<Out>,
     views: Mutex<HashMap<u64, View>>,
     shaders: Mutex<HashSet<[u8; 32]>>,
+    began: std::time::Instant,
+    /// The address space and objects as told ([`mem::Model`]); held only
+    /// for moments. Taken after title memory's mapping lock where both are.
+    model: Mutex<mem::Model>,
+    /// What the last point saw; held through a point. Taken before the
+    /// mapping lock and the model.
+    seen: Mutex<mem::Seen>,
+    /// While the start image is made: the thread making it (others wait at
+    /// the entry of every call), else 0.
+    gate: AtomicU32,
+    gate_lock: Mutex<()>,
+    gate_open: Condvar,
+    /// The core's present count the window starts after (`u64::MAX`: no
+    /// window yet), for the reference pictures.
+    reference_base: AtomicU64,
 }
 
 /// What a frame of a window counted.
@@ -182,6 +198,14 @@ struct FrameCount {
     dirty_parts: u64,
     /// Per submission: pages, 4 KiB parts.
     dirty: Vec<(u64, u64)>,
+    /// Points (submissions and CPU fence signals), title memory bytes
+    /// written down at them, slots changed by CPU, unknown encodings among
+    /// them, microseconds spent.
+    points: u64,
+    write_bytes: u64,
+    slots: u64,
+    unknown_slots: u64,
+    point_us: u64,
     flags: [u64; 8],
     /// The core's counters at the frame's end: list calls recorded, calls
     /// translated, and their resets.
@@ -199,6 +223,8 @@ struct Out {
     count: FrameCount,
     done: Vec<FrameCount>,
     by_method: HashMap<u16, u64>,
+    /// The window's start image: totals, stall (us), idle, rounds.
+    image: Option<(mem::ImageStats, u64, bool, u32)>,
 }
 
 // SAFETY: plain addresses and locked state.
@@ -308,9 +334,17 @@ impl Capture {
                 count: FrameCount::default(),
                 done: Vec::new(),
                 by_method: HashMap::new(),
+                image: None,
             }),
             views: Mutex::new(HashMap::new()),
             shaders: Mutex::new(HashSet::new()),
+            began: std::time::Instant::now(),
+            model: Mutex::new(mem::Model::default()),
+            seen: Mutex::new(mem::Seen::default()),
+            gate: AtomicU32::new(0),
+            gate_lock: Mutex::new(()),
+            gate_open: Condvar::new(),
+            reference_base: AtomicU64::new(u64::MAX),
         })
     }
 }
@@ -382,6 +416,7 @@ pub(crate) fn tap_export(slot: usize, f: usize) -> usize {
 /// A title memory notification from the OS layer.
 pub(crate) fn note(kind: Note, a: u64, b: u64, c: u64, d: u64) {
     let Some(cap) = capture() else { return };
+    lock(&cap.model).note(kind as u8, a, b, c, d);
     let mut r = Vec::with_capacity(64);
     r.extend_from_slice(&[0; 4]);
     r.push(R_NOTE);
@@ -402,7 +437,7 @@ impl Out {
         self.seq += 1;
         let len = (r.len() - 4) as u32;
         r[..4].copy_from_slice(&len.to_le_bytes());
-        if r.len() >= 13 && matches!(r[4], R_CALL | R_NOTE | R_MARK | R_DIRTY) {
+        if r.len() >= 13 && matches!(r[4], R_CALL | R_NOTE | R_MARK | R_DIRTY | R_IMAGE | R_WRITES | R_SLOTS) {
             r[5..13].copy_from_slice(&self.seq.to_le_bytes());
         }
         self.bytes += r.len() as u64;
@@ -565,6 +600,10 @@ thread_local!(static BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(1 <
 
 extern "system" fn before(ctx: &mut Ctx) -> usize {
     let cap = capture().expect("a stub runs only with the capture on");
+    let gate = cap.gate.load(Acquire);
+    if gate != 0 && gate != thread() {
+        wait_at_gate(cap);
+    }
     let slot = &cap.slots[ctx.id as usize];
     let orig = slot.orig.load(Acquire);
     ctx.seq = 0;
@@ -572,6 +611,9 @@ extern "system" fn before(ctx: &mut Ctx) -> usize {
     let class = slot.method.map_or(Class::Frame, |m| m.class);
     if let Some(m) = slot.method {
         keep_views(cap, m, ctx);
+        if !window && class == Class::Journal && !journaled(cap, m, ctx) {
+            return orig;
+        }
     }
     if class == Class::Release && !window {
         ctx.seq = DEFERRED;
@@ -585,11 +627,104 @@ extern "system" fn before(ctx: &mut Ctx) -> usize {
     if !window && class != Class::Journal {
         return orig;
     }
+    let mut pre = Vec::new();
     if window && class == Class::Submit {
         dirty(cap);
+        pre = at_point(cap, WHY_SUBMIT);
+    } else if window && slot.method.is_some_and(|m| m.family == "fence" && m.slot == 10) {
+        pre = at_point(cap, WHY_SIGNAL);
     }
-    ctx.seq = record_call(cap, slot, ctx, window);
+    ctx.seq = record_call(cap, slot, ctx, window, pre);
     orig
+}
+
+/// Waits while the start image is made (with a bound, in case the thread
+/// making it waits for this one).
+fn wait_at_gate(cap: &Capture) {
+    let mut g = lock(&cap.gate_lock);
+    let began = std::time::Instant::now();
+    while cap.gate.load(Acquire) != 0 {
+        let (next, timeout) = cap
+            .gate_open
+            .wait_timeout(g, std::time::Duration::from_millis(100))
+            .unwrap_or_else(|e| e.into_inner());
+        g = next;
+        if timeout.timed_out() && began.elapsed().as_secs() >= 20 {
+            tracing::warn!("title capture: a call waited 20 s for the start image; let through");
+            return;
+        }
+    }
+}
+
+/// Whether a journal call outside a window is written down: not the calls
+/// whose effect the start image carries (descriptor writes and copies: its
+/// slot table; `Map`: nothing to keep), nor a fence's address asked again.
+fn journaled(cap: &Capture, m: &Method, ctx: &Ctx) -> bool {
+    match (m.family, m.slot) {
+        ("device", 17..=24 | 61 | 70 | 71) | ("resource", 8) => false,
+        ("fence", 12) => lock(&cap.model).fence_addresses.insert(ctx.arg(0)),
+        _ => true,
+    }
+}
+
+/// A point of the window (before a submission or a CPU fence signal): the
+/// records of title memory and descriptor slots changed since the last one,
+/// to be written right before the call.
+fn at_point(cap: &Capture, why: u8) -> Vec<Vec<u8>> {
+    let began = std::time::Instant::now();
+    let mut seen = lock(&cap.seen);
+    let p = {
+        let _reading = crate::watch::title_memory_reading();
+        let lay = mem::layout(&lock(&cap.model));
+        mem::point(lay, &mut seen)
+    };
+    drop(seen);
+    let (window, frame) = {
+        let out = lock(&cap.out);
+        (out.window_no, out.frame)
+    };
+    let head = |kind: u8| {
+        let mut r = Vec::with_capacity(64);
+        r.extend_from_slice(&[0; 4]);
+        r.push(kind);
+        r.extend_from_slice(&[0; 8]); // seq
+        r.extend_from_slice(&[0; 8]); // call_seq
+        r.extend_from_slice(&thread().to_le_bytes());
+        r.extend_from_slice(&window.to_le_bytes());
+        r.extend_from_slice(&frame.to_le_bytes());
+        r
+    };
+    let mut records = Vec::new();
+    let bytes: u64 = p.runs.iter().map(|r| r.1.len() as u64).sum();
+    if !p.runs.is_empty() {
+        let mut r = head(R_WRITES);
+        r.push(why);
+        r.extend_from_slice(&(p.runs.len() as u32).to_le_bytes());
+        r.reserve(bytes as usize + p.runs.len() * 12);
+        for (at, b) in &p.runs {
+            r.extend_from_slice(&at.to_le_bytes());
+            r.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            r.extend_from_slice(b);
+        }
+        records.push(r);
+    }
+    if !p.slots.is_empty() {
+        let mut r = head(R_SLOTS);
+        r.extend_from_slice(&(p.slots.len() as u32).to_le_bytes());
+        for s in &p.slots {
+            s.encode(&mut r);
+        }
+        records.push(r);
+    }
+    let mut out = lock(&cap.out);
+    let c = &mut out.count;
+    c.points += 1;
+    c.write_bytes += bytes;
+    c.slots += p.slots.len() as u64;
+    c.unknown_slots += p.unknown_slots;
+    c.point_us += began.elapsed().as_micros() as u64;
+    let _ = p.us;
+    records
 }
 
 extern "system" fn after(ctx: &mut Ctx) {
@@ -599,8 +734,11 @@ extern "system" fn after(ctx: &mut Ctx) {
     let cap = capture().expect("a stub runs only with the capture on");
     let slot = &cap.slots[ctx.id as usize];
     if ctx.seq == PRESENT_ONLY {
-        let mut out = lock(&cap.out);
-        presented(cap, &mut out);
+        if cap.folder.join("go").exists() {
+            begin_window(cap);
+        } else {
+            let _ = lock(&cap.out).w.flush();
+        }
         return;
     }
     if ctx.seq == DEFERRED {
@@ -608,7 +746,7 @@ extern "system" fn after(ctx: &mut Ctx) {
         if ctx.rax as u32 != 0 {
             return;
         }
-        ctx.seq = record_call(cap, slot, ctx, false);
+        ctx.seq = record_call(cap, slot, ctx, false, Vec::new());
     }
     let mut r = Vec::with_capacity(64);
     r.extend_from_slice(&[0; 4]);
@@ -640,6 +778,17 @@ extern "system" fn after(ctx: &mut Ctx) {
             }
         }
     }
+    if let Some(m) = slot.method {
+        if m.class == Class::Release && ctx.rax as u32 == 0 {
+            forget(cap, ctx.arg(0));
+        }
+        if let Some(extra) = made(cap, m, ctx) {
+            outs.push(extra);
+        }
+        if cap.window.load(Acquire) && m.family == "device" {
+            api_wrote(cap, m, ctx);
+        }
+    }
     r.push(outs.len() as u8);
     for (i, v) in outs {
         r.push(i);
@@ -659,8 +808,77 @@ extern "system" fn after(ctx: &mut Ctx) {
     }
 }
 
+/// The object a create made, kept in the model; what the return record
+/// gets beside the outs: a resource's GPU address, a fence value's address.
+fn made(cap: &Capture, m: &Method, ctx: &Ctx) -> Option<(u8, u64)> {
+    let kind = match (m.family, m.slot) {
+        ("device", 36) => mem::O_FENCE,
+        ("device", 14) => mem::O_DESCRIPTOR_HEAP,
+        ("device", 27 | 29 | 76 | 127 | 133) => mem::O_RESOURCE,
+        ("device", 28) => mem::O_HEAP,
+        _ => return None,
+    };
+    if (ctx.rax as u32 as i32) < 0 {
+        return None;
+    }
+    let at = m.args.iter().rposition(|a| matches!(a, A::Out))?;
+    let p = ctx.arg(at);
+    if p == 0 {
+        return None;
+    }
+    // SAFETY: the core just wrote the object there.
+    let object = unsafe { (p as *const u64).read_unaligned() };
+    if object == 0 {
+        return None;
+    }
+    lock(&cap.model).objects.insert(object, kind);
+    match kind {
+        mem::O_RESOURCE => Some((OUT_GPU_ADDRESS, crate::resource::tcapture_resource(object as This).0)),
+        mem::O_FENCE => Some((OUT_FENCE_ADDRESS, crate::fence::value_address(object as This))),
+        _ => None,
+    }
+}
+
+/// An object freed: out of the model.
+fn forget(cap: &Capture, object: u64) {
+    let mut model = lock(&cap.model);
+    model.objects.remove(&object);
+    model.fence_addresses.remove(&object);
+}
+
+/// A descriptor write or copy through the core in a window: the next point
+/// leaves those slots out (the call is in the stream).
+fn api_wrote(cap: &Capture, m: &Method, ctx: &Ctx) {
+    let one = |i: usize| vec![ctx.arg(i)];
+    let handles = match m.slot {
+        17 | 22 | 61 => one(2),
+        18 | 20 | 21 | 70 | 71 => one(3),
+        19 => one(4),
+        24 => {
+            let step = u64::from(crate::descriptor::increment_size(std::ptr::null(), ctx.arg(4) as u32));
+            (0..ctx.arg(1) as u32 as u64).map(|k| ctx.arg(2) + k * step).collect()
+        }
+        23 => {
+            let step = u64::from(crate::descriptor::increment_size(std::ptr::null(), ctx.arg(7) as u32));
+            let (n, starts, sizes) = (ctx.arg(1) as u32 as usize, ctx.arg(2), ctx.arg(3));
+            if starts == 0 {
+                return;
+            }
+            let mut all = Vec::new();
+            for r in 0..n {
+                let start = word(bytes(starts, (r + 1) * 8), r * 8);
+                let count = if sizes == 0 { 1 } else { word32(bytes(sizes, (r + 1) * 4), r * 4) };
+                all.extend((0..u64::from(count)).map(|k| start + k * step));
+            }
+            all
+        }
+        _ => return,
+    };
+    lock(&cap.seen).api_wrote(&handles);
+}
+
 /// Writes down a call; its sequence number.
-fn record_call(cap: &Capture, slot: &Slot, ctx: &Ctx, window: bool) -> u64 {
+fn record_call(cap: &Capture, slot: &Slot, ctx: &Ctx, window: bool, pre: Vec<Vec<u8>>) -> u64 {
     BUF.with(|b| {
         let mut b = b.borrow_mut();
         b.clear();
@@ -722,6 +940,12 @@ fn record_call(cap: &Capture, slot: &Slot, ctx: &Ctx, window: bool) -> u64 {
                 c.list_calls += 1;
             }
             *out.by_method.entry(slot.ix).or_default() += 1;
+        }
+        // Records that go right before the call: they name it.
+        let call_seq = out.seq + pre.len() as u64 + 1;
+        for mut r in pre {
+            r[13..21].copy_from_slice(&call_seq.to_le_bytes());
+            out.put(&mut r);
         }
         out.put(&mut b)
     })
@@ -1078,8 +1302,8 @@ fn dirty(cap: &Capture) {
     out.put(&mut r);
 }
 
-fn mark(out: &mut Out, kind: u8, core: [u64; 4]) {
-    let mut r = Vec::with_capacity(64);
+fn mark(cap: &Capture, out: &mut Out, kind: u8, core: [u64; 4]) {
+    let mut r = Vec::with_capacity(80);
     r.extend_from_slice(&[0; 4]);
     r.push(R_MARK);
     r.extend_from_slice(&[0; 8]);
@@ -1089,11 +1313,13 @@ fn mark(out: &mut Out, kind: u8, core: [u64; 4]) {
     for v in core {
         r.extend_from_slice(&v.to_le_bytes());
     }
+    r.extend_from_slice(&(cap.began.elapsed().as_nanos() as u64).to_le_bytes());
+    r.extend_from_slice(&crate::queue::presented().to_le_bytes());
     out.put(&mut r);
 }
 
-/// A present has returned: a window begins (on `go`), counts a frame or
-/// ends.
+/// A present of a window has returned: a frame done, and the window's end
+/// after the last.
 fn presented(cap: &Capture, out: &mut Out) {
     let core = core_counters();
     if cap.window.load(Acquire) {
@@ -1101,29 +1327,107 @@ fn presented(cap: &Capture, out: &mut Out) {
         out.count.core = core;
         let done = std::mem::take(&mut out.count);
         out.done.push(done);
-        mark(out, MARK_PRESENT, core);
+        mark(cap, out, MARK_PRESENT, core);
         if out.frame >= cap.frames {
             cap.window.store(false, Release);
-            mark(out, MARK_END, core);
+            mark(cap, out, MARK_END, core);
             summary(cap, out);
-        }
-    } else {
-        let go = cap.folder.join("go");
-        if go.exists() {
-            let _ = std::fs::remove_file(&go);
-            out.window_no += 1;
-            out.frame = 0;
-            out.done.clear();
-            out.by_method.clear();
-            out.count = FrameCount::default();
-            out.start_core = core;
-            out.asked = crate::watch::asking_now();
-            mark(out, MARK_START, core);
-            cap.window.store(true, Release);
-            tracing::info!(window = out.window_no, frames = cap.frames, "title capture: frame window begins");
         }
     }
     let _ = out.w.flush();
+}
+
+/// `go` was found at a present: the window begins after it, with the start
+/// image. Every other thread of the title is held at the entry of its next
+/// call meanwhile; what was submitted is drained and the card let finish
+/// first.
+fn begin_window(cap: &Capture) {
+    let began = std::time::Instant::now();
+    let _ = std::fs::remove_file(cap.folder.join("go"));
+    crate::queue::before_sync();
+    crate::host::settle_now(crate::host::WHY_SYNC);
+    cap.gate.store(thread(), Release);
+    let (mut rounds, mut idle) = (0u32, false);
+    while rounds < 8 {
+        rounds += 1;
+        crate::queue::before_sync();
+        crate::host::settle_now(crate::host::WHY_SYNC);
+        if crate::queue::queued() == 0 && crate::host::card_idle() {
+            idle = true;
+            break;
+        }
+    }
+    let queued = crate::queue::queued();
+    let core = core_counters();
+    let core_frame = crate::queue::presented();
+    let window_no = {
+        let mut out = lock(&cap.out);
+        out.window_no += 1;
+        out.frame = 0;
+        out.done.clear();
+        out.by_method.clear();
+        out.count = FrameCount::default();
+        out.start_core = core;
+        out.asked = crate::watch::asking_now();
+        mark(cap, &mut out, MARK_START, core);
+        out.window_no
+    };
+    let path = cap.folder.join(format!("image-{window_no}.bin"));
+    let info = mem::StartInfo {
+        window: window_no,
+        core_frame,
+        time_ns: cap.began.elapsed().as_nanos() as u64,
+        idle,
+        rounds,
+        queued,
+    };
+    let image = {
+        let mut seen = lock(&cap.seen);
+        let _reading = crate::watch::title_memory_reading();
+        let model = lock(&cap.model).clone();
+        mem::write_image(&path, &model, &mut seen, &info, began)
+    };
+    let stats = match image {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!(%e, "title capture: start image not written");
+            mem::ImageStats::default()
+        }
+    };
+    start_references(cap, core_frame);
+    let stall = began.elapsed();
+    {
+        let mut out = lock(&cap.out);
+        let mut r = Vec::with_capacity(48);
+        r.extend_from_slice(&[0; 4]);
+        r.push(R_IMAGE);
+        r.extend_from_slice(&[0; 8]);
+        r.extend_from_slice(&window_no.to_le_bytes());
+        r.extend_from_slice(&stats.bytes.to_le_bytes());
+        r.extend_from_slice(&(stall.as_micros() as u64).to_le_bytes());
+        out.put(&mut r);
+        out.image = Some((stats, stall.as_micros() as u64, idle, rounds));
+        cap.window.store(true, Release);
+        let _ = out.w.flush();
+    }
+    {
+        let _g = lock(&cap.gate_lock);
+        cap.gate.store(0, Release);
+        cap.gate_open.notify_all();
+    }
+    tracing::info!(
+        window = window_no,
+        frames = cap.frames,
+        image_mb = format_args!("{:.1}", stats.bytes as f64 / 1e6),
+        stored_mb = format_args!("{:.1}", stats.stored as f64 / 1e6),
+        slots = stats.slots,
+        unknown_slots = stats.unknown_slots,
+        unread_pages = stats.unread_pages,
+        idle,
+        rounds,
+        stall_ms = format_args!("{:.1}", stall.as_secs_f64() * 1e3),
+        "title capture: start image written; frame window begins"
+    );
 }
 
 /// `window-<n>.txt`: what each frame counted, beside the core's counters.
@@ -1131,6 +1435,19 @@ fn summary(cap: &Capture, out: &mut Out) {
     let mut s = String::new();
     use std::fmt::Write as _;
     let _ = writeln!(s, "title capture window {} ({} frames)", out.window_no, out.done.len());
+    if let Some((i, stall, idle, rounds)) = out.image {
+        let _ = writeln!(
+            s,
+            "start image: {:.1} MB file, {:.1} MB stored of {:.1} MB spanned, slots {} (unknown {}), unread pages {}, stall {:.1} ms, idle {idle} after {rounds} rounds",
+            i.bytes as f64 / 1e6,
+            i.stored as f64 / 1e6,
+            i.spanned as f64 / 1e6,
+            i.slots,
+            i.unknown_slots,
+            i.unread_pages,
+            stall as f64 / 1e3
+        );
+    }
     let _ = writeln!(
         s,
         "frame  calls  list-calls  list-written  core-recorded  core-translated  MB  submissions  dirty-pages(64K)  dirty-4K  flags(missing,stream,view)"
@@ -1160,6 +1477,15 @@ fn summary(cap: &Capture, out: &mut Out) {
         );
         let per: Vec<String> = f.dirty.iter().map(|(p, q)| format!("{p}/{q}")).collect();
         let _ = writeln!(s, "       dirty per submission (pages/4K parts): {}", per.join(" "));
+        let _ = writeln!(
+            s,
+            "       points {}: CPU writes {:.1} MB, slots changed by CPU {} (unknown {}), {:.1} ms spent",
+            f.points,
+            f.write_bytes as f64 / 1e6,
+            f.slots,
+            f.unknown_slots,
+            f.point_us as f64 / 1e3
+        );
         last = f.core;
     }
     let methods: Vec<&Method> = schema::methods().collect();
@@ -1176,4 +1502,114 @@ fn summary(cap: &Capture, out: &mut Out) {
         tracing::error!(%e, "title capture: summary not written");
     }
     tracing::info!(window = out.window_no, path = %path.display(), "title capture: frame window written");
+}
+
+// ---- Reference pictures ----
+
+/// The window starts after present `core_frame`: its presents' pictures
+/// go to `reference/`.
+fn start_references(cap: &Capture, core_frame: u64) {
+    let dir = cap.folder.join("reference");
+    let _ = std::fs::create_dir_all(&dir);
+    let head = format!("# hash={}\nn\tframe\tw\th\tformat\thash\n", read::REFERENCE_HASH);
+    if let Err(e) = std::fs::write(dir.join("presents.tsv"), head) {
+        tracing::error!(%e, "title capture: presents.tsv not written");
+    }
+    cap.reference_base.store(core_frame, Release);
+}
+
+/// The window's present number (1-based) of the core's present `frame`, if
+/// the capture wants its picture.
+pub(crate) fn reference_index(frame: u64) -> Option<u32> {
+    let cap = capture()?;
+    let base = cap.reference_base.load(Acquire);
+    if base == u64::MAX || frame <= base || frame - base > u64::from(cap.frames) {
+        return None;
+    }
+    Some((frame - base) as u32)
+}
+
+/// Bytes per pixel of the formats a present can have (4 when not known).
+fn pixel_bytes(format: u32) -> usize {
+    match format {
+        2..=4 => 16,
+        6..=8 => 12,
+        10..=22 => 8,
+        _ => 4,
+    }
+}
+
+fn half(h: u16) -> f32 {
+    let (s, e, m) = (h >> 15, (h >> 10) & 0x1f, h & 0x3ff);
+    let v = match e {
+        0 => f32::from(m) / 1024.0 / 16384.0,
+        31 => f32::INFINITY,
+        _ => (1.0 + f32::from(m) / 1024.0) * 2f32.powi(i32::from(e) - 15),
+    };
+    if s != 0 { -v } else { v }
+}
+
+/// Saves present `n` of the window (core present `frame`), read back into
+/// `rows` (`pitch` bytes apart): its hash over the packed rows into
+/// `presents.tsv`, and a PNG where the format allows.
+pub(crate) fn save_reference(n: u32, frame: u64, width: u32, height: u32, pitch: usize, format: u32, rows: &[u8]) {
+    let Some(cap) = capture() else { return };
+    let bpp = pixel_bytes(format);
+    let row = width as usize * bpp;
+    let mut hasher = blake3::Hasher::new();
+    for y in 0..height as usize {
+        hasher.update(&rows[y * pitch..y * pitch + row]);
+    }
+    let hash = hasher.finalize().to_hex().to_string();
+    let rgb: Option<Vec<u8>> = match format {
+        27..=29 | 87 | 90 | 91 => {
+            let bgra = matches!(format, 87 | 90 | 91);
+            let mut out = Vec::with_capacity(width as usize * height as usize * 3);
+            for y in 0..height as usize {
+                for p in rows[y * pitch..y * pitch + row].chunks_exact(4) {
+                    out.extend(if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] });
+                }
+            }
+            Some(out)
+        }
+        23..=25 => {
+            let mut out = Vec::with_capacity(width as usize * height as usize * 3);
+            for y in 0..height as usize {
+                for p in rows[y * pitch..y * pitch + row].chunks_exact(4) {
+                    let v = u32::from_le_bytes(p.try_into().unwrap());
+                    out.extend([(v >> 2 & 0xff) as u8, (v >> 12 & 0xff) as u8, (v >> 22 & 0xff) as u8]);
+                }
+            }
+            Some(out)
+        }
+        10 => {
+            let mut out = Vec::with_capacity(width as usize * height as usize * 3);
+            for y in 0..height as usize {
+                for p in rows[y * pitch..y * pitch + row].chunks_exact(8) {
+                    for c in 0..3 {
+                        let h = u16::from_le_bytes([p[c * 2], p[c * 2 + 1]]);
+                        out.push((half(h).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                    }
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    };
+    let dir = cap.folder.join("reference");
+    if let Some(rgb) = rgb {
+        let png = crate::capture::png(width, height, &rgb);
+        if let Err(e) = std::fs::write(dir.join(format!("present-{n:04}.png")), png) {
+            tracing::error!(%e, "title capture: reference picture not written");
+        }
+    }
+    use std::io::Write as _;
+    let line = format!("{n}\t{frame}\t{width}\t{height}\t{format}\t{hash}\n");
+    match std::fs::OpenOptions::new().append(true).open(dir.join("presents.tsv")) {
+        Ok(mut f) => {
+            let _ = f.write_all(line.as_bytes());
+        }
+        Err(e) => tracing::error!(%e, "title capture: presents.tsv not appended"),
+    }
+    tracing::info!(n, frame, width, height, format, "title capture: reference present saved");
 }
