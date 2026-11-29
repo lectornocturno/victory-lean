@@ -150,14 +150,25 @@ are read once at the start, and `play.txt` lists the ones set):
 - Token guard (`TPLAY_NO_TOKEN_GUARD`): places lists write bottom-of-pipe values to are left out of WRITES pages,
   for this play's card to write.
 - `TPLAY_PREROLL_VIEWS`: play the pre-roll's view writes in the journal pass as before.
+- Slots ahead (`TPLAY_NO_SLOTS_AHEAD`): a point's SLOTS record holds what the title's own code wrote since the point
+  before, and the title wrote it before the list calls that name those slots as tables. The player writes the record
+  where the call of the point before it is read (calls are played when they return, and other threads' list calls
+  return before a submission does), after a translator wait, and again at its own point. Without it most table sets
+  of a window frame read the slots as they were before.
+- `TPLAY_SKIP_DRAWS=<a>-<b>[,...]` (test only): draws and dispatches with a recorded sequence number in a range are
+  left out, to find the pass a wrong picture comes from. `TPLAY_NULL_BYTES` (test only): slots held as "null" get the
+  16 bytes the capture kept of them written raw.
 - `TPLAY_NO_PRELOAD=targets` (own-work probe; also a list of title objects in hex): the textures the window's
   presents show are not preloaded, so a picture can only come from the play's own work.
 
 A play fails (exit status) on a device error, a fence wait given up, or a translator wait at its cap. `play.txt`
 also counts table entries used without a view, constant buffer views refused for alignment (the core's counters,
 `victory_gpu::view_faults()`), and submitted lists with no recorded call.
-Not covered: a slot the title fills by CPU copy inside the window (SLOTS) is written at the next point, so a piece
-of a list the core translates before that point reads the slot as it was.
+Open (format gap, needs a recorder change and new captures): the title keeps constants and small buffers in the
+memory of its large view heap, between the descriptors. Heap pages travel as slots only, a slot that is no descriptor
+keeps 16 of its 32 bytes in the image, and the window's points leave such changes out, so views that read heap
+memory read nothing in a play. Needed: the whole bytes of every slot that is no descriptor, in the image and at each
+point, written raw by the player.
 
 Player builds are separate from game-run builds: linked at a high image base
 (`EXTRA_RUSTFLAGS="-C link-arg=/BASE:0x7ff700000000" scripts/build-victory.sh <tree> <name> diag`). A game run has
