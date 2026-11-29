@@ -36,6 +36,11 @@ pub(super) struct FlushStats {
     pub(super) texture_bytes: u64,
     /// Textures that could not be read back (multisampled, failures).
     pub(super) skipped: u64,
+    /// Pages of copies in the PC's memory that differ from title memory
+    /// (stale or written: not told apart, not stored); dwords the card wrote
+    /// in descriptor heap pages (not stored: descriptors are slots).
+    pub(super) stale_pages: u64,
+    pub(super) heap_card_dwords: u64,
     pub(super) us: u64,
 }
 
@@ -163,7 +168,13 @@ pub(super) fn write(f: &mut ImageFile, model: &Model) -> std::io::Result<FlushSt
     let heaps: Vec<_> =
         model.objects.iter().filter(|(_, k)| **k == O_DESCRIPTOR_HEAP).map(|(&o, _)| super::mem::heap_info(o)).collect();
     let heap_pages = super::mem::heap_pages(&heaps);
-    // Buffers: pages whose copy differs from title memory.
+    // Buffers: what the card wrote and title memory does not have yet. Only
+    // a copy in the card's memory says what that is: its card side against
+    // its CPU side (what the card side was last known to hold), leaving out
+    // what the CPU side has newer. A copy in the PC's memory differs from
+    // title memory also where it is only stale (ranges not refreshed since
+    // the title wrote them): those are counted, never stored.
+    let mut log: Vec<(u64, u64, bool, bool, u64, u64, bool)> = Vec::new();
     for shadow in crate::shadow::tcapture_card_written() {
         let (start, len) = shadow.span();
         let len = len.min(shadow.width());
@@ -176,13 +187,19 @@ pub(super) fn write(f: &mut ImageFile, model: &Model) -> std::io::Result<FlushSt
             continue;
         };
         st.buffer_bytes += len;
+        let reference = shadow.tcapture_card_reference().and_then(|(data, dirty)| {
+            let mut b = vec![0u8; len as usize];
+            // SAFETY: a copy that fails instead of faulting, from the CPU
+            // side's mapping of at least `len` bytes.
+            unsafe { crate::safecopy::copy(b.as_mut_ptr(), data, len as usize) }.then_some((b, dirty))
+        });
+        let in_heap = super::mem::overlaps(&heap_pages, start, start + len);
         let (first, end) = (start / K4 * K4, (start + len).next_multiple_of(K4));
         let mut run: Option<(u64, Vec<u8>)> = None;
         let flush_run = |run: &mut Option<(u64, Vec<u8>)>, f: &mut ImageFile, st: &mut FlushStats| -> std::io::Result<()> {
             if let Some((at, bytes)) = run.take() {
                 let pages = (bytes.len() as u64 / K4) as u32;
-                let bitmap = vec![0xffu8; (pages as usize).div_ceil(8)];
-                let mut bitmap = bitmap;
+                let mut bitmap = vec![0xffu8; (pages as usize).div_ceil(8)];
                 if pages % 8 != 0 {
                     *bitmap.last_mut().unwrap() = (1u8 << (pages % 8)) - 1;
                 }
@@ -197,16 +214,44 @@ pub(super) fn write(f: &mut ImageFile, model: &Model) -> std::io::Result<FlushSt
             }
             Ok(())
         };
+        let (mut differ, mut wrote) = (0u64, 0u64);
         let mut page = vec![0u8; K4 as usize];
         let mut p = first;
         while p < end {
             // SAFETY: a copy that fails instead of faulting.
             let readable = unsafe { crate::safecopy::copy(page.as_mut_ptr(), p as *const u8, K4 as usize) };
             let (from, to) = (p.max(start), (p + K4).min(start + len));
-            let ours = &card[(from - start) as usize..(to - start) as usize];
-            let title = &mut page[(from - p) as usize..(to - p) as usize];
-            if readable && title != ours && !super::mem::overlaps(&heap_pages, p, p + K4) {
-                title.copy_from_slice(ours);
+            let (a, b) = ((from - start) as usize, (to - start) as usize);
+            let ours = &card[a..b];
+            let heap_page = super::mem::overlaps(&heap_pages, p, p + K4);
+            let mut store = false;
+            if readable && page[(from - p) as usize..(to - p) as usize] != *ours {
+                differ += 1;
+                if let Some((was, dirty)) = &reference {
+                    // The dwords the card changed, not newer on the CPU side.
+                    let mut changed = false;
+                    let mut o = a & !3;
+                    while o < b {
+                        let e = (o + 4).min(b);
+                        let o0 = o.max(a);
+                        if card[o0..e] != was[o0..e] && !dirty.iter().any(|d| d.0 < e && o0 < d.1) {
+                            changed = true;
+                            if heap_page {
+                                st.heap_card_dwords += 1;
+                            } else {
+                                let at = (start + o0 as u64 - p) as usize;
+                                page[at..at + (e - o0)].copy_from_slice(&card[o0..e]);
+                            }
+                        }
+                        o += 4;
+                    }
+                    store = changed && !heap_page;
+                    wrote += u64::from(changed);
+                } else {
+                    st.stale_pages += 1;
+                }
+            }
+            if store {
                 match &mut run {
                     Some((at, bytes)) if *at + bytes.len() as u64 == p => bytes.extend_from_slice(&page),
                     _ => {
@@ -220,6 +265,22 @@ pub(super) fn write(f: &mut ImageFile, model: &Model) -> std::io::Result<FlushSt
             p += K4;
         }
         flush_run(&mut run, f, &mut st)?;
+        if differ > 0 {
+            log.push((start, len, reference.is_some(), shadow.tcapture_window(), differ, wrote, in_heap));
+        }
+    }
+    log.sort_by(|x, y| y.4.cmp(&x.4));
+    for (start, len, carded, window, differ, wrote, in_heap) in log.iter().take(12) {
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            len,
+            carded,
+            by_address = window,
+            pages_differing_from_title = differ,
+            pages_card_wrote = wrote,
+            over_descriptor_heap = in_heap,
+            "title capture flush: a copy that differs from title memory"
+        );
     }
     // Textures the card writes.
     let objects: Vec<u64> = model.objects.iter().filter(|(_, k)| **k == O_RESOURCE).map(|(&o, _)| o).collect();
