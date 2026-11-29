@@ -30,6 +30,7 @@ pub(crate) struct Options {
     /// Stop at the window's start (the journal alone).
     pub journal_only: bool,
     pub targets: bool,
+    pub keep_card_writes: bool,
 }
 
 // One call of the core with sixteen arguments: the first four in both the
@@ -187,6 +188,8 @@ struct Counts {
     slots_skipped: BTreeMap<String, u64>,
     writes_applied: u64,
     write_refused: u64,
+    card_bytes_left: u64,
+    objects_elsewhere: u64,
     placed_resources: u64,
     unsettled_presents: u64,
     /// Textures, subresources preloaded, failed, bytes; flushed buffer bytes.
@@ -205,6 +208,9 @@ struct Player {
     /// CPU writes and descriptor slots to apply before a call (by its
     /// sequence number).
     before: HashMap<u64, Vec<Record>>,
+    /// The ranges the run's card wrote before the next CPU-write point.
+    card: Vec<(u64, u64)>,
+    keep_card_writes: bool,
     folder: PathBuf,
     objs: HashMap<u64, u64>,
     /// Recorded address ranges the core chose (descriptor heaps it
@@ -892,6 +898,16 @@ impl Player {
             }
         }
         for o in &img.objects {
+            if o.kind == read::OBJ_RESOURCE
+                && let Some(new) = self.obj(o.object).filter(|&n| n != 0)
+            {
+                // SAFETY: a resource of the core; slot 11 is its GPU address.
+                let at = unsafe { call(new, 11, &[]) };
+                if at != o.address {
+                    self.counts.objects_elsewhere += 1;
+                    self.range(o.address, at, o.bytes);
+                }
+            }
             if let Some(&(len, new)) = self.ranges.get(&o.address) {
                 if len < o.bytes {
                     self.ranges.insert(o.address, (o.bytes, new));
@@ -976,7 +992,9 @@ impl Player {
     /// CPU writes or descriptor slots recorded before a call.
     fn apply(&mut self, r: Record) {
         match r {
+            Record::CardWrote(c) => self.card = c.ranges,
             Record::Writes(w) => {
+                let card = std::mem::take(&mut self.card);
                 for (at, b) in w.runs {
                     let to = self.tr(at);
                     let len = b.len() as u64;
@@ -984,10 +1002,31 @@ impl Player {
                         self.counts.write_refused += 1;
                         continue;
                     }
-                    // SAFETY: title memory (or upload memory of the core)
-                    // the title wrote at this point of the run.
-                    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), to as *mut u8, b.len()) };
-                    self.counts.write_bytes += b.len() as u64;
+                    // The parts the run's card wrote are left to this
+                    // play's card (unless asked to keep them).
+                    let mut from = 0u64;
+                    let mut parts: Vec<(u64, u64)> = Vec::new();
+                    if self.keep_card_writes {
+                        parts.push((0, len));
+                    } else {
+                        for &(cs, cl) in card.iter().filter(|&&(cs, cl)| cs < at + len && cs + cl > at) {
+                            let (a, e) = (cs.max(at) - at, (cs + cl).min(at + len) - at);
+                            if a > from {
+                                parts.push((from, a));
+                            }
+                            self.counts.card_bytes_left += e - a;
+                            from = from.max(e);
+                        }
+                        if from < len {
+                            parts.push((from, len));
+                        }
+                    }
+                    for (a, e) in parts {
+                        // SAFETY: title memory (or upload memory of the core)
+                        // the title wrote at this point of the run.
+                        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr().add(a as usize), (to + a) as *mut u8, (e - a) as usize) };
+                        self.counts.write_bytes += e - a;
+                    }
                 }
                 self.counts.writes_applied += 1;
             }
@@ -1248,6 +1287,8 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         device: 0,
         reserved_notes: first.reserved_notes,
         before: HashMap::new(),
+        card: Vec::new(),
+        keep_card_writes: o.keep_card_writes,
         folder,
         objs: HashMap::new(),
         ranges: BTreeMap::new(),
@@ -1312,6 +1353,10 @@ pub(crate) fn play(o: Options) -> Result<bool> {
             }
             Record::Writes(ref w) => {
                 let seq = w.call_seq;
+                p.before.entry(seq).or_default().push(r);
+            }
+            Record::CardWrote(ref cw) => {
+                let seq = cw.call_seq;
                 p.before.entry(seq).or_default().push(r);
             }
             Record::Slots(ref sl) => {
@@ -1392,7 +1437,8 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     let _ = writeln!(s, "device errors\t{errors}");
     let _ = writeln!(s, "memory failures\t{}", p.counts.memory_failures);
     let _ = writeln!(s, "start image ms\t{t_image}");
-    let _ = writeln!(s, "CPU writes applied\t{} ({:.1} MB; {} runs outside memory the player holds)", p.counts.writes_applied, p.counts.write_bytes as f64 / 1e6, p.counts.write_refused);
+    let _ = writeln!(s, "CPU writes applied\t{} ({:.1} MB; {} runs outside memory the player holds; {:.1} MB the run's card wrote left to this card)", p.counts.writes_applied, p.counts.write_bytes as f64 / 1e6, p.counts.write_refused, p.counts.card_bytes_left as f64 / 1e6);
+    let _ = writeln!(s, "resources not at their recorded GPU address\t{} (mapped by range)", p.counts.objects_elsewhere);
     let _ = writeln!(s, "descriptor slots written\t{}", p.counts.slots_written);
     let (t, ok, bad, tb, fb) = p.counts.preloaded;
     let _ = writeln!(s, "flush\t{:.1} MB of card-written buffers; {t} textures, {ok} subresources preloaded ({:.1} MB), {bad} failed", fb as f64 / 1e6, tb as f64 / 1e6);
