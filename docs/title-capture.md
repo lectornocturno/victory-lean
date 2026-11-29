@@ -65,6 +65,7 @@ Reader: `victory_gpu::tcapture::read` (`victory_hle::tcapture::read`): `open(dir
 | 9 CARD | call_seq u64, thread u32, window u32, frame u32, n u32, (address u64, len u64)[] | title memory the old core put card results into since the last point (landings, copies back), before that point's WRITES: WRITES pages overlapping it hold the recorded card's results |
 | 10 UPLOAD | call_seq u64, thread u32, window u32, frame u32, n u32, (alloc_seq u64, address u64, len u32, bytes)[] | upload blocks (`AllocateUploadX`: core memory outside title memory; from the pre-roll on, so the first point carries the replayed lists' blocks) the title wrote since the last point, each whole; `alloc_seq` = the `AllocateUploadX` call, `address` = its recorded result; write into the player's block before `call_seq` |
 | 11 OPEN | window u32, n u32, (list u64, state u8 (1 open, 2 closed, 3 incomplete), reset_seq u64)[] | right after MARK start: lists whose pre-roll calls the player replays first, from `reset_seq` on |
+| 12 HEAP DATA | call_seq u64, thread u32, window u32, frame u32, n u32, (address u64, len u32, bytes)[] | other data in the pages of descriptor heaps that changed since the last point (below), in 16-byte pieces joined into runs, each run in one heap or in none; write raw after that point's SLOTS |
 | 8 SLOTS | call_seq u64, thread u32, window u32, frame u32, n u32, slot records | descriptor slots changed by title CPU code, decoded; write before `call_seq` |
 
 Slot record (`slot.rs`): handle u64, kind u8, payload: 1 CBV (address u64, size u32), 2 SRV (resource u64, has u8, desc
@@ -90,10 +91,20 @@ section, offset); 5 memory (at u64, pages u32 of 4 KiB, origin u8 (0 reservation
 mapping), bitmap, the bytes of the pages set in it; a section page shown at several addresses is stored once, at
 one of them); 7 descriptor heaps (object, kind u32, count u32, flags u32, increment u32, start u64); 8 slot table
 (n u32, slot records); 9 fences (object, address, value); 10 resources/heaps (object, kind u8, GPU address, core
-memory bytes); 11 unreadable ranges (at, len, reason u32); 12 texture (milestone 3, below). Unknown tags: skip.
+memory bytes); 11 unreadable ranges (at, len, reason u32); 12 texture (milestone 3, below); 13 other data in heap
+pages (n u32, (address u64, len u32, bytes)[]: every 16-byte piece that is not zero and no record; right after the
+slot table). Unknown tags: skip.
 
 Descriptor heap memory travels as slots only: no memory chunk (any origin) and no WRITES run covers a 4 KiB page
-that holds any of a descriptor heap (edge pages included). Milestone 3 (flush), in the image after the memory chunks: memory chunks of origin 3 = title pages with the dwords the card wrote and title memory
+that holds any of a descriptor heap (edge pages included). What those pages hold besides the old core's records
+travels as "other data in heap pages" (image chunk 13, record 12; captures from house8 on): the title keeps constants
+and small buffers in the memory of its large view heap (in house7's image 79,071 of 134,982 constant buffer views
+and 156,321 placed buffer views point into it), a record takes 16 bytes of a 32-byte slot (48 of 128 for target
+views) and the title's bytes may lie behind it, and a heap's edge pages hold whatever lies beside the heap. The
+recorder zeroes the records (slots that begin with a record tag) in a copy of the pages and compares the rest piece
+by piece with the last point. A "null" slot record still carries the first 16 bytes only, as before; older captures
+(no chunk 13) read and play as they did, with nothing in heap memory but descriptors. Cost: one copy and compare of
+the heaps' pages per point (about 40 MB on the house). Milestone 3 (flush), in the image after the memory chunks: memory chunks of origin 3 = title pages with the dwords the card wrote and title memory
 does not have yet, overlaid (from copies in the card's memory: card side against CPU side, minus what the CPU side has
 newer; copies in the PC's memory cannot tell stale from written and are not used); apply after the others. Chunk 12, one per texture the old core never fills from title memory
 (render target, depth, unordered access) that has a host copy: object u64, title format u32, host format u32,
@@ -164,11 +175,12 @@ are read once at the start, and `play.txt` lists the ones set):
 A play fails (exit status) on a device error, a fence wait given up, or a translator wait at its cap. `play.txt`
 also counts table entries used without a view, constant buffer views refused for alignment (the core's counters,
 `victory_gpu::view_faults()`), and submitted lists with no recorded call.
-Open (format gap, needs a recorder change and new captures): the title keeps constants and small buffers in the
-memory of its large view heap, between the descriptors. Heap pages travel as slots only, a slot that is no descriptor
-keeps 16 of its 32 bytes in the image, and the window's points leave such changes out, so views that read heap
-memory read nothing in a play. Needed: the whole bytes of every slot that is no descriptor, in the image and at each
-point, written raw by the player.
+Other data in heap pages is written raw: the image's after its slots (before the open lists are replayed), a
+point's with the point's records after its slots (the core reads such data when a list runs, as it reads constants,
+so the point is in time; `TPLAY_HEAP_DATA_AHEAD` also writes it ahead with the slots, `TPLAY_NO_HEAP_DATA` leaves it
+out). Bytes in a heap go where the play's heap is; bytes beside a heap only into title memory the player holds
+(counted as refused otherwise). With such a capture, a slot the player makes empty keeps what lies behind its
+record's place. Captures before house8 lack this data: views that read heap memory read nothing in their plays.
 
 Player builds are separate from game-run builds: linked at a high image base
 (`EXTRA_RUSTFLAGS="-C link-arg=/BASE:0x7ff700000000" scripts/build-victory.sh <tree> <name> diag`). A game run has
