@@ -195,6 +195,8 @@ struct Counts {
     placed_resources: u64,
     unsettled_presents: u64,
     unsettled_points: u64,
+    /// Pre-roll calls kept, replayed; lists named open.
+    preroll: (u64, u64, u64),
     /// Textures, subresources preloaded, failed, bytes; flushed buffer bytes.
     preloaded: (u64, u64, u64, u64, u64),
     write_bytes: u64,
@@ -215,6 +217,8 @@ struct Player {
     card: Vec<(u64, u64)>,
     keep_card_writes: bool,
     serial: bool,
+    /// Calls of the pre-roll frame (with their returns), in return order.
+    preroll: Vec<(Call, Return)>,
     /// Upload memory this play's core handed out, by the AllocateUploadX
     /// call's sequence number.
     uploads: HashMap<u64, u64>,
@@ -863,7 +867,9 @@ impl Player {
             // committed (a commit in a reservation commits again).
             12 if v[2] as u32 & 0x4000 == 0 => {
                 let ok = if placeholder(v[2] as u32) {
-                    v[2] >> 63 == 0 || xmem::player_pool(v[0] as usize, v[1] as usize)
+                    const PAGES_64K: u32 = 0x2000_0000 | 0x40_0000;
+                    let raw = v[2] as u32 & PAGES_64K != PAGES_64K;
+                    v[2] >> 63 == 0 || xmem::player_pool(v[0] as usize, v[1] as usize, raw)
                 } else {
                     xmem::player_reserve(v[0] as usize, v[1] as usize)
                 };
@@ -901,6 +907,24 @@ impl Player {
 }
 
 impl Player {
+    /// The lists the window found open (or closed and not yet submitted):
+    /// their pre-roll calls from their reset on, in order, before the
+    /// window's own calls; the rest of the pre-roll is left out.
+    fn replay_preroll(&mut self, lists: &[(u64, u8, u64)]) {
+        let mut all = std::mem::take(&mut self.preroll);
+        let total = all.len();
+        all.sort_by_key(|(c, _)| c.seq);
+        let mut played = 0u64;
+        for (c, r) in all {
+            let this = c.args.first().copied().unwrap_or(0);
+            if lists.iter().any(|&(list, _, from)| list == this && c.seq >= from) {
+                self.exec(c, r);
+                played += 1;
+            }
+        }
+        self.counts.preroll = (total as u64, played, lists.len() as u64);
+    }
+
     /// The start image of window `w`: title memory as it was, the fences'
     /// values, the descriptor heaps' and resources' places, every
     /// descriptor slot written through the core.
@@ -1357,6 +1381,8 @@ fn summary(
     let _ = writeln!(s, "start image ms\t{t_image}");
     let _ = writeln!(s, "CPU writes applied\t{} ({:.1} MB; {} runs outside memory the player holds; {:.1} MB the run's card wrote left to this card)", p.counts.writes_applied, p.counts.write_bytes as f64 / 1e6, p.counts.write_refused, p.counts.card_bytes_left as f64 / 1e6);
     let _ = writeln!(s, "serial\t{} ({} points applied before the card went idle)", o.serial, p.counts.unsettled_points);
+    let (pt, pp, pl) = p.counts.preroll;
+    let _ = writeln!(s, "pre-roll\t{pt} calls kept, {pp} replayed for {pl} lists open at the window's start");
     let _ = writeln!(s, "upload memory written\t{:.1} KB", p.counts.upload_bytes as f64 / 1e3);
     let _ = writeln!(s, "resources not at their recorded GPU address\t{} (mapped by range)", p.counts.objects_elsewhere);
     let _ = writeln!(s, "descriptor slots written\t{}", p.counts.slots_written);
@@ -1451,6 +1477,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         before: HashMap::new(),
         card: Vec::new(),
         uploads: HashMap::new(),
+        preroll: Vec::new(),
         keep_card_writes: o.keep_card_writes,
         serial: o.serial,
         folder,
@@ -1473,7 +1500,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     let mut pools_ok = 0;
     // Format 2 reserves them in order with the rest (notes `reserved`).
     for &(s, e) in first.pools.iter().filter(|_| !first.reserved_notes) {
-        if xmem::player_pool(s as usize, (e - s) as usize) {
+        if xmem::player_pool(s as usize, (e - s) as usize, false) {
             pools_ok += 1;
             p.held.push((s, e));
         }
@@ -1510,6 +1537,12 @@ pub(crate) fn play(o: Options) -> Result<bool> {
                 if let Some(n) = p.in_call.get_mut(&c.thread) {
                     *n = n.saturating_sub(1);
                 }
+                // The pre-roll frame: kept until the window names the lists
+                // to replay from it (R_OPEN).
+                if c.flags & schema::FLAG_PREROLL != 0 {
+                    p.preroll.push((c, r));
+                    continue;
+                }
                 p.exec(c, r);
             }
             Record::Note(n) => p.note(n.thread, n.kind, [n.a, n.b, n.c, n.d]),
@@ -1521,6 +1554,10 @@ pub(crate) fn play(o: Options) -> Result<bool> {
             Record::Writes(ref w) => {
                 let seq = w.call_seq;
                 p.before.entry(seq).or_default().push(r);
+            }
+            Record::Open(ref open) => {
+                let lists = open.lists.clone();
+                p.replay_preroll(&lists);
             }
             Record::Uploads(ref u) => {
                 let seq = u.call_seq;
