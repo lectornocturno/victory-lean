@@ -255,7 +255,20 @@ impl HeapInfo {
     }
 }
 
-fn heap_info(object: u64) -> HeapInfo {
+/// The 4 KiB pages descriptor heaps lie in, edge pages included: (start,
+/// end), sorted.
+pub(super) fn heap_pages(heaps: &[HeapInfo]) -> Vec<(u64, u64)> {
+    let mut r: Vec<(u64, u64)> = heaps.iter().map(|h| (h.start / K4 * K4, h.end().next_multiple_of(K4))).filter(|r| r.0 < r.1).collect();
+    r.sort_unstable();
+    r
+}
+
+/// Whether `[from, to)` overlaps one of `ranges`.
+pub(super) fn overlaps(ranges: &[(u64, u64)], from: u64, to: u64) -> bool {
+    ranges.iter().any(|&(s, e)| s < to && from < e)
+}
+
+pub(super) fn heap_info(object: u64) -> HeapInfo {
     let (kind, count, flags, start) = crate::descriptor::heap(object as This).tcapture_info();
     let increment = crate::descriptor::increment_size(std::ptr::null(), kind);
     HeapInfo { object, kind, count, flags, increment, start }
@@ -266,9 +279,10 @@ pub(super) fn layout(model: &Model) -> Layout {
     let mut heaps: Vec<HeapInfo> =
         model.objects.iter().filter(|(_, k)| **k == O_DESCRIPTOR_HEAP).map(|(&o, _)| heap_info(o)).collect();
     heaps.sort_by_key(|h| h.start);
-    // Descriptor memory is carried as slots: its whole pages are not read.
-    let mut minus: Vec<(u64, u64)> =
-        heaps.iter().map(|h| (h.start.next_multiple_of(K4), h.end() / K4 * K4)).filter(|r| r.0 < r.1).collect();
+    // Descriptor memory travels as slots only: no page that holds any of it
+    // is read (edge pages included).
+    let heap_pages = heap_pages(&heaps);
+    let mut minus: Vec<(u64, u64)> = heap_pages.clone();
     let views: Vec<(u64, u64)> = model.views.iter().map(|(&a, &(l, _, _))| (a, a + l)).collect();
     minus.extend(views.iter().copied());
     minus.sort_unstable();
@@ -322,10 +336,27 @@ pub(super) fn layout(model: &Model) -> Layout {
             let n = (len - k).min(K64);
             let key = section_key(section, offset + k);
             if seen.insert(key) {
-                // (Descriptor heaps placed in view memory: left out too.)
+                // (Descriptor heaps placed in view memory: their pages left
+                // out too.)
                 let a = at + k;
-                if !heaps.iter().any(|h| a >= h.start.next_multiple_of(K4) && a + n <= h.end() / K4 * K4) {
-                    units.push(Unit { at: a, pages: (n / K4).max(1) as u8, origin: super::read::ORIGIN_VIEW, key });
+                let mut page = 0;
+                let pages = (n / K4).max(1);
+                while page < pages {
+                    let skip = |p: u64| overlaps(&heap_pages, a + p * K4, a + (p + 1) * K4);
+                    if skip(page) {
+                        page += 1;
+                        continue;
+                    }
+                    let from = page;
+                    while page < pages && !skip(page) {
+                        page += 1;
+                    }
+                    units.push(Unit {
+                        at: a + from * K4,
+                        pages: (page - from) as u8,
+                        origin: super::read::ORIGIN_VIEW,
+                        key: key + u128::from(from * K4),
+                    });
                 }
             }
             k += n;
@@ -900,6 +931,14 @@ mod tests {
         cut(&mut m, 0x2000, 0x1000, |o, by| o + by);
         let v: Vec<_> = m.into_iter().collect();
         assert_eq!(v, vec![(0x1000, (0x1000, 100)), (0x3000, (0x2000, 100 + 0x2000))]);
+    }
+
+    #[test]
+    fn heap_pages_take_edge_pages_whole() {
+        let h = HeapInfo { object: 1, kind: 0, count: 3, flags: 0, increment: 32, start: 0x1fe0 };
+        let pages = heap_pages(&[h]);
+        assert_eq!(pages, vec![(0x1000, 0x3000)]);
+        assert!(overlaps(&pages, 0x1000, 0x2000) && overlaps(&pages, 0x2000, 0x3000) && !overlaps(&pages, 0x3000, 0x4000));
     }
 
     #[test]

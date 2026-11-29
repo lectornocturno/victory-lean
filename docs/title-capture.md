@@ -92,7 +92,8 @@ one of them); 7 descriptor heaps (object, kind u32, count u32, flags u32, increm
 (n u32, slot records); 9 fences (object, address, value); 10 resources/heaps (object, kind u8, GPU address, core
 memory bytes); 11 unreadable ranges (at, len, reason u32); 12 texture (milestone 3, below). Unknown tags: skip.
 
-Milestone 3 (flush), in the image after the memory chunks: memory chunks of origin 3 = buffer pages where the old
+Descriptor heap memory travels as slots only: no memory chunk (any origin) and no WRITES run covers a 4 KiB page
+that holds any of a descriptor heap (edge pages included). Milestone 3 (flush), in the image after the memory chunks: memory chunks of origin 3 = buffer pages where the old
 core's host copy (copies shaders were declared to write, and copies reached by address) differs from title memory
 after the settle; apply after the others. Chunk 12, one per texture the old core never fills from title memory
 (render target, depth, unordered access) that has a host copy: object u64, title format u32, host format u32,
