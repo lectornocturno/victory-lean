@@ -1109,6 +1109,9 @@ impl Player {
         match r {
             Record::CardWrote(c) => self.card = c.ranges,
             Record::Uploads(u) => {
+                if std::env::var_os("TPLAY_NO_UPLOADS").is_some() {
+                    return;
+                }
                 for (alloc, at, b) in u.blocks {
                     let to = self.uploads.get(&alloc).copied().unwrap_or_else(|| self.tr(at));
                     if to == 0 {
@@ -1624,7 +1627,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
                 }
                 // Releases during the pre-roll wait for its lists' replay:
                 // in the run those lists named the objects before they went.
-                if p.preroll.first().is_some_and(|f| c.seq > f.0.seq)
+                if std::env::var_os("TPLAY_NO_DEFER").is_none() && p.preroll.first().is_some_and(|f| c.seq > f.0.seq)
                     && p.methods.get(c.ix as usize).and_then(|e| e.1).is_some_and(|m| m.name == "Release")
                 {
                     // Its object now: the recorded pointer may name a new
@@ -1650,9 +1653,11 @@ pub(crate) fn play(o: Options) -> Result<bool> {
                 p.before.entry(seq).or_default().push(r);
             }
             Record::Open(ref open) => {
-                // After the start image: the lists' calls name its slots and
-                // memory.
-                if image_loaded {
+                // At once, before the start image: the core writes list calls
+                // down as they come and reads descriptor state then; the
+                // start image is the window's state, after the pre-roll.
+                // (Played after the image, frame 1 came out one flat colour.)
+                if image_loaded || std::env::var_os("TPLAY_OPEN_AFTER_IMAGE").is_none() {
                     let lists = open.lists.clone();
                     p.replay_preroll(&lists);
                 } else {
