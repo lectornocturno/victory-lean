@@ -696,6 +696,29 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip && op != CLOSE && op != RESET {
             continue;
         }
+        // Gate 0 rig without card work, flag `t`: only what the title can see
+        // without the card is worked out (resets and closes, the values the
+        // lists write, the memory-value waits that cut them, query results,
+        // its buffer copies); draws, dispatches, state and barriers would only
+        // feed the card, which is not given the lists.
+        if crate::bench::light_translation()
+            && !matches!(op, CLOSE | RESET)
+            && ![
+                Plain::WRITE32 as u64,
+                Plain::WRITE64 as u64,
+                Plain::WAIT_VALUE as u64,
+                Plain::WAIT_VALUE64 as u64,
+                Plain::RESOLVE_QUERIES as u64,
+                Plain::COPY_BUFFER as u64,
+                Plain::COPY_RESOURCE as u64,
+                Plain::COPY_RESOURCE_X as u64,
+                Plain::COPY_MEMORY as u64,
+                Plain::SYNC as u64,
+            ]
+            .contains(&op)
+        {
+            continue;
+        }
         if run_plain(op, list, w) {
             continue;
         }
