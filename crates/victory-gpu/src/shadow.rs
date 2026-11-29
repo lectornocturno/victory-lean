@@ -3985,6 +3985,25 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
     map
 }
 
+/// Gate 0 (`crate::bench`, flag `d`): the title buffers known now, one line
+/// each: start and end title address (hexadecimal) and whether a host copy
+/// is made of it (1) or not (0), for matching CPU load samples of the
+/// title's threads against what the card reads through copies.
+pub(crate) fn gate0_dump(path: &std::path::Path) {
+    use std::io::Write;
+    let lines: Vec<String> = buffers_read()
+        .iter()
+        .map(|(&(start, _), e)| format!("{start:x} {:x} {}", e.end, u8::from(e.shadow.is_some())))
+        .collect();
+    let written = std::fs::File::create(path).and_then(|mut f| {
+        for l in &lines {
+            writeln!(f, "{l}")?;
+        }
+        Ok(())
+    });
+    tracing::warn!(buffers = lines.len(), ok = written.is_ok(), path = %path.display(), "gate0 title buffer ranges written");
+}
+
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 

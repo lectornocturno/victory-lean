@@ -32,7 +32,10 @@
 //! only works out what the title can see without the card: resets, closes,
 //! written values, memory-value waits, query results and buffer copies, not
 //! draws, dispatches, state or barriers (the house runs showed the title's
-//! frame without card work following the number of translating threads). E.g. `3pc`; flags also work at level `0` (`0c`: the
+//! frame without card work following the number of translating threads);
+//! `d` (any level) writes the title buffer ranges once, to the switch file's
+//! name + `.ranges` (`crate::shadow::gate0_dump`), for CPU load sampling.
+//! E.g. `3pc`; flags also work at level `0` (`0c`: the
 //! normal build without the title's pacing).
 //!
 //! Unset or `0`: off, the normal build.
@@ -61,6 +64,9 @@ pub(crate) static EVENT_WAITS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EVENT_WAIT_US: AtomicU64 = AtomicU64::new(0);
 const EARLY_TELL: u8 = 4;
 const LIGHT_TRANSLATION: u8 = 8;
+const DUMP: u8 = 16;
+/// Whether the title buffer ranges were written (flag `d`, once a run).
+static DUMPED: AtomicBool = AtomicBool::new(false);
 
 fn switch_file() -> Option<&'static std::path::PathBuf> {
     static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
@@ -136,6 +142,7 @@ pub(crate) fn at_present() {
                         b'c' => flags |= FREE_CLOCK,
                         b'e' => flags |= EARLY_TELL,
                         b't' => flags |= LIGHT_TRANSLATION,
+                        b'd' => flags |= DUMP,
                         _ => {}
                     }
                 }
@@ -145,6 +152,11 @@ pub(crate) fn at_present() {
             Err(_) => return,
         };
         set_level(level, flags);
+        if flags & DUMP != 0 && !DUMPED.swap(true, Relaxed) {
+            let mut ranges = file.clone().into_os_string();
+            ranges.push(".ranges");
+            crate::shadow::gate0_dump(std::path::Path::new(&ranges));
+        }
     }
 }
 
