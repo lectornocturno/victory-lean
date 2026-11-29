@@ -2062,7 +2062,7 @@ pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
 }
 
 /// One line of where the card's memory is and what the queue of textures
-/// picked by index would need (`VICTORY_CARD_ACCOUNTING=1`; `draw.rs`
+/// picked by index would need (`draw.rs`
 /// `card_accounting` says when, and hands over the queue's side: `room`
 /// as the pass found it, `due` its counts, `never` and `gone` the memory
 /// of the due textures without a host copy). The line holds

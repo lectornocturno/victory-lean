@@ -4815,11 +4815,10 @@ mod tests {
         assert_eq!(dimension(Some(6)), D3D12_UAV_DIMENSION_TEXTURE2D);
     }
 
-    /// What the texture code asks of the spans (levels on demand): where
-    /// the next texture starts inside a span, the lowest level a view of a
-    /// texture shows, and a texture's slots.
+    /// What the texture code asks of the spans: the lowest level a view of
+    /// a texture shows, and a texture's slots.
     #[test]
-    fn spans_say_the_next_start_and_the_lowest_level_viewed() {
+    fn spans_say_the_lowest_level_viewed() {
         let mut spans = Spans::default();
         // A 512x512 texture of 0x56000 bytes viewed from levels 3 and 1,
         // and the next one 0x6000 after it (run 188).
@@ -4828,8 +4827,6 @@ mod tests {
         spans.note(2, 0x1_0000, 0x1_0000 + 0x5_6000, true);
         spans.shows(2, 1, u64::MAX);
         spans.note(3, 0x1_6000, 0x1_6000 + 0x5_6000, true);
-        assert_eq!(spans.next_start(0x1_0000, 0x1_0000 + 0x5_6000), Some(0x1_6000));
-        assert_eq!(spans.next_start(0x1_6000, 0x1_6000 + 0x5_6000), None);
         assert_eq!(spans.first_viewed(0x1_0000), Some(1));
         assert_eq!(spans.first_viewed(0x1_6000), None);
         assert_eq!(spans.slots_at(0x1_0000), vec![1, 2]);

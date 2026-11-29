@@ -1956,32 +1956,30 @@ mod tests {
         assert_eq!(entries(), 0, "no table entries");
         assert_eq!(shapes(), 1, "one shape for 20,000 placed views");
         // Other filler words: the same shape.
-        if !shape_filler() {
-            let mut filled = resource;
-            (filled[1], filled[13]) = (0x0bad_f111, 0x0bad_f113);
-            create_placed_srv(null, &filled, &desc, at);
-            assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
-            assert_eq!(shapes(), 1, "filler makes no shape of its own");
-            // A buffer's views: words 3 (shader view) and 9 are filler too.
-            let mut buffer = resource;
-            buffer[0] = 1;
-            let mut view_desc = desc;
-            (view_desc[1], view_desc[3], view_desc[9]) = (1, 0, 0);
-            let buffers = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == buffer).count();
-            for unordered in [false, true] {
-                let make: extern "system" fn(This, *const [u32; 14], *const [u32; 16], u64) =
-                    if unordered { create_placed_uav } else { create_placed_srv };
-                make(null, &buffer, &view_desc, at);
-                let mut filled = view_desc;
-                filled[9] = 0x0bad_f109;
-                if !unordered {
-                    filled[3] = 0x0bad_f103;
-                }
-                make(null, &buffer, &filled, at);
-                assert_eq!(view(at), Some(View::Placed(unordered, buffer, view_desc)));
+        let mut filled = resource;
+        (filled[1], filled[13]) = (0x0bad_f111, 0x0bad_f113);
+        create_placed_srv(null, &filled, &desc, at);
+        assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+        assert_eq!(shapes(), 1, "filler makes no shape of its own");
+        // A buffer's views: words 3 (shader view) and 9 are filler too.
+        let mut buffer = resource;
+        buffer[0] = 1;
+        let mut view_desc = desc;
+        (view_desc[1], view_desc[3], view_desc[9]) = (1, 0, 0);
+        let buffers = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == buffer).count();
+        for unordered in [false, true] {
+            let make: extern "system" fn(This, *const [u32; 14], *const [u32; 16], u64) =
+                if unordered { create_placed_uav } else { create_placed_srv };
+            make(null, &buffer, &view_desc, at);
+            let mut filled = view_desc;
+            filled[9] = 0x0bad_f109;
+            if !unordered {
+                filled[3] = 0x0bad_f103;
             }
-            assert_eq!(buffers(), 2, "a buffer view's filler makes no shape of its own");
+            make(null, &buffer, &filled, at);
+            assert_eq!(view(at), Some(View::Placed(unordered, buffer, view_desc)));
         }
+        assert_eq!(buffers(), 2, "a buffer view's filler makes no shape of its own");
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
         assert_eq!(view(at), Some(View::Placed(true, resource, desc)));
