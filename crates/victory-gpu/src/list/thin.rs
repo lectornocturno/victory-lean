@@ -294,7 +294,8 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = 8usize;
+    // (Gate 0 bench: VICTORY_THIN_THREADS changes how many; 8 otherwise.)
+    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).filter(|&n: &usize| (1..=32).contains(&n)).unwrap_or(8);
     for i in 0..threads {
         let worker = move || {
             crate::queue::no_drain_here();
