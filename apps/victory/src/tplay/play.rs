@@ -199,6 +199,7 @@ struct Counts {
     fence_wait_us: u64,
     fence_timeouts: u64,
     token_bytes_left: u64,
+    preroll_signals: u64,
     /// Pre-roll calls kept, replayed; lists named open.
     preroll: (u64, u64, u64),
     /// Textures, subresources preloaded, failed, bytes; flushed buffer bytes.
@@ -232,6 +233,10 @@ struct Player {
     /// Card-written tokens (see [`First::value_targets`]): CPU writes leave
     /// them to this play's card.
     value_targets: Vec<(u64, u64)>,
+    /// Signal calls of the pre-roll kept for after the start image, and the
+    /// image's fence values (by recorded fence).
+    preroll_signals: Vec<(Call, Return)>,
+    fence_values: Option<HashMap<u64, u64>>,
     /// Memory waits played: address, comparison, reference, 64-bit, frame.
     value_waits: Vec<(u64, u32, u64, bool, u32)>,
     /// References the play took for an object beyond its making.
@@ -1073,7 +1078,16 @@ impl Player {
             if lists.iter().any(|&(list, _, from)| list == this && c.seq >= from) {
                 self.exec(c, r);
                 played += 1;
+            } else if self.methods.get(c.ix as usize).and_then(|e| e.1).is_some_and(|m| {
+                matches!((m.family, m.name), ("queue", "Signal" | "SignalX") | ("fence", "Signal"))
+            }) {
+                // Signals of the pre-roll the run reached only after the
+                // start image: given once the image's fence values are in.
+                self.preroll_signals.push((c, r));
             }
+        }
+        if self.fence_values.is_some() {
+            self.give_preroll_signals();
         }
         self.counts.preroll = (total as u64, played, lists.len() as u64);
         for (c, r, then) in std::mem::take(&mut self.preroll_releases) {
@@ -1082,6 +1096,23 @@ impl Player {
             match self.methods.get(c.ix as usize).and_then(|e| e.1) {
                 Some(m) if then != 0 => self.release_object(&key, m, rec, then, r.rax as u32 == 0),
                 _ => self.skip(&key, "object not made"),
+            }
+        }
+    }
+
+    /// The pre-roll's signals above the start image's fence values, in order.
+    fn give_preroll_signals(&mut self) {
+        let Some(values) = self.fence_values.clone() else { return };
+        for (c, r) in std::mem::take(&mut self.preroll_signals) {
+            let Some(m) = self.methods.get(c.ix as usize).and_then(|e| e.1) else { continue };
+            let (fence, value) = if m.family == "fence" {
+                (c.args.first().copied().unwrap_or(0), c.args.get(1).copied().unwrap_or(0))
+            } else {
+                (c.args.get(1).copied().unwrap_or(0), c.args.get(2).copied().unwrap_or(0))
+            };
+            if values.get(&fence).is_some_and(|&v| value > v) {
+                self.counts.preroll_signals += 1;
+                self.exec(c, r);
             }
         }
     }
@@ -1149,6 +1180,7 @@ impl Player {
             }
         }
         let mut fences = 0;
+        self.fence_values = Some(img.fences.iter().map(|f| (f.object, f.value)).collect());
         for f in &img.fences {
             if let Some(new) = self.obj(f.object).filter(|&n| n != 0) {
                 // SAFETY: a fence of the core; slot 10 is its CPU signal.
@@ -1156,6 +1188,7 @@ impl Player {
                 fences += 1;
             }
         }
+        self.give_preroll_signals();
         let slots = img.slots.len();
         for slot in &img.slots {
             self.write_slot(slot);
@@ -1618,7 +1651,7 @@ fn summary(
     let _ = writeln!(s, "card-written tokens left to this card\t{} bytes of CPU writes ({} token places)", p.counts.token_bytes_left, p.value_targets.len());
     let _ = writeln!(s, "serial\t{} ({} points applied before the card went idle)", o.serial, p.counts.unsettled_points);
     let (pt, pp, pl) = p.counts.preroll;
-    let _ = writeln!(s, "pre-roll\t{pt} calls kept, {pp} replayed for {pl} lists open at the window's start");
+    let _ = writeln!(s, "pre-roll\t{pt} calls kept, {pp} replayed for {pl} lists open at the window's start; {} signals above the image's fence values given", p.counts.preroll_signals);
     let _ = writeln!(s, "upload memory written\t{:.1} KB", p.counts.upload_bytes as f64 / 1e3);
     let _ = writeln!(s, "resources not at their recorded GPU address\t{} (mapped by range)", p.counts.objects_elsewhere);
     let _ = writeln!(s, "descriptor slots written\t{}", p.counts.slots_written);
@@ -1725,6 +1758,8 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         value_targets: if std::env::var_os("TPLAY_TOKEN_GUARD").is_some() { first.value_targets.clone() } else { Vec::new() },
         extra_refs: HashMap::new(),
         value_waits: Vec::new(),
+        preroll_signals: Vec::new(),
+        fence_values: None,
         keep_card_writes: o.keep_card_writes,
         serial: o.serial,
         folder,
