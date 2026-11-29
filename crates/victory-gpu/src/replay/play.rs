@@ -3416,15 +3416,7 @@ fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12D
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
-                Ok(()) => layer.iter().for_each(|l| {
-                    l.EnableDebugLayer();
-                    // Every shader access checked on the card: very slow.
-                    if std::env::var_os("VICTORY_REPLAY_GBV").is_some()
-                        && let Ok(l) = l.cast::<ID3D12Debug1>()
-                    {
-                        l.SetEnableGPUBasedValidation(true);
-                    }
-                }),
+                Ok(()) => layer.iter().for_each(|l| l.EnableDebugLayer()),
                 Err(e) => tracing::warn!("no debug layer: {e}"),
             }
         }

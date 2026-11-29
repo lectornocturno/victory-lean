@@ -449,20 +449,18 @@ fn what_landing_costs() {
             frame("as before, nothing guarded", dense, 0, before);
             for threads in [1usize, 2, 3, 4, 5, 6, 8] {
                 let pool = Pool::new("victory-land", threads);
-                for beside in [false, true] {
-                    frame(&format!("{threads} threads, beside {beside}"), dense, 2, &|landing| {
-                        let cut: Vec<(usize, usize)> = landing.iter().map(|p| (p.0, BLOCK)).collect();
-                        let jobs = jobs(&cut);
-                        pool.each(jobs.len(), &|j| {
-                            let mut notes = Notes::default();
-                            for &(at, now, held) in &landing[jobs[j].clone()] {
-                                // SAFETY: each its own bytes.
-                                unsafe { piece_at(at, now as *const u8, held as *mut u8, &[(0, BLOCK)], true, &mut notes, beside, std::ptr::null()) };
-                            }
-                            notes.flush();
-                        });
+                frame(&format!("{threads} threads"), dense, 2, &|landing| {
+                    let cut: Vec<(usize, usize)> = landing.iter().map(|p| (p.0, BLOCK)).collect();
+                    let jobs = jobs(&cut);
+                    pool.each(jobs.len(), &|j| {
+                        let mut notes = Notes::default();
+                        for &(at, now, held) in &landing[jobs[j].clone()] {
+                            // SAFETY: each its own bytes.
+                            unsafe { piece(at, now as *const u8, held as *mut u8, &[(0, BLOCK)], true, &mut notes, std::ptr::null()) };
+                        }
+                        notes.flush();
                     });
-                }
+                });
             }
         }
         busy.store(false, Ordering::Relaxed);

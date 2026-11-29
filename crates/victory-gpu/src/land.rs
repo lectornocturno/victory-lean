@@ -1,6 +1,4 @@
-//! What shaders wrote goes into title memory on a few threads
-//! (`VICTORY_LAND`, on by default; `=0` merges piece by piece on the thread
-//! that lands flights, as before).
+//! What shaders wrote goes into title memory on a few threads.
 //!
 //! The relay's thread (`crate::host::relay`) was 58-60 ms of a 104 ms frame
 //! landing (run record-1): some 1,500 pieces of 64 KiB, 98 MB, fetched from
@@ -22,7 +20,7 @@
 //! other copies; a landing is done, whole, before the title is told
 //! anything and before the next one starts (`Host::relay_land`).
 //!
-//! With `VICTORY_LAND_BESIDE` (on by default) title memory that is a view of
+//! Title memory that is a view of
 //! the title's physical pages is written through a view of our own of the
 //! same pages ([`crate::inplace::beside`]). The guards (`crate::watch`) are
 //! read-only title views: they stay as they are, no protection changes, and
@@ -43,30 +41,20 @@ const JOB: usize = 256 << 10;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_LAND").is_none_or(|v| v != "0") && crate::safecopy::on() && crate::shadow::exact_back()
+        crate::safecopy::on()
     })
 }
 
-/// How many threads land, the relay's own counted (`VICTORY_LAND_THREADS`).
+/// How many threads land, the relay's own counted.
 fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
-    *THREADS.get_or_init(|| {
-        let asked = std::env::var("VICTORY_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4)).clamp(1, 16)
-    })
-}
-
-/// Whether views of the title's pages are written through one of ours.
-fn beside_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BESIDE").is_none_or(|v| v != "0"))
+    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4))
 }
 
 /// Whether pieces an earlier fetch holds as they are now are left out
-/// ([`Had`]; `VICTORY_LAND_SKIP=1`, off by default: counted either way).
+/// ([`Had`]): no, counted only (`VICTORY_LAND_SKIP` cut). // LEAN-SWEEP
 pub(crate) fn skip_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_SKIP").is_some_and(|v| v == "1"))
+    false
 }
 
 /// Since the last frame-rate line; microseconds first.
@@ -137,10 +125,9 @@ pub(crate) fn log(frames: f64) {
     if t[0] > 0.0 {
         tracing::info!(
             "blocks landed in beside the guards per frame: {:.0}, {:.0} of them held by the copy they were landed through, which takes \
-             them no more (VICTORY_LAND_TAKEN={})",
+             them no more",
             t[0],
             t[1],
-            u8::from(taken()),
         );
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -150,12 +137,11 @@ pub(crate) fn log(frames: f64) {
     let ms = |i: usize| s[i] / 1000.0;
     let mb = |v: f64| v / (1 << 20) as f64;
     tracing::info!(
-        "landing per frame (VICTORY_LAND={}, {} threads): which pieces to fetch {:.2} ms, then the fetches (the relay's line); \
+        "landing per frame ({} threads): which pieces to fetch {:.2} ms, then the fetches (the relay's line); \
          looking through copies in the PC's memory {:.2} ms beside them and {:.2} ms more; merging what was fetched {:.2} ms \
          ({:.2} ms on all threads, {:.0} jobs), merging the others {:.2} ms ({:.2} on all threads); of the threads' time \
          {:.2} ms waiting for the title's bytes going in, {:.2} ms opening or noting guards; then ranges done with {:.2} ms, \
          read-backs and lists {:.2}, the title told {:.2}, the rest {:.2}",
-        u8::from(on()),
         threads(),
         ms(stat::GATHER),
         ms(stat::SCAN_BESIDE),
@@ -174,9 +160,9 @@ pub(crate) fn log(frames: f64) {
     );
     tracing::info!(
         "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB), \
-         {:.1} MB in blocks of 32 bytes with one, {:.2} MB put as dwords; {:.0} pieces through a view of ours \
-         (VICTORY_LAND_BESIDE={}), {:.0} through the title's; {:.0} pages not there; asked for twice in a landing {:.1} MB; \
-         held already by an earlier fetch {:.0} pieces {:.1} MB (VICTORY_LAND_SKIP={})",
+         {:.1} MB in blocks of 32 bytes with one, {:.2} MB put as dwords; {:.0} pieces through a view of ours, \
+         {:.0} through the title's; {:.0} pages not there; asked for twice in a landing {:.1} MB; \
+         held already by an earlier fetch {:.0} pieces {:.1} MB",
         s[stat::PIECES],
         s[stat::NEW_PIECES],
         s[stat::PAGES],
@@ -185,13 +171,11 @@ pub(crate) fn log(frames: f64) {
         mb(s[stat::NEW_BLOCKS] * 32.0),
         mb(s[stat::DWORDS] * 4.0),
         s[stat::BESIDE],
-        u8::from(beside_on()),
         s[stat::DIRECT],
         s[stat::MISSING],
         mb(s[stat::TWICE]),
         s[stat::HAD],
         mb(s[stat::HAD_BYTES]),
-        u8::from(skip_on()),
     );
 }
 
@@ -329,28 +313,20 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
 }
 
 /// [`Pool::each`] on threads kept for the title's bytes under flights' writes
-/// (`VICTORY_UNDER_THREADS`, 6 with this one).
+/// (6 with this one).
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize);
-        Pool::new("victory-under", threads.clamp(1, 16))
-    })
-    .each(count, f);
+    POOL.get_or_init(|| Pool::new("victory-under", 6)).each(count, f);
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads
-/// kept for making descriptors (`VICTORY_VIEW_THREADS`, 4 with this one, 6 for records; 1:
-/// on this one alone). Those for `records`, the heaps' records copied as
+/// kept for making descriptors (4 with this one, 6 for records). Those for `records`, the heaps' records copied as
 /// bytes, are others than those for the views picked by index: submissions
 /// wait for the first, lists for the second, and each kept the other waiting.
 pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
-        .get_or_init(|| {
-            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
-            Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
-        })
+        .get_or_init(|| if records { Pool::new("victory-records", 6) } else { Pool::new("victory-views", 4) })
         .each(count, f);
 }
 
@@ -455,26 +431,6 @@ impl Had {
     }
 }
 
-/// Whether a piece is put through a view of ours while the runtime changes
-/// a mapping too (`VICTORY_LAND_ANYTIME=0`: through the title's address, as
-/// before).
-///
-/// While the world streams a change is under way nearly all the time (pages
-/// are mapped in groups, eight threads side by side: 28 of 1,620 pieces a
-/// frame went through a view of ours in run textures-4, 630 in run n03). Put
-/// through the title's address a piece opens the guards of its blocks, 5,000
-/// changes of protection a frame, which wait for the address-space lock the
-/// mapping wants as well, and every refresh guards them again: the frame went
-/// from 105 to 140 ms. The record names a run of a section only while it is
-/// mapped there (it is taken out before a view goes and put in when one is
-/// there), so the change is one of other memory, or one the title makes of
-/// memory its shaders are writing at that moment, which it may not (its
-/// fences are signalled after the landing).
-fn anytime() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_ANYTIME").is_none_or(|v| v != "0"))
-}
-
 /// What a job wrote beside the guards, to be noted ([`Notes::flush`]).
 #[derive(Default)]
 pub(crate) struct Notes {
@@ -490,27 +446,6 @@ pub(crate) struct Notes {
 // SAFETY: the pointers are used by the job that has the notes, in `flush`.
 unsafe impl Send for Notes {}
 
-/// Whether a copy a landing went through is noted as up to date with it
-/// (`VICTORY_LAND_TAKEN=0`: it is not, and the next refresh copies the 64
-/// KiB again and sends them up to the card, as before).
-///
-/// What a landing puts into title memory the copy holds already: the card
-/// wrote it there, and a copy in the card's memory was given it on the CPU's
-/// side by the same merge. But the block counted as written, for that copy
-/// as for every other one, so the next refresh copied the whole block, sent
-/// it up and had the card hash it again: some 900 blocks a frame landed
-/// beside the guards, of the 103 MB a frame that went up (run record-1).
-///
-/// Why it may be left out ([`crate::shadow::Shadow::landed`]): the copy held
-/// title memory's bytes of the block before the landing, if it had taken it
-/// after the block's last noted write and no write was to be noted (the
-/// block's bit, `crate::watch::block_published`), and the landing put the
-/// same bytes into both. Only where one copy alone landed in the block.
-fn taken() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_TAKEN").is_none_or(|v| v != "0"))
-}
-
 /// Since the last frame-rate line: blocks landed in beside the guards, and
 /// those of them the copy was noted as up to date with.
 static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -524,17 +459,22 @@ impl Notes {
         let noting = crate::clock::Instant::now();
         let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
         TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
-        if taken() {
-            for (block, before) in blocks {
-                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
-                let Some(copy) = through.next() else {
-                    continue;
-                };
-                if !copy.is_null() && through.all(|other| other == copy) {
-                    // SAFETY: the job holds its copies until this is done.
-                    let copy = unsafe { &*copy };
-                    TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
-                }
+        // A copy a landing went through is noted as up to date with it:
+        // what a landing puts into title memory the copy holds already (the
+        // card wrote it there, and a copy in the card's memory was given it
+        // on the CPU's side by the same merge), so the next refresh need not
+        // copy the block, send it up and hash it again
+        // ([`crate::shadow::Shadow::landed`]). Only where one copy alone
+        // landed in the block.
+        for (block, before) in blocks {
+            let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
+            let Some(copy) = through.next() else {
+                continue;
+            };
+            if !copy.is_null() && through.all(|other| other == copy) {
+                // SAFETY: the job holds its copies until this is done.
+                let copy = unsafe { &*copy };
+                TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
             }
         }
         self.pages.clear();
@@ -561,33 +501,21 @@ pub(crate) unsafe fn piece(
     notes: &mut Notes,
     copy: *const crate::shadow::Shadow,
 ) -> u64 {
-    // SAFETY: the caller's.
-    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
-}
-
-/// [`piece`], and whether a view of ours is looked for.
-///
-/// # Safety
-/// [`piece`]'s.
-unsafe fn piece_at(
-    title: usize,
-    now: *const u8,
-    held: *mut u8,
-    parts: &[(usize, usize)],
-    take: bool,
-    notes: &mut Notes,
-    beside: bool,
-    copy: *const crate::shadow::Shadow,
-) -> u64 {
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
     };
     // From here until the piece is put the runtime changes no mapping: our
     // view's address stays where the title sees `title`. Not waited for: if
-    // a change is under way, what the record of the views says now does
-    // ([`anytime`]), or the title's own address.
-    let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
-    let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
+    // a change is under way, what the record of the views says now does.
+    // (While the world streams a change is under way nearly all the time;
+    // put through the title's address a piece opens the guards of its
+    // blocks, changes of protection that wait for the address-space lock the
+    // mapping wants as well. The record names a run of a section only while
+    // it is mapped there, so the change is one of other memory, or one the
+    // title makes of memory its shaders are writing at that moment, which it
+    // may not: its fences are signalled after the landing.)
+    let reading = crate::watch::title_memory_reading_now();
+    let beside = crate::inplace::beside(title, end);
     count(stat::PIECES, 1);
     count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
     // The pages that differ, before any is written: none, and the guard
