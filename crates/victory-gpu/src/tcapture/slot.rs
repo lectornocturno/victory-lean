@@ -36,8 +36,11 @@ pub enum SlotView {
     /// A view of a resource released since: the slot names nothing alive
     /// (a player may leave it as it is). The old core's entry and generation.
     Stale { entry: u32, generation: u32 },
-    /// Bytes the recorder could not decode: the first 16 of them. Must not
-    /// happen (counted as unknown encodings).
+    /// Bytes that are no record of the old core (other data in heap memory):
+    /// the old core reads a null descriptor there. The first 16 of them.
+    Null([u8; 16]),
+    /// A record of the old core's that the recorder could not decode: the
+    /// first 16 bytes. Must not happen (counted as unknown encodings).
     Unknown([u8; 16]),
 }
 
@@ -50,6 +53,7 @@ pub const K_CONSOLE_SAMPLER: u8 = 5;
 pub const K_PLACED: u8 = 6;
 pub const K_RTV: u8 = 7;
 pub const K_DSV: u8 = 8;
+pub const K_NULL: u8 = 9;
 pub const K_STALE: u8 = 0xfe;
 pub const K_UNKNOWN: u8 = 0xff;
 
@@ -110,6 +114,10 @@ impl Slot {
                 out.extend_from_slice(&entry.to_le_bytes());
                 out.extend_from_slice(&generation.to_le_bytes());
             }
+            SlotView::Null(b) => {
+                out.push(K_NULL);
+                out.extend_from_slice(b);
+            }
             SlotView::Unknown(b) => {
                 out.push(K_UNKNOWN);
                 out.extend_from_slice(b);
@@ -168,6 +176,7 @@ impl Slot {
                 let w = ws::<2>(s);
                 SlotView::Stale { entry: w[0], generation: w[1] }
             }
+            K_NULL => SlotView::Null(take(16)?.try_into().unwrap()),
             K_UNKNOWN => SlotView::Unknown(take(16)?.try_into().unwrap()),
             _ => return None,
         };
@@ -193,6 +202,7 @@ mod tests {
             SlotView::RenderTarget { resource: 8, desc: Some([9; 6]) },
             SlotView::DepthStencil { resource: 8, desc: None },
             SlotView::Stale { entry: 3, generation: 4 },
+            SlotView::Null([0xcd; 16]),
             SlotView::Unknown([0xab; 16]),
         ];
         let mut b = Vec::new();

@@ -1308,6 +1308,7 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
                         SlotView::RenderTarget { .. } => "render target",
                         SlotView::DepthStencil { .. } => "depth",
                         SlotView::Stale { .. } => "stale",
+                        SlotView::Null(_) => "null (no record)",
                         SlotView::Unknown(_) => "UNKNOWN",
                     };
                     *kinds.entry(k).or_default() += 1;
