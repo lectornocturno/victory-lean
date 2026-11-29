@@ -915,6 +915,7 @@ extern "system" fn after(ctx: &mut Ctx) {
             // its present.
             let _ = std::fs::remove_file(&go);
             lock(&cap.lists).clear();
+            lock(&cap.uploads).clear();
             cap.preroll.store(true, Release);
             tracing::info!("title capture: pre-roll frame begins (go found)");
         } else {
@@ -969,7 +970,9 @@ extern "system" fn after(ctx: &mut Ctx) {
         if cap.window.load(Acquire) && m.family == "device" {
             api_wrote(cap, m, ctx);
         }
-        if cap.window.load(Acquire) {
+        // From the pre-roll on: its replayed lists' blocks are written at the
+        // window's first point.
+        if cap.window.load(Acquire) || cap.preroll.load(Acquire) {
             match (m.family, m.slot) {
                 ("list+", 148) if ctx.rax != 0 => {
                     lock(&cap.uploads).push((ctx.arg(0), ctx.rax, ctx.arg(1), ctx.seq, None));
@@ -1079,7 +1082,9 @@ fn record_call(cap: &Capture, slot: &Slot, ctx: &Ctx, window: bool, pre: Vec<Vec
         b.clear();
         let flags = if window {
             schema::FLAG_WINDOW
-        } else if cap.preroll.load(Relaxed) && slot.method.is_none_or(|m| m.class != Class::Journal) {
+        } else if cap.preroll.load(Relaxed)
+            && slot.method.is_none_or(|m| !matches!(m.class, Class::Journal | Class::Release))
+        {
             // (Journal calls stay journal calls: what they make is made.)
             schema::FLAG_PREROLL
         } else {
@@ -1591,7 +1596,6 @@ fn begin_window(cap: &Capture) {
         out.put(&mut r);
         tracing::info!(lists = lists.len(), incomplete, "title capture: lists open at the window's start");
         lock(&cap.card).clear();
-        lock(&cap.uploads).clear();
         out.window_no
     };
     let path = cap.folder.join(format!("image-{window_no}.bin"));
