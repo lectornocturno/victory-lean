@@ -10,7 +10,7 @@ The rewrite of the graphics core is planned in [docs/REWRITE-PLAN.md](docs/REWRI
 ## Build
 
 ```sh
-scripts/build-victory.sh <checkout> <name> diag    # from the control root; Windows target via clang-cl + xwin
+~/Projects/gamelab/build-victory.sh <checkout> <name> diag   # Windows target via clang-cl + xwin
 ```
 
 ## Run
