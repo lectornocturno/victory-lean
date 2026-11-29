@@ -1677,6 +1677,7 @@ unsafe extern "system" fn create_heap(
             let id = r.id();
             lock(&r.heaps).insert(id, heap_of(id, &*desc));
             r.ids.set(p as usize, id);
+            r.tell_gone(&*borrow::<ID3D12Heap>(p), Gone::Heap { id, ptr: p as usize });
         }
         hr
     }
@@ -1742,13 +1743,20 @@ unsafe extern "system" fn create_placed(
             this, heap, offset, desc, state, clear, iid, out,
         );
         if let Some((r, p)) = made(hr, out) {
-            // One opened from memory was not seen made.
-            let heap = r.ids.get(heap as usize).unwrap_or_else(|| {
+            // One opened from memory was not seen made. Its end is followed:
+            // another heap takes its address after it.
+            let known = r
+                .ids
+                .get(heap as usize)
+                .filter(|id| lock(&r.heaps).contains_key(id));
+            let heap = known.unwrap_or_else(|| {
                 let id = r.id();
-                let d = borrow::<ID3D12Heap>(heap).GetDesc();
+                let object = borrow::<ID3D12Heap>(heap);
+                let d = object.GetDesc();
                 r.problem("a heap opened from existing memory: a replay makes one like it");
                 lock(&r.heaps).insert(id, heap_of(id, &d));
                 r.ids.set(heap as usize, id);
+                r.tell_gone(&*object, Gone::Heap { id, ptr: heap as usize });
                 id
             });
             r.add(p, Place::Placed { heap, offset }, state.0, clear_of(clear));
