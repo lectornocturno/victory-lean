@@ -17,6 +17,8 @@
 
 mod alt;
 mod bench;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod benchread;
 #[allow(dead_code)]
 mod clock;
 mod trim;
@@ -130,6 +132,8 @@ pub fn title_vm_released(at: usize, len: usize, kind: u32) {
 pub use host::on_failure;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use capture::ask as capture_next_frame;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use capture::{PresentHook, take_presents};
 
 /// Jobs put in the submission line and jobs begun by our thread, for the
 /// stall watch (diagnostics).
@@ -142,6 +146,20 @@ pub fn submit_progress() -> (u64, u64) {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {
     copystat::phase()
+}
+/// The title-capture player: what was submitted drained and the card let
+/// finish (as the recorder does at a window's start), before a present is
+/// played; whether the card went idle.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn settle() -> bool {
+    for _ in 0..8 {
+        queue::before_sync();
+        host::settle_now(host::WHY_SYNC);
+        if queue::queued() == 0 && host::card_idle() {
+            return true;
+        }
+    }
+    false
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};

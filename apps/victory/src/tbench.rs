@@ -36,6 +36,17 @@ pub(crate) fn run(options: Tbench) -> Result<()> {
         Some(template) => template.split_whitespace().map(str::to_owned).collect(),
         None => {
             let exe = std::env::current_exe().context("finding this exe")?;
+            // The player needs a build linked at a high base (a game run
+            // has title memory right after this exe's default base).
+            let head = std::fs::read(&exe).context("reading this exe")?;
+            let pe = head.get(0x3c..0x40).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+            let base = head.get(pe + 48..pe + 56).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+            if base == 0x1_4000_0000 {
+                anyhow::bail!(
+                    "this victory.exe is linked at the default base {base:#x}, where a game run has title memory: \
+                     use a player build (EXTRA_RUSTFLAGS=\"-C link-arg=/BASE:0x7ff700000000\") or --player"
+                );
+            }
             vec![exe.to_string_lossy().into_owned(), "tplay".into(), "{capture}".into(), "--out".into(), "{out}".into()]
         }
     };

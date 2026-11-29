@@ -3067,10 +3067,17 @@ impl HostHeap {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
+            // Said for the 1st, 2nd, 4th... time (a heap past the cap
+            // meets it once per slot).
             static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
+            static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let highest = HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed).max(index);
+            let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if times.is_power_of_two() {
                 tracing::warn!(
                     index,
+                    highest,
+                    times,
                     count = self.count,
                     for_draw,
                     "title slot past the host heap"
