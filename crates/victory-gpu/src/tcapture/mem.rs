@@ -119,11 +119,26 @@ impl Model {
         }
     }
 
+    /// Takes `[at, at + len)` out of the page mappings, in place (a run
+    /// sees hundreds of thousands of them).
     fn unmap(&mut self, at: u64, len: u64) {
-        let mut m: BTreeMap<u64, (u64, (u64, u64))> =
-            std::mem::take(&mut self.views).into_iter().map(|(s, (l, sec, off))| (s, (l, (sec, off)))).collect();
-        cut(&mut m, at, len, |(sec, off), by| (sec, off + by));
-        self.views = m.into_iter().map(|(s, (l, (sec, off)))| (s, (l, sec, off))).collect();
+        let end = at.saturating_add(len);
+        let mut hit = Vec::new();
+        if let Some((&s, &(l, _, _))) = self.views.range(..at).next_back()
+            && s + l > at
+        {
+            hit.push(s);
+        }
+        hit.extend(self.views.range(at..end).map(|(&s, _)| s));
+        for s in hit {
+            let (l, section, offset) = self.views.remove(&s).unwrap();
+            if s < at {
+                self.views.insert(s, (at - s, section, offset));
+            }
+            if s + l > end {
+                self.views.insert(end, (s + l - end, section, offset + (end - s)));
+            }
+        }
     }
 }
 
@@ -411,15 +426,16 @@ pub(super) fn decode_slot(handle: u64, kind: u32, raw: &[u8]) -> SlotView {
     let n = raw.len().min(16);
     first[..n].copy_from_slice(&raw[..n]);
     if kind == 2 || kind == 3 {
-        let record = if kind == 2 { crate::descriptor::rtv_record(handle) } else { crate::descriptor::dsv_record(handle) };
-        return match record {
-            Some(r) if kind == 2 => SlotView::RenderTarget { resource: r.resource as u64, desc: r.described() },
-            Some(r) => SlotView::DepthStencil { resource: r.resource as u64, desc: r.described() },
-            None => SlotView::Unknown(first),
-        };
+        if let Some(r) = crate::descriptor::rtv_record(handle) {
+            return SlotView::RenderTarget { resource: r.resource as u64, desc: r.described() };
+        }
+        if let Some(r) = crate::descriptor::dsv_record(handle) {
+            return SlotView::DepthStencil { resource: r.resource as u64, desc: r.described() };
+        }
     }
     let Some([_, i, generation]) = crate::descriptor::record_at(handle) else {
-        return SlotView::Unknown(first);
+        // No record of ours: the old core reads a null descriptor here.
+        return SlotView::Null(first);
     };
     match crate::descriptor::view(handle) {
         Some(View::Constant(address, size)) => SlotView::Constant { address, size },
@@ -432,6 +448,11 @@ pub(super) fn decode_slot(handle: u64, kind: u32, raw: &[u8]) -> SlotView {
         None if generation >> 30 == 0 => SlotView::Stale { entry: i, generation },
         None => SlotView::Unknown(first),
     }
+}
+
+/// Whether slot bytes begin with a record tag of the old core's.
+fn is_record(b: &[u8]) -> bool {
+    b.len() >= 4 && matches!(&b[..4], b"vVIE" | b"vRTV" | b"vDSV") || b.iter().all(|&x| x == 0)
 }
 
 /// Bytes of a slot the decode looks at (whole records).
@@ -795,7 +816,11 @@ pub(super) fn point(lay: Layout, seen: &mut Seen) -> Point {
             let r = k * step..k * step + look;
             if before[r.clone()] != now[r.clone()] {
                 let handle = h.start + (k * step) as u64;
-                let view = decode_slot(handle, h.kind, &now[r]);
+                let view = decode_slot(handle, h.kind, &now[r.clone()]);
+                // Other data changing in heap memory: null before and after.
+                if matches!(view, SlotView::Null(_)) && !is_record(&before[r]) {
+                    continue;
+                }
                 if matches!(view, SlotView::Unknown(_)) {
                     unknown_slots += 1;
                 }
