@@ -106,24 +106,12 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
-    if first > 0 && crate::host::late() {
+    if first > 0 {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
         host.execute_late(taken, order);
-    } else if first > 0 {
-        let now: Vec<_> = lists[..first]
-            .iter()
-            .filter_map(|&l| crate::list::host_list(l))
-            .collect();
-        host.execute(&now);
-        // They have run: their descriptor tables' slots are free again, as
-        // on the path without cuts ([`execute`]). This path replaced that
-        // one without the call, so the lists that run at once kept their
-        // slots until the title's reset and the ring ran out as before
-        // (run 45: 3,143 of 15,942 tables refused in one frame).
-        crate::list::tables_done(&lists[..first]);
     }
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
@@ -244,28 +232,10 @@ pub(crate) fn release_held(all: bool) {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
                         }
-                        if crate::host::late()
-                            && let Some(host) = crate::host::host()
-                        {
+                        if let Some(host) = crate::host::host() {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
                             host.execute_late(lists, order);
-                        } else {
-                            let ran = {
-                                let runs: Vec<&crate::host::HostList> =
-                                    order.iter().map(|&i| lists[i].host()).collect();
-                                match crate::host::host() {
-                                    Some(host) => {
-                                        host.execute(&runs);
-                                        true
-                                    }
-                                    None => false,
-                                }
-                            };
-                            // They have run: their host lists are used again.
-                            if ran {
-                                crate::list::recycle(lists, &order);
-                            }
                         }
                         if all {
                             #[cfg(feature = "diagnostics")]
@@ -342,11 +312,11 @@ pub(crate) fn behind_line(frames: f64) {
 }
 
 /// Whether a queue may pass `wait`: memory holds the value, or, with
-/// submissions sent to the card without a wait (`crate::host::late`), it
+/// submissions sent to the card without a wait, it
 /// will once those in the air have run.
 #[cfg(windows)]
 fn value_met(wait: &crate::list::ValueWait) -> bool {
-    wait.met() || (crate::host::late() && crate::host::late_met(wait))
+    wait.met() || crate::host::late_met(wait)
 }
 
 fn queue<'a>(this: This) -> &'a Queue {
@@ -719,7 +689,7 @@ extern "system" fn present(
     #[cfg(windows)]
     if behind::on() {
         // The present goes into the line of what the queues were given.
-    } else if crate::host::late() {
+    } else {
         // The present is sent ahead too: what waits for a value a flight
         // will write runs behind that flight, and nothing is settled here.
         release_held(false);
@@ -783,8 +753,7 @@ extern "system" fn present(
                 crate::resource::host_transition(resource, state);
                 // (Lists not translated yet leave it in no state yet: the
                 // one it is in when its turn in the line comes.)
-                let state = if crate::list::thin::wanted() { u32::MAX } else { state };
-                (resource as usize, copy, state)
+                (resource as usize, copy, u32::MAX)
             })
         };
         let texture = base_res.and_then(take_copy);

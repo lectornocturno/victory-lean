@@ -1,5 +1,5 @@
 //! Submissions prepared and sent by a thread of ours, in order, instead of by
-//! the thread of the title that submits them (`VICTORY_ASYNC_SUBMIT=1`).
+//! the thread of the title that submits them.
 //!
 //! The idea and the argument are fxceless/victory-fork's, commit f85101b6
 //! (GPL-3.0-or-later, as this): a profile had the title's render thread inside
@@ -11,7 +11,7 @@
 //! in the order of the title's calls; the present stands in it too; nobody but
 //! our thread runs what is in it.
 //!
-//! With the switch a submission's lists are taken from the title's lists (as
+//! A submission's lists are taken from the title's lists (as
 //! they are for every flight, `crate::list::detach`) and put in the [`Lane`],
 //! with what they wait for, the queues' fence waits and signals, and the
 //! presents. [`Lane::serve`], on a thread of ours, takes from it whatever is
@@ -94,8 +94,7 @@ struct Entry<W> {
     number: u64,
     queue: usize,
     what: W,
-    /// The heaps' records round asked for when it came in
-    /// (`VICTORY_SYNC_AT_SUBMIT`; 0: none).
+    /// The heaps' records round asked for when it came in (0: none).
     round: u64,
 }
 
@@ -552,9 +551,7 @@ impl Work for Job {
     fn go(self, forced: bool) {
         #[cfg(feature = "diagnostics")]
         JOBS_BEGUN.fetch_add(1, Relaxed);
-        // `VICTORY_SUBMIT_TRIM=alt`: the phase for this job's work.
         crate::trim::tick();
-        // `VICTORY_SYNC_AT_SUBMIT=alt`: the phase for the asks of what comes in.
         crate::descriptor::at_submit_tick();
         let began = Instant::now();
         if forced {
@@ -686,24 +683,11 @@ thread_local! {
     static OURS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether submissions are prepared by a thread of ours
-/// (`VICTORY_ASYNC_SUBMIT=1`; needs flights with the present sent ahead, as
-/// the relay has them, and lists cut at their waits).
+/// Whether submissions are prepared by a thread of ours (the relay sends
+/// the present ahead); starts the thread, once.
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        (std::env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v == "1") || crate::list::thin::wanted()) && started()
-    })
-}
-
-/// Starts the thread, once: whether there is one.
-fn started() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        if !crate::host::late_free_present() {
-            tracing::warn!("VICTORY_ASYNC_SUBMIT=1 needs the relay and lists cut at their waits: submissions are prepared by the thread that makes them");
-            return false;
-        }
         let worker = || {
             // (Names this thread as the submit thread for the processor-time line.)
             crate::trim::tick();
@@ -724,7 +708,7 @@ fn started() -> bool {
                 tracing::info!(
                     frames = FRAMES_MOST,
                     runs = RUNS_MOST,
-                    "submissions are prepared and sent by a thread of ours, not by the thread that submits (VICTORY_ASYNC_SUBMIT=1)"
+                    "submissions are prepared and sent by a thread of ours, not by the thread that submits"
                 );
                 true
             }
@@ -872,10 +856,10 @@ pub(super) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
     let ms = |i: usize| s[i] / 1000.0 / frames;
     tracing::info!(
-        "submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
+        "submissions prepared by a thread of ours, per frame: {:.1} in {:.1} presents, {:.1} in the line \
          when one was added (at most {:.0}); that thread worked {:.1} ms; threads of the title waited {:.1} ms for room in the \
          line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
-         submissions were prepared together with the one before them (VICTORY_JOIN_PARTS)",
+         submissions were prepared together with the one before them",
         s[RUNS] / frames,
         s[PRESENTS] / frames,
         s[DEPTH] / s[RUNS].max(1.0),

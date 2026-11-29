@@ -130,7 +130,8 @@ struct List {
     /// at them before it runs `host`.
     #[cfg(windows)]
     gate: Vec<ValueWait>,
-    /// With `VICTORY_THIN=1`, of a list the title has: what it wrote down
+    /// Of a list the title has, while list calls are only written down
+    /// ([`thin::on`]): what it wrote down
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,

@@ -3,7 +3,7 @@
 //!
 //! The sends were copies out of the copies' CPU sides, which the card makes
 //! when it comes to the submission. By then later submissions are prepared
-//! (two frames of them with `VICTORY_RELAY`), and their refreshes have
+//! (two frames of them with the relay), and their refreshes have
 //! written the same CPU sides: the earlier submission's shaders then read a
 //! later one's bytes. For what the title's CPU writes that is as on the
 //! console (it does not write what the card still reads). But the title's

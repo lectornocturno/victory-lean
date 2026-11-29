@@ -1,86 +1,77 @@
 //! Steps of a submission that read title memory flights in the air may
 //! still write, done on the card in the flights' order instead of on the
-//! CPU after a wait for them (`VICTORY_CARD_STEPS`, see [`stage`]).
+//! CPU after a wait for them.
+//!
+//! What is done on the card: constant buffers of descriptor tables
+//! (`Step::Fill` with a slot of its own) and the title's buffer copies
+//! (`Step::Copy`), with the steps of the same submission that depend on
+//! them.
+//!
+//! Why: eleven dispatches a frame (the skinning passes, in two early
+//! submissions) write through a view of the title's whole 174 MB heap, at
+//! places they read out of job records in buffers: no bound of what they
+//! write is known before they ran (frame capture replay2: 17af15c4015cb4b6,
+//! 55679a0547649d0b, 89d08e561897d4e5, fdd56d97a806bcca and three more,
+//! all through one view at offset 5920 of the title's bindless table). The
+//! title's ring of constants lies in the same heap. One constant buffer of
+//! 480 bytes and one copy of 20 KiB a frame, at a new place of the ring
+//! each time, waited for these passes to land: 25-30 ms of a 105 ms frame,
+//! the submitting thread standing (run record-1).
+//!
+//! What is done: a list of ours goes to the card in front of the
+//! submission's lists, in the same call. It copies the bytes read from the
+//! host copy that the flights write into a buffer of ours, and from there
+//! to the destination's host copy (a copy), or the fill's descriptor slot
+//! is pointed at that buffer (a fill; the slot is the fill's alone, the
+//! root signatures say such descriptors are volatile, and the list that
+//! names it has not gone to the card).
+//!
+//! Why that is the value the CPU would have read after the wait. After the
+//! wait title memory holds, for every byte read, what the title wrote, or
+//! what the last of the flights that wrote it wrote (the landings put it
+//! there, in order). The host copy on the card holds the same when our list
+//! runs: every flight that may write one of these bytes writes this same
+//! host copy ([`holder`]: a write through another host copy, a read-back
+//! or a value written behind a flight there, and the old wait is taken),
+//! they are all ahead of our list on the queue, and the title's own bytes
+//! are brought up to date by a refresh step of our list, which is prepared
+//! like any other list's (also under flights' declared writes:
+//! `stale_under_flights`, which settles if it cannot). Nothing of this
+//! submission writes these bytes earlier than our list: the steps are done
+//! in front of all its lists in either case, and among themselves in the
+//! order they stand in wherever one depends on another: [`plan`] takes
+//! every copy and fill of the submission that writes what a taken one
+//! reads or writes, or reads what a taken one writes. Every draw that
+//! reads a buffer view of the heap relies on the same refresh and the same
+//! order; what is new is only that a constant buffer and a copy do too.
+//! Where a page is not mapped the host copy may hold other bytes than the
+//! CPU's copy would have left: refused.
+//!
+//! For a copy's destination our list declares a shader write, exactly the
+//! bytes copied, after a refresh of them: from there on it is what any
+//! shader's write is. The relay compares, and puts what changed into title
+//! memory before the title is told anything of this flight (its
+//! bottom-of-pipe writes and fences come after, in order); CPU steps of
+//! later submissions that read it find it declared and wait, or are done
+//! here. Refused: a step of the submission that cannot be taken (a texture,
+//! vertices expanded, a fill of memory of another kind) reads the
+//! destination behind the copy, or a refresh brings another host copy of it
+//! up to date ([`plan`], [`elsewhere`]). While such a copy is in the air a
+//! submission that refreshes another host copy of its destination, or
+//! reads it in a step that is not checked otherwise, waits for it
+//! ([`copied_read`]); with the copy done on the CPU it was there at once.
+//!
+//! What this does not see: code of ours that reads title memory away
+//! from a submission's steps (the pass over textures picked by index, while
+//! a list is recorded). With the CPU's copy such a read of the destination
+//! found the bytes at once; now it finds them when the flight has landed.
+//! The landing tells the guards (`crate::watch::writing`), so a texture
+//! made from older bytes is made again.
 
 use std::sync::Arc;
 
 use super::*;
 use crate::shadow::Shadow;
-
-/// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
-/// of descriptor tables (`Step::Fill` with a slot of its own), `2` the
-/// title's buffer copies (`Step::Copy`) too, with the steps of the same
-/// submission that depend on them. Only with the relay's second stage
-/// (`relay_exact`).
-///
-/// Why: eleven dispatches a frame (the skinning passes, in two early
-/// submissions) write through a view of the title's whole 174 MB heap, at
-/// places they read out of job records in buffers: no bound of what they
-/// write is known before they ran (frame capture replay2: 17af15c4015cb4b6,
-/// 55679a0547649d0b, 89d08e561897d4e5, fdd56d97a806bcca and three more,
-/// all through one view at offset 5920 of the title's bindless table). The
-/// title's ring of constants lies in the same heap. One constant buffer of
-/// 480 bytes and one copy of 20 KiB a frame, at a new place of the ring
-/// each time, waited for these passes to land: 25-30 ms of a 105 ms frame,
-/// the submitting thread standing (run record-1).
-///
-/// What is done: a list of ours goes to the card in front of the
-/// submission's lists, in the same call. It copies the bytes read from the
-/// host copy that the flights write into a buffer of ours, and from there
-/// to the destination's host copy (a copy), or the fill's descriptor slot
-/// is pointed at that buffer (a fill; the slot is the fill's alone, the
-/// root signatures say such descriptors are volatile, and the list that
-/// names it has not gone to the card).
-///
-/// Why that is the value the CPU would have read after the wait. After the
-/// wait title memory holds, for every byte read, what the title wrote, or
-/// what the last of the flights that wrote it wrote (the landings put it
-/// there, in order). The host copy on the card holds the same when our list
-/// runs: every flight that may write one of these bytes writes this same
-/// host copy ([`holder`]: a write through another host copy, a read-back
-/// or a value written behind a flight there, and the old wait is taken),
-/// they are all ahead of our list on the queue, and the title's own bytes
-/// are brought up to date by a refresh step of our list, which is prepared
-/// like any other list's (also under flights' declared writes:
-/// `stale_under_flights`, which settles if it cannot). Nothing of this
-/// submission writes these bytes earlier than our list: the steps are done
-/// in front of all its lists in either case, and among themselves in the
-/// order they stand in wherever one depends on another: [`plan`] takes
-/// every copy and fill of the submission that writes what a taken one
-/// reads or writes, or reads what a taken one writes. Every draw that
-/// reads a buffer view of the heap relies on the same refresh and the same
-/// order; what is new is only that a constant buffer and a copy do too.
-/// Where a page is not mapped the host copy may hold other bytes than the
-/// CPU's copy would have left: refused.
-///
-/// For a copy's destination our list declares a shader write, exactly the
-/// bytes copied, after a refresh of them: from there on it is what any
-/// shader's write is. The relay compares, and puts what changed into title
-/// memory before the title is told anything of this flight (its
-/// bottom-of-pipe writes and fences come after, in order); CPU steps of
-/// later submissions that read it find it declared and wait, or are done
-/// here. Refused: a step of the submission that cannot be taken (a texture,
-/// vertices expanded, a fill of memory of another kind) reads the
-/// destination behind the copy, or a refresh brings another host copy of it
-/// up to date ([`plan`], [`elsewhere`]). While such a copy is in the air a
-/// submission that refreshes another host copy of its destination, or
-/// reads it in a step that is not checked otherwise, waits for it
-/// ([`copied_read`]); with the copy done on the CPU it was there at once.
-///
-/// What stage 2 does not see: code of ours that reads title memory away
-/// from a submission's steps (the pass over textures picked by index, while
-/// a list is recorded). With the CPU's copy such a read of the destination
-/// found the bytes at once; now it finds them when the flight has landed.
-/// The landing tells the guards (`crate::watch::writing`), so a texture
-/// made from older bytes is made again. This is why stage 2 is its own.
-pub(super) fn stage() -> u32 {
-    static STAGE: OnceLock<u32> = OnceLock::new();
-    *STAGE.get_or_init(|| match std::env::var("VICTORY_CARD_STEPS").ok().as_deref() {
-        Some("1") => 1,
-        Some("2") => 2,
-        _ => 0,
-    })
-}
 
 /// Refusals for [`BEHIND_PLACED`], split: the step in the way in the same
 /// list as the copy, in a later list, the submission of one list, none found
@@ -174,9 +165,6 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
 
 /// The destinations of copies done here that have not landed.
 pub(super) fn copies(line: &Line) -> Vec<Writer> {
-    if stage() < 2 {
-        return Vec::new();
-    }
     let flying = line.line.iter().filter_map(|l| match l {
         Late::Run(flight) => flight.own.as_ref(),
         _ => None,
@@ -256,9 +244,8 @@ fn touched(ranges: &[(usize, usize)], r: (usize, usize)) -> bool {
 /// Steps of a level are done together, every read before every write; a
 /// step that writes what an earlier one reads or writes, or reads what it
 /// writes, is of a higher level. Our list does them level by level.
-fn plan(does: &[Does], stage: u32, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
+fn plan(does: &[Does], behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
     let takes = |d: &Does| match *d {
-        Does::Copy { .. } if stage < 2 => Err("a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)"),
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
         _ => Ok(()),
     };
@@ -434,8 +421,7 @@ fn does_forwarded(
     // name a list twice.
     let mut steps = Vec::new();
     // (Most submissions have no copy at its place: nothing to look at.)
-    let forwarding = fills_forward()
-        && runs.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))));
+    let forwarding = runs.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))));
     for (k, list) in runs.iter().enumerate() {
         if forwarding {
             let deferred = list.deferred();
@@ -519,7 +505,7 @@ enum Write {
     Anything,
 }
 
-/// The general rule (`VICTORY_FILLS_FORWARD`): a fill that reads title memory
+/// The general rule: a fill that reads title memory
 /// which an earlier step of its own list writes on the card - a copy at its
 /// place, `[dst, dst + len)` from `[src, src + len)` - must hold, at its
 /// place, the bytes that copy put there. The CPU path gets them by waiting
@@ -656,34 +642,6 @@ fn forward(
 /// another host copy; the source written at preparing.
 static FORWARD: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
-/// 0 off, 1 on, 2 in turn ([`fills_forward`]).
-fn fills_forward_mode() -> u8 {
-    static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_FILLS_FORWARD").as_deref().map(str::trim) {
-        Ok("1") => 1,
-        Ok("alt") => 2,
-        _ => 0,
-    })
-}
-
-/// `VICTORY_FILLS_FORWARD=1|alt` (off by default): [`forward`]. With `alt`
-/// in every second period (`crate::alt`), the changes said.
-pub(super) fn fills_forward() -> bool {
-    let mode = fills_forward_mode();
-    if mode < 2 {
-        return mode == 1;
-    }
-    let on = crate::alt::on("VICTORY_FILLS_FORWARD");
-    static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-    if LAST.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
-        tracing::info!(
-            "fills behind a copy at its place in their list read its source from now (VICTORY_FILLS_FORWARD=alt): {}",
-            if on { "ON" } else { "off, as usual" }
-        );
-    }
-    on
-}
-
 /// Whether every page of `[from, to)` can be read (through the kernel:
 /// asking Windows walks the page tables, milliseconds in the title's heap).
 /// `known`: pages that could be, of the same submission: its fills' places
@@ -733,7 +691,7 @@ enum To {
     Buffer(ID3D12Resource),
 }
 
-/// Records a level of what [`stage`] describes into `list` (open): `reads`
+/// Records a level of what the module's text describes into `list` (open): `reads`
 /// are copied into `between` (source, offset in it, offset in `between`,
 /// bytes), then `writes` out of it (destination, offset in it, offset in
 /// `between`, bytes). `between` is left readable as constants (and must be
@@ -851,12 +809,9 @@ impl Taken {
 impl Host {
     /// With flights in the air: if what keeps `runs` from being prepared
     /// now is reads of title memory that can all be done on the card
-    /// ([`stage`]), the list that does them. `None` if nothing is in the
+    /// (see the module's text), the list that does them. `None` if nothing is in the
     /// way or the old wait is due. Under the submission lock.
     pub(super) fn card_steps(&self, runs: &[&HostList]) -> Option<Taken> {
-        if stage() == 0 || !relay_exact() {
-            return None;
-        }
         let (written, copies) = {
             let line = line();
             if line.written.is_empty() {
@@ -885,7 +840,7 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let (does, steps, forwarded) = does_forwarded(written, runs);
         let mut behind = None;
-        let chosen = plan(&does, stage(), &mut behind);
+        let chosen = plan(&does, &mut behind);
         if chosen == Err(BEHIND_PLACED) {
             behind_placed(&does, &steps, runs.len(), behind);
         }
@@ -1015,7 +970,7 @@ impl Host {
             }
         }
         #[cfg(feature = "diagnostics")]
-        own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
+        own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes ", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
         for level in 0..=levels {
             let mut reads = Vec::new();
@@ -1103,24 +1058,20 @@ fn noted(ops: &[Op]) {
 
 /// For the frame-rate line.
 pub(super) fn log(frames: f64) {
-    if stage() == 0 {
-        return;
-    }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
+        "steps done on the card instead of waiting for flights, per frame: {:.2} fills, {:.2} buffer \
          copies, {:.1} KB; {:.2} submissions refused and waited",
-        stage(),
         d[0],
         d[1],
         d[2] / 1024.0,
         d[3],
     );
-    if fills_forward_mode() != 0 {
+    {
         let f: Vec<u64> = FORWARD.iter().map(|f| f.swap(0, Ordering::Relaxed)).collect();
         let pf = |i: usize| f[i] as f64 / frames;
         tracing::info!(
-            "fills behind a copy at its place read its source instead (VICTORY_FILLS_FORWARD), per frame: {:.2} moved; left: \
+            "fills behind a copy at its place read its source instead, per frame: {:.2} moved; left: \
              {:.2} not inside its destination, {:.2} source and destination overlap, {:.2} source \
              written on the card ahead of the copy, {:.2} written between, {:.2} flights may write the source, {:.2} another \
              host copy, {:.2} source written at preparing",
@@ -1177,7 +1128,7 @@ mod tests {
 
     /// What is done on the card, as (place, level), in stage 2.
     fn planned(does: &[Does]) -> Vec<(usize, u32)> {
-        plan(does, 2, &mut None).unwrap()
+        plan(does, &mut None).unwrap()
     }
 
     /// Only what is asked for is taken, all of it, and a step that stands
@@ -1195,8 +1146,8 @@ mod tests {
         ];
         assert_eq!(planned(&does), [(1, 0), (3, 0)]);
         // Two fills of the same bytes.
-        assert_eq!(plan(&[fill(0, 64, true), fill(32, 64, true)], 1, &mut None), Ok(vec![(0, 0), (1, 0)]));
-        assert_eq!(plan(&[fill(0, 64, false)], 1, &mut None), Ok(vec![]));
+        assert_eq!(plan(&[fill(0, 64, true), fill(32, 64, true)], &mut None), Ok(vec![(0, 0), (1, 0)]));
+        assert_eq!(plan(&[fill(0, 64, false)], &mut None), Ok(vec![]));
         // Ends that touch are apart.
         let does = [
             copy(1000, 5000, 100, true),
@@ -1248,7 +1199,7 @@ mod tests {
         let placed = Does::Placed { dst: 2000, src: 3000, len: 64 };
         let behind = |does: &[Does]| {
             let mut found = None;
-            let refused = plan(does, 2, &mut found);
+            let refused = plan(does, &mut found);
             assert_eq!(refused.is_err(), does.len() > 1 && !matches!(does, [_, Does::Fill { src: 5000, .. }]));
             found
         };
@@ -1287,7 +1238,7 @@ mod tests {
                     }
                 })
                 .collect();
-            let Ok(chosen) = plan(&does, 2, &mut None) else {
+            let Ok(chosen) = plan(&does, &mut None) else {
                 refused += 1;
                 continue;
             };
@@ -1341,22 +1292,20 @@ mod tests {
     #[test]
     fn steps_in_the_way_are_refused() {
         let taken = copy(1000, 5000, 100, true);
-        assert!(plan(&[taken, Does::Run], 2, &mut None).is_err());
+        assert!(plan(&[taken, Does::Run], &mut None).is_err());
         // A texture that itself waits for flights; a fill that cannot be
         // taken but waits.
-        assert!(plan(&[taken, Does::Read { from: 1, to: 2, asked: true }], 2, &mut None).is_err());
-        assert!(plan(&[Does::Fill { src: 1, len: 1, asked: true, to: false }], 2, &mut None).is_err());
+        assert!(plan(&[taken, Does::Read { from: 1, to: 2, asked: true }], &mut None).is_err());
+        assert!(plan(&[Does::Fill { src: 1, len: 1, asked: true, to: false }], &mut None).is_err());
         // Reads on the CPU of what it writes: behind it, not ahead of it.
         for read in [Does::Read { from: 900, to: 1001, asked: false }, stuck(1050, 3)] {
-            assert!(plan(&[taken, read], 2, &mut None).is_err(), "{read:?} behind");
+            assert!(plan(&[taken, read], &mut None).is_err(), "{read:?} behind");
             assert_eq!(planned(&[read, taken]), [(1, 0)], "{read:?} ahead");
         }
         // Also of what is taken along.
-        assert!(plan(&[taken, copy(3000, 1000, 10, false), stuck(3005, 1)], 2, &mut None).is_err());
-        // Into itself, and copies without stage 2.
-        assert!(plan(&[copy(1000, 1050, 100, true)], 2, &mut None).is_err());
-        assert!(plan(&[taken], 1, &mut None).is_err());
-        assert!(plan(&[fill(1000, 4, true), copy(1000, 5000, 100, false)], 1, &mut None).is_err());
+        assert!(plan(&[taken, copy(3000, 1000, 10, false), stuck(3005, 1)], &mut None).is_err());
+        // Into itself.
+        assert!(plan(&[copy(1000, 1050, 100, true)], &mut None).is_err());
     }
 
     #[test]
@@ -1413,7 +1362,7 @@ mod tests {
         }
         next.close();
         host.execute(&[&own.list, &next]);
-        // With the debug layer (`VICTORY_D3D12_DEBUG=1`, diagnostics).
+        // With the debug layer (diagnostics).
         assert_eq!(a_bytes[2000..2100], was[33..133]);
         assert_eq!(a_bytes[33..133], was[2000..2100]);
         assert_eq!(b_bytes[77..84], was[5001..5008]);
@@ -1431,14 +1380,14 @@ mod tests {
         own.list.close();
     }
 
-    /// The whole way, in a process of its own with the relay on:
-    /// `VICTORY_RELAY=2 VICTORY_CARD_STEPS=2 cargo test -p victory-gpu --lib
-    /// card_steps -- --ignored --test-threads=1`. A flight's list writes
+    /// The whole way, in a process of its own:
+    /// `cargo test -p victory-gpu --lib card_steps -- --ignored
+    /// --test-threads=1`. A flight's list writes
     /// part of what the next submission's copy reads, the title wrote the
     /// rest; the copy is done on the card behind the flight, and a second
     /// one reads what the first wrote. Title memory ends as on the CPU.
     #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_CARD_STEPS=2 and a process of its own"]
+    #[ignore = "wants a process of its own"]
     fn a_copy_behind_a_flight_reads_what_the_flight_wrote() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const LEN: usize = 4 << 20;
@@ -1449,7 +1398,6 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
-        assert!(relay_exact() && stage() == 2, "set VICTORY_RELAY=2 VICTORY_CARD_STEPS=2");
         // Two title buffers: in the first a copy within it, from it into the
         // second, and back.
         let (title, start) = {

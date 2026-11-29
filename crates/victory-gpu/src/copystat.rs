@@ -51,8 +51,6 @@ pub(crate) enum C {
     DynamicAsked,
     DynamicRefused,
     DynamicNs,
-    /// Marker texts for device-removed data (`HostList::note`).
-    NoteNs,
     /// Ranges given to shaders (steps), their snapshots, and the bytes
     /// compared after the submission.
     GpuWrites,
@@ -752,7 +750,7 @@ fn log_memory() {
         let made: Vec<u64> = crate::resource::OWN_MADE.iter().map(|k| k.load(Relaxed)).collect();
         let gone: Vec<u64> = crate::resource::OWN_GONE.iter().map(|k| k.load(Relaxed)).collect();
         tracing::info!(
-            "room since the start: textures the room rule refused {}; made smaller (VICTORY_ROOM=1) {} ({} levels left out, {:.0} MB saved), \
+            "room since the start: textures the room rule refused {}; made smaller {} ({} levels left out, {:.0} MB saved), \
              refused all the same {} not reducible, {} past 99 %; copies made smaller kept from growing {}; \
              host's own copies (targets, twins) made / let go by size under 1 MB {}/{}, 1-8 MB {}/{}, 8-32 MB {}/{}, 32 MB and more {}/{}; \
              their MB made / let go {:.0}/{:.0}",
@@ -770,15 +768,11 @@ fn log_memory() {
         let why: Vec<u64> = crate::resource::ROOM_WHY.iter().map(|k| k.load(Relaxed)).collect();
         tracing::info!(
             "room, not reducible since the start: no held levels {}, shape {}, not placed {}, alias {}, not block-compressed {}, \
-             no whole level {}, host copy made already {}; slots made as their host copy holds the view (VICTORY_ROOM=2) {}; copies made smaller grown back {}",
+             no whole level {}, host copy made already {}; slots made as their host copy holds the view {}; copies made smaller grown back {}",
             why[0], why[1], why[2], why[3], why[4], why[5], why[6],
             room[7],
             room[8],
         );
-    }
-    {
-        let [textures, staging] = crate::pool::memory();
-        tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
     }
     let targets = crate::resource::targets_census();
     tracing::info!(
@@ -1098,7 +1092,7 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
          threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \
-         refused, {:.1} ms searching; notes {:.1} ms; shader-written ranges: {:.0} steps in \
+         refused, {:.1} ms searching; shader-written ranges: {:.0} steps in \
          {:.1} submissions, snapshots {:.1} ms, {:.1} MB compared back; sparse reads {:.1} ms; \
          guards {:.1} ms; {:.1} MB copied whole (memory not watched); {:.1} frame waits \
          sleeping {:.1} ms (all threads); ranges of shaders that cannot store to buffers: \
@@ -1109,7 +1103,6 @@ pub(crate) fn log(frames: f64) {
         c[C::DynamicAsked as usize],
         c[C::DynamicRefused as usize],
         c[C::DynamicNs as usize] / 1e6,
-        c[C::NoteNs as usize] / 1e6,
         c[C::GpuWrites as usize],
         c[C::BackSubmissions as usize],
         ms(c[C::SnapshotUs as usize]),

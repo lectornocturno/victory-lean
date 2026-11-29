@@ -7,18 +7,16 @@
 //! submit thread read it some 220,000 times a frame for its timers (12 ms a
 //! frame).
 //!
-//! [`Instant::now`] reads the cycle counter while [`cheap`] says so, and the
-//! performance counter (what std reads) otherwise. Each instant remembers
-//! which counter it read and its `elapsed` reads the same one, so a timer
-//! that spans a change of [`cheap`] is still right. The cycle counter is
-//! used only if the processor says it runs at one rate on every core and in
+//! [`Instant::now`] reads the cycle counter, and the performance counter
+//! (what std reads) where it may not. Each instant remembers which counter
+//! it read and its `elapsed` reads the same one, so a timer that spans the
+//! calibration is still right. The cycle counter is used only if the processor says it runs at one rate on every core and in
 //! every power state (invariant TSC), and only once it has been calibrated
 //! against the performance counter, once, half a second after the clock was
 //! first read ([`start`]); until then every read is the performance counter.
 //!
 //! To adopt it: `crate::clock::Instant` in place of `std::time::Instant`
-//! at a timer, nothing else. Whose switch turns it on is decided in
-//! [`cheap`] alone.
+//! at a timer, nothing else.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -33,13 +31,11 @@ const TSC: u64 = 1 << 63;
 pub(crate) struct Instant(u64);
 
 impl Instant {
-    /// Now: the cycle counter if [`cheap`] says so and it is calibrated,
-    /// else the performance counter.
+    /// Now: the cycle counter once it is calibrated, else the performance
+    /// counter.
     #[inline]
     pub(crate) fn now() -> Instant {
-        if cheap()
-            && let Some(t) = tsc_now()
-        {
+        if let Some(t) = tsc_now() {
             return Instant(t | TSC);
         }
         Instant(qpc())
@@ -62,7 +58,7 @@ impl Instant {
         let ns = match (a & TSC != 0, b & TSC != 0) {
             (true, true) => tsc_ns((b & !TSC).saturating_sub(a & !TSC)),
             (false, false) => qpc_ns(b.saturating_sub(a)),
-            // One of each (the switch changed in between): both as time
+            // One of each (the calibration came in between): both as time
             // since the clock's start.
             _ => since_base_ns(b).saturating_sub(since_base_ns(a)),
         };
@@ -77,16 +73,8 @@ impl std::ops::Sub for Instant {
     }
 }
 
-/// Whether [`Instant::now`] reads the cycle counter now. The one place
-/// that decides: in the ON phases of `VICTORY_SUBMIT_TRIM` (`crate::trim`).
-#[inline]
-pub(crate) fn cheap() -> bool {
-    crate::trim::on()
-}
-
 /// The time since the clock's start ([`start`]), on the cycle counter
-/// whenever it is calibrated, whatever [`cheap`] says: for callers that
-/// count seconds (`crate::alt`) and asked for it themselves.
+/// whenever it is calibrated.
 pub(crate) fn since_start() -> Duration {
     let base = base();
     let ns = match tsc_now() {
@@ -156,7 +144,7 @@ fn calibrate() {
     let mult = ((ns << 32) / u128::from(dt)).min(u128::from(NEVER - 1)).max(1) as u64;
     if MULT.compare_exchange(0, mult, Relaxed, Relaxed).is_ok() {
         tracing::info!(
-            "cheap clock calibrated: cycle counter at {:.4} GHz over {:.2} s; timers read it while the switch says so",
+            "cheap clock calibrated: cycle counter at {:.4} GHz over {:.2} s; timers read it from now",
             dt as f64 / ns as f64,
             ns as f64 / 1e9
         );

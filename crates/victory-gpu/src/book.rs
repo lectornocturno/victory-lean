@@ -2,9 +2,9 @@
 //!
 //! A device loss names a faulting address and, from a short list, what was
 //! freed there. A texture gone for minutes is in "nothing named", and which
-//! descriptor still names it is not told at all. Here every buffer, texture
-//! and texture block of ours stands with its address from when it is made,
-//! and stays with the time it went ([`made`], [`block`]); a texture's address
+//! descriptor still names it is not told at all. Here every buffer and texture
+//! of ours stands with its address from when it is made, and stays with the
+//! time it went ([`made`]); a texture's address
 //! is the base in the descriptor of its first view, which the card's heaps
 //! hold as plain bytes (measured: `indirect::tests::descriptors_written_under_readers`).
 //!
@@ -12,7 +12,7 @@
 //!   owned it, newest first, and every slot of the view heap whose
 //!   descriptor reaches it.
 //!
-//! The book is kept with device-removed data on (`VICTORY_D3D12_DRED`).
+//! The book is kept with device-removed data on (`crate::host::dred`).
 //!
 //! What the descriptors' bits mean is AMD's (RDNA 2 and 3); on another card
 //! nothing is decoded as an address we know, and nothing is said.
@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -60,19 +60,8 @@ static BOOK: Mutex<Option<Book>> = Mutex::new(None);
 /// Root descriptors given by address lately: time, address, bytes.
 static ROOTS: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
-/// Tests that want the book.
-#[cfg(test)]
-static FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 pub(crate) fn on() -> bool {
-    #[cfg(test)]
-    if FORCED.load(Ordering::Relaxed) {
-        return true;
-    }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !cfg!(test) && crate::host::dred_any()
-    })
+    !cfg!(test) && crate::host::dred()
 }
 
 fn with<T>(f: impl FnOnce(&mut Book) -> T) -> T {
@@ -323,33 +312,6 @@ pub(crate) fn made(resource: &ID3D12Resource, what: impl FnOnce() -> String) {
     watch(&object, id);
 }
 
-/// A block of texture memory, found by the texture `resource` at `offset` of it.
-pub(crate) fn block(heap: &ID3D12Heap, resource: &ID3D12Resource, offset: u64, bytes: u64) {
-    if !on() {
-        return;
-    }
-    let (Ok(heap), Ok(object)) = (heap.cast::<ID3D12Object>(), resource.cast::<ID3D12Object>()) else {
-        return;
-    };
-    let raw = heap.as_raw() as usize;
-    let now = crate::host::now_ms();
-    let id = with(|b| {
-        let at = b.by_object.get(&(object.as_raw() as usize)).and_then(|id| b.live.get(id))?.start;
-        // Known, unless the entry is of what had the pointer before.
-        if b.by_object
-            .get(&raw)
-            .and_then(|id| b.live.get(id))
-            .is_some_and(|e| at >= e.start && at - e.start < e.size)
-        {
-            return None;
-        }
-        Some(b.add(raw, at.checked_sub(offset)?, bytes, "a block of textures".into(), now))
-    });
-    if let Some(id) = id {
-        watch(&heap, id);
-    }
-}
-
 /// Something to say of the object at `raw` if it is in the book.
 pub(crate) fn note(raw: usize, what: impl FnOnce() -> String) {
     if !on() {
@@ -566,40 +528,6 @@ mod tests {
     }
 
     /// Who has an address, and who had it, newest first.
-    /// A texture of the pool and its block stand in the book while they
-    /// live, and not after.
-    #[test]
-    fn a_pooled_texture_and_its_block_are_in_the_book() {
-        let Some(host) = crate::host::host() else { return };
-        FORCED.store(true, Ordering::Relaxed);
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 128,
-            Height: 256,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT(83),
-            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            ..Default::default()
-        };
-        // SAFETY: a valid description.
-        let texture = unsafe { crate::pool::texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) };
-        if let Some(texture) = texture {
-            let at = texture_address(&texture, &desc);
-            println!("address {at:x?}");
-            if let Some(at) = at {
-                let names = || with(|b| b.holders(at).iter().map(|e| e.what.clone()).collect::<Vec<_>>());
-                let found = names();
-                println!("held by {found:?}");
-                assert!(found.iter().any(|n| n.contains("a texture in a block")), "{found:?}");
-                assert!(found.iter().any(|n| n.contains("a block of textures")), "{found:?}");
-                drop(texture);
-                assert!(!names().iter().any(|n| n.contains("a texture in a block")));
-            }
-        }
-        FORCED.store(false, Ordering::Relaxed);
-    }
-
     #[test]
     fn the_book_knows_what_is_gone() {
         let mut b = Book::default();
