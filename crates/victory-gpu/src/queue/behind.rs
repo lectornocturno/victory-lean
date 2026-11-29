@@ -675,15 +675,11 @@ fn stopped(why: usize) {
 
 /// How many submissions may be in the line when a submit call returns (about
 /// two frames of the title's).
-fn runs_most() -> usize {
-    64
-}
+const RUNS_MOST: usize = 64;
 
 /// How many presents may be in the line when a present call returns (the
 /// frame before is sent, this one may not be).
-fn frames_most() -> usize {
-    1
-}
+const FRAMES_MOST: usize = 1;
 
 thread_local! {
     /// This is the thread that does what is in the line.
@@ -726,8 +722,8 @@ fn started() -> bool {
         match std::thread::Builder::new().name("victory-submit".into()).spawn(worker) {
             Ok(_) => {
                 tracing::info!(
-                    frames = frames_most(),
-                    runs = runs_most(),
+                    frames = FRAMES_MOST,
+                    runs = RUNS_MOST,
                     "submissions are prepared and sent by a thread of ours, not by the thread that submits (VICTORY_ASYNC_SUBMIT=1)"
                 );
                 true
@@ -796,9 +792,9 @@ pub(super) fn submit(this: This, lists: &[This]) {
 
 /// Waits for room in the line, with `queued` submissions in it.
 fn room(queued: u64) {
-    if queued > runs_most() as u64 {
+    if queued > RUNS_MOST as u64 {
         let began = Instant::now();
-        LANE.wait_runs(runs_most());
+        LANE.wait_runs(RUNS_MOST);
         STATS[ROOM].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
 }
@@ -867,7 +863,7 @@ pub(super) fn present(
     STATS[PRESENTS].fetch_add(1, Relaxed);
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
-    LANE.wait_presents(frames_most());
+    LANE.wait_presents(FRAMES_MOST);
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 

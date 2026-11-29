@@ -543,10 +543,8 @@ enum Write {
 ///   declared writes, other copies at their place, in this list or earlier
 ///   ones);
 /// - nothing writes the fill's bytes between the copy and the fill;
-/// - with `VICTORY_PICKED_WRITES` on, nothing is moved: the views shaders
-///   pick by index are declared at preparing, outside the steps' order, and
-///   are not looked at here (with it off such writes are undeclared on both
-///   paths alike);
+/// - writes through views shaders pick by index are undeclared on both
+///   paths alike;
 /// - where the copy reads the source's host copy, the fill finds the source
 ///   in that same one ([`Host::take_steps`]).
 ///
