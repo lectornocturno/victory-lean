@@ -47,6 +47,9 @@ pub enum Outcome {
     Known(String),
     /// Nothing to compare (no last run, no checksums on one side).
     Skip,
+    /// The old core lost the card during a play attempt (retried; counted
+    /// apart from picture failures).
+    Loss,
 }
 
 impl Outcome {
@@ -56,6 +59,7 @@ impl Outcome {
             Outcome::Fail => "FAIL",
             Outcome::Known(_) => "known",
             Outcome::Skip => "skip",
+            Outcome::Loss => "loss",
         }
     }
 }
@@ -77,6 +81,21 @@ pub struct Options {
     /// The last good run's `--out` folder (`<last>/<capture name>/`).
     pub last: Option<PathBuf>,
     pub out: PathBuf,
+    /// Play attempts per capture when the card is lost (at least 1).
+    pub attempts: u32,
+}
+
+/// Exit codes of a player whose card was lost: the core's device-removed
+/// end (`DXGI_ERROR_DEVICE_REMOVED`), `tplay`'s no-progress watchdog
+/// (`DXGI_ERROR_DEVICE_HUNG`).
+pub const LOSS_CODES: [i32; 2] = [0x887A_0005_u32 as i32, 0x887A_0006_u32 as i32];
+
+/// Whether a play's log says the card was lost.
+fn card_lost(code: Option<i32>, log: &str) -> bool {
+    code.is_some_and(|c| LOSS_CODES.contains(&c))
+        || ["DEVICE_LOST", "Failed to wait for Vulkan timeline semaphore", "host GPU failure", "0x887a0005"]
+            .iter()
+            .any(|m| log.to_lowercase().contains(&m.to_lowercase()))
 }
 
 pub struct Bench {
@@ -94,8 +113,8 @@ fn find_known<'a>(known: &'a [Known], capture: &Path, check: &str) -> Option<&'a
     known.iter().find(|k| k.check == check && (k.capture == name || Path::new(&k.capture) == capture))
 }
 
-/// Runs the player for one capture into `out`; `(passed, detail)`.
-fn play(player: &[String], capture: &Path, out: &Path) -> Result<(bool, String)> {
+/// Runs the player for one capture into `out`; `(passed, detail, card lost)`.
+fn play(player: &[String], capture: &Path, out: &Path) -> Result<(bool, String, bool)> {
     let Some((program, args)) = player.split_first() else { bail!("empty player command") };
     let fill = |w: &str| {
         w.replace("{capture}", &capture.to_string_lossy()).replace("{out}", &out.to_string_lossy())
@@ -107,6 +126,8 @@ fn play(player: &[String], capture: &Path, out: &Path) -> Result<(bool, String)>
         .stderr(log)
         .status()
         .with_context(|| format!("starting player {program}"))?;
+    let log_text = std::fs::read(out.join("player.log")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let lost = card_lost(status.code(), &log_text);
     let mut detail = match status.code() {
         Some(0) => "exit 0".to_owned(),
         Some(c) => format!("exit {c}"),
@@ -122,7 +143,7 @@ fn play(player: &[String], capture: &Path, out: &Path) -> Result<(bool, String)>
             }
         }
     }
-    Ok((status.success(), detail))
+    Ok((status.success() && !lost, detail, lost))
 }
 
 /// Clears a previous output folder (only one that holds a play's output).
@@ -208,8 +229,27 @@ pub fn run(options: &Options) -> Result<Bench> {
     let mut results = Vec::new();
     for capture in &options.captures {
         let out = options.out.join(capture_name(capture));
-        fresh_dir(&out)?;
-        let played = play(&options.player, capture, &out).unwrap_or_else(|e| (false, format!("{e:#}")));
+        let name = capture_name(capture);
+        let mut played = (false, String::new());
+        let attempts = options.attempts.max(1);
+        for attempt in 1..=attempts {
+            fresh_dir(&out)?;
+            let (ok, detail, lost) = play(&options.player, capture, &out).unwrap_or_else(|e| (false, format!("{e:#}"), false));
+            if lost {
+                // Kept beside the next attempt's output.
+                let _ = std::fs::copy(out.join("player.log"), options.out.join(format!("{name}.loss-{attempt}.log")));
+                results.push(CheckResult {
+                    capture: name.clone(),
+                    check: format!("play.attempt-{attempt}"),
+                    outcome: Outcome::Loss,
+                    detail: format!("old-core card loss ({detail}; Xid not visible from the player)"),
+                });
+                played = (false, format!("card lost in all {attempt} attempts"));
+                continue;
+            }
+            played = (ok, if attempt > 1 { format!("{detail} (attempt {attempt})") } else { detail });
+            break;
+        }
         results.extend(check_capture(capture, &out, played, options.last.as_deref(), &options.known)?);
     }
     let bench = Bench { results };
@@ -264,11 +304,12 @@ impl Bench {
         let count = |o: fn(&Outcome) -> bool| self.results.iter().filter(|r| o(&r.outcome)).count();
         let _ = writeln!(
             s,
-            "total: {} pass, {} known, {} fail, {} skip",
+            "total: {} pass, {} known, {} fail, {} skip; old-core card losses: {}",
             count(|o| *o == Outcome::Pass),
             count(|o| matches!(o, Outcome::Known(_))),
             count(|o| *o == Outcome::Fail),
-            count(|o| *o == Outcome::Skip)
+            count(|o| *o == Outcome::Skip),
+            count(|o| *o == Outcome::Loss)
         );
         s
     }

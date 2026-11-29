@@ -29,6 +29,10 @@ pub(crate) struct Tbench {
     /// The last good run's `--out` folder.
     #[arg(long)]
     last: Option<PathBuf>,
+    /// Play attempts per capture when the old core loses the card; each
+    /// loss is listed (`play.attempt-<n>`, result `loss`).
+    #[arg(long, default_value_t = 3)]
+    attempts: u32,
 }
 
 pub(crate) fn run(options: Tbench) -> Result<()> {
@@ -62,6 +66,7 @@ pub(crate) fn run(options: Tbench) -> Result<()> {
         known,
         last: options.last,
         out: options.out.clone(),
+        attempts: options.attempts,
     })?;
     print!("{}", result.report());
     println!("written: {}", options.out.join("bench-result.tsv").display());

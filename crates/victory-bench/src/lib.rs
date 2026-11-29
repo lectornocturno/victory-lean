@@ -266,6 +266,7 @@ mod tests {
             known: vec![],
             last: None,
             out: t.path().join("run1"),
+            attempts: 3,
         };
         let first = bench::run(&options).unwrap();
         assert_eq!(first.unknown_failures(), 1, "{}", first.report());
@@ -286,5 +287,37 @@ mod tests {
         let last = second.results.iter().filter(|r| r.check == "last.presents");
         assert!(last.clone().count() == 2 && last.into_iter().all(|r| r.outcome == Outcome::Pass));
         assert!(second.report().contains("known reference.presents: expected"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_card_loss_is_retried_and_counted_apart() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().to_owned();
+        let cap = t.join("cap-loss");
+        let img = Rgb::filled(8, 4, [10, 20, 30]);
+        write_play(&cap.join("reference"), &[img.clone()], None);
+        write_play(&cap.join("canned"), &[img], None);
+        // Loses the card on the first attempt, plays on the second.
+        let player = t.join("player.sh");
+        std::fs::write(
+            &player,
+            "#!/bin/sh\nif [ ! -f \"$1/tried\" ]; then touch \"$1/tried\"; echo 'DEVICE_LOST'; exit 1; fi\ncp \"$1\"/canned/* \"$2\"/\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let options = bench::Options {
+            captures: vec![cap.clone()],
+            player: vec![player.to_string_lossy().into(), "{capture}".into(), "{out}".into()],
+            known: vec![],
+            last: None,
+            out: t.join("run"),
+            attempts: 3,
+        };
+        let b = bench::run(&options).unwrap();
+        assert_eq!(b.unknown_failures(), 0, "{}", b.report());
+        assert!(b.results.iter().any(|r| r.check == "play.attempt-1" && r.outcome == Outcome::Loss));
+        assert!(b.report().contains("old-core card losses: 1"));
     }
 }

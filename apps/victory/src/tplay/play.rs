@@ -31,6 +31,7 @@ pub(crate) struct Options {
     pub journal_only: bool,
     pub targets: bool,
     pub keep_card_writes: bool,
+    pub serial: bool,
 }
 
 // One call of the core with sixteen arguments: the first four in both the
@@ -189,9 +190,11 @@ struct Counts {
     writes_applied: u64,
     write_refused: u64,
     card_bytes_left: u64,
+    upload_bytes: u64,
     objects_elsewhere: u64,
     placed_resources: u64,
     unsettled_presents: u64,
+    unsettled_points: u64,
     /// Textures, subresources preloaded, failed, bytes; flushed buffer bytes.
     preloaded: (u64, u64, u64, u64, u64),
     write_bytes: u64,
@@ -211,6 +214,10 @@ struct Player {
     /// The ranges the run's card wrote before the next CPU-write point.
     card: Vec<(u64, u64)>,
     keep_card_writes: bool,
+    serial: bool,
+    /// Upload memory this play's core handed out, by the AllocateUploadX
+    /// call's sequence number.
+    uploads: HashMap<u64, u64>,
     folder: PathBuf,
     objs: HashMap<u64, u64>,
     /// Recorded address ranges the core chose (descriptor heaps it
@@ -234,6 +241,7 @@ struct Player {
     window: bool,
     frame: u32,
     calls_played: u64,
+    last_call: String,
 }
 
 /// Whether an `XMemVirtualAlloc` kind is a pool placeholder (64 KiB pages,
@@ -551,7 +559,13 @@ impl Player {
     }
 
     fn exec(&mut self, c: Call, r: Return) {
+        PROGRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(list) = self.before.remove(&c.seq) {
+            // The card done with what it was given before the title's
+            // memory changes under it (`--serial`).
+            if self.serial && !victory_hle::settle() {
+                self.counts.unsettled_points += 1;
+            }
             for rec in list {
                 self.apply(rec);
             }
@@ -563,6 +577,7 @@ impl Player {
             return;
         };
         let key = m.key();
+        self.last_call = format!("seq {} {key} (window frame {})", c.seq, self.frame + 1);
         if c.flags & (schema::FLAG_MISSING | schema::FLAG_NO_SCHEMA) != 0 {
             self.skip(&key, "a slot the core has not written");
             return;
@@ -818,7 +833,10 @@ impl Player {
                 let len = self.res_size.get(&c.args[0]).copied().unwrap_or(1);
                 self.range(r.rax, rax, len);
             }
-            ("list+", "AllocateUploadX") => self.range(r.rax, rax, c.args[1]),
+            ("list+", "AllocateUploadX") => {
+                self.range(r.rax, rax, c.args[1]);
+                self.uploads.insert(c.seq, rax);
+            }
             _ => {}
         }
         Ok(())
@@ -993,6 +1011,18 @@ impl Player {
     fn apply(&mut self, r: Record) {
         match r {
             Record::CardWrote(c) => self.card = c.ranges,
+            Record::Uploads(u) => {
+                for (alloc, at, b) in u.blocks {
+                    let to = self.uploads.get(&alloc).copied().unwrap_or_else(|| self.tr(at));
+                    if to == 0 {
+                        continue;
+                    }
+                    // SAFETY: upload memory of this core the play's
+                    // AllocateUploadX handed out, `b.len()` bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), to as *mut u8, b.len()) };
+                    self.counts.upload_bytes += b.len() as u64;
+                }
+            }
             Record::Writes(w) => {
                 let card = std::mem::take(&mut self.card);
                 for (at, b) in w.runs {
@@ -1196,6 +1226,59 @@ fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     png.extend((!crc).to_be_bytes());
 }
 
+/// Calls begun by the play, for the watchdog.
+static PROGRESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Seconds without a call begun before the play is taken for one whose card
+/// was lost (a hung card holds the player in a wait for it).
+const STUCK_S: u64 = 120;
+
+/// Ends the play when it makes no progress for [`STUCK_S`]: `card-lost.txt`
+/// in `out`, exit code `DXGI_ERROR_DEVICE_HUNG` (the bench counts it as an
+/// old-core card loss).
+fn watchdog(out: Option<PathBuf>) {
+    std::thread::spawn(move || {
+        let (mut last, mut since) = (u64::MAX, Instant::now());
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let now = PROGRESS.load(std::sync::atomic::Ordering::Relaxed);
+            if now != last {
+                (last, since) = (now, Instant::now());
+                continue;
+            }
+            if since.elapsed().as_secs() >= STUCK_S {
+                let text = format!("card lost: no call begun for {STUCK_S} s (after {now} calls)\n");
+                print!("{text}");
+                if let Some(out) = &out {
+                    let _ = std::fs::write(out.join("card-lost.txt"), &text);
+                }
+                std::process::exit(0x887A_0006_u32 as i32);
+            }
+        }
+    });
+}
+
+/// Reserves the run's committed resource memory (the start image's
+/// resources below the title's own reservations, by their recorded address
+/// and size) before the play allocates anything: the player's own heap
+/// took some of those addresses otherwise. How many were reserved.
+fn hold_resource_memory(capture: &Path) -> (usize, usize) {
+    use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    let folder = if capture.is_dir() { capture.to_owned() } else { capture.parent().unwrap_or(Path::new(".")).to_owned() };
+    let Ok(img) = read::image(&folder, 1) else { return (0, 0) };
+    let (mut ok, mut all) = (0, 0);
+    for o in img.objects.iter().filter(|o| o.kind == read::OBJ_RESOURCE && o.bytes > 0 && o.address < 1 << 32) {
+        all += 1;
+        let (at, end) = (o.address & !0xffff, (o.address + o.bytes).next_multiple_of(64 << 10));
+        // SAFETY: a reservation at a fixed address of our own process.
+        let got = unsafe { VirtualAlloc(at as *const _, (end - at) as usize, MEM_RESERVE, PAGE_READWRITE) };
+        if got as u64 == at {
+            ok += 1;
+        }
+    }
+    (ok, all)
+}
+
 /// The address the next resource the core makes had in the run (title
 /// memory from the title's own allocator), 0 for none.
 static NEXT_RESOURCE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1214,7 +1297,18 @@ extern "system" fn resource_alloc(size: usize, attributes: u64) -> *mut std::ffi
     if at != 0 && at.is_multiple_of(64 << 10) {
         // SAFETY: a reservation at a fixed address of our own process
         // (refused if anything is there).
-        let got = unsafe { VirtualAlloc(at as *const _, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let mut got = unsafe { VirtualAlloc(at as *const _, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        if got.is_null() {
+            // Reserved for it at the play's start ([`hold_resource_memory`]).
+            // SAFETY: a commit in our own reservation.
+            got = unsafe { VirtualAlloc(at as *const _, size, MEM_COMMIT, PAGE_READWRITE) };
+        }
+        if got as u64 != at {
+            println!(
+                "a committed resource not at the run's address ({size} bytes): {}",
+                std::io::Error::last_os_error()
+            );
+        }
         if got as u64 == at {
             PLACED.lock().unwrap_or_else(|e| e.into_inner()).push((at, size as u64));
             PLACED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1232,6 +1326,70 @@ extern "system" fn resource_free(at: *mut std::ffi::c_void, attributes: u64) {
     }
     drop(placed);
     xmem::XMemFree(at, attributes);
+}
+
+/// The play's summary (`play.txt`): written as the play goes and at its end.
+#[allow(clippy::too_many_arguments)]
+fn summary(
+    p: &Player,
+    o: &Options,
+    (lo, hi): (u32, u32),
+    reached_end: bool,
+    t_image: u128,
+    t_play: std::time::Duration,
+    t_first: std::time::Duration,
+    t_window_ms: u128,
+    targets: &str,
+) -> String {
+    let (peak_commit, peak_ws) = peak_memory();
+    let presents = SINK.lock().unwrap().as_ref().map_or(0, |s| s.n);
+    let errors: u64 = p.counts.errors.values().sum();
+    let mut s = String::new();
+    let _ = writeln!(s, "capture\t{}", o.capture.display());
+    let _ = writeln!(s, "build\t{}", std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default());
+    let _ = writeln!(s, "frames\t{} played (window frames {lo}..{})", p.frame.min(hi), if hi == u32::MAX { "end".into() } else { hi.to_string() });
+    let _ = writeln!(s, "reached end\t{reached_end}");
+    let _ = writeln!(s, "calls played\t{}", p.calls_played);
+    let _ = writeln!(s, "presents\t{presents} ({} played before the card went idle)", p.counts.unsettled_presents);
+    let _ = writeln!(s, "objects live\t{}", p.objs.len());
+    let _ = writeln!(s, "device errors\t{errors}");
+    let _ = writeln!(s, "memory failures\t{}", p.counts.memory_failures);
+    let _ = writeln!(s, "start image ms\t{t_image}");
+    let _ = writeln!(s, "CPU writes applied\t{} ({:.1} MB; {} runs outside memory the player holds; {:.1} MB the run's card wrote left to this card)", p.counts.writes_applied, p.counts.write_bytes as f64 / 1e6, p.counts.write_refused, p.counts.card_bytes_left as f64 / 1e6);
+    let _ = writeln!(s, "serial\t{} ({} points applied before the card went idle)", o.serial, p.counts.unsettled_points);
+    let _ = writeln!(s, "upload memory written\t{:.1} KB", p.counts.upload_bytes as f64 / 1e3);
+    let _ = writeln!(s, "resources not at their recorded GPU address\t{} (mapped by range)", p.counts.objects_elsewhere);
+    let _ = writeln!(s, "descriptor slots written\t{}", p.counts.slots_written);
+    let (t, ok, bad, tb, fb) = p.counts.preloaded;
+    let _ = writeln!(s, "flush\t{:.1} MB of card-written buffers; {t} textures, {ok} subresources preloaded ({:.1} MB), {bad} failed", fb as f64 / 1e6, tb as f64 / 1e6);
+    let _ = writeln!(s, "committed resources at the run's address\t{} of {}", PLACED_COUNT.load(std::sync::atomic::Ordering::Relaxed), p.counts.placed_resources);
+    for (k, n) in &p.counts.slots_skipped {
+        let _ = writeln!(s, "  slots skipped {n:10}  {k}");
+    }
+    let _ = writeln!(s, "play ms\t{} (first pass {}, window {})", t_play.as_millis(), t_first.as_millis(), t_window_ms);
+    let _ = writeln!(s, "peak memory\tcommit {:.2} GB, working set {:.2} GB", peak_commit as f64 / 1e9, peak_ws as f64 / 1e9);
+    let names = victory_hle::tcapture::NOTE_NAMES;
+    let names = |k: usize| names.get(k).copied().unwrap_or("?");
+    let _ = writeln!(s, "notes played\t{}", (1..16).filter(|&k| p.counts.notes_played[k] > 0).map(|k| format!("{} {}", names(k), p.counts.notes_played[k])).collect::<Vec<_>>().join(", "));
+    let _ = writeln!(s, "notes left\t{}", (1..16).filter(|&k| p.counts.notes_ignored[k] > 0).map(|k| format!("{} {}", names(k), p.counts.notes_ignored[k])).collect::<Vec<_>>().join(", "));
+    s.push_str(targets);
+    let _ = writeln!(s, "calls by method:");
+    for (k, n) in &p.counts.played {
+        let _ = writeln!(s, "  {n:10}  {k}");
+    }
+    let _ = writeln!(s, "skipped calls by method:");
+    for (k, n) in &p.counts.skipped {
+        let _ = writeln!(s, "  {n:10}  {k}");
+    }
+    let _ = writeln!(s, "device errors by method:");
+    for (k, n) in &p.counts.errors {
+        let _ = writeln!(s, "  {n:10}  {k}");
+    }
+    for e in &p.counts.first_errors {
+        let _ = writeln!(s, "  {e}");
+    }
+    let _ = writeln!(s, "last call played\t{}", p.last_call);
+    s
 }
 
 /// Where this program's image lies: base and size.
@@ -1264,8 +1422,12 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     }
     *SINK.lock().unwrap() = Some(Sink { out: o.out.clone(), n: 0, tsv: String::new() });
     victory_hle::take_presents(presented);
+    watchdog(o.out.clone());
     victory_hle::wait_for_every_pipeline();
     victory_hle::use_resource_allocator(resource_alloc, resource_free);
+    // Committed resources' memory at the run's addresses, reserved before
+    // anything of the play can take those addresses.
+    let held_early = hold_resource_memory(&o.capture);
     let first = first_pass(&o.capture)?;
     let t_first = t0.elapsed();
     // The player's own image must not lie where the run had title memory
@@ -1288,7 +1450,9 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         reserved_notes: first.reserved_notes,
         before: HashMap::new(),
         card: Vec::new(),
+        uploads: HashMap::new(),
         keep_card_writes: o.keep_card_writes,
+        serial: o.serial,
         folder,
         objs: HashMap::new(),
         ranges: BTreeMap::new(),
@@ -1304,6 +1468,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         window: false,
         frame: 0,
         calls_played: 0,
+        last_call: String::new(),
     };
     let mut pools_ok = 0;
     // Format 2 reserves them in order with the rest (notes `reserved`).
@@ -1313,6 +1478,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
             p.held.push((s, e));
         }
     }
+    println!("resource memory held early: {} of {} low resources", held_early.0, held_early.1);
     println!(
         "first pass {:.1} s: {} pools ({pools_ok} reserved, {:.1} GiB), {} allocations, {} descriptor heap starts",
         t_first.as_secs_f64(),
@@ -1327,6 +1493,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     let mut t_window = None;
     let mut reached_end = false;
     let mut last_report = Instant::now();
+    let mut last_progress = Instant::now();
     let mut t_image = 0u128;
     while let Some((_, r)) = rd.next() {
         let Ok(r) = r else {
@@ -1353,6 +1520,10 @@ pub(crate) fn play(o: Options) -> Result<bool> {
             }
             Record::Writes(ref w) => {
                 let seq = w.call_seq;
+                p.before.entry(seq).or_default().push(r);
+            }
+            Record::Uploads(ref u) => {
+                let seq = u.call_seq;
                 p.before.entry(seq).or_default().push(r);
             }
             Record::CardWrote(ref cw) => {
@@ -1393,6 +1564,14 @@ pub(crate) fn play(o: Options) -> Result<bool> {
             },
             _ => {}
         }
+        if last_progress.elapsed().as_secs() >= 5 {
+            last_progress = Instant::now();
+            if let Some(out) = &o.out {
+                let mut text = String::from("# in progress (the play has not ended)\n");
+                text.push_str(&summary(&p, &o, (lo, hi), false, t_image, t0.elapsed(), t_first, t_window.map_or(0, |t| t.elapsed().as_millis()), ""));
+                let _ = std::fs::write(out.join("play.txt"), text);
+            }
+        }
         if last_report.elapsed().as_secs() >= 30 {
             last_report = Instant::now();
             println!(
@@ -1423,51 +1602,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
             let _ = writeln!(targets, "  {:3} {:5} x {:5}  {:6.2} %", t.0, t.1, t.2, 100.0 * t.3 as f64 / t.4.max(1) as f64);
         }
     }
-    let (peak_commit, peak_ws) = peak_memory();
-    let presents = SINK.lock().unwrap().as_ref().map_or(0, |s| s.n);
-    let errors: u64 = p.counts.errors.values().sum();
-    let mut s = String::new();
-    let _ = writeln!(s, "capture\t{}", o.capture.display());
-    let _ = writeln!(s, "build\t{}", std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default());
-    let _ = writeln!(s, "frames\t{} played (window frames {lo}..{})", p.frame.min(hi), if hi == u32::MAX { "end".into() } else { hi.to_string() });
-    let _ = writeln!(s, "reached end\t{reached_end}");
-    let _ = writeln!(s, "calls played\t{}", p.calls_played);
-    let _ = writeln!(s, "presents\t{presents} ({} played before the card went idle)", p.counts.unsettled_presents);
-    let _ = writeln!(s, "objects live\t{}", p.objs.len());
-    let _ = writeln!(s, "device errors\t{errors}");
-    let _ = writeln!(s, "memory failures\t{}", p.counts.memory_failures);
-    let _ = writeln!(s, "start image ms\t{t_image}");
-    let _ = writeln!(s, "CPU writes applied\t{} ({:.1} MB; {} runs outside memory the player holds; {:.1} MB the run's card wrote left to this card)", p.counts.writes_applied, p.counts.write_bytes as f64 / 1e6, p.counts.write_refused, p.counts.card_bytes_left as f64 / 1e6);
-    let _ = writeln!(s, "resources not at their recorded GPU address\t{} (mapped by range)", p.counts.objects_elsewhere);
-    let _ = writeln!(s, "descriptor slots written\t{}", p.counts.slots_written);
-    let (t, ok, bad, tb, fb) = p.counts.preloaded;
-    let _ = writeln!(s, "flush\t{:.1} MB of card-written buffers; {t} textures, {ok} subresources preloaded ({:.1} MB), {bad} failed", fb as f64 / 1e6, tb as f64 / 1e6);
-    let _ = writeln!(s, "committed resources at the run's address\t{} of {}", PLACED_COUNT.load(std::sync::atomic::Ordering::Relaxed), p.counts.placed_resources);
-    for (k, n) in &p.counts.slots_skipped {
-        let _ = writeln!(s, "  slots skipped {n:10}  {k}");
-    }
-    let _ = writeln!(s, "play ms\t{} (first pass {}, window {})", t_play.as_millis(), t_first.as_millis(), t_window.map_or(0, |t| t.elapsed().as_millis()));
-    let _ = writeln!(s, "peak memory\tcommit {:.2} GB, working set {:.2} GB", peak_commit as f64 / 1e9, peak_ws as f64 / 1e9);
-    let names = victory_hle::tcapture::NOTE_NAMES;
-    let names = |k: usize| names.get(k).copied().unwrap_or("?");
-    let _ = writeln!(s, "notes played\t{}", (1..16).filter(|&k| p.counts.notes_played[k] > 0).map(|k| format!("{} {}", names(k), p.counts.notes_played[k])).collect::<Vec<_>>().join(", "));
-    let _ = writeln!(s, "notes left\t{}", (1..16).filter(|&k| p.counts.notes_ignored[k] > 0).map(|k| format!("{} {}", names(k), p.counts.notes_ignored[k])).collect::<Vec<_>>().join(", "));
-    s.push_str(&targets);
-    let _ = writeln!(s, "calls by method:");
-    for (k, n) in &p.counts.played {
-        let _ = writeln!(s, "  {n:10}  {k}");
-    }
-    let _ = writeln!(s, "skipped calls by method:");
-    for (k, n) in &p.counts.skipped {
-        let _ = writeln!(s, "  {n:10}  {k}");
-    }
-    let _ = writeln!(s, "device errors by method:");
-    for (k, n) in &p.counts.errors {
-        let _ = writeln!(s, "  {n:10}  {k}");
-    }
-    for e in &p.counts.first_errors {
-        let _ = writeln!(s, "  {e}");
-    }
+    let s = summary(&p, &o, (lo, hi), reached_end, t_image, t_play, t_first, t_window.map_or(0, |t| t.elapsed().as_millis()), &targets);
     print!("{s}");
     if let Some(out) = &o.out {
         std::fs::write(out.join("play.txt"), &s)?;
@@ -1475,5 +1610,5 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     if p.pending.len() > 64 {
         bail!("{} calls without a return", p.pending.len());
     }
-    Ok(reached_end && errors == 0)
+    Ok(reached_end && p.counts.errors.values().sum::<u64>() == 0)
 }
