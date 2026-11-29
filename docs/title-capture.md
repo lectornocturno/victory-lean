@@ -118,6 +118,10 @@ Player builds are separate from game-run builds: linked at a high image base
 default base sits on the first pool. `tplay` refuses to play when its image overlaps captured title memory; `tbench`
 refuses a default-base exe; game runs keep the default base. The wrapper `p1/tplay.sh` (lock, 4070 filters, memory
 cap, card-lost watch) runs from a scratch folder so vkd3d-proton's pipeline cache never lands in a source tree.
+`tplay` sets `VICTORY_THIN_THREADS=1` unless given: with the core's eight translation threads plays lost the card
+intermittently (the old core's own fault), with one they played clean and bit-identical. A play that makes no
+progress for 120 s ends with `DXGI_ERROR_DEVICE_HUNG`; `tbench` retries a play whose card was lost (`--attempts`,
+default 3) and lists each loss as `play.attempt-<n>  loss`, apart from picture failures.
 
 ## Bench tools on top
 

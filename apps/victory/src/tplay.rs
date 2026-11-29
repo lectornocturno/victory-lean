@@ -59,6 +59,13 @@ pub(crate) fn run(options: Tplay) -> Result<()> {
             Some((a.parse()?, b.parse()?))
         }
     };
+    // One list-translation thread unless asked otherwise: with the core's
+    // eight, plays lost the card intermittently (6 of 9 two-frame plays);
+    // with one, three of three played clean and alike.
+    if std::env::var_os("VICTORY_THIN_THREADS").is_none() {
+        // SAFETY: no other thread of ours runs yet.
+        unsafe { std::env::set_var("VICTORY_THIN_THREADS", "1") };
+    }
     // As `victory run` sets up the core for the title.
     match options.console.as_str() {
         "series-x" => {

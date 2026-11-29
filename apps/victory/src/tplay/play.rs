@@ -559,6 +559,7 @@ impl Player {
     }
 
     fn exec(&mut self, c: Call, r: Return) {
+        PROGRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(list) = self.before.remove(&c.seq) {
             // The card done with what it was given before the title's
             // memory changes under it (`--serial`).
@@ -1225,6 +1226,38 @@ fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     png.extend((!crc).to_be_bytes());
 }
 
+/// Calls begun by the play, for the watchdog.
+static PROGRESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Seconds without a call begun before the play is taken for one whose card
+/// was lost (a hung card holds the player in a wait for it).
+const STUCK_S: u64 = 120;
+
+/// Ends the play when it makes no progress for [`STUCK_S`]: `card-lost.txt`
+/// in `out`, exit code `DXGI_ERROR_DEVICE_HUNG` (the bench counts it as an
+/// old-core card loss).
+fn watchdog(out: Option<PathBuf>) {
+    std::thread::spawn(move || {
+        let (mut last, mut since) = (u64::MAX, Instant::now());
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let now = PROGRESS.load(std::sync::atomic::Ordering::Relaxed);
+            if now != last {
+                (last, since) = (now, Instant::now());
+                continue;
+            }
+            if since.elapsed().as_secs() >= STUCK_S {
+                let text = format!("card lost: no call begun for {STUCK_S} s (after {now} calls)\n");
+                print!("{text}");
+                if let Some(out) = &out {
+                    let _ = std::fs::write(out.join("card-lost.txt"), &text);
+                }
+                std::process::exit(0x887A_0006_u32 as i32);
+            }
+        }
+    });
+}
+
 /// Reserves the run's committed resource memory (the start image's
 /// resources below the title's own reservations, by their recorded address
 /// and size) before the play allocates anything: the player's own heap
@@ -1389,6 +1422,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     }
     *SINK.lock().unwrap() = Some(Sink { out: o.out.clone(), n: 0, tsv: String::new() });
     victory_hle::take_presents(presented);
+    watchdog(o.out.clone());
     victory_hle::wait_for_every_pipeline();
     victory_hle::use_resource_allocator(resource_alloc, resource_free);
     // Committed resources' memory at the run's addresses, reserved before
