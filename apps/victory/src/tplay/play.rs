@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
@@ -198,6 +199,7 @@ struct Counts {
     fence_wait_us: u64,
     fence_timeouts: u64,
     token_bytes_left: u64,
+    preroll_signals: u64,
     /// Pre-roll calls kept, replayed; lists named open.
     preroll: (u64, u64, u64),
     /// Textures, subresources preloaded, failed, bytes; flushed buffer bytes.
@@ -231,6 +233,10 @@ struct Player {
     /// Card-written tokens (see [`First::value_targets`]): CPU writes leave
     /// them to this play's card.
     value_targets: Vec<(u64, u64)>,
+    /// Signal calls of the pre-roll kept for after the start image, and the
+    /// image's fence values (by recorded fence).
+    preroll_signals: Vec<(Call, Return)>,
+    fence_values: Option<HashMap<u64, u64>>,
     /// Memory waits played: address, comparison, reference, 64-bit, frame.
     value_waits: Vec<(u64, u32, u64, bool, u32)>,
     /// References the play took for an object beyond its making.
@@ -984,6 +990,7 @@ impl Player {
             // Every reservation (format 2): pools as placeholders, the rest
             // committed (a commit in a reservation commits again).
             12 if v[2] as u32 & 0x4000 == 0 => {
+                release_guard(v[0]);
                 let ok = if placeholder(v[2] as u32) {
                     const PAGES_64K: u32 = 0x2000_0000 | 0x40_0000;
                     let raw = v[2] as u32 & PAGES_64K != PAGES_64K;
@@ -1071,7 +1078,16 @@ impl Player {
             if lists.iter().any(|&(list, _, from)| list == this && c.seq >= from) {
                 self.exec(c, r);
                 played += 1;
+            } else if self.methods.get(c.ix as usize).and_then(|e| e.1).is_some_and(|m| {
+                matches!((m.family, m.name), ("queue", "Signal" | "SignalX") | ("fence", "Signal"))
+            }) {
+                // Signals of the pre-roll the run reached only after the
+                // start image: given once the image's fence values are in.
+                self.preroll_signals.push((c, r));
             }
+        }
+        if self.fence_values.is_some() {
+            self.give_preroll_signals();
         }
         self.counts.preroll = (total as u64, played, lists.len() as u64);
         for (c, r, then) in std::mem::take(&mut self.preroll_releases) {
@@ -1080,6 +1096,23 @@ impl Player {
             match self.methods.get(c.ix as usize).and_then(|e| e.1) {
                 Some(m) if then != 0 => self.release_object(&key, m, rec, then, r.rax as u32 == 0),
                 _ => self.skip(&key, "object not made"),
+            }
+        }
+    }
+
+    /// The pre-roll's signals above the start image's fence values, in order.
+    fn give_preroll_signals(&mut self) {
+        let Some(values) = self.fence_values.clone() else { return };
+        for (c, r) in std::mem::take(&mut self.preroll_signals) {
+            let Some(m) = self.methods.get(c.ix as usize).and_then(|e| e.1) else { continue };
+            let (fence, value) = if m.family == "fence" {
+                (c.args.first().copied().unwrap_or(0), c.args.get(1).copied().unwrap_or(0))
+            } else {
+                (c.args.get(1).copied().unwrap_or(0), c.args.get(2).copied().unwrap_or(0))
+            };
+            if values.get(&fence).is_some_and(|&v| value > v) {
+                self.counts.preroll_signals += 1;
+                self.exec(c, r);
             }
         }
     }
@@ -1147,6 +1180,7 @@ impl Player {
             }
         }
         let mut fences = 0;
+        self.fence_values = Some(img.fences.iter().map(|f| (f.object, f.value)).collect());
         for f in &img.fences {
             if let Some(new) = self.obj(f.object).filter(|&n| n != 0) {
                 // SAFETY: a fence of the core; slot 10 is its CPU signal.
@@ -1154,6 +1188,7 @@ impl Player {
                 fences += 1;
             }
         }
+        self.give_preroll_signals();
         let slots = img.slots.len();
         for slot in &img.slots {
             self.write_slot(slot);
@@ -1445,6 +1480,43 @@ fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     png.extend((!crc).to_be_bytes());
 }
 
+/// Plain reservations standing for the title's until the play makes them.
+static GUARDS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Reserves every reservation the capture names (notes `reserved` before the
+/// window) as plain reserved memory: how many.
+fn guard_reservations(capture: &Path) -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+    let Ok(mut rd) = read::open(capture) else { return 0 };
+    let mut n = 0;
+    while let Some((_, r)) = rd.next() {
+        match r {
+            Ok(Record::Note(note)) if note.kind == 12 && note.c >> 63 != 0 && note.c as u32 & 0x4000 == 0 => {
+                // SAFETY: a reservation at a fixed address of our own process.
+                let got = unsafe { VirtualAlloc(note.a as *const _, note.b as usize, MEM_RESERVE, PAGE_NOACCESS) };
+                if got as u64 == note.a {
+                    GUARDS.lock().unwrap_or_else(|e| e.into_inner()).push((note.a, note.b));
+                    n += 1;
+                }
+            }
+            Ok(Record::Mark(m)) if m.kind == MARK_START => break,
+            _ => {}
+        }
+    }
+    n
+}
+
+/// Lets go of the guard at `at`, if there is one.
+fn release_guard(at: u64) {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    let mut g = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = g.iter().position(|&(a, _)| a == at) {
+        g.swap_remove(i);
+        // SAFETY: our own plain reservation.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
 /// Calls begun by the play, for the watchdog.
 static PROGRESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1579,7 +1651,7 @@ fn summary(
     let _ = writeln!(s, "card-written tokens left to this card\t{} bytes of CPU writes ({} token places)", p.counts.token_bytes_left, p.value_targets.len());
     let _ = writeln!(s, "serial\t{} ({} points applied before the card went idle)", o.serial, p.counts.unsettled_points);
     let (pt, pp, pl) = p.counts.preroll;
-    let _ = writeln!(s, "pre-roll\t{pt} calls kept, {pp} replayed for {pl} lists open at the window's start");
+    let _ = writeln!(s, "pre-roll\t{pt} calls kept, {pp} replayed for {pl} lists open at the window's start; {} signals above the image's fence values given", p.counts.preroll_signals);
     let _ = writeln!(s, "upload memory written\t{:.1} KB", p.counts.upload_bytes as f64 / 1e3);
     let _ = writeln!(s, "resources not at their recorded GPU address\t{} (mapped by range)", p.counts.objects_elsewhere);
     let _ = writeln!(s, "descriptor slots written\t{}", p.counts.slots_written);
@@ -1650,8 +1722,10 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     watchdog(o.out.clone());
     victory_hle::wait_for_every_pipeline();
     victory_hle::use_resource_allocator(resource_alloc, resource_free);
-    // Committed resources' memory at the run's addresses, reserved before
-    // anything of the play can take those addresses.
+    // The title's reservations held first (a plain reservation each, let go
+    // right before the play makes the real one), then committed resources'
+    // memory: the play's own allocations took those addresses otherwise.
+    let guards = guard_reservations(&o.capture);
     let held_early = hold_resource_memory(&o.capture);
     let first = first_pass(&o.capture)?;
     let t_first = t0.elapsed();
@@ -1679,9 +1753,13 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         preroll: Vec::new(),
         preroll_releases: Vec::new(),
         heap_ranges: Vec::new(),
-        value_targets: first.value_targets.clone(),
+        // Behind a switch since the capture's card ranges carry the card's
+        // token writes (R_CARD).
+        value_targets: if std::env::var_os("TPLAY_TOKEN_GUARD").is_some() { first.value_targets.clone() } else { Vec::new() },
         extra_refs: HashMap::new(),
         value_waits: Vec::new(),
+        preroll_signals: Vec::new(),
+        fence_values: None,
         keep_card_writes: o.keep_card_writes,
         serial: o.serial,
         folder,
@@ -1709,7 +1787,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
             p.held.push((s, e));
         }
     }
-    println!("resource memory held early: {} of {} low resources", held_early.0, held_early.1);
+    println!("title reservations held early: {guards}; resource memory held early: {} of {} low resources", held_early.0, held_early.1);
     println!(
         "first pass {:.1} s: {} pools ({pools_ok} reserved, {:.1} GiB), {} allocations, {} descriptor heap starts",
         t_first.as_secs_f64(),
