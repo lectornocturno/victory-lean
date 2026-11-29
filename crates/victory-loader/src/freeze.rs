@@ -191,7 +191,7 @@ pub fn freeze_title() -> Frozen {
     });
     for round in 0..ROUNDS {
         again.clear();
-        for id in pending {
+        for &id in &pending {
             // SAFETY: a thread of this process.
             let h = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id) };
             if h.is_null() {
