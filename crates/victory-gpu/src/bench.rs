@@ -13,8 +13,13 @@
 //!   recycled; fences are set when the line reaches their signal. Nothing
 //!   runs on the card, so nothing the title reuses can fault it. The title's
 //!   calls into our layer and the translation of its lists stay as they are.
-//!   Black picture; read backs stay stale. Not meant to be switched off again.
-//! - `4`: as `3`, and fences are told at submission as with `1`.
+//!   Black picture; read backs stay stale. The flights in the air when it
+//!   goes on land first. Switching back to `0` works, but the picture and
+//!   title memory may stay wrong until the title rewrites them: windows
+//!   after a return are not clean measurements.
+//! - `4`: the same as `3`. (It was `3` with fences told at submission; with
+//!   no card work that lets the title reuse memory our translation threads
+//!   still read, so the earliest safe tell is the one `3` gives.)
 //!
 //! Flags after the digit in the switch file: `p` a present does not wait for
 //! the line (as `2`; the line stays bounded by its room for submissions,
@@ -26,8 +31,8 @@
 //! Unset or `0`: off, the normal build.
 //!
 //! `VICTORY_BENCH_SWITCH=<file>` (Windows path): the level is instead read
-//! from that file at each present (first byte `0` to `4`; a missing file
-//! is `0`), so the rig can be switched on in a scene and off again. Each
+//! from that file at each present (first byte `0` to `4`; a missing, empty or
+//! unreadable file leaves the level as it is), so the rig can be switched on in a scene and off again. Each
 //! change is logged with the present count. Once a level >= 1 was on, fences
 //! never move back for the rest of the run.
 
@@ -103,8 +108,8 @@ pub(crate) fn at_present() {
         let (level, flags) = match std::fs::read(file) {
             Ok(b) => {
                 let level = match b.first() {
-                    Some(&d @ b'1'..=b'4') => d - b'0',
-                    _ => 0,
+                    Some(&d @ b'0'..=b'4') => d - b'0',
+                    _ => return,
                 };
                 let mut flags = 0;
                 for c in b.iter().skip(1) {
@@ -116,16 +121,17 @@ pub(crate) fn at_present() {
                 }
                 (level, flags)
             }
-            Err(_) => (0, 0),
+            // (A file being rewritten reads empty: the level stays.)
+            Err(_) => return,
         };
         set_level(level, flags);
     }
 }
 
-/// Fences are told at submission.
+/// Fences are told at submission (levels 1 and 2).
 pub(crate) fn early_fences() -> bool {
     init();
-    matches!(LEVEL.load(Relaxed), 1 | 2 | 4)
+    matches!(LEVEL.load(Relaxed), 1 | 2)
 }
 
 /// Submissions are not sent to the card (levels 3 and 4).

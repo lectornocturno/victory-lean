@@ -2738,12 +2738,47 @@ pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool 
 /// A fence signal on a queue: goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
-/// Gate 0 rig, no card work ([`crate::bench::drop_card`]): a submission's
-/// lists are not sent; their bottom-of-pipe writes are done now, in order,
-/// and the lists are recycled as if they had run.
+/// Gate 0 rig, no card work ([`crate::bench::drop_card`]): before anything is
+/// done on the CPU in place of the card, the flights still in the air from
+/// before the rig went on land (otherwise the title is told a fence while
+/// the card still runs the work behind it, as with the early-tell levels).
+/// After that only present copies fly, which touch no title memory.
+pub(crate) fn bench_drain() {
+    if title_flying() {
+        settle_now(WHY_SYNC);
+    }
+}
+
+/// Whether a flight of title lists is in the air (present copies aside).
+pub(crate) fn title_flying() -> bool {
+    let line = line();
+    line.settling || line.line.iter().any(|l| matches!(l, Late::Run(f) if !f.lists.is_empty()))
+}
+
+/// Gate 0 rig, no card work: a submission's lists are not sent. In order,
+/// list by list, the title's buffer copies done on the CPU (`Step::Copy`,
+/// `Step::Run`) are done as at a submission, then its bottom-of-pipe writes;
+/// the lists are recycled as if they had run. What only the card would
+/// produce (shader writes, read backs, card-side copies) stays stale.
 pub(crate) fn bench_drop(lists: Vec<crate::list::Detached>, order: Vec<usize>) {
+    bench_drain();
     for &i in &order {
-        for &(at, what, bytes) in &lists[i].host().deferred().writes {
+        let host = lists[i].host();
+        let deferred = host.deferred();
+        for step in &deferred.copies {
+            match step {
+                &Step::Copy(dst, src, len) => {
+                    copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    crate::watch::wrote(dst, len);
+                }
+                Step::Run(work) => {
+                    work();
+                    crate::watch::ask_once_end();
+                }
+                _ => {}
+            }
+        }
+        for &(at, what, bytes) in &deferred.writes {
             what.write(at as *mut u8, bytes);
         }
     }

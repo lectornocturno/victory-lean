@@ -468,6 +468,9 @@ impl Work for Job {
     fn met(ask: &Ask) -> bool {
         match ask {
             &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
+            // (Gate 0 rig without card work: what the wait stands for was
+            // dropped with the card's work; the line keeps the order.)
+            Ask::Value(_) if crate::bench::drop_card() => true,
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -618,7 +621,10 @@ impl Work for Job {
                     crate::fence::set(fence as This, value);
                 }
             }
-            Job::Signal(fence, value) if crate::bench::drop_card() => crate::fence::set(fence as This, value),
+            Job::Signal(fence, value) if crate::bench::drop_card() => {
+                crate::host::bench_drain();
+                crate::fence::set(fence as This, value);
+            }
             Job::Run(queue, lists, order) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
@@ -923,7 +929,7 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
     let fence = fence as usize;
-    if crate::bench::early_fences() {
+    if crate::bench::early_fences() && !crate::bench::drop_card() {
         // Gate 0 rig: the title sees the value now; the queued signal below
         // sets it again in order.
         crate::fence::set(fence as This, value);
@@ -931,7 +937,11 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
     let mut at_once = false;
     LANE.push_behind(this as usize, false, Job::Signal(fence, value), || {
         at_once = true;
-        if !crate::host::late_signal(fence, value) {
+        // (Gate 0 rig without card work: once no title flight is in the air
+        // the queue's work before it is done; present copies are not waited.)
+        if crate::bench::drop_card() && !crate::host::title_flying() {
+            crate::fence::set(fence as This, value);
+        } else if !crate::host::late_signal(fence, value) {
             crate::fence::set(fence as This, value);
         }
     });
