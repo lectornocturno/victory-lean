@@ -1,7 +1,7 @@
-//! `gameinput.dll`: input devices from the host. Gamepads come from XInput
-//! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
+//! `gameinput.dll`: input devices from the host. The title sees one gamepad,
+//! which never goes: every XInput pad connected (host slots 0-3) and the
+//! keyboard's stand-in buttons (`FALLBACK_BUTTONS`) together. The keyboard is
+//! a device of its own too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
@@ -357,8 +357,6 @@ pub struct Hub {
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
-    /// The title sees one pad (as `Hub::start` makes it).
-    one_pad: bool,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -382,7 +380,7 @@ fn now() -> u64 {
 }
 
 impl Hub {
-    fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
+    fn new(source: Box<dyn Source>) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -390,7 +388,6 @@ impl Hub {
             },
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
-            one_pad,
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -411,7 +408,7 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source, true);
+        let hub = Hub::new(source);
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -433,7 +430,7 @@ impl Hub {
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keys())
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        let events = self.state().poll(&self.devices, pads, keys);
         self.deliver(events);
     }
 
@@ -476,24 +473,13 @@ impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
-        one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
-            self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
-            self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
-            return events;
-        }
-        let any_pad = pads.iter().any(Option::is_some);
-        for (slot, pad) in pads.into_iter().enumerate() {
-            self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
-        }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
-        self.update(devices, FALLBACK, fallback, now, &mut events);
+        let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+        self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -949,8 +935,7 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
-    let one_pad = device.hub().one_pad;
-    if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
+    if device.index >= PADS && device.index != FALLBACK {
         return;
     }
     let [low, high, ..] = if params.is_null() {
@@ -961,15 +946,11 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     };
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     let mut source = lock(&device.hub().source);
-    if one_pad {
-        // The one pad is every host pad.
-        for slot in 0..PADS {
-            if source.pad(slot).is_some() {
-                source.rumble(slot, speed(low), speed(high));
-            }
+    // The one pad is every host pad.
+    for slot in 0..PADS {
+        if source.pad(slot).is_some() {
+            source.rumble(slot, speed(low), speed(high));
         }
-    } else {
-        source.rumble(device.index, speed(low), speed(high));
     }
 }
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
@@ -1423,12 +1404,8 @@ mod tests {
     }
 
     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {
-        fake_with(false)
-    }
-
-    fn fake_with(one_pad: bool) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
         let host = Arc::new(Mutex::new(FakeHost::default()));
-        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad);
+        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))));
         hub.poll();
         (hub, host)
     }
@@ -1552,38 +1529,27 @@ mod tests {
     }
 
     #[test]
-    fn pads_connect_report_and_disconnect() {
+    fn readings_of_the_one_pad_follow_its_changes() {
         let (hub, host) = fake();
-        let log = Log::default();
-        register(hub, GAMEPAD_KIND, 2, &log);
-        // Blocking enumeration ran before registration returned: with no
-        // host pad the keyboard's stand-in is the only one.
-        assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
-
         host.lock().unwrap().pads[1] = Some(PadState {
             buttons: A,
             left_x: 0.5,
             ..Default::default()
         });
         hub.poll();
-        assert_eq!(
-            log.lock().unwrap()[1..],
-            [(1, STATUS_CONNECTED, 0), (FALLBACK, 0, STATUS_CONNECTED)]
-        );
-
-        let first = current(hub, GAMEPAD_KIND, 1).unwrap();
+        let first = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(first).buttons, A);
         assert_eq!(pad(first).left_x, 0.5);
         // No change, no new reading.
         hub.poll();
-        let again = current(hub, GAMEPAD_KIND, 1).unwrap();
+        let again = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(again, first);
         release(again);
 
         std::thread::sleep(Duration::from_millis(2));
         host.lock().unwrap().pads[1].as_mut().unwrap().buttons = B;
         hub.poll();
-        let second = current(hub, GAMEPAD_KIND, 1).unwrap();
+        let second = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(second).buttons, B);
         let (t1, s1) = stamp(first);
         let (t2, s2) = stamp(second);
@@ -1594,19 +1560,12 @@ mod tests {
         assert_eq!(walk(hub, 0x30, second), Ok(first));
         assert_eq!(walk(hub, 0x28, first), Ok(second));
         assert_eq!(walk(hub, 0x28, second), Err(READING_NOT_FOUND));
-        assert_eq!(walk(hub, 0x30, first), Err(READING_NOT_FOUND));
         for r in [first, first, second, second] {
             release(r);
         }
-
+        // The host pad goes: the one pad stays, at rest.
         host.lock().unwrap().pads[1] = None;
         hub.poll();
-        assert_eq!(
-            log.lock().unwrap()[3..],
-            [(1, 0, STATUS_CONNECTED), (FALLBACK, STATUS_CONNECTED, 0)]
-        );
-        assert_eq!(current(hub, GAMEPAD_KIND, 1), Err(DEVICE_DISCONNECTED));
-        // The stand-in is back, at rest.
         let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(rest), PadState::default());
         release(rest);
@@ -1650,7 +1609,7 @@ mod tests {
 
     #[test]
     fn a_host_pad_feeds_the_one_pad_which_never_goes() {
-        let (hub, host) = fake_with(true);
+        let (hub, host) = fake();
         let log = Log::default();
         register(hub, GAMEPAD_KIND, 2, &log);
         assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
@@ -1680,8 +1639,8 @@ mod tests {
     }
 
     #[test]
-    fn async_enumeration_waits_for_the_poll_and_unregistering_stops_callbacks() {
-        let (hub, host) = fake();
+    fn async_enumeration_waits_for_the_poll() {
+        let (hub, _host) = fake();
         let log = Log::default();
         let token = register(hub, GAMEPAD_KIND, ASYNC_ENUMERATION, &log);
         assert!(log.lock().unwrap().is_empty());
@@ -1690,9 +1649,6 @@ mod tests {
 
         let unregister = slot::<extern "system" fn(This, u64, u64) -> bool, _>(&hub.object, 0x68);
         assert!(unregister(&hub.object, token, 5000));
-        host.lock().unwrap().pads[0] = Some(PadState::default());
-        hub.poll();
-        assert_eq!(log.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -1719,7 +1675,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        let (hub, host) = fake();
+        let (hub, _host) = fake();
         type Register = extern "system" fn(
             This,
             *const Device,
@@ -1733,11 +1689,11 @@ mod tests {
         let register = slot::<Register, _>(&hub.object, 0x48);
         let mut token = 0;
         let context = (&raw const hub.object).cast_mut().cast();
+        // Enumerated at the next poll, on the poller's thread.
         assert_eq!(
-            register(&hub.object, std::ptr::null(), GAMEPAD_KIND, 1, 0, context, Some(slow), &mut token),
+            register(&hub.object, std::ptr::null(), GAMEPAD_KIND, 1, ASYNC_ENUMERATION, context, Some(slow), &mut token),
             S_OK
         );
-        host.lock().unwrap().pads[1] = Some(PadState::default());
         let poller = std::thread::spawn(|| hub.poll());
         while !INSIDE.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(1));
@@ -1761,7 +1717,7 @@ mod tests {
         let (hub, host) = fake();
         host.lock().unwrap().pads[2] = Some(PadState::default());
         hub.poll();
-        let device = &hub.devices[2] as *const Device;
+        let device = &hub.devices[FALLBACK] as *const Device;
         let info = slot::<extern "system" fn(*const Device) -> *const u8, _>(device, 0x18);
         // SAFETY: the info has the id at +0x20.
         let id = unsafe { *(info(device).add(0x20) as *const [u8; 32]) };
@@ -1778,7 +1734,7 @@ mod tests {
         type Rumble = extern "system" fn(*const Device, *const [f32; 4]);
         let rumble = slot::<Rumble, _>(device, 0x50);
         rumble(device, &[0.5, 1.0, 1.0, 1.0]);
-        rumble(&hub.devices[FALLBACK], &[1.0; 4]);
+        rumble(&hub.devices[KEYBOARD], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
     }
