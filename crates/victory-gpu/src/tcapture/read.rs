@@ -13,7 +13,7 @@ use super::schema::{self, A, Method, Nested, St};
 pub use super::slot::{Slot, SlotView};
 use super::{
     MAGIC, MARK_END, MARK_PRESENT, MARK_START, NOTE_NAMES, R_CALL, R_CARD, R_DIRTY, R_IMAGE, R_MARK, R_NOTE, R_RETURN,
-    R_SLOTS, R_WRITES,
+    R_SLOTS, R_UPLOAD, R_WRITES,
 };
 
 struct Cursor<'a> {
@@ -417,8 +417,25 @@ pub struct CardWrote {
     pub ranges: Vec<(u64, u64)>,
 }
 
+/// Upload memory the title wrote since the last point (`R_UPLOAD`): each
+/// block whole (as `AllocateUploadX` gave it: `size` bytes from its
+/// result), when it changed; write before `call_seq`. `alloc_seq` is the
+/// `AllocateUploadX` call that made the block, `address` its result as
+/// recorded (the player's core hands out another).
+#[derive(Clone, Debug)]
+pub struct Uploads {
+    pub seq: u64,
+    pub call_seq: u64,
+    pub thread: u32,
+    pub window: u32,
+    pub frame: u32,
+    /// (alloc_seq, recorded address, bytes).
+    pub blocks: Vec<(u64, u64, Vec<u8>)>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Record {
+    Uploads(Uploads),
     CardWrote(CardWrote),
     Call(Call),
     Return(Return),
@@ -648,6 +665,23 @@ pub fn parse(body: &[u8]) -> Result<Record, String> {
             r.done().then_some(Record::Slots(Slots { seq, call_seq, thread, window, frame, slots }))
         })()
         .ok_or_else(|| cut("slots")),
+        R_UPLOAD => (|| {
+            let seq = r.u64()?;
+            let call_seq = r.u64()?;
+            let thread = r.u32()?;
+            let window = r.u32()?;
+            let frame = r.u32()?;
+            let n = r.u32()? as usize;
+            let mut blocks = Vec::with_capacity(n);
+            for _ in 0..n {
+                let alloc_seq = r.u64()?;
+                let at = r.u64()?;
+                let len = r.u32()? as usize;
+                blocks.push((alloc_seq, at, r.take(len)?.to_vec()));
+            }
+            r.done().then_some(Record::Uploads(Uploads { seq, call_seq, thread, window, frame, blocks }))
+        })()
+        .ok_or_else(|| cut("upload")),
         R_CARD => (|| {
             let seq = r.u64()?;
             let call_seq = r.u64()?;
@@ -1203,6 +1237,8 @@ struct Frame {
     writes: u64,
     write_bytes: u64,
     card_bytes: u64,
+    upload_bytes: u64,
+    upload_blocks: u64,
     slots: u64,
     core: [u64; 4],
     time_ns: u64,
@@ -1341,6 +1377,13 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
                 if let Some((_, f)) = current.as_mut() {
                     f.writes += 1;
                     f.write_bytes += w.runs.iter().map(|r| r.1.len() as u64).sum::<u64>();
+                }
+                in_window = true;
+            }
+            Record::Uploads(u) => {
+                if let Some((_, f)) = current.as_mut() {
+                    f.upload_blocks += u.blocks.len() as u64;
+                    f.upload_bytes += u.blocks.iter().map(|b| b.2.len() as u64).sum::<u64>();
                 }
                 in_window = true;
             }
@@ -1497,7 +1540,7 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
         let _ = writeln!(t, "window {w}: {} frames", frames.len());
         let _ = writeln!(
             t,
-            "  frame      calls  list-calls  core-recorded  core-translated   MB  submissions  dirty-64K  dirty-4K  write-points  cpu-write-MB  card-wrote-MB  slots-changed  ms"
+            "  frame      calls  list-calls  core-recorded  core-translated   MB  submissions  dirty-64K  dirty-4K  write-points  cpu-write-MB  card-wrote-MB  upload-blocks/KB  slots-changed  ms"
         );
         let mut last = *start;
         let mut last_ns = *start_ns;
@@ -1511,7 +1554,7 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
             };
             let _ = writeln!(
                 t,
-                "  {:5} {:10} {:11} {:>14} {:>16} {:5.1} {:12} {:10} {:9} {:13} {:13.1} {:14.1} {:14} {:5.1}",
+                "  {:5} {:10} {:11} {:>14} {:>16} {:5.1} {:12} {:10} {:9} {:13} {:13.1} {:14.1} {:>16} {:14} {:5.1}",
                 k + 1,
                 f.calls,
                 f.list_calls,
@@ -1524,6 +1567,7 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
                 f.writes,
                 f.write_bytes as f64 / 1e6,
                 f.card_bytes as f64 / 1e6,
+                format!("{}/{:.1}", f.upload_blocks, f.upload_bytes as f64 / 1e3),
                 f.slots,
                 f.time_ns.saturating_sub(last_ns) as f64 / 1e6
             );

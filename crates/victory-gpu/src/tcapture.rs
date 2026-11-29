@@ -72,6 +72,9 @@ pub const R_SLOTS: u8 = 8;
 /// Title memory the old core put card results into since the last point
 /// (landings, copies back): the `R_WRITES` pages there are the card's.
 pub const R_CARD: u8 = 9;
+/// Upload memory (`AllocateUploadX` blocks: the core's, outside title
+/// memory) the title wrote since the last point, by block.
+pub const R_UPLOAD: u8 = 10;
 
 /// Outs the recorder adds to a return record: a resource's GPU address
 /// (creates), a fence value's address (`CreateFence`).
@@ -199,6 +202,9 @@ struct Capture {
     /// In a window: title memory the core put card results into since the
     /// last point.
     card: Mutex<Vec<(u64, u64)>>,
+    /// In a window: the upload blocks handed out (list, address, bytes,
+    /// the call's sequence number, the hash last written down).
+    uploads: Mutex<Vec<(u64, u64, u64, u64, Option<[u8; 32]>)>>,
 }
 
 /// What a frame of a window counted.
@@ -219,6 +225,7 @@ struct FrameCount {
     /// them, microseconds spent.
     points: u64,
     write_bytes: u64,
+    upload_bytes: u64,
     slots: u64,
     unknown_slots: u64,
     point_us: u64,
@@ -362,6 +369,7 @@ impl Capture {
             gate_open: Condvar::new(),
             reference_base: AtomicU64::new(u64::MAX),
             card: Mutex::new(Vec::new()),
+            uploads: Mutex::new(Vec::new()),
         })
     }
 }
@@ -454,7 +462,7 @@ impl Out {
         self.seq += 1;
         let len = (r.len() - 4) as u32;
         r[..4].copy_from_slice(&len.to_le_bytes());
-        if r.len() >= 13 && matches!(r[4], R_CALL | R_NOTE | R_MARK | R_DIRTY | R_IMAGE | R_WRITES | R_SLOTS | R_CARD) {
+        if r.len() >= 13 && matches!(r[4], R_CALL | R_NOTE | R_MARK | R_DIRTY | R_IMAGE | R_WRITES | R_SLOTS | R_CARD | R_UPLOAD) {
             r[5..13].copy_from_slice(&self.seq.to_le_bytes());
         }
         self.bytes += r.len() as u64;
@@ -740,6 +748,39 @@ fn at_point(cap: &Capture, why: u8) -> Vec<Vec<u8>> {
         }
         records.push(r);
     }
+    {
+        // Upload blocks: whole, when they changed since the last point.
+        let mut uploads = lock(&cap.uploads);
+        let mut r = head(R_UPLOAD);
+        let at_n = r.len();
+        r.extend_from_slice(&0u32.to_le_bytes());
+        let mut n = 0u32;
+        let mut buf = Vec::new();
+        for u in uploads.iter_mut() {
+            buf.resize(u.2 as usize, 0);
+            // SAFETY: a copy that fails instead of faulting.
+            if !unsafe { crate::safecopy::copy(buf.as_mut_ptr(), u.1 as *const u8, buf.len()) } {
+                continue;
+            }
+            let hash = *blake3::hash(&buf).as_bytes();
+            if u.4 == Some(hash) {
+                continue;
+            }
+            u.4 = Some(hash);
+            r.extend_from_slice(&u.3.to_le_bytes());
+            r.extend_from_slice(&u.1.to_le_bytes());
+            r.extend_from_slice(&(buf.len() as u32).to_le_bytes());
+            r.extend_from_slice(&buf);
+            n += 1;
+        }
+        if n > 0 {
+            r[at_n..at_n + 4].copy_from_slice(&n.to_le_bytes());
+            let mut out = lock(&cap.out);
+            out.count.upload_bytes += (r.len() - at_n) as u64;
+            drop(out);
+            records.push(r);
+        }
+    }
     let bytes: u64 = p.runs.iter().map(|r| r.1.len() as u64).sum();
     if !p.runs.is_empty() {
         let mut r = head(R_WRITES);
@@ -832,6 +873,16 @@ extern "system" fn after(ctx: &mut Ctx) {
         }
         if cap.window.load(Acquire) && m.family == "device" {
             api_wrote(cap, m, ctx);
+        }
+        if cap.window.load(Acquire) {
+            match (m.family, m.slot) {
+                ("list+", 148) if ctx.rax != 0 => {
+                    lock(&cap.uploads).push((ctx.arg(0), ctx.rax, ctx.arg(1), ctx.seq, None));
+                }
+                // A list reset lets its upload blocks go.
+                ("list", 10 | 137) => lock(&cap.uploads).retain(|u| u.0 != ctx.arg(0)),
+                _ => {}
+            }
         }
     }
     r.push(outs.len() as u8);
@@ -1416,6 +1467,7 @@ fn begin_window(cap: &Capture) {
         out.asked = crate::watch::asking_now();
         mark(cap, &mut out, MARK_START, core);
         lock(&cap.card).clear();
+        lock(&cap.uploads).clear();
         out.window_no
     };
     let path = cap.folder.join(format!("image-{window_no}.bin"));
@@ -1544,9 +1596,10 @@ fn summary(cap: &Capture, out: &mut Out) {
         let _ = writeln!(s, "       dirty per submission (pages/4K parts): {}", per.join(" "));
         let _ = writeln!(
             s,
-            "       points {}: CPU writes {:.1} MB, slots changed by CPU {} (unknown {}), {:.1} ms spent",
+            "       points {}: CPU writes {:.1} MB, upload memory {:.3} MB, slots changed by CPU {} (unknown {}), {:.1} ms spent",
             f.points,
             f.write_bytes as f64 / 1e6,
+            f.upload_bytes as f64 / 1e6,
             f.slots,
             f.unknown_slots,
             f.point_us as f64 / 1e3
