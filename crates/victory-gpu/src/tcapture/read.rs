@@ -1,32 +1,20 @@
-//! Reading a title-side capture back (`victory tplay --dry`): every record
-//! parsed against [`super::schema`], every call that cannot be read named,
-//! and per-frame call counts.
+//! Reading a title-side capture back: the record stream of `calls.bin`
+//! ([`open`], [`Reader::next`], [`Record`]), a window's start image
+//! ([`image`]), the reference pictures ([`references`]), and the dry read of
+//! `victory tplay --dry` ([`dry`]): every record parsed against
+//! [`super::schema`], every call that cannot be read named, per-frame
+//! counts. The layout is in `docs/title-capture.md` ("Format").
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::schema::{self, A, Method, Nested, St};
-use super::{MAGIC, MARK_END, MARK_PRESENT, MARK_START, NOTE_NAMES, R_CALL, R_DIRTY, R_MARK, R_NOTE, R_RETURN};
-
-/// What a dry read found.
-pub struct Dry {
-    pub text: String,
-    /// Calls that could not be read.
-    pub unread: u64,
-}
-
-/// A frame of a window.
-#[derive(Default)]
-struct Frame {
-    calls: u64,
-    list_calls: u64,
-    bytes: u64,
-    submissions: u64,
-    dirty_pages: u64,
-    dirty_parts: u64,
-    core: [u64; 4],
-}
+pub use super::slot::{Slot, SlotView};
+use super::{
+    MAGIC, MARK_END, MARK_PRESENT, MARK_START, NOTE_NAMES, R_CALL, R_DIRTY, R_IMAGE, R_MARK, R_NOTE, R_RETURN, R_SLOTS,
+    R_WRITES,
+};
 
 struct Cursor<'a> {
     b: &'a [u8],
@@ -269,23 +257,199 @@ fn check(m: &Method, args: &[u64], blobs: &mut Blobs) -> Result<(), String> {
     Ok(())
 }
 
-/// Reads the capture in `path` (its folder or `calls.bin`).
-pub fn dry(path: &Path) -> Result<Dry, String> {
+// ---- The record stream (`calls.bin`) ----
+
+/// A method table of the capture's header: family, layout, object kind.
+#[derive(Clone, Debug)]
+pub struct Table {
+    pub family: String,
+    pub layout: u8,
+    pub kind: u8,
+}
+
+/// A call (`R_CALL`). Arguments are the raw values in order (floats as
+/// their bits); blobs are the copied structures and arrays, tagged by
+/// argument index or by a `schema::TAG_*` for nested ones.
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub seq: u64,
+    pub thread: u32,
+    /// Index into [`Reader::tables`].
+    pub table: u16,
+    /// The slot in that table (the table's own layout).
+    pub slot: u16,
+    /// Index into [`Reader::methods`] (`u16::MAX`: none).
+    pub ix: u16,
+    /// `schema::FLAG_*`.
+    pub flags: u8,
+    pub args: Vec<u64>,
+    pub blobs: Vec<(u16, Vec<u8>)>,
+}
+
+impl Call {
+    pub fn in_window(&self) -> bool {
+        self.flags & schema::FLAG_WINDOW != 0
+    }
+    /// The first blob with tag `tag`.
+    pub fn blob(&self, tag: u16) -> Option<&[u8]> {
+        self.blobs.iter().find(|b| b.0 == tag).map(|b| b.1.as_slice())
+    }
+}
+
+/// What a call gave back (`R_RETURN`): its result register, the values it
+/// wrote through `Out`/`Out4` arguments (argument index, value), and
+/// `InOut` bytes after the call. Extra outs with indexes from
+/// [`OUT_GPU_ADDRESS`] on are the recorder's own.
+#[derive(Clone, Debug)]
+pub struct Return {
+    pub seq: u64,
+    pub rax: u64,
+    pub outs: Vec<(u8, u64)>,
+    pub blobs: Vec<(u16, Vec<u8>)>,
+}
+
+/// In a create's return: the GPU address of the resource made (the core
+/// chose it), as an out of this index.
+pub const OUT_GPU_ADDRESS: u8 = super::OUT_GPU_ADDRESS;
+/// In `CreateFence`'s return: where the fence's value lives.
+pub const OUT_FENCE_ADDRESS: u8 = super::OUT_FENCE_ADDRESS;
+
+impl Return {
+    pub fn out(&self, index: u8) -> Option<u64> {
+        self.outs.iter().find(|o| o.0 == index).map(|o| o.1)
+    }
+}
+
+/// A title memory notification (`R_NOTE`); see [`super::Note`] for what
+/// `a..d` are per kind.
+#[derive(Clone, Debug)]
+pub struct NoteRecord {
+    pub seq: u64,
+    pub thread: u32,
+    pub kind: u8,
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+}
+
+/// A window marker (`R_MARK`).
+#[derive(Clone, Debug)]
+pub struct Mark {
+    pub seq: u64,
+    /// `MARK_START`, `MARK_PRESENT`, `MARK_END`.
+    pub kind: u8,
+    pub window: u32,
+    /// Frames of the window done (1 at its first present).
+    pub frame: u32,
+    /// The core's counters (list calls recorded, translated, their resets).
+    pub core: [u64; 4],
+    /// Nanoseconds since the capture began (format 2).
+    pub time_ns: u64,
+    /// The core's present count (format 2): the start's is the present the
+    /// window starts after; a present's is that present's.
+    pub core_frame: u64,
+}
+
+/// The core's count of written pages before a submission (`R_DIRTY`).
+#[derive(Clone, Debug)]
+pub struct Dirty {
+    pub seq: u64,
+    pub window: u32,
+    pub frame: u32,
+    pub pages: u64,
+    pub parts: u64,
+}
+
+/// The start image was written (`R_IMAGE`): `image-<window>.bin` beside
+/// `calls.bin` ([`image`]).
+#[derive(Clone, Debug)]
+pub struct ImageRef {
+    pub seq: u64,
+    pub window: u32,
+    pub bytes: u64,
+    pub stall_us: u64,
+}
+
+/// Title CPU writes since the last point (`R_WRITES`): to apply, in order,
+/// before the call `call_seq` (a submission or a CPU fence signal).
+#[derive(Clone, Debug)]
+pub struct Writes {
+    pub seq: u64,
+    pub call_seq: u64,
+    pub thread: u32,
+    pub window: u32,
+    pub frame: u32,
+    /// `WHY_SUBMIT`, `WHY_SIGNAL`.
+    pub why: u8,
+    /// (title address, bytes), runs of whole 4 KiB pages.
+    pub runs: Vec<(u64, Vec<u8>)>,
+}
+
+pub const WHY_SUBMIT: u8 = super::WHY_SUBMIT;
+pub const WHY_SIGNAL: u8 = super::WHY_SIGNAL;
+
+/// Descriptor slots the title changed with its own CPU code since the last
+/// point (`R_SLOTS`), decoded: to write through the core before `call_seq`.
+#[derive(Clone, Debug)]
+pub struct Slots {
+    pub seq: u64,
+    pub call_seq: u64,
+    pub thread: u32,
+    pub window: u32,
+    pub frame: u32,
+    pub slots: Vec<Slot>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Record {
+    Call(Call),
+    Return(Return),
+    Note(NoteRecord),
+    Mark(Mark),
+    Dirty(Dirty),
+    Image(ImageRef),
+    Writes(Writes),
+    Slots(Slots),
+    /// A record type this reader does not know (skipped).
+    Unknown(u8),
+}
+
+/// Reads `calls.bin` one record at a time.
+pub struct Reader {
+    pub file: PathBuf,
+    pub version: u32,
+    /// Method keys as the recorder named them, and this build's schema
+    /// method for each (if it knows it).
+    pub methods: Vec<(String, Option<&'static Method>)>,
+    pub tables: Vec<Table>,
+    pub header_bytes: u64,
+    pub total_bytes: u64,
+    /// Bytes read so far.
+    pub pos: u64,
+    /// Bytes of a record cut short at the end (the run ended while writing).
+    pub truncated: u64,
+    rd: std::io::BufReader<std::fs::File>,
+    buf: Vec<u8>,
+}
+
+/// Opens a capture (its folder or its `calls.bin`) and reads its header.
+pub fn open(path: &Path) -> Result<Reader, String> {
     let file = if path.is_dir() { path.join("calls.bin") } else { path.to_owned() };
     use std::io::{Read, Seek};
     let err = |e: std::io::Error| format!("{}: {e}", file.display());
     let mut f = std::fs::File::open(&file).map_err(err)?;
     let total = f.metadata().map_err(err)?.len();
-    // The header is a few kilobytes; records are read one at a time.
     let mut data = vec![0; total.min(1 << 20) as usize];
     f.read_exact(&mut data).map_err(err)?;
     let mut c = Cursor { b: &data, at: 0 };
-    if c.take(8) != Some(&MAGIC[..]) {
+    let magic = c.take(8).ok_or("short header")?;
+    if magic != &MAGIC[..] && magic != b"VTCAP001" {
         return Err("not a title capture".into());
     }
     let version = c.u32().ok_or("short header")?;
     let n = c.u32().ok_or("short header")? as usize;
-    let mut methods: Vec<(String, Option<&'static Method>)> = Vec::with_capacity(n);
+    let mut methods = Vec::with_capacity(n);
     for _ in 0..n {
         let len = c.u16().ok_or("short header")? as usize;
         let key = String::from_utf8_lossy(c.take(len).ok_or("short header")?).into_owned();
@@ -293,119 +457,692 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
         methods.push((key, m));
     }
     let nt = c.u32().ok_or("short header")? as usize;
-    let mut tables: Vec<(String, u8, u8)> = Vec::with_capacity(nt);
+    let mut tables = Vec::with_capacity(nt);
     for _ in 0..nt {
         let len = c.u16().ok_or("short header")? as usize;
         let family = String::from_utf8_lossy(c.take(len).ok_or("short header")?).into_owned();
         let layout = c.u8().ok_or("short header")?;
         let kind = c.u8().ok_or("short header")?;
-        tables.push((family, layout, kind));
+        tables.push(Table { family, layout, kind });
     }
-    let header = c.at;
+    let header = c.at as u64;
+    f.seek(std::io::SeekFrom::Start(header)).map_err(err)?;
+    Ok(Reader {
+        file,
+        version,
+        methods,
+        tables,
+        header_bytes: header,
+        total_bytes: total,
+        pos: header,
+        truncated: 0,
+        rd: std::io::BufReader::with_capacity(16 << 20, f),
+        buf: Vec::new(),
+    })
+}
 
+impl Reader {
+    /// The schema method of a call, if this build knows it.
+    pub fn method(&self, call: &Call) -> Option<&'static Method> {
+        self.methods.get(call.ix as usize).and_then(|m| m.1)
+    }
+
+    /// A call's name: its method key, or `family[slot]`.
+    pub fn name(&self, call: &Call) -> String {
+        match self.methods.get(call.ix as usize) {
+            Some(m) => m.0.clone(),
+            None => {
+                let family = self.tables.get(call.table as usize).map_or("?", |t| t.family.as_str());
+                format!("{family}[{}]", call.slot)
+            }
+        }
+    }
+
+    /// The next record with its size in bytes; `None` at the end. `Err`:
+    /// a record of a known type that does not parse (the stream goes on).
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Option<(u64, Result<Record, String>)> {
+        use std::io::Read;
+        if self.pos >= self.total_bytes {
+            return None;
+        }
+        let mut len = [0u8; 4];
+        if self.rd.read_exact(&mut len).is_err() {
+            self.truncated = self.total_bytes - self.pos;
+            self.pos = self.total_bytes;
+            return None;
+        }
+        let len = u32::from_le_bytes(len);
+        self.buf.resize(len as usize, 0);
+        if self.rd.read_exact(&mut self.buf).is_err() {
+            self.truncated = self.total_bytes - self.pos;
+            self.pos = self.total_bytes;
+            return None;
+        }
+        self.pos += 4 + u64::from(len);
+        Some((4 + u64::from(len), parse(&self.buf)))
+    }
+}
+
+fn blobs_of(r: &mut Cursor) -> Option<Vec<(u16, Vec<u8>)>> {
+    let n = r.u16()? as usize;
+    let mut all = Vec::with_capacity(n);
+    for _ in 0..n {
+        let tag = r.u16()?;
+        let len = r.u32()? as usize;
+        all.push((tag, r.take(len)?.to_vec()));
+    }
+    Some(all)
+}
+
+/// Parses one record body (after its length).
+pub fn parse(body: &[u8]) -> Result<Record, String> {
+    let mut r = Cursor { b: body, at: 0 };
+    let kind = r.u8().ok_or("empty record")?;
+    let cut = |what: &str| format!("({what} record cut short)");
+    match kind {
+        R_CALL => (|| {
+            let seq = r.u64()?;
+            let thread = r.u32()?;
+            let table = r.u16()?;
+            let slot = r.u16()?;
+            let ix = r.u16()?;
+            let flags = r.u8()?;
+            let nargs = r.u8()? as usize;
+            let args: Vec<u64> = (0..nargs).map(|_| r.u64()).collect::<Option<_>>()?;
+            let blobs = blobs_of(&mut r)?;
+            r.done().then_some(Record::Call(Call { seq, thread, table, slot, ix, flags, args, blobs }))
+        })()
+        .ok_or_else(|| cut("call")),
+        R_RETURN => (|| {
+            let seq = r.u64()?;
+            let rax = r.u64()?;
+            let n = r.u8()? as usize;
+            let outs: Vec<(u8, u64)> = (0..n).map(|_| Some((r.u8()?, r.u64()?))).collect::<Option<_>>()?;
+            let blobs = blobs_of(&mut r)?;
+            r.done().then_some(Record::Return(Return { seq, rax, outs, blobs }))
+        })()
+        .ok_or_else(|| cut("return")),
+        R_NOTE => (|| {
+            let seq = r.u64()?;
+            let thread = r.u32()?;
+            let kind = r.u8()?;
+            let (a, b, c, d) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+            r.done().then_some(Record::Note(NoteRecord { seq, thread, kind, a, b, c, d }))
+        })()
+        .ok_or_else(|| cut("note")),
+        R_MARK => (|| {
+            let seq = r.u64()?;
+            let kind = r.u8()?;
+            let window = r.u32()?;
+            let frame = r.u32()?;
+            let core = [r.u64()?, r.u64()?, r.u64()?, r.u64()?];
+            let (time_ns, core_frame) = if r.done() { (0, 0) } else { (r.u64()?, r.u64()?) };
+            r.done().then_some(Record::Mark(Mark { seq, kind, window, frame, core, time_ns, core_frame }))
+        })()
+        .ok_or_else(|| cut("marker")),
+        R_DIRTY => (|| {
+            let seq = r.u64()?;
+            let window = r.u32()?;
+            let frame = r.u32()?;
+            let pages = r.u64()?;
+            let parts = r.u64()?;
+            r.done().then_some(Record::Dirty(Dirty { seq, window, frame, pages, parts }))
+        })()
+        .ok_or_else(|| cut("dirty")),
+        R_IMAGE => (|| {
+            let seq = r.u64()?;
+            let window = r.u32()?;
+            let bytes = r.u64()?;
+            let stall_us = r.u64()?;
+            Some(Record::Image(ImageRef { seq, window, bytes, stall_us }))
+        })()
+        .ok_or_else(|| cut("image")),
+        R_WRITES => (|| {
+            let seq = r.u64()?;
+            let call_seq = r.u64()?;
+            let thread = r.u32()?;
+            let window = r.u32()?;
+            let frame = r.u32()?;
+            let why = r.u8()?;
+            let n = r.u32()? as usize;
+            let mut runs = Vec::with_capacity(n);
+            for _ in 0..n {
+                let at = r.u64()?;
+                let len = r.u32()? as usize;
+                runs.push((at, r.take(len)?.to_vec()));
+            }
+            r.done().then_some(Record::Writes(Writes { seq, call_seq, thread, window, frame, why, runs }))
+        })()
+        .ok_or_else(|| cut("writes")),
+        R_SLOTS => (|| {
+            let seq = r.u64()?;
+            let call_seq = r.u64()?;
+            let thread = r.u32()?;
+            let window = r.u32()?;
+            let frame = r.u32()?;
+            let n = r.u32()? as usize;
+            let mut slots = Vec::with_capacity(n);
+            let mut at = r.at;
+            for _ in 0..n {
+                slots.push(Slot::decode(r.b, &mut at)?);
+            }
+            r.at = at;
+            r.done().then_some(Record::Slots(Slots { seq, call_seq, thread, window, frame, slots }))
+        })()
+        .ok_or_else(|| cut("slots")),
+        other => Ok(Record::Unknown(other)),
+    }
+}
+
+// ---- The start image (`image-<window>.bin`) ----
+
+pub const IMAGE_MAGIC: &[u8; 8] = super::IMAGE_MAGIC;
+
+/// What the start point was like.
+#[derive(Clone, Debug, Default)]
+pub struct ImageInfo {
+    pub window: u32,
+    /// The core's present count the window starts after.
+    pub core_frame: u64,
+    /// Nanoseconds since the capture began.
+    pub time_ns: u64,
+    /// Microseconds the title's present thread stood for the image (drain,
+    /// settle and the memory walk).
+    pub stall_us: u64,
+    /// Line drained and card idle when memory was read.
+    pub idle: bool,
+    /// Drain-and-settle rounds it took.
+    pub rounds: u32,
+    /// Submissions still queued if not idle.
+    pub queued: u64,
+}
+
+/// A title reservation as `XMemVirtualAlloc` made it (alive at the start).
+#[derive(Clone, Debug)]
+pub struct Reservation {
+    pub at: u64,
+    pub len: u64,
+    /// The title's own arguments.
+    pub kind: u32,
+    pub protect: u32,
+    pub flags: u64,
+    /// A 64 KiB-page pool reservation (a placeholder: views come later).
+    pub placeholder: bool,
+}
+
+/// A range of a reservation found committed at the start (host protection).
+#[derive(Clone, Debug)]
+pub struct Committed {
+    pub at: u64,
+    pub len: u64,
+    pub protect: u32,
+}
+
+/// A physical-page section (`XMemAllocatePhysicalPages`): the OS layer's
+/// handle number (an id) and its size.
+#[derive(Clone, Debug)]
+pub struct Section {
+    pub id: u64,
+    pub bytes: u64,
+}
+
+/// A page mapping alive at the start: `[at, at + len)` shows `section` from
+/// byte `offset` on.
+#[derive(Clone, Debug)]
+pub struct View {
+    pub at: u64,
+    pub len: u64,
+    pub section: u64,
+    pub offset: u64,
+}
+
+/// A descriptor heap alive at the start.
+#[derive(Clone, Debug)]
+pub struct Heap {
+    pub object: u64,
+    /// D3D12 heap type (0 views, 1 samplers, 2 render targets, 3 depth).
+    pub kind: u32,
+    pub count: u32,
+    pub flags: u32,
+    /// Bytes between slots in the old core.
+    pub increment: u32,
+    /// The first slot's CPU handle (an address).
+    pub start: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Fence {
+    pub object: u64,
+    /// Where its value lives (what `GetGPUAddressX` gave).
+    pub address: u64,
+    pub value: u64,
+}
+
+/// A resource or memory heap alive at the start: object, GPU address,
+/// bytes of memory the core gave it (0: placed or at the title's address).
+#[derive(Clone, Debug)]
+pub struct Object {
+    pub object: u64,
+    /// `OBJ_RESOURCE`, `OBJ_HEAP`.
+    pub kind: u8,
+    pub address: u64,
+    pub bytes: u64,
+}
+
+pub const OBJ_RESOURCE: u8 = 1;
+pub const OBJ_HEAP: u8 = 2;
+
+/// Where a memory chunk came from.
+pub const ORIGIN_RESERVATION: u8 = 0;
+pub const ORIGIN_OBJECT: u8 = 1;
+pub const ORIGIN_VIEW: u8 = 2;
+
+/// A run of title memory in the image: `pages` 4 KiB pages from `at`; the
+/// pages that are not zero are stored ([`Image::chunk_runs`]).
+#[derive(Clone, Debug)]
+pub struct Chunk {
+    pub at: u64,
+    pub pages: u32,
+    pub origin: u8,
+    pub stored: u32,
+    bitmap: Vec<u8>,
+    offset: u64,
+}
+
+impl Chunk {
+    pub fn page_stored(&self, k: usize) -> bool {
+        self.bitmap.get(k / 8).is_some_and(|b| b >> (k % 8) & 1 != 0)
+    }
+}
+
+/// A range the recorder could not read (unreadable protection, gone).
+#[derive(Clone, Debug)]
+pub struct Skipped {
+    pub at: u64,
+    pub len: u64,
+    pub reason: u32,
+}
+
+/// The start image of a window.
+#[derive(Clone, Debug, Default)]
+pub struct Image {
+    pub file: PathBuf,
+    pub info: ImageInfo,
+    pub reservations: Vec<Reservation>,
+    pub committed: Vec<Committed>,
+    pub sections: Vec<Section>,
+    pub views: Vec<View>,
+    pub heaps: Vec<Heap>,
+    pub slots: Vec<Slot>,
+    pub fences: Vec<Fence>,
+    pub objects: Vec<Object>,
+    pub chunks: Vec<Chunk>,
+    pub skipped: Vec<Skipped>,
+    /// Chunk tags this reader does not know (skipped).
+    pub unknown_chunks: Vec<u32>,
+}
+
+/// Image chunk tags.
+pub const C_END: u32 = 0;
+pub const C_INFO: u32 = 1;
+pub const C_RESERVATIONS: u32 = 2;
+pub const C_SECTIONS: u32 = 3;
+pub const C_VIEWS: u32 = 4;
+pub const C_MEMORY: u32 = 5;
+pub const C_COMMITTED: u32 = 6;
+pub const C_HEAPS: u32 = 7;
+pub const C_SLOTS: u32 = 8;
+pub const C_FENCES: u32 = 9;
+pub const C_OBJECTS: u32 = 10;
+pub const C_SKIPPED: u32 = 11;
+
+/// Reads the start image of window `window` of the capture in `dir` (its
+/// folder or `calls.bin`): everything but the memory bytes, which
+/// [`Image::chunk_runs`] reads.
+pub fn image(dir: &Path, window: u32) -> Result<Image, String> {
+    let dir = if dir.is_dir() { dir.to_owned() } else { dir.parent().map(Path::to_owned).unwrap_or_default() };
+    let file = dir.join(format!("image-{window}.bin"));
+    use std::io::{Read, Seek, SeekFrom};
+    let err = |e: std::io::Error| format!("{}: {e}", file.display());
+    let mut f = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&file).map_err(err)?);
+    let mut head = [0u8; 12];
+    f.read_exact(&mut head).map_err(err)?;
+    if &head[..8] != IMAGE_MAGIC {
+        return Err(format!("{}: not a start image", file.display()));
+    }
+    let mut img = Image { file: file.clone(), ..Default::default() };
+    let mut pos = 12u64;
+    loop {
+        let mut h = [0u8; 12];
+        f.read_exact(&mut h).map_err(|e| format!("{}: cut short ({e})", file.display()))?;
+        pos += 12;
+        let tag = u32::from_le_bytes(h[..4].try_into().unwrap());
+        let len = u64::from_le_bytes(h[4..].try_into().unwrap());
+        if tag == C_END {
+            break;
+        }
+        if tag == C_MEMORY {
+            // Header and bitmap only; the bytes stay on disk.
+            let mut mh = [0u8; 13];
+            f.read_exact(&mut mh).map_err(err)?;
+            let at = u64::from_le_bytes(mh[..8].try_into().unwrap());
+            let pages = u32::from_le_bytes(mh[8..12].try_into().unwrap());
+            let origin = mh[12];
+            let mut bitmap = vec![0u8; (pages as usize).div_ceil(8)];
+            f.read_exact(&mut bitmap).map_err(err)?;
+            let stored = bitmap.iter().map(|b| b.count_ones()).sum::<u32>();
+            let offset = pos + 13 + bitmap.len() as u64;
+            if offset + u64::from(stored) * 4096 != pos + len {
+                return Err(format!("{}: memory chunk at {at:#x} of the wrong size", file.display()));
+            }
+            img.chunks.push(Chunk { at, pages, origin, stored, bitmap, offset });
+            f.seek(SeekFrom::Start(pos + len)).map_err(err)?;
+            pos += len;
+            continue;
+        }
+        let mut b = vec![0u8; len as usize];
+        f.read_exact(&mut b).map_err(err)?;
+        pos += len;
+        let mut c = Cursor { b: &b, at: 0 };
+        let bad = || format!("{}: chunk {tag} does not parse", file.display());
+        match tag {
+            C_INFO => {
+                img.info = (|| {
+                    Some(ImageInfo {
+                        window: c.u32()?,
+                        core_frame: c.u64()?,
+                        time_ns: c.u64()?,
+                        stall_us: c.u64()?,
+                        idle: c.u8()? != 0,
+                        rounds: c.u32()?,
+                        queued: c.u64()?,
+                    })
+                })()
+                .ok_or_else(bad)?
+            }
+            C_RESERVATIONS => {
+                let n = c.u32().ok_or_else(bad)?;
+                for _ in 0..n {
+                    img.reservations.push(
+                        (|| {
+                            Some(Reservation {
+                                at: c.u64()?,
+                                len: c.u64()?,
+                                kind: c.u32()?,
+                                protect: c.u32()?,
+                                flags: c.u64()?,
+                                placeholder: c.u8()? != 0,
+                            })
+                        })()
+                        .ok_or_else(bad)?,
+                    );
+                }
+            }
+            C_COMMITTED => {
+                let n = c.u32().ok_or_else(bad)?;
+                for _ in 0..n {
+                    img.committed
+                        .push((|| Some(Committed { at: c.u64()?, len: c.u64()?, protect: c.u32()? }))().ok_or_else(bad)?);
+                }
+            }
+            C_SECTIONS => {
+                let n = c.u32().ok_or_else(bad)?;
+                for _ in 0..n {
+                    img.sections.push((|| Some(Section { id: c.u64()?, bytes: c.u64()? }))().ok_or_else(bad)?);
+                }
+            }
+            C_VIEWS => {
+                let n = c.u32().ok_or_else(bad)?;
+                for _ in 0..n {
+                    img.views.push(
+                        (|| Some(View { at: c.u64()?, len: c.u64()?, section: c.u64()?, offset: c.u64()? }))()
+                            .ok_or_else(bad)?,
+                    );
+                }
+            }
+            C_HEAPS => {
+                let n = c.u32().ok_or_else(bad)?;
+                for _ in 0..n {
+                    img.heaps.push(
+                        (|| {
+                            Some(Heap {
+                                object: c.u64()?,
+                                kind: c.u32()?,
+                                count: c.u32()?,
+                                flags: c.u32()?,
+                                increment: c.u32()?,
+                                start: c.u64()?,
+                            })
+                        })()
+                        .ok_or_else(bad)?,
+                    );
+                }
+            }
+            C_SLOTS => {
+                let n = c.u32().ok_or_else(bad)?;
+                let mut at = c.at;
+                for _ in 0..n {
+                    img.slots.push(Slot::decode(&b, &mut at).ok_or_else(bad)?);
+                }
+            }
+            C_FENCES => {
+                let n = c.u32().ok_or_else(bad)?;
+                for _ in 0..n {
+                    img.fences
+                        .push((|| Some(Fence { object: c.u64()?, address: c.u64()?, value: c.u64()? }))().ok_or_else(bad)?);
+                }
+            }
+            C_OBJECTS => {
+                let n = c.u32().ok_or_else(bad)?;
+                for _ in 0..n {
+                    img.objects.push(
+                        (|| Some(Object { object: c.u64()?, kind: c.u8()?, address: c.u64()?, bytes: c.u64()? }))()
+                            .ok_or_else(bad)?,
+                    );
+                }
+            }
+            C_SKIPPED => {
+                let n = c.u32().ok_or_else(bad)?;
+                for _ in 0..n {
+                    img.skipped
+                        .push((|| Some(Skipped { at: c.u64()?, len: c.u64()?, reason: c.u32()? }))().ok_or_else(bad)?);
+                }
+            }
+            other => img.unknown_chunks.push(other),
+        }
+    }
+    Ok(img)
+}
+
+impl Image {
+    /// Bytes of memory stored (pages not zero).
+    pub fn stored_bytes(&self) -> u64 {
+        self.chunks.iter().map(|c| u64::from(c.stored) * 4096).sum()
+    }
+
+    /// Bytes of memory the chunks span (zero pages too).
+    pub fn spanned_bytes(&self) -> u64 {
+        self.chunks.iter().map(|c| u64::from(c.pages) * 4096).sum()
+    }
+
+    /// The stored pages of chunk `i` as runs (address, bytes); pages not
+    /// stored are zero.
+    pub fn chunk_runs(&self, i: usize) -> Result<Vec<(u64, Vec<u8>)>, String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let c = &self.chunks[i];
+        let err = |e: std::io::Error| format!("{}: {e}", self.file.display());
+        let mut f = std::fs::File::open(&self.file).map_err(err)?;
+        f.seek(SeekFrom::Start(c.offset)).map_err(err)?;
+        let mut data = vec![0u8; c.stored as usize * 4096];
+        f.read_exact(&mut data).map_err(err)?;
+        let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut from = 0usize;
+        let mut k = 0usize;
+        while k < c.pages as usize {
+            if !c.page_stored(k) {
+                k += 1;
+                continue;
+            }
+            let start = k;
+            while k < c.pages as usize && c.page_stored(k) {
+                k += 1;
+            }
+            let n = (k - start) * 4096;
+            runs.push((c.at + start as u64 * 4096, data[from..from + n].to_vec()));
+            from += n;
+        }
+        Ok(runs)
+    }
+}
+
+// ---- Reference pictures ----
+
+/// A present of the window as the title run showed it
+/// (`reference/presents.tsv`).
+#[derive(Clone, Debug)]
+pub struct Reference {
+    /// 1-based in the window.
+    pub n: u32,
+    /// The core's present count.
+    pub frame: u64,
+    pub width: u32,
+    pub height: u32,
+    /// DXGI format number of the read-back pixels.
+    pub format: u32,
+    /// Hex of the hash over the read-back pixels, rows packed
+    /// (`width * bytes per pixel` each, no pitch padding).
+    pub hash: String,
+}
+
+/// The hash algorithm of `presents.tsv`.
+pub const REFERENCE_HASH: &str = "blake3";
+
+/// Reads `reference/presents.tsv` of the capture in `dir`.
+pub fn references(dir: &Path) -> Result<Vec<Reference>, String> {
+    let path = dir.join("reference").join("presents.tsv");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.starts_with('#') || line.starts_with("n\t") || line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 6 {
+            return Err(format!("{}: short line {line:?}", path.display()));
+        }
+        let num = |s: &str| s.parse::<u64>().map_err(|e| format!("{}: {e}", path.display()));
+        out.push(Reference {
+            n: num(f[0])? as u32,
+            frame: num(f[1])?,
+            width: num(f[2])? as u32,
+            height: num(f[3])? as u32,
+            format: num(f[4])? as u32,
+            hash: f[5].to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+// ---- The dry read ----
+
+/// What a dry read found.
+pub struct Dry {
+    pub text: String,
+    /// Calls (and records) that could not be read.
+    pub unread: u64,
+    /// Descriptor slots of unknown encoding (image and window).
+    pub unknown_slots: u64,
+}
+
+/// A frame of a window.
+#[derive(Default)]
+struct Frame {
+    calls: u64,
+    list_calls: u64,
+    bytes: u64,
+    submissions: u64,
+    dirty_pages: u64,
+    dirty_parts: u64,
+    writes: u64,
+    write_bytes: u64,
+    slots: u64,
+    core: [u64; 4],
+    time_ns: u64,
+}
+
+/// Reads the capture in `path` (its folder or `calls.bin`).
+pub fn dry(path: &Path) -> Result<Dry, String> {
+    let mut rd = open(path)?;
+    let dir = rd.file.parent().map(Path::to_owned).unwrap_or_default();
     let mut unread: BTreeMap<String, u64> = BTreeMap::new();
     let mut unread_total = 0u64;
     let mut journal: HashMap<String, u64> = HashMap::new();
     let mut window_methods: HashMap<String, u64> = HashMap::new();
-    let mut notes = [0u64; 12];
+    let mut notes = [0u64; 16];
     let mut pending: HashSet<u64> = HashSet::new();
     let mut orphans = 0u64;
     let (mut calls, mut returns, mut records) = (0u64, 0u64, 0u64);
     let mut journal_bytes = 0u64;
     let mut unknown_views = 0u64;
-    // Windows: frames, the core counters at the window's start.
-    let mut windows: BTreeMap<u32, (Vec<Frame>, [u64; 4])> = BTreeMap::new();
+    let mut unknown_slots = 0u64;
+    let mut windows: BTreeMap<u32, (Vec<Frame>, [u64; 4], u64)> = BTreeMap::new();
+    let mut images: Vec<ImageRef> = Vec::new();
     let mut current: Option<(u32, Frame)> = None;
     let mut threads: HashSet<u32> = HashSet::new();
     let mut last_seq = 0u64;
     let mut order_breaks = 0u64;
-    let mut truncated = 0usize;
+    let mut first_time = None::<u64>;
 
-    f.seek(std::io::SeekFrom::Start(header as u64)).map_err(err)?;
-    let mut rd = std::io::BufReader::with_capacity(16 << 20, f);
-    let mut pos = header as u64;
-    let mut buf = Vec::new();
-    while pos < total {
-        let mut len = [0u8; 4];
-        if rd.read_exact(&mut len).is_err() {
-            truncated = (total - pos) as usize;
-            break;
-        }
-        let len = u32::from_le_bytes(len);
-        buf.resize(len as usize, 0);
-        if rd.read_exact(&mut buf).is_err() {
-            truncated = (total - pos) as usize;
-            break;
-        }
-        pos += 4 + u64::from(len);
-        let body = &buf[..];
+    while let Some((size, rec)) = rd.next() {
         records += 1;
-        let size = 4 + len as u64;
-        let mut r = Cursor { b: body, at: 0 };
-        let kind = r.u8().ok_or("empty record")?;
+        let rec = match rec {
+            Ok(r) => r,
+            Err(e) => {
+                unread_total += 1;
+                *unread.entry(e).or_default() += 1;
+                journal_bytes += size;
+                continue;
+            }
+        };
         let mut in_window = false;
-        match kind {
-            R_CALL => {
+        let is_return = matches!(rec, Record::Return(_));
+        match rec {
+            Record::Call(call) => {
                 calls += 1;
-                let parsed = (|| {
-                    let seq = r.u64()?;
-                    let thread = r.u32()?;
-                    let table = r.u16()?;
-                    let slot = r.u16()?;
-                    let ix = r.u16()?;
-                    let flags = r.u8()?;
-                    let nargs = r.u8()? as usize;
-                    let args: Vec<u64> = (0..nargs).map(|_| r.u64()).collect::<Option<_>>()?;
-                    let nblobs = r.u16()? as usize;
-                    let mut all = Vec::with_capacity(nblobs);
-                    for _ in 0..nblobs {
-                        let tag = r.u16()?;
-                        let len = r.u32()? as usize;
-                        all.push((tag, r.take(len)?));
-                    }
-                    r.done().then_some((seq, thread, table, slot, ix, flags, args, all))
-                })();
-                let Some((seq, thread, table, slot, ix, flags, args, all)) = parsed else {
-                    unread_total += 1;
-                    *unread.entry("(call record cut short)".into()).or_default() += 1;
-                    continue;
-                };
-                threads.insert(thread);
-                if seq <= last_seq {
+                threads.insert(call.thread);
+                if call.seq <= last_seq {
                     order_breaks += 1;
                 }
-                last_seq = seq;
-                pending.insert(seq);
-                in_window = flags & schema::FLAG_WINDOW != 0;
-                let family = tables.get(table as usize).map_or("?", |t| t.0.as_str());
-                let entry = methods.get(ix as usize);
-                let name = entry.map_or_else(|| format!("{family}[{slot}]"), |e| e.0.clone());
+                last_seq = call.seq;
+                pending.insert(call.seq);
+                in_window = call.in_window();
+                let name = rd.name(&call);
+                let family = rd.tables.get(call.table as usize).map_or("?", |t| t.family.as_str()).to_owned();
                 if in_window {
                     *window_methods.entry(name.clone()).or_default() += 1;
                     if let Some((_, f)) = current.as_mut() {
                         f.calls += 1;
-                        let list = tables.get(table as usize).is_some_and(|t| t.2 == crate::object::LIST as u8);
-                        if list {
+                        if rd.tables.get(call.table as usize).is_some_and(|t| t.kind == crate::object::LIST as u8) {
                             f.list_calls += 1;
                         }
                     }
                 } else {
                     *journal.entry(name.clone()).or_default() += 1;
                 }
-                let result = match entry.and_then(|e| e.1) {
+                let flags = call.flags;
+                let result = match rd.method(&call) {
                     _ if flags & schema::FLAG_MISSING != 0 => {
-                        Err(format!("{family}[{slot}]: a slot the core has not written"))
+                        Err(format!("{family}[{}]: a slot the core has not written", call.slot))
                     }
                     _ if flags & schema::FLAG_NO_SCHEMA != 0 => {
-                        Err(format!("{family}[{slot}]: a method of the core without a schema"))
+                        Err(format!("{family}[{}]: a method of the core without a schema", call.slot))
                     }
-                    None => Err(match entry {
-                        Some(e) => format!("{}: not in this build's schema", e.0),
-                        None => format!("{family}[{slot}]: no method"),
-                    }),
+                    None => Err(format!("{name}: not in this build's schema")),
                     Some(m) => {
+                        let all = call.blobs.iter().map(|(t, b)| (*t, b.as_slice())).collect();
                         let mut blobs = Blobs { all, next: 0, flags, unknown_views: 0 };
-                        let r = check(m, &args, &mut blobs).map_err(|e| format!("{}: {e}", m.key()));
+                        let r = check(m, &call.args, &mut blobs).map_err(|e| format!("{}: {e}", m.key()));
                         unknown_views += blobs.unknown_views;
                         r.and_then(|()| {
                             if flags & schema::FLAG_STREAM_UNKNOWN != 0 {
@@ -423,72 +1160,24 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
                     *unread.entry(reason).or_default() += 1;
                 }
             }
-            R_RETURN => {
+            Record::Return(ret) => {
                 returns += 1;
-                let parsed = (|| {
-                    let seq = r.u64()?;
-                    let _rax = r.u64()?;
-                    let nouts = r.u8()? as usize;
-                    for _ in 0..nouts {
-                        r.u8()?;
-                        r.u64()?;
-                    }
-                    let nblobs = r.u16()? as usize;
-                    for _ in 0..nblobs {
-                        r.u16()?;
-                        let len = r.u32()? as usize;
-                        r.take(len)?;
-                    }
-                    r.done().then_some(seq)
-                })();
-                match parsed {
-                    Some(seq) => {
-                        if !pending.remove(&seq) {
-                            orphans += 1;
-                        }
-                    }
-                    None => {
-                        unread_total += 1;
-                        *unread.entry("(return record cut short)".into()).or_default() += 1;
-                    }
+                if !pending.remove(&ret.seq) {
+                    orphans += 1;
                 }
             }
-            R_NOTE => {
-                let parsed = (|| {
-                    let _seq = r.u64()?;
-                    let _thread = r.u32()?;
-                    let kind = r.u8()?;
-                    for _ in 0..4 {
-                        r.u64()?;
-                    }
-                    r.done().then_some(kind)
-                })();
-                match parsed {
-                    Some(k) => notes[(k as usize).min(11)] += 1,
-                    None => *unread.entry("(note record cut short)".into()).or_default() += 1,
-                }
-            }
-            R_MARK => {
-                let parsed = (|| {
-                    let _seq = r.u64()?;
-                    let kind = r.u8()?;
-                    let window = r.u32()?;
-                    let _frame = r.u32()?;
-                    let core = [r.u64()?, r.u64()?, r.u64()?, r.u64()?];
-                    r.done().then_some((kind, window, core))
-                })();
-                let Some((kind, window, core)) = parsed else {
-                    *unread.entry("(marker record cut short)".into()).or_default() += 1;
-                    continue;
-                };
-                match kind {
+            Record::Note(n) => notes[(n.kind as usize).min(15)] += 1,
+            Record::Mark(m) => {
+                first_time.get_or_insert(m.time_ns);
+                match m.kind {
                     MARK_START => {
-                        windows.insert(window, (Vec::new(), core));
-                        current = Some((window, Frame::default()));
+                        windows.insert(m.window, (Vec::new(), m.core, m.time_ns));
+                        current = Some((m.window, Frame::default()));
                     }
                     MARK_PRESENT => {
                         if let Some((w, mut f)) = current.take() {
-                            f.core = core;
+                            f.core = m.core;
+                            f.time_ns = m.time_ns;
                             f.bytes += size;
                             windows.entry(w).or_default().0.push(f);
                             current = Some((w, Frame::default()));
@@ -499,43 +1188,62 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
                 }
                 continue;
             }
-            R_DIRTY => {
-                let parsed = (|| {
-                    let _seq = r.u64()?;
-                    let _w = r.u32()?;
-                    let _f = r.u32()?;
-                    let pages = r.u64()?;
-                    let parts = r.u64()?;
-                    r.done().then_some((pages, parts))
-                })();
-                if let (Some((pages, parts)), Some((_, f))) = (parsed, current.as_mut()) {
+            Record::Dirty(d) => {
+                if let Some((_, f)) = current.as_mut() {
                     f.submissions += 1;
-                    f.dirty_pages += pages;
-                    f.dirty_parts += parts;
+                    f.dirty_pages += d.pages;
+                    f.dirty_parts += d.parts;
                 }
                 in_window = true;
             }
-            other => {
-                *unread.entry(format!("(record of unknown type {other})")).or_default() += 1;
+            Record::Image(i) => {
+                images.push(i);
+                in_window = true;
+            }
+            Record::Writes(w) => {
+                if let Some((_, f)) = current.as_mut() {
+                    f.writes += 1;
+                    f.write_bytes += w.runs.iter().map(|r| r.1.len() as u64).sum::<u64>();
+                }
+                in_window = true;
+            }
+            Record::Slots(s) => {
+                let unknown = s.slots.iter().filter(|s| matches!(s.view, SlotView::Unknown(_))).count() as u64;
+                unknown_slots += unknown;
+                if let Some((_, f)) = current.as_mut() {
+                    f.slots += s.slots.len() as u64;
+                }
+                in_window = true;
+            }
+            Record::Unknown(t) => {
+                *unread.entry(format!("(record of unknown type {t})")).or_default() += 1;
             }
         }
         match current.as_mut() {
-            Some((_, f)) if in_window || kind == R_RETURN => f.bytes += size,
+            Some((_, f)) if in_window || is_return => f.bytes += size,
+            _ if in_window => {}
             _ => journal_bytes += size,
         }
     }
 
     let mut t = String::new();
-    let _ = writeln!(t, "title capture {} (format {version}): {:.1} MB, {records} records", file.display(), total as f64 / 1e6);
     let _ = writeln!(
         t,
-        "header {header} bytes: {} methods ({} known to this build), {} tables",
-        methods.len(),
-        methods.iter().filter(|m| m.1.is_some()).count(),
-        tables.len()
+        "title capture {} (format {}): {:.1} MB, {records} records",
+        rd.file.display(),
+        rd.version,
+        rd.total_bytes as f64 / 1e6
     );
-    if truncated > 0 {
-        let _ = writeln!(t, "the last {truncated} bytes are a record cut short (the run ended while writing): left out");
+    let _ = writeln!(
+        t,
+        "header {} bytes: {} methods ({} known to this build), {} tables",
+        rd.header_bytes,
+        rd.methods.len(),
+        rd.methods.iter().filter(|m| m.1.is_some()).count(),
+        rd.tables.len()
+    );
+    if rd.truncated > 0 {
+        let _ = writeln!(t, "the last {} bytes are a record cut short (the run ended while writing): left out", rd.truncated);
     }
     let _ = writeln!(
         t,
@@ -543,7 +1251,12 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
         pending.len(),
         threads.len()
     );
-    let _ = writeln!(t, "journal (outside windows): {:.1} MB", journal_bytes as f64 / 1e6);
+    let journal_secs = windows.values().next().map(|w| w.2).or(first_time).unwrap_or(0) as f64 / 1e9;
+    let _ = write!(t, "journal (outside windows): {:.1} MB", journal_bytes as f64 / 1e6);
+    if journal_secs > 0.0 {
+        let _ = write!(t, " ({:.2} MB/s up to the first window at {journal_secs:.1} s)", journal_bytes as f64 / 1e6 / journal_secs);
+    }
+    let _ = writeln!(t);
     let mut j: Vec<_> = journal.into_iter().collect();
     j.sort_by(|a, b| b.1.cmp(&a.1));
     for (name, n) in j.iter().take(25) {
@@ -555,17 +1268,82 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
     let _ = write!(t, "title memory notifications:");
     for (k, n) in notes.iter().enumerate().skip(1) {
         if *n > 0 {
-            let _ = write!(t, " {} {n};", NOTE_NAMES[k]);
+            let _ = write!(t, " {} {n};", NOTE_NAMES.get(k).copied().unwrap_or("?"));
         }
     }
     let _ = writeln!(t);
-    for (w, (frames, start)) in &windows {
+    for i in &images {
+        let _ = writeln!(t, "start image of window {}: {:.1} MB file, stall {:.1} ms", i.window, i.bytes as f64 / 1e6, i.stall_us as f64 / 1e3);
+        match image(&dir, i.window) {
+            Ok(img) => {
+                let _ = writeln!(
+                    t,
+                    "  idle {} (rounds {}, queued {}), core frame {}; {} reservations ({} pool), {} committed ranges, {} sections, {} views",
+                    img.info.idle,
+                    img.info.rounds,
+                    img.info.queued,
+                    img.info.core_frame,
+                    img.reservations.len(),
+                    img.reservations.iter().filter(|r| r.placeholder).count(),
+                    img.committed.len(),
+                    img.sections.len(),
+                    img.views.len()
+                );
+                for (origin, name) in [(ORIGIN_RESERVATION, "reservations"), (ORIGIN_OBJECT, "resource/heap memory"), (ORIGIN_VIEW, "page mappings")] {
+                    let cs: Vec<&Chunk> = img.chunks.iter().filter(|c| c.origin == origin).collect();
+                    let span: u64 = cs.iter().map(|c| u64::from(c.pages) * 4096).sum();
+                    let stored: u64 = cs.iter().map(|c| u64::from(c.stored) * 4096).sum();
+                    let _ = writeln!(t, "  memory from {name}: {} chunks, {:.1} MB spanned, {:.1} MB stored (not zero)", cs.len(), span as f64 / 1e6, stored as f64 / 1e6);
+                }
+                let mut kinds: BTreeMap<&str, u64> = BTreeMap::new();
+                for s in &img.slots {
+                    let k = match s.view {
+                        SlotView::Empty => "empty",
+                        SlotView::Constant { .. } => "constant",
+                        SlotView::Shader { .. } => "shader",
+                        SlotView::Unordered { .. } => "unordered",
+                        SlotView::Sampler(_) => "sampler",
+                        SlotView::ConsoleSampler(_) => "console sampler",
+                        SlotView::Placed { .. } => "placed",
+                        SlotView::RenderTarget { .. } => "render target",
+                        SlotView::DepthStencil { .. } => "depth",
+                        SlotView::Stale { .. } => "stale",
+                        SlotView::Unknown(_) => "UNKNOWN",
+                    };
+                    *kinds.entry(k).or_default() += 1;
+                }
+                let unknown = kinds.get("UNKNOWN").copied().unwrap_or(0);
+                unknown_slots += unknown;
+                let heap_slots: u64 = img.heaps.iter().map(|h| u64::from(h.count)).sum();
+                let _ = writeln!(
+                    t,
+                    "  descriptor heaps {} ({heap_slots} slots); slots written {}: {}",
+                    img.heaps.len(),
+                    img.slots.len(),
+                    kinds.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")
+                );
+                let _ = writeln!(t, "  fences {}, resources/heaps {}, unreadable ranges {}", img.fences.len(), img.objects.len(), img.skipped.len());
+                for s in img.skipped.iter().take(10) {
+                    let _ = writeln!(t, "    unreadable: {:.1} MB, reason {}", s.len as f64 / 1e6, s.reason);
+                }
+                if !img.unknown_chunks.is_empty() {
+                    let _ = writeln!(t, "  chunks this reader does not know: {:?}", img.unknown_chunks);
+                }
+            }
+            Err(e) => {
+                unread_total += 1;
+                *unread.entry(format!("start image: {e}")).or_default() += 1;
+            }
+        }
+    }
+    for (w, (frames, start, start_ns)) in &windows {
         let _ = writeln!(t, "window {w}: {} frames", frames.len());
         let _ = writeln!(
             t,
-            "  frame      calls  list-calls  core-recorded  core-translated   MB  submissions  dirty-64K  dirty-4K"
+            "  frame      calls  list-calls  core-recorded  core-translated   MB  submissions  dirty-64K  dirty-4K  write-points  cpu-write-MB  slots-changed  ms"
         );
         let mut last = *start;
+        let mut last_ns = *start_ns;
         for (k, f) in frames.iter().enumerate() {
             let delta = |i: usize, g: usize| {
                 if f.core[g] != last[g] || f.core[i] < last[i] {
@@ -576,7 +1354,7 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
             };
             let _ = writeln!(
                 t,
-                "  {:5} {:10} {:11} {:>14} {:>16} {:5.1} {:12} {:10} {:9}",
+                "  {:5} {:10} {:11} {:>14} {:>16} {:5.1} {:12} {:10} {:9} {:13} {:13.1} {:14} {:5.1}",
                 k + 1,
                 f.calls,
                 f.list_calls,
@@ -585,9 +1363,14 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
                 f.bytes as f64 / 1e6,
                 f.submissions,
                 f.dirty_pages,
-                f.dirty_parts
+                f.dirty_parts,
+                f.writes,
+                f.write_bytes as f64 / 1e6,
+                f.slots,
+                f.time_ns.saturating_sub(last_ns) as f64 / 1e6
             );
             last = f.core;
+            last_ns = f.time_ns;
         }
     }
     if !window_methods.is_empty() {
@@ -598,10 +1381,23 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
             let _ = writeln!(t, "  {n:10}  {name}");
         }
     }
+    match references(&dir) {
+        Ok(refs) => {
+            let _ = writeln!(t, "reference presents: {}", refs.len());
+            for r in &refs {
+                let png = dir.join("reference").join(format!("present-{:04}.png", r.n));
+                let _ = writeln!(t, "  {} frame {} {}x{} format {} png {}", r.n, r.frame, r.width, r.height, r.format, if png.exists() { "yes" } else { "no" });
+            }
+        }
+        Err(_) => {
+            let _ = writeln!(t, "reference presents: none");
+        }
+    }
     let _ = writeln!(t, "render target / depth views not known: {unknown_views}");
-    let _ = writeln!(t, "unread calls: {unread_total}");
+    let _ = writeln!(t, "descriptor slots of unknown encoding: {unknown_slots}");
+    let _ = writeln!(t, "unread records: {unread_total}");
     for (reason, n) in &unread {
         let _ = writeln!(t, "  {n:10}  {reason}");
     }
-    Ok(Dry { text: t, unread: unread_total })
+    Ok(Dry { text: t, unread: unread_total, unknown_slots })
 }

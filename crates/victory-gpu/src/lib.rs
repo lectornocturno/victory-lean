@@ -105,6 +105,27 @@ pub fn tap_export(slot: usize, f: usize) -> usize {
     }
 }
 
+/// For the title-side capture: the title's `XMemVirtualAlloc` returned
+/// `at` (null: refused) for these arguments; `no_base` if it passed no
+/// address.
+pub fn title_vm_reserved(at: usize, len: usize, kind: u32, protect: u32, flags: u64, no_base: bool) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if at != 0 {
+        let c = u64::from(kind) | u64::from(protect & 0x7fff_ffff) << 32 | u64::from(no_base) << 63;
+        tcapture::note(tcapture::Note::Reserved, at as u64, len as u64, c, flags);
+    }
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = (at, len, kind, protect, flags, no_base);
+}
+
+/// For the title-side capture: the title's own `VirtualFree`.
+pub fn title_vm_released(at: usize, len: usize, kind: u32) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    tcapture::note(tcapture::Note::Released, at as u64, len as u64, u64::from(kind), 0);
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = (at, len, kind);
+}
+
 #[cfg(windows)]
 pub use host::on_failure;
 #[cfg(all(windows, feature = "diagnostics"))]

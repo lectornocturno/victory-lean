@@ -24,6 +24,7 @@
 
 pub mod read;
 pub mod schema;
+pub mod slot;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -42,8 +43,10 @@ const SLOTS: usize = 160;
 const TABLES: usize = 32;
 const STUBS: usize = SLOTS * TABLES;
 
-pub const MAGIC: &[u8; 8] = b"VTCAP001";
-pub const VERSION: u32 = 1;
+pub const MAGIC: &[u8; 8] = b"VTCAP002";
+pub const VERSION: u32 = 2;
+/// A window's start image, `image-<window>.bin`.
+pub const IMAGE_MAGIC: &[u8; 8] = b"VTIMG001";
 
 /// Record types.
 pub const R_CALL: u8 = 1;
@@ -51,6 +54,21 @@ pub const R_RETURN: u8 = 2;
 pub const R_NOTE: u8 = 3;
 pub const R_MARK: u8 = 4;
 pub const R_DIRTY: u8 = 5;
+/// The start image was written.
+pub const R_IMAGE: u8 = 6;
+/// Title CPU writes before a submission or CPU fence signal.
+pub const R_WRITES: u8 = 7;
+/// Descriptor slots the title changed by CPU, decoded.
+pub const R_SLOTS: u8 = 8;
+
+/// Outs the recorder adds to a return record: a resource's GPU address
+/// (creates), a fence value's address (`CreateFence`).
+pub const OUT_GPU_ADDRESS: u8 = 0xfe;
+pub const OUT_FENCE_ADDRESS: u8 = 0xfd;
+
+/// What an `R_WRITES` record comes before.
+pub const WHY_SUBMIT: u8 = 1;
+pub const WHY_SIGNAL: u8 = 2;
 
 /// Marker kinds.
 pub const MARK_START: u8 = 1;
@@ -72,8 +90,14 @@ pub enum Note {
     View,
     KernelWriting,
     KernelWillWrite,
+    /// `XMemVirtualAlloc` done: at (its result), len, the title's kind in
+    /// the low 32 bits and protect in the high (bit 63: the title passed no
+    /// address), flags.
+    Reserved,
+    /// The title's `VirtualFree`: at, len, kind.
+    Released,
 }
-pub const NOTE_NAMES: [&str; 12] = [
+pub const NOTE_NAMES: [&str; 14] = [
     "?",
     "allocated",
     "freeing",
@@ -86,6 +110,8 @@ pub const NOTE_NAMES: [&str; 12] = [
     "view",
     "kernel writing",
     "kernel will write",
+    "reserved",
+    "released",
 ];
 
 /// Whether the capture is on (`VICTORY_TCAPTURE`).
