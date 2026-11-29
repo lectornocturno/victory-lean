@@ -2622,7 +2622,9 @@ impl Shadow {
     }
 
     /// Whether the memory behind the copy turned out not to be write-watched:
-    /// every refresh then copies its whole range.
+    /// every refresh then copies its whole range. (Only `crate::host`'s
+    /// tests ask now.) // LEAN-SWEEP
+    #[cfg(test)]
     pub(crate) fn unwatched(&self) -> bool {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
