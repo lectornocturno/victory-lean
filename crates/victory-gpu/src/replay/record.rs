@@ -55,33 +55,11 @@ pub enum At {
 }
 
 impl Settings {
-    /// From `VICTORY_RECORD`, `VICTORY_RECORD_AT` (seconds, or `f<frame>`),
-    /// `VICTORY_RECORD_FRAMES` and `VICTORY_RECORD_ALWAYS=1`.
+    /// From `VICTORY_RECORD`: one frame, when a file named `go` appears in
+    /// the folder, lists recorded once a capture is near.
     pub fn from_env() -> Option<Settings> {
         let folder = PathBuf::from(std::env::var_os("VICTORY_RECORD").filter(|v| !v.is_empty())?);
-        let at = parse_at(&std::env::var("VICTORY_RECORD_AT").unwrap_or_default());
-        let frames = std::env::var("VICTORY_RECORD_FRAMES")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1);
-        let always = std::env::var_os("VICTORY_RECORD_ALWAYS").is_some_and(|v| v == "1");
-        Some(Settings {
-            folder,
-            at,
-            frames: std::cmp::max(frames, 1),
-            always,
-        })
-    }
-}
-
-fn parse_at(text: &str) -> At {
-    let text = text.trim();
-    if let Some(frame) = text.strip_prefix('f').and_then(|n| n.parse().ok()) {
-        return At::Frame(frame);
-    }
-    match text.parse::<f64>() {
-        Ok(s) => At::Seconds(s),
-        Err(_) => At::Trigger,
+        Some(Settings { folder, at: At::Trigger, frames: 1, always: false })
     }
 }
 
@@ -2733,15 +2711,6 @@ const _: () = assert!(ALL == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn when_to_record() {
-        assert_eq!(parse_at("120"), At::Seconds(120.0));
-        assert_eq!(parse_at(" 1.5 "), At::Seconds(1.5));
-        assert_eq!(parse_at("f900"), At::Frame(900));
-        assert_eq!(parse_at(""), At::Trigger);
-        assert_eq!(parse_at("later"), At::Trigger);
-    }
 
     #[test]
     fn descriptor_heaps_are_found_by_address() {

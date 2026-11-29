@@ -4,8 +4,6 @@
 //! replaced between them, and textures that share memory. It runs without
 //! the recorder, then with it, then one frame of it is replayed; every
 //! picture and buffer must be the same.
-//!
-//! `VICTORY_TEST_D3D_DEBUG=1` runs it under the debug layer.
 #![cfg(all(windows, feature = "diagnostics"))]
 
 use std::mem::ManuallyDrop;
@@ -1595,15 +1593,9 @@ fn check(player: &mut Player, options: &Options, expected: &Outcome, what: &str)
 
 #[test]
 fn a_frame_is_recorded_and_replayed() {
-    let debug = std::env::var_os("VICTORY_TEST_D3D_DEBUG").is_some();
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: plain creation.
     unsafe {
-        if debug {
-            let mut layer: Option<ID3D12Debug> = None;
-            D3D12GetDebugInterface(&mut layer).unwrap();
-            layer.unwrap().EnableDebugLayer();
-        }
         let _ = D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device);
     }
     let Some(device) = device else {
@@ -1832,28 +1824,4 @@ fn a_frame_is_recorded_and_replayed() {
     assert_eq!(both.len(), 2);
     assert!(both.iter().all(|(_, r)| r.picture.unwrap().1));
     assert!(folder.join("replay.png").exists() && folder.join("replay-unchanged.png").exists());
-    if debug {
-        let q = device.cast::<ID3D12InfoQueue>().unwrap();
-        // SAFETY: plain queries; messages read into buffers of their size.
-        unsafe {
-            for i in 0..q.GetNumStoredMessages() {
-                let mut size = 0;
-                let _ = q.GetMessage(i, None, &mut size);
-                let mut buffer = vec![0u64; size.div_ceil(8)];
-                let m = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
-                if q.GetMessage(i, Some(m), &mut size).is_ok()
-                    && (*m).Severity.0 <= D3D12_MESSAGE_SEVERITY_WARNING.0
-                {
-                    let text =
-                        std::slice::from_raw_parts((*m).pDescription, (*m).DescriptionByteLength);
-                    println!(
-                        "D3D12 {} {}: {}",
-                        (*m).Severity.0,
-                        (*m).ID.0,
-                        String::from_utf8_lossy(text)
-                    );
-                }
-            }
-        }
-    }
 }
