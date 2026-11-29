@@ -468,6 +468,8 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::tcapture::card_wrote(at, len);
     let mut j = journal_mut();
     if !j.kept || len == 0 {
         return;
@@ -1205,6 +1207,10 @@ impl std::hash::Hasher for PageHash {
 /// Returns the note's number, and for each 64 KiB block noted the number of
 /// the block's last write before (0: none is known).
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
+    #[cfg(feature = "diagnostics")]
+    for &(at, len) in spans {
+        crate::tcapture::card_wrote(at, len);
+    }
     let mut before = Vec::with_capacity(spans.len());
     let noted;
     // The same pages at other addresses: copies of the memory there have not

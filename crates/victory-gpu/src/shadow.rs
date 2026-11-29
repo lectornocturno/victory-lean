@@ -1707,6 +1707,8 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
 /// memory going back in time now and then: runs pool1, blame1 and seriess2
 /// ended in the title decoding garbage.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    #[cfg(feature = "diagnostics")]
+    crate::tcapture::card_wrote(at, title.len());
     crate::watch::writing(at, title.len());
     crate::safecopy::install();
     PUT[0].fetch_add(1, Ordering::Relaxed);
@@ -2435,6 +2437,8 @@ impl Shadow {
             }
         }
         for (from, to) in joined {
+            #[cfg(feature = "diagnostics")]
+            crate::tcapture::card_wrote(from, to - from);
             crate::watch::writing(from, to - from);
         }
     }

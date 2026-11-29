@@ -55,13 +55,14 @@ Reader: `victory_gpu::tcapture::read` (`victory_hle::tcapture::read`): `open(dir
 
 | type | body after seq | meaning |
 |---|---|---|
-| 1 CALL | thread u32, table u16, slot u16, method u16, flags u8, nargs u8, args u64[], nblobs u16, (tag u16, len u32, bytes)[] | as M1 (`schema.rs`); `CreateDescriptorHeap` copies 32 B (description + placement) |
+| 1 CALL | thread u32, table u16, slot u16, method u16, flags u8, nargs u8, args u64[], nblobs u16, (tag u16, len u32, bytes)[] | as M1 (`schema.rs`); `CreateDescriptorHeap` copies 32 B (description + placement); `PresentX` planes 72 B each (retail layout) |
 | 2 RETURN | (no seq: the call's) rax u64, nouts u8, (arg u8, value u64)[], blobs | out `0xfe` = GPU address of a resource made, `0xfd` = fence value address |
 | 3 NOTE | thread u32, kind u8, a..d u64 | `Note` in `tcapture.rs`; 12 `reserved` = every `XMemVirtualAlloc` (pool placeholders too): at, len, kind / protect (bit 63: no address passed), flags; 13 `released` = the title's `VirtualFree` |
 | 4 MARK | kind u8, window u32, frame u32, core u64[4], time_ns u64, core_frame u64 | start / present / end of a window |
 | 5 DIRTY | window u32, frame u32, pages u64, parts u64 | the core's own count (M1), before each submission |
 | 6 IMAGE | window u32, bytes u64, stall_us u64 | `image-<w>.bin` written; comes right after MARK start |
 | 7 WRITES | call_seq u64, thread u32, window u32, frame u32, why u8 (1 submit, 2 CPU fence signal), n u32, (address u64, len u32, bytes)[] | title memory that changed since the last point, whole 4 KiB pages; apply before call `call_seq` |
+| 9 CARD | call_seq u64, thread u32, window u32, frame u32, n u32, (address u64, len u64)[] | title memory the old core put card results into since the last point (landings, copies back), before that point's WRITES: WRITES pages overlapping it hold the recorded card's results |
 | 8 SLOTS | call_seq u64, thread u32, window u32, frame u32, n u32, slot records | descriptor slots changed by title CPU code, decoded; write before `call_seq` |
 
 Slot record (`slot.rs`): handle u64, kind u8, payload: 1 CBV (address u64, size u32), 2 SRV (resource u64, has u8, desc

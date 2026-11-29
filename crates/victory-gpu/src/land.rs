@@ -519,6 +519,8 @@ pub(crate) unsafe fn piece(
         let last = differing.iter().rposition(|&d| d).unwrap_or(first);
         let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
         let opening = crate::clock::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        crate::tcapture::card_wrote(from, to - from);
         crate::watch::writing(from, to - from);
         spent(stat::NOTES, opening);
     }
