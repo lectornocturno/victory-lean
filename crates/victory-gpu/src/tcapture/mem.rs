@@ -119,11 +119,26 @@ impl Model {
         }
     }
 
+    /// Takes `[at, at + len)` out of the page mappings, in place (a run
+    /// sees hundreds of thousands of them).
     fn unmap(&mut self, at: u64, len: u64) {
-        let mut m: BTreeMap<u64, (u64, (u64, u64))> =
-            std::mem::take(&mut self.views).into_iter().map(|(s, (l, sec, off))| (s, (l, (sec, off)))).collect();
-        cut(&mut m, at, len, |(sec, off), by| (sec, off + by));
-        self.views = m.into_iter().map(|(s, (l, (sec, off)))| (s, (l, sec, off))).collect();
+        let end = at.saturating_add(len);
+        let mut hit = Vec::new();
+        if let Some((&s, &(l, _, _))) = self.views.range(..at).next_back()
+            && s + l > at
+        {
+            hit.push(s);
+        }
+        hit.extend(self.views.range(at..end).map(|(&s, _)| s));
+        for s in hit {
+            let (l, section, offset) = self.views.remove(&s).unwrap();
+            if s < at {
+                self.views.insert(s, (at - s, section, offset));
+            }
+            if s + l > end {
+                self.views.insert(end, (s + l - end, section, offset + (end - s)));
+            }
+        }
     }
 }
 
