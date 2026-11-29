@@ -63,10 +63,7 @@ impl Drop for Frozen {
     }
 }
 
-/// How long threads stay held at most.
-const MOST: std::time::Duration = std::time::Duration::from_secs(4);
-
-/// The watchdog: the threads held now and when they were.
+/// The watchdog: the threads held now, until when at most.
 type Watch = (Mutex<Option<(std::sync::Arc<Mutex<Vec<usize>>>, std::time::Instant)>>, std::sync::Condvar);
 
 fn watchdog() -> &'static Watch {
@@ -79,8 +76,8 @@ fn watchdog() -> &'static Watch {
                 let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     let wait = match g.as_ref() {
-                        Some((held, since)) => {
-                            let left = MOST.saturating_sub(since.elapsed());
+                        Some((held, until)) => {
+                            let left = until.saturating_duration_since(std::time::Instant::now());
                             if left.is_zero() {
                                 let n = resume_all(held);
                                 *g = None;
@@ -164,8 +161,9 @@ fn is_title(id: u32, thread: HANDLE, images: &[(usize, usize)]) -> bool {
 }
 
 /// Suspends every title thread but the caller where it runs title code
-/// (see the module's comment). Resumed when the result is dropped.
-pub fn freeze_title() -> Frozen {
+/// (see the module's comment). Resumed when the result is dropped, or by
+/// the watchdog after `most`.
+pub fn freeze_title(most: std::time::Duration) -> Frozen {
     const ROUNDS: u32 = 20;
     let images = crate::threads::image_ranges();
     let _ = modules();
@@ -236,7 +234,7 @@ pub fn freeze_title() -> Frozen {
     }
     frozen.counts[1] = pending.len() as u32;
     *frozen.held.lock().unwrap_or_else(|e| e.into_inner()) = held;
-    *watch.lock().unwrap_or_else(|e| e.into_inner()) = Some((frozen.held.clone(), std::time::Instant::now()));
+    *watch.lock().unwrap_or_else(|e| e.into_inner()) = Some((frozen.held.clone(), std::time::Instant::now() + most));
     cv.notify_all();
     frozen.outside = outside;
     frozen

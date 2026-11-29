@@ -719,7 +719,9 @@ fn at_point(cap: &Capture, why: u8) -> Vec<Vec<u8>> {
     // Every other title thread held still from here until the call is done
     // and the card has read what it reads (`after`): what is written down
     // is what the card reads.
-    let frozen = crate::freeze_title();
+    // (A point's hashing and drain take well under this; past it a held
+    // thread is what the drain waits for, and the watchdog lets them go.)
+    let frozen = crate::freeze_title(4_000);
     let counts = frozen.as_ref().map_or([0; 3], |f| f.1);
     if let Some((f, _)) = frozen {
         HELD.with(|h| *h.borrow_mut() = Some((f, began)));
@@ -1512,7 +1514,8 @@ fn begin_window(cap: &Capture) {
         rounds,
         queued,
     };
-    let frozen = crate::freeze_title();
+    // (Writing the image takes several seconds.)
+    let frozen = crate::freeze_title(60_000);
     let image = {
         let mut seen = lock(&cap.seen);
         let _reading = crate::watch::title_memory_reading();

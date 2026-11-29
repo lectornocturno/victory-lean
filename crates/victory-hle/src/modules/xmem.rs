@@ -1501,11 +1501,11 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
 
 /// The title-side capture's freezer ([`victory_gpu::TitleFreezer`]).
 #[cfg(feature = "diagnostics")]
-fn freeze_title() -> (Box<dyn std::any::Any + Send>, [u32; 3]) {
+fn freeze_title(most_ms: u64) -> (Box<dyn std::any::Any + Send>, [u32; 3]) {
     struct Held(victory_loader::Frozen);
     // SAFETY: thread handles, used from any thread.
     unsafe impl Send for Held {}
-    let f = victory_loader::freeze_title();
+    let f = victory_loader::freeze_title(std::time::Duration::from_millis(most_ms));
     let counts = f.counts;
     (Box::new(Held(f)), counts)
 }
