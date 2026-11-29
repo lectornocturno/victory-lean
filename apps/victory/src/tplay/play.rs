@@ -185,6 +185,7 @@ struct Counts {
     slots_written: u64,
     slots_skipped: BTreeMap<String, u64>,
     writes_applied: u64,
+    write_refused: u64,
     write_bytes: u64,
     memory_failures: u64,
 }
@@ -210,6 +211,8 @@ struct Player {
     sections: HashMap<u64, Vec<usize>>,
     /// Title memory: allocations and pools (start, end).
     title: Vec<(u64, u64)>,
+    /// What the player did reserve of it (start, end).
+    held: Vec<(u64, u64)>,
     /// From the first pass: a descriptor heap's start, by its creating
     /// call's sequence number.
     heap_start: HashMap<u64, u64>,
@@ -797,15 +800,25 @@ impl Player {
             return;
         }
         let ok = match kind {
-            1 if !self.reserved_notes => xmem::player_reserve(v[0] as usize, v[1] as usize),
+            1 if !self.reserved_notes => {
+                let ok = xmem::player_reserve(v[0] as usize, v[1] as usize);
+                if ok {
+                    self.held.push((v[0], v[0] + v[1]));
+                }
+                ok
+            }
             // Every reservation (format 2): pools as placeholders, the rest
             // committed (a commit in a reservation commits again).
             12 if v[2] as u32 & 0x4000 == 0 => {
-                if placeholder(v[2] as u32) {
+                let ok = if placeholder(v[2] as u32) {
                     v[2] >> 63 == 0 || xmem::player_pool(v[0] as usize, v[1] as usize)
                 } else {
                     xmem::player_reserve(v[0] as usize, v[1] as usize)
+                };
+                if ok {
+                    self.held.push((v[0], v[0] + v[1]));
                 }
+                ok
             }
             7 => {
                 let mut n = (v[1] / PAGE) as usize;
@@ -863,7 +876,9 @@ impl Player {
             let origin = img.chunks[i].origin;
             for (at, b) in img.chunk_runs(i).map_err(anyhow::Error::msg)? {
                 let to = if origin == read::ORIGIN_OBJECT { self.tr(at) } else { at };
-                if origin == read::ORIGIN_OBJECT && to == at && !self.in_title(at, b.len() as u64) {
+                let len = b.len() as u64;
+                let held = self.held.iter().any(|&(s, e)| to >= s && to + len <= e);
+                if (origin == read::ORIGIN_OBJECT && to == at && !self.in_title(at, len)) || (to == at && !held) {
                     refused += 1;
                     continue;
                 }
@@ -886,7 +901,7 @@ impl Player {
             self.write_slot(slot);
         }
         println!(
-            "start image {w}: {:.1} MB of memory ({refused} runs of objects not made), {fences} fences, {} heaps, {slots} slots ({} written), {} skipped ranges",
+            "start image {w}: {:.1} MB of memory ({refused} runs not written: not held by the player), {fences} fences, {} heaps, {slots} slots ({} written), {} skipped ranges",
             bytes as f64 / 1e6,
             img.heaps.len(),
             self.counts.slots_written,
@@ -901,6 +916,11 @@ impl Player {
             Record::Writes(w) => {
                 for (at, b) in w.runs {
                     let to = self.tr(at);
+                    let len = b.len() as u64;
+                    if to == at && !self.held.iter().any(|&(s, e)| to >= s && to + len <= e) {
+                        self.counts.write_refused += 1;
+                        continue;
+                    }
                     // SAFETY: title memory (or upload memory of the core)
                     // the title wrote at this point of the run.
                     unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), to as *mut u8, b.len()) };
@@ -939,7 +959,7 @@ impl Player {
         match &slot.view {
             SlotView::Empty => return self.slot_skip("empty (left as the image has it)"),
             SlotView::Stale { .. } => return self.slot_skip("stale (a released resource)"),
-            SlotView::Unknown(_) => return self.slot_skip("unknown encoding"),
+            SlotView::Unknown(_) => return self.slot_skip("unknown (null for the old core: left as the image has it)"),
             SlotView::Constant { address, size } => {
                 let a = self.tr(*address);
                 let p = words(&[a as u32, (a >> 32) as u32, *size, 0], 0);
@@ -1095,6 +1115,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     let mut rd = read::open(&o.capture).map_err(anyhow::Error::msg)?;
     let mut p = Player {
         methods: std::mem::take(&mut rd.methods),
+        held: Vec::new(),
         device: 0,
         reserved_notes: first.reserved_notes,
         before: HashMap::new(),
@@ -1119,6 +1140,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     for &(s, e) in first.pools.iter().filter(|_| !first.reserved_notes) {
         if xmem::player_pool(s as usize, (e - s) as usize) {
             pools_ok += 1;
+            p.held.push((s, e));
         }
     }
     println!(
@@ -1225,7 +1247,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     let _ = writeln!(s, "device errors\t{errors}");
     let _ = writeln!(s, "memory failures\t{}", p.counts.memory_failures);
     let _ = writeln!(s, "start image ms\t{t_image}");
-    let _ = writeln!(s, "CPU writes applied\t{} ({:.1} MB)", p.counts.writes_applied, p.counts.write_bytes as f64 / 1e6);
+    let _ = writeln!(s, "CPU writes applied\t{} ({:.1} MB; {} runs outside memory the player holds)", p.counts.writes_applied, p.counts.write_bytes as f64 / 1e6, p.counts.write_refused);
     let _ = writeln!(s, "descriptor slots written\t{}", p.counts.slots_written);
     for (k, n) in &p.counts.slots_skipped {
         let _ = writeln!(s, "  slots skipped {n:10}  {k}");
