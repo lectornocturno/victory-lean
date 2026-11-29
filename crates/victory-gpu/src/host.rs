@@ -5344,7 +5344,7 @@ impl Host {
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
         // One write-watch asking for everything the submission refreshes
-        // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
+        // ([`crate::watch::once`]): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
             let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
             for list in runs {
@@ -7207,9 +7207,9 @@ fn split_line(frames: f64) {
         "preparing per frame, the submitting thread: {:.1} ms asking the write watch ({:.1} of them finding what to ask), {:.1} putting the title's bytes under flights' \
          writes, {:.1} in the lists' steps (refreshes {:.1} in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on \
          several threads, {:.1} one at a time in {:.0} before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies in the \
-         card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the submission lock, {:.1} \
+         card's memory, {:.1} sending the lists; ahead of these {:.1} waiting for the submission lock, {:.1} \
          planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is swept; at the end {:.1} waiting \
-         for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms (VICTORY_ASK_EARLY)",
+         for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms",
         ms[0],
         ms[8],
         ms[1],
@@ -7225,7 +7225,6 @@ fn split_line(frames: f64) {
         ms[3],
         ms[4],
         ms[5],
-        if crate::watch::light() { "on" } else { "off" },
         ms[11],
         ms[12],
         ms[13],
@@ -7239,7 +7238,7 @@ fn split_line(frames: f64) {
          written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
          bits, {:.0} by the guards whole, {:.0} block by block; {:.0} blocks made read-only, {:.0} opened by ourselves; {:.1} ms \
          waiting for the guards, {:.1} ms changing protections; pages taken for the card: {:.1} MB compared, {:.1} MB of them \
-         as they were, {:.1} MB to go up in {:.0} runs (VICTORY_SEND_CHANGED)",
+         as they were, {:.1} MB to go up in {:.0} runs",
         a[0],
         a[1] / 1024.0,
         a[11] / 1e6,
@@ -7260,7 +7259,7 @@ fn split_line(frames: f64) {
     );
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
-         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close",
+         first two beside the recording, {:.1} ms waited for at the lists' close",
         h[0],
         h[1],
         h[2],
@@ -7269,49 +7268,20 @@ fn split_line(frames: f64) {
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,
-/// a copy to a thread (`VICTORY_WIDE_REFRESH=0` disables it; `=1` forces it).
+/// a copy to a thread: with four or more logical processors.
 ///
 /// A submission brings some sixty copies up to date, one after the other
 /// on the submitting thread: for each, the pages the title wrote are asked
 /// for and read through the kernel into the copy. That is the frame line's
 /// "copies", 45-50 ms a frame, and the copies have nothing to do with one
 /// another: each refresh writes its own copy and its own notes, and reads
-/// title memory. With the switch the copies of a flush (four or more) are
+/// title memory. On, the copies of a flush (four or more) are
 /// spread over the threads kept for the snapshots (`crate::shadow::wide`).
 /// The write-watch journal and the guards are behind their own locks, as
 /// they are for the title's threads.
 fn wide_refresh() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        wide_refresh_enabled(
-            std::env::var("VICTORY_WIDE_REFRESH").ok().as_deref(),
-            std::thread::available_parallelism().ok().map(|n| n.get()),
-        )
-    })
-}
-
-fn wide_refresh_enabled(setting: Option<&str>, logical_cpus: Option<usize>) -> bool {
-    match setting {
-        Some("1") => true,
-        Some("0") => false,
-        _ => logical_cpus.is_some_and(|n| n >= 4),
-    }
-}
-
-#[cfg(test)]
-mod wide_refresh_tests {
-    use super::wide_refresh_enabled;
-
-    #[test]
-    fn parallel_refresh_is_default_on_multicore_and_can_be_overridden() {
-        assert!(wide_refresh_enabled(None, Some(4)));
-        assert!(wide_refresh_enabled(None, Some(16)));
-        assert!(!wide_refresh_enabled(None, Some(2)));
-        assert!(!wide_refresh_enabled(None, None));
-        assert!(wide_refresh_enabled(Some("1"), Some(1)));
-        assert!(!wide_refresh_enabled(Some("0"), Some(16)));
-        assert!(wide_refresh_enabled(Some("auto"), Some(4)));
-    }
+    *ON.get_or_init(|| std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4))
 }
 
 /// A submission's refreshes not done yet, merged per buffer copy into the
@@ -7349,21 +7319,19 @@ struct Batch {
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
-/// date together, on several threads, ahead of its steps
-/// (`VICTORY_REFRESH_AHEAD=0`: each before the step that gives it to them).
+/// date together, on several threads, ahead of its steps.
 ///
 /// 580 copies a frame, one after the other on the submitting thread, 3.4 to
 /// 6.5 ms (session play-1125-0203).
 fn ahead_of_writes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_AHEAD").is_none_or(|v| v != "0") && wide_refresh() && crate::watch::light())
+    *ON.get_or_init(|| wide_refresh() && crate::watch::light())
 }
 
 /// Whether everything a submission refreshes is brought up to date in one go,
-/// on several threads, ahead of its steps (`VICTORY_REFRESH_FRONT=1`, and with
-/// `VICTORY_JOIN_PARTS`, which needs it; else in groups where the steps ask
-/// for it). Measured on its own at nothing (run submit-1: refreshes 17.1 ms a
-/// frame without, 18.3 with).
+/// on several threads, ahead of its steps (with `VICTORY_JOIN_PARTS`, which
+/// needs it; else in groups where the steps ask for it). Measured on its own
+/// at nothing (run submit-1: refreshes 17.1 ms a frame without, 18.3 with).
 ///
 /// A submission's refreshes were done in up to five groups one after the other
 /// (the copies its shaders write, those between its steps, what is left),
@@ -7374,8 +7342,7 @@ fn ahead_of_writes() -> bool {
 /// title memory, and behind such a step everything is asked for again, as it
 /// was.
 fn refresh_front() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
+    ahead_of_writes() && joins_asked().0 > 1
 }
 
 /// Per copy what is refreshed in front of a submission's steps, as
@@ -7522,8 +7489,7 @@ mod written_spans_tests {
 }
 
 /// Whether the fills of a submission's upload memory are done together on
-/// several threads (`VICTORY_WIDE_FILLS=0`: one after the other, where the
-/// lists name them).
+/// several threads ([`wide_refresh`]).
 ///
 /// They are 7,000 to 12,000 a frame, some 500 bytes each, 5 ms of the
 /// submitting thread. Each reads title memory and writes memory of its own
@@ -7531,13 +7497,11 @@ mod written_spans_tests {
 /// next step that writes title memory or runs code of ours, and before the
 /// submission goes on from its steps.
 fn wide_fills() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_FILLS").is_none_or(|v| v != "0") && wide_refresh())
+    wide_refresh()
 }
 
 /// Whether a submission's textures are brought up to date on several
-/// threads (`VICTORY_WIDE_TEXTURES=0`: one after the other, where the lists
-/// name them, as before).
+/// threads ([`wide_refresh`]).
 ///
 /// They are read, hashed and, if they changed, detiled into their staging
 /// buffers: 5 ms a frame of the submitting thread, for some 16 MB. Each has
@@ -7549,8 +7513,7 @@ fn wide_fills() -> bool {
 /// an earlier list of the submission asked for, not behind it. The texture
 /// is then uploaded by a later list too, once more than needed.
 fn wide_textures() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_TEXTURES").is_none_or(|v| v != "0") && wide_refresh())
+    wide_refresh()
 }
 
 impl Batch {
@@ -7930,13 +7893,6 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // milliseconds a copy, and it was a seventh of the submitting thread's
     // time in gameplay (run 60: 71 of 500 looks). The kernel's copy below
     // says the same when it fails, so the question is only asked then.
-    // `VICTORY_COPY_ASK=1` asks first, as before.
-    static ASK: OnceLock<bool> = OnceLock::new();
-    let ask_first = title_dst
-        && *ASK.get_or_init(|| std::env::var_os("VICTORY_COPY_ASK").is_some_and(|v| v == "1"));
-    if ask_first && !crate::texture::committed(dst, len) {
-        return;
-    }
     if title_dst {
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
@@ -7955,7 +7911,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // The copy failed: a source page is not there, or the destination is
     // not all mapped. Then the destination stays as it is (the kernel may
     // have written its first pages).
-    if title_dst && !ask_first && !crate::texture::committed(dst, len) {
+    if title_dst && !crate::texture::committed(dst, len) {
         crate::watch::lost("a copy of the title's", dst as usize, len);
         return;
     }
@@ -8090,70 +8046,21 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if crate::safecopy::on() {
-        // SAFETY: the destination is mapped writable memory of `len` bytes;
-        // a source page that is not there fails the copy.
-        return unsafe { crate::safecopy::copy(dst, src, len) };
-    }
-    let mut done = 0;
-    // SAFETY: the destination is mapped writable memory of `len` bytes; the
-    // kernel checks the source.
-    unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 }
-}
-
-#[link(name = "ntdll", kind = "raw-dylib")]
-unsafe extern "system" {
-    /// The kernel's write into a process's memory, `(process, address,
-    /// bytes, length, written out)`: an NTSTATUS, negative when a page of
-    /// the range is not there or not writable. It changes no protection.
-    fn NtWriteVirtualMemory(
-        process: *mut std::ffi::c_void,
-        base: *mut std::ffi::c_void,
-        buffer: *const std::ffi::c_void,
-        size: usize,
-        written: *mut usize,
-    ) -> i32;
-}
-
-/// Whether title memory is written with the kernel's own call
-/// (`NtWriteVirtualMemory`) and not `WriteProcessMemory`, which first asks
-/// what the pages are (as `VirtualQuery` does: about 2 ms a call in the
-/// title's big pools, see [`copy_mapped`]): putting back what shaders wrote
-/// cost 1.2-1.9 s a frame for 430-800 pieces, 2 ms each whatever their size
-/// (run 24). On by default; `VICTORY_DIRECT_WRITES=0` writes as before.
-fn direct_writes() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_WRITES").is_none_or(|v| v != "0"))
+    // SAFETY: the destination is mapped writable memory of `len` bytes; a
+    // source page that is not there fails the copy (`on` installs what it
+    // rests on).
+    crate::safecopy::on() && unsafe { crate::safecopy::copy(dst, src, len) }
 }
 
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone.
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
-    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let direct = direct_writes();
     let since = crate::watch::changes();
     let write = |at: usize, n: usize| {
         let from = src.wrapping_add(at - dst as usize);
-        if crate::safecopy::on() {
-            // SAFETY: the source is ours; a destination page that is not
-            // there, or not writable, fails the copy.
-            return unsafe { crate::safecopy::copy(at as *mut u8, from, n) };
-        }
-        let mut done = 0;
-        if direct {
-            // SAFETY: as below; the kernel checks the destination and
-            // writes nothing it cannot (the caller opened its guards:
-            // `crate::watch::writing`).
-            return unsafe {
-                NtWriteVirtualMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) >= 0
-            };
-        }
-        // SAFETY: the source is our mapped host copy; the kernel checks the
-        // destination.
-        unsafe { WriteProcessMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) != 0 }
+        // SAFETY: the source is ours; a destination page that is not there,
+        // or not writable, fails the copy (`on` installs what it rests on).
+        crate::safecopy::on() && unsafe { crate::safecopy::copy(at as *mut u8, from, n) }
     };
     if len == 0 || write(dst as usize, len) {
         return;
@@ -8164,9 +8071,9 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
                 if write(at, n) {
                     return;
                 }
-                // The kernel's write (`VICTORY_SAFE_COPY=0`) fails where a
-                // refresh guarded the block again since the caller opened
-                // it; and any where the runtime was changing a mapping.
+                // The write fails where a refresh guarded the block again
+                // since the caller opened it; and any where the runtime was
+                // changing a mapping.
                 crate::watch::writing(at, n);
                 if !write(at, n) && !crate::watch::again_after_change(since, || write(at, n)) {
                     crate::watch::lost("a host copy's bytes", at, n);
@@ -9105,19 +9012,6 @@ impl Host {
     /// PC's memory shared with the card (where the system moves what does
     /// not fit on the card).
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
-        fn card_budget_cap() -> u64 {
-            static CAP: OnceLock<u64> = OnceLock::new();
-            *CAP.get_or_init(|| {
-                std::env::var("VICTORY_CARD_BUDGET_MB")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .filter(|&mb| mb > 0)
-                    .map_or(u64::MAX, |mb| {
-                        tracing::info!(mb, "VICTORY_CARD_BUDGET_MB: the card's budget is read as at most this");
-                        mb << 20
-                    })
-            })
-        }
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -9130,10 +9024,6 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
-        // `VICTORY_CARD_BUDGET_MB`: every rule that reads the budget sees at
-        // most this much (room recovery proofs: the limit binds without the
-        // city). The use stays the system's.
-        own.Budget = own.Budget.min(card_budget_cap());
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
@@ -9878,20 +9768,16 @@ mod refresh_tests {
     /// card's side of those that have one, hold what title memory holds, and
     /// title memory what was written last.
     ///
-    /// Into the first copy shaders write besides through a view nobody
-    /// declared, words the title does not write: nothing that goes up ever
-    /// puts an older value over those.
-    ///
     /// (It fails in the first rounds if `landed_beside` notes nothing, or
     /// only takes the block out of the guards' clean ones and leaves its bit,
-    /// or if a fault leaves the bit; in some thousand rounds,
-    /// `VICTORY_TEST_ROUNDS`, if what is landed is noted before it is in.)
+    /// or if a fault leaves the bit; in some thousand rounds if what is
+    /// landed is noted before it is in.)
     #[test]
     fn landings_title_writes_and_light_refreshes_at_once() {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         assert!(crate::safecopy::on());
         const LEN: usize = 24 * PAGE;
-        let rounds: usize = std::env::var("VICTORY_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+        let rounds: usize = 120;
         let region = title(LEN, true);
         let dword = |at: usize| unsafe { &*((region + at) as *const AtomicU32) };
         let carded = [Carded::new(region, LEN, 3), Carded::new(region + 4 * PAGE + 1000, LEN - 6 * PAGE - 4, 5)];
@@ -9900,9 +9786,6 @@ mod refresh_tests {
             let data = memory(len);
             (Shadow::unbacked(start as u64, data, len as u64, false), start, len, data as usize)
         };
-        // What was last written so, by offset.
-        let mut undeclared = std::collections::HashMap::new();
-        let exact = std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0");
         let stop = AtomicBool::new(false);
         // Also when an assertion fails on one of the threads.
         struct Stop<'a>(&'a AtomicBool);
@@ -10007,16 +9890,6 @@ mod refresh_tests {
             let mut value = 1u32;
             for round in 0..rounds {
                 check(round, &mut random, false);
-                if exact {
-                    let c = &carded[0];
-                    let mut card = c.card.lock().unwrap();
-                    for _ in 0..40 {
-                        value += 1;
-                        let at = random.below(LEN / 32) * 32 + 4 * 6;
-                        card.2[at..at + 4].copy_from_slice(&value.to_le_bytes());
-                        undeclared.insert(at, value);
-                    }
-                }
                 // The flight of this submission: its shaders' writes.
                 for (which, c) in carded.iter().enumerate() {
                     if c.flying.swap(true, Ordering::Acquire) {
@@ -10062,17 +9935,7 @@ mod refresh_tests {
                     let (held, there) = (bytes(c.data, c.len), bytes(c.start, c.len));
                     assert_eq!(first(held, there), None, "round {round}: a card copy's CPU side (class {})", c.class);
                     let card = c.card.lock().unwrap();
-                    let mut side = card.2.clone();
-                    if c.class == carded[0].class {
-                        // (They may have been landed meanwhile, by a flight
-                        // that declared their range, and may not.)
-                        for (&at, &value) in &undeclared {
-                            let on_card = u32::from_le_bytes(side[at..at + 4].try_into().unwrap());
-                            assert_eq!(on_card, value, "round {round}: an older value at {at:#x}");
-                            side[at..at + 4].copy_from_slice(&there[at..at + 4]);
-                        }
-                    }
-                    assert_eq!(first(&side, there), None, "round {round}: a card copy's card side (class {})", c.class);
+                    assert_eq!(first(&card.2, there), None, "round {round}: a card copy's card side (class {})", c.class);
                 }
                 assert_eq!(first(bytes(plain.3, plain.2), bytes(plain.1, plain.2)), None, "round {round}: the other copy");
             }
@@ -10082,8 +9945,7 @@ mod refresh_tests {
 
     /// The title's bytes put in under shader writes, for a copy of 174 MB
     /// whose shader writes were declared as 40 ranges that overlap, with 12
-    /// pages written since. Run with `--ignored --nocapture`, and with
-    /// `VICTORY_LIGHT_REFRESH=0` for the way it was.
+    /// pages written since. Run with `--ignored --nocapture`.
     #[test]
     #[ignore]
     fn bytes_under_overlapping_ranges() {
@@ -10108,7 +9970,7 @@ mod refresh_tests {
             best = best.min(started.elapsed().as_secs_f64() * 1e3);
             copy.take_dirty();
         }
-        println!("VICTORY_LIGHT_REFRESH {}: best {best:.3} ms", crate::watch::light());
+        println!("best {best:.3} ms");
     }
 
     /// A range nothing wrote is known to be as it was, at its ends too, and
@@ -10187,13 +10049,8 @@ mod refresh_tests {
         }
         copy.update(region, 4 * PAGE);
         let written = copy.take_dirty();
-        if std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0") {
-            assert_eq!(again, []);
-            assert_eq!(written, [(2 * PAGE + 128, 2 * PAGE + 132), (2 * PAGE + 136, 2 * PAGE + 144)]);
-        } else {
-            assert_eq!(again, [(PAGE, 2 * PAGE)]);
-            assert_eq!(written, [(2 * PAGE, 3 * PAGE)]);
-        }
+        assert_eq!(again, [(PAGE, 2 * PAGE)]);
+        assert_eq!(written, [(2 * PAGE, 3 * PAGE)]);
         // SAFETY: as above.
         assert_eq!(unsafe { data.add(2 * PAGE + 129).read() }, 9);
     }
@@ -10201,8 +10058,7 @@ mod refresh_tests {
     /// The refreshes of a frame as run record-1 had them: 30 submissions, the
     /// first with a copy for each of 4,400 ranges, the others with 60 and a
     /// big copy that 55 landed pieces and 9 title writes opened, while a
-    /// thread lands what shaders wrote. Run with `--ignored --nocapture`,
-    /// and with `VICTORY_LIGHT_REFRESH=0` for the way it was.
+    /// thread lands what shaders wrote. Run with `--ignored --nocapture`.
     #[test]
     #[ignore]
     fn frame_of_refreshes() {
@@ -10210,10 +10066,8 @@ mod refresh_tests {
         const EACH: usize = 224 << 10;
         const BIG: usize = 174 << 20;
         let watched = title(3000 * EACH, false);
-        // `VICTORY_BENCH_HOLES=0`: views without holes.
-        let holes = std::env::var_os("VICTORY_BENCH_HOLES").is_none_or(|v| v != "0");
-        let views = if holes { with_holes(1400 * EACH / PAGE) } else { title(1400 * EACH, true) };
-        let there = |at: usize| !holes || (at - views) / PAGE % 4 != 3;
+        let views = with_holes(1400 * EACH / PAGE);
+        let there = |at: usize| (at - views) / PAGE % 4 != 3;
         let big = title(BIG, true);
         // SAFETY: the test's own memory.
         unsafe {
@@ -10291,9 +10145,8 @@ mod refresh_tests {
             }
         }
         println!(
-            "VICTORY_LIGHT_REFRESH {}: a frame's refreshes {:.2} ms in the mean; the submission of all copies {:.2} (best {:.2}), the 29 \
+            "a frame's refreshes {:.2} ms in the mean; the submission of all copies {:.2} (best {:.2}), the 29 \
              others {:.2} (best {:.2}); the landing thread's puts {:.2}",
-            crate::watch::light(),
             sum / (FRAMES - 2) as f64,
             asking[0] / (FRAMES - 2) as f64,
             best[0],
