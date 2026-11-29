@@ -545,6 +545,9 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
 /// and every address the title sees it at (0: no more); `None` if the page is
 /// in no view of a section, or in very many. While the caller holds
 /// `crate::watch::title_memory_reading`.
+/// LEAN-SWEEP: called only by `crate::watch::put_beside`, which nothing
+/// calls now.
+#[allow(dead_code)]
 pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
     for asked in [false, true] {
         {
