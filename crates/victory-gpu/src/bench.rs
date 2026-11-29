@@ -10,26 +10,87 @@
 //!   may grow without bound: cap the run's memory.
 //!
 //! Unset or `0`: off, the normal build.
+//!
+//! `VICTORY_BENCH_SWITCH=<file>` (Windows path): the level is instead read
+//! from that file at each present (first byte `0`, `1` or `2`; a missing file
+//! is `0`), so the rig can be switched on in a scene and off again. Each
+//! change is logged with the present count. Once a level >= 1 was on, fences
+//! never move back for the rest of the run.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 
-fn level() -> u8 {
-    static LEVEL: OnceLock<u8> = OnceLock::new();
-    *LEVEL.get_or_init(|| {
+static LEVEL: AtomicU8 = AtomicU8::new(0);
+static EVER_ON: AtomicBool = AtomicBool::new(false);
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+fn switch_file() -> Option<&'static std::path::PathBuf> {
+    static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    FILE.get_or_init(|| {
+        let file = std::env::var_os("VICTORY_BENCH_SWITCH").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+        if let Some(f) = &file {
+            tracing::warn!(file = %f.display(), "VICTORY_BENCH_SWITCH: rig level read from this file at each present");
+        }
+        file
+    })
+    .as_ref()
+}
+
+fn set_level(level: u8) {
+    let old = LEVEL.swap(level, Relaxed);
+    if level >= 1 {
+        EVER_ON.store(true, Relaxed);
+    }
+    if old != level {
+        tracing::warn!(level, presents = PRESENTS.load(Relaxed), "VICTORY_BENCH rig level now (timing rig, picture may be wrong)");
+    }
+}
+
+fn init() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        if switch_file().is_some() {
+            return;
+        }
         let level = std::env::var("VICTORY_BENCH_EARLY_FENCES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
         if level > 0 {
             tracing::warn!(level, "VICTORY_BENCH_EARLY_FENCES: fences told at submission (timing rig, picture may be wrong)");
+            set_level(level);
         }
-        level
-    })
+    });
+}
+
+/// Called at each present: with a switch file, takes its level.
+pub(crate) fn at_present() {
+    init();
+    PRESENTS.fetch_add(1, Relaxed);
+    if let Some(file) = switch_file() {
+        let level = match std::fs::read(file) {
+            Ok(b) => match b.first() {
+                Some(b'1') => 1,
+                Some(b'2') => 2,
+                _ => 0,
+            },
+            Err(_) => 0,
+        };
+        set_level(level);
+    }
 }
 
 /// Fences are told at submission.
 pub(crate) fn early_fences() -> bool {
-    level() >= 1
+    init();
+    LEVEL.load(Relaxed) >= 1
+}
+
+/// A fence's landing must not move it back (a level >= 1 was on at some point).
+pub(crate) fn fences_never_back() -> bool {
+    init();
+    EVER_ON.load(Relaxed)
 }
 
 /// A present does not wait for the line.
 pub(crate) fn no_present_wait() -> bool {
-    level() >= 2
+    init();
+    LEVEL.load(Relaxed) >= 2
 }

@@ -956,6 +956,7 @@ pub(super) fn present(
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
+    crate::bench::at_present();
     let began = Instant::now();
     if !crate::bench::no_present_wait() {
         LANE.wait_presents(FRAMES_MOST);
