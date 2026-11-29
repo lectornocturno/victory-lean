@@ -911,6 +911,11 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
     let fence = fence as usize;
+    if crate::bench::early_fences() {
+        // Gate 0 rig: the title sees the value now; the queued signal below
+        // sets it again in order.
+        crate::fence::set(fence as This, value);
+    }
     let mut at_once = false;
     LANE.push_behind(this as usize, false, Job::Signal(fence, value), || {
         at_once = true;
@@ -952,7 +957,9 @@ pub(super) fn present(
     STATS[PRESENTS].fetch_add(1, Relaxed);
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
-    LANE.wait_presents(FRAMES_MOST);
+    if !crate::bench::no_present_wait() {
+        LANE.wait_presents(FRAMES_MOST);
+    }
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 

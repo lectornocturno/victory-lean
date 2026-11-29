@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod alt;
+mod bench;
 #[allow(dead_code)]
 mod clock;
 mod trim;
