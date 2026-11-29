@@ -2281,9 +2281,6 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
-    /// Read-backs of host copies made smaller (`VICTORY_ROOM_CHECK`),
-    /// compared once the list has run.
-    room_checks: Vec<crate::texture::RoomCheck>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -2744,32 +2741,6 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
 }
 
-/// Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for
-/// flights when the title itself wrote the memory since they were given it
-/// (`VICTORY_FILL_TITLE=1`; off by default).
-///
-/// The title's 174 MB heap is declared written as a whole (a root view has
-/// no size), and the title keeps a ring of constants in it: one fill of 480
-/// bytes a frame, at a new place each time, waited for every flight's
-/// copy-back, some 30 ms of a 130 ms frame (run blame1: 38 of the 40 waits
-/// named). The title writes those bytes just before the draw that reads
-/// them, which takes the block's guard off ([`crate::watch::written_since_taken`]).
-///
-/// Or no shader's write went into that page in the last 600 frames
-/// ([`crate::watch::landed_lately`]): the first alone left two thirds of
-/// the wait, for constants at the end of a 64 KiB page that the title wrote
-/// before the page was taken.
-///
-/// What can go wrong: a constant a flight's shader really writes, in a
-/// block that the title (or an earlier flight's copy-back) also wrote, or
-/// for the first time, is read as it was before that flight.
-fn fill_is_titles(src: usize, len: usize) -> bool {
-    const SMALL: usize = 64 << 10;
-    static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE").is_some_and(|v| v == "1"));
-    on && len <= SMALL && (crate::watch::written_since_taken(src, len) || !crate::watch::landed_lately(src, len, 600))
-}
-
 /// Diagnostics: the waits for flights, by what waited, why it was not done
 /// on the card ([`card_steps`]), its bytes, and the declared write it lies
 /// in (start, bytes).
@@ -2900,7 +2871,7 @@ fn log_blame(frames: f64) {
 
 /// Whether flights that write `written` stop a read of `len` bytes at `src`.
 fn read_blocked(written: &[(usize, usize)], src: usize, len: usize) -> bool {
-    touches(written, src, src + len) && !fill_is_titles(src, len)
+    touches(written, src, src + len)
 }
 
 /// Whether they stop a title buffer copy, and if so whether by its source.
@@ -3031,8 +3002,7 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
 }
 
 /// How many parts of submissions, and lists, the line's thread gives to the
-/// host as one (`VICTORY_JOIN_PARTS=<n>`; off by default, 1; `VICTORY_JOIN_LISTS`,
-/// 48).
+/// host as one (`VICTORY_JOIN_PARTS=<n>`; off by default, 1; lists: 48).
 ///
 /// The idea is fxceless/victory-fork's, commit 39731795 (GPL-3.0-or-later, as
 /// this): the title's lists wait for memory values, which cuts a frame into
@@ -3052,12 +3022,7 @@ pub(crate) fn joins() -> (usize, usize) {
 fn joins_asked() -> (usize, usize) {
     static MOST: OnceLock<(usize, usize)> = OnceLock::new();
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
-    let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1)));
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
-        return (if on { 8 } else { 1 }, lists);
-    }
-    (parts, lists)
+    *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), 48))
 }
 
 /// Whether the part `next` can be prepared together with `ahead`, which goes
@@ -3712,12 +3677,6 @@ fn continues(last: (usize, usize, usize), next: (usize, usize, usize)) -> bool {
         && (d.checked_add(all).is_some_and(|end| end <= s) || s.checked_add(all).is_some_and(|end| end <= d))
 }
 
-/// See [`HostList::defer_gpu_write`].
-fn declare_once() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_DECLARE_ONCE").map_or(true, |v| v != "0"))
-}
-
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
@@ -3744,18 +3703,9 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     back
 }
 
-/// The walls trace (`VICTORY_WALLS_TRACE=1` or `2`; off by default): log
-/// lines that say what the title's CPU was given while it decided whether
-/// the camera is in a room. The values of the small read-backs
-/// ([`read_backs`]), the frame's main pass by scissor rectangle with its
-/// culling dispatches (`draw.rs`, `walls_census`), the shader-written
-/// buffers merged into title memory (`shadow.rs`, `walls_merged`), host
-/// copies found stale after their refresh (`shadow.rs`; only with
-/// `VICTORY_REFRESH_CHECK=1` as well: it costs about 100 ms a frame), and, in the
-/// runtime, the read requests that fail (with 2: every request).
+/// The walls trace: never on. LEAN-SWEEP
 pub(crate) fn walls_trace() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WALLS_TRACE").is_some_and(|v| v == "1" || v == "2"))
+    false
 }
 
 /// After `list` has run: the texels its read-backs copied into host
@@ -3771,9 +3721,6 @@ fn read_backs(list: &HostList) {
     for back in &list.deferred().texture_backs {
         crate::texback::land(back);
     }
-    for check in std::mem::take(&mut list.deferred().room_checks) {
-        crate::texture::room_check_land(&check);
-    }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -3784,19 +3731,6 @@ fn read_backs(list: &HostList) {
                 let from = data.cast::<u8>().cast_const();
                 for line in 0..*rows {
                     std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
-                }
-                // The walls trace: what the title is handed (one row of at
-                // most 24 values: its 5x1 and 1x1 float targets).
-                if walls_trace() && *rows == 1 && *row <= 96 {
-                    let mut values = [0f32; 24];
-                    std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), *row & !3);
-                    tracing::info!(
-                        frame = crate::frame::current(),
-                        to = format_args!("{:#x}", *at),
-                        bytes = *row,
-                        values = ?&values[..*row / 4],
-                        "walls trace: a read-back lands in title memory"
-                    );
                 }
                 buffer.Unmap(0, None);
             }
@@ -6490,8 +6424,7 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
-                && deferred.texture_backs.is_empty()
-                && deferred.room_checks.is_empty())
+                && deferred.texture_backs.is_empty())
             {
                 return false;
             }
@@ -6617,8 +6550,8 @@ impl HostList {
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
     /// host copy: copied back into title memory once the list has run.
-    /// Declared once until the list next writes title memory (but with
-    /// `VICTORY_DECLARE_ONCE=0`): the dispatches of a frame declared the
+    /// Declared once until the list next writes title memory: the dispatches
+    /// of a frame declared the
     /// same ranges thousands of times, each a step of its own.
     pub(crate) fn defer_gpu_write(
         &self,
@@ -6628,7 +6561,7 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.gpu_written.insert(key) || !declare_once() {
+        if deferred.gpu_written.insert(key) {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         }
     }
@@ -6973,10 +6906,10 @@ impl HostList {
         self.changed_something();
     }
 
-    /// A read-back of a host copy made smaller, compared once the list has
-    /// run (`crate::texture::room_check_land`).
+    /// A read-back of a host copy made smaller: never asked for, the check
+    /// is off. LEAN-SWEEP
     pub(crate) fn room_check(&self, check: crate::texture::RoomCheck) {
-        self.deferred().room_checks.push(check);
+        let _ = check;
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.

@@ -22,8 +22,7 @@ use crate::shadow::Shadow;
 /// title's ring of constants lies in the same heap. One constant buffer of
 /// 480 bytes and one copy of 20 KiB a frame, at a new place of the ring
 /// each time, waited for these passes to land: 25-30 ms of a 105 ms frame,
-/// the submitting thread standing (run record-1; with `VICTORY_FILL_TITLE=1`
-/// in run relaycopy-1 the copy alone took over the wait).
+/// the submitting thread standing (run record-1).
 ///
 /// What is done: a list of ours goes to the card in front of the
 /// submission's lists, in the same call. It copies the bytes read from the
