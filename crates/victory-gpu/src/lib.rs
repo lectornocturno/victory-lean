@@ -111,11 +111,11 @@ pub use host::on_failure;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use capture::ask as capture_next_frame;
 
-/// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
-/// off while the title runs (`ab`).
+/// Whether `switch` is on now, if it is one of those turned on and off while
+/// the title runs: none are. LEAN-SWEEP
 #[cfg(all(windows, feature = "diagnostics"))]
-pub fn switched(switch: &str) -> Option<bool> {
-    ab::pick(switch)
+pub fn switched(_switch: &str) -> Option<bool> {
+    None
 }
 
 /// Jobs put in the submission line and jobs begun by our thread, for the
