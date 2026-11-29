@@ -16,7 +16,7 @@ The rewrite of the graphics core is planned in [docs/REWRITE-PLAN.md](docs/REWRI
 ## Run
 
 ```sh
-gamelab run victory-linux <run> <seconds> --build <name> --config LEAN3 [--desk --say]
+gamelab queue add --wait run victory-linux <run> <seconds> --build <name> --config LEAN3 [--desk --say]
 ```
 
 Console profile from the command line: Series X (default) renders the scene at 1920x1080 and outputs 2560x1440;
