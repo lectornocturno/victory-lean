@@ -35,22 +35,19 @@ pub(crate) fn goes_as_words(at: usize, len: usize) -> bool {
     short(at, len)
 }
 
-/// The title's bytes that go in under flights' writes
-/// (`Shadow::merge_under_writes`) go in by whole words: always. LEAN-SWEEP
-///
-/// By bytes nearly every run (a float's three low bytes) was a copy command
-/// of its own, and a submission with more than 4,096 of them stood until the
-/// flights had landed: 4 to 14 ms of a steady frame (session play-1125-0203:
-/// "more changed runs than a submission sends up"), for some 20 KB. Whole
-/// words are pairs of one dispatch, and are not counted.
-///
-/// A word is taken to be the title's or the shaders', not shared: where the
-/// title changed a byte of a word of which a flight's shader writes another
-/// byte, that byte is as it was before the flight. The landing rests on the
-/// same ([`crate::shadow::exact_back`]).
-pub(crate) fn words_under() -> bool {
-    true
-}
+// The title's bytes that go in under flights' writes
+// (`Shadow::merge_under_writes`) go in by whole words.
+//
+// By bytes nearly every run (a float's three low bytes) was a copy command
+// of its own, and a submission with more than 4,096 of them stood until the
+// flights had landed: 4 to 14 ms of a steady frame (session play-1125-0203:
+// "more changed runs than a submission sends up"), for some 20 KB. Whole
+// words are pairs of one dispatch, and are not counted.
+//
+// A word is taken to be the title's or the shaders', not shared: where the
+// title changed a byte of a word of which a flight's shader writes another
+// byte, that byte is as it was before the flight. The landing rests on the
+// same ([`crate::shadow::exact_back`]).
 
 const SCATTER: &str = r#"
 #define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
@@ -125,7 +122,6 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
     let (buffer, data) = host.upload_buffer(size)?;
-    crate::memcount::tag(&buffer, crate::memcount::Kind::SendUpload, size);
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
         buffer,

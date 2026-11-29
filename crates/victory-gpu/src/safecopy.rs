@@ -319,11 +319,10 @@ pub(crate) unsafe fn put_changed(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
 }
 
 /// Copies are made here and not by the kernel: installs the fault handler
-/// once, and is always true. LEAN-SWEEP
-pub(crate) fn on() -> bool {
+/// once.
+pub(crate) fn install() {
     static ON: OnceLock<()> = OnceLock::new();
     ON.get_or_init(crate::watch::install);
-    true
 }
 
 /// Copies `len` bytes. False if a page of the source cannot be read or one

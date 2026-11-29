@@ -172,11 +172,6 @@ fn taken(i: usize) -> u64 {
     COUNT.iter().map(|b| b.0[i].swap(0, Relaxed)).sum()
 }
 
-/// How copies run: 0 guarded (`VICTORY_COPY_MODE` cut). // LEAN-SWEEP
-pub(crate) fn mode() -> u8 {
-    0
-}
-
 /// Per source range (start, length): copies, bytes, microseconds, memory type.
 type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32)>;
 static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
@@ -203,10 +198,6 @@ static LONGEST: Mutex<(u64, String)> = Mutex::new((0, String::new()));
 /// pipelines): how many, and their microseconds.
 static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(None);
 
-/// A command took `ms` on the card (`VICTORY_GPU_TIMING` cut: never
-/// called). // LEAN-SWEEP
-pub(crate) fn command_took(_op: &str, _ms: f64) {}
-
 /// The card was waited for `us` for a submission; `what` names it if it is
 /// the longest since the last line.
 pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
@@ -232,12 +223,6 @@ pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
     if us > longest.0 {
         *longest = (us, text);
     }
-}
-
-/// Whether an experiment on barriers is on: no (`VICTORY_BARRIER_TEST`
-/// cut). // LEAN-SWEEP
-pub(crate) fn barrier_test() -> u8 {
-    0
 }
 
 /// Per range compared after a submission (start, length): times, and the
@@ -689,25 +674,6 @@ fn log_memory_summary(card: &[u64]) {
         mb(alive[4]),
         mb(crate::host::SPARE_AGED.load(Relaxed)),
     );
-    let lists = crate::host::LISTS[3].load(Relaxed);
-    let old = [
-        textures[1],
-        crate::pool::texture_room(),
-        crate::tiles::STATS[3].load(Relaxed),
-    ];
-    if let Some(lines) = crate::memcount::lines([alive[0], lists], old) {
-        for line in lines {
-            tracing::info!("{line}");
-        }
-    }
-    if crate::memcount::on() {
-        let (used, alive_other, idle) = crate::resource::memcount_used(crate::memcount::period_from());
-        if let Some(lines) = crate::memcount::more_lines(used, alive_other, idle) {
-            for line in lines {
-                tracing::info!("{line}");
-            }
-        }
-    }
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate
@@ -1001,7 +967,6 @@ fn process_times() -> (u64, u64) {
 pub(crate) fn recorded(started: crate::clock::Instant) {
     let took = started.elapsed();
     let ns = took.as_nanos() as u64;
-    crate::timeline::called(took);
     add(C::RecordCalls, 1);
     add(C::RecordNs, ns);
     if !RECORDED_SINCE.load(Relaxed) && !RECORDED_SINCE.swap(true, Relaxed) {
@@ -1167,13 +1132,9 @@ pub(crate) fn log(frames: f64) {
         "waits for the write trackers' locks per frame, all threads (number, time): {}",
         crate::watch::lock_waits(frames as f64)
     );
-    let [copies, blocks, opened, stores, unknown, full, stayed, copied_same, records] =
-        [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|n| crate::titlewrite::DONE[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
-        "the title's writes beside the guards, since the start: {copies} copies, {blocks} blocks, {opened} opened; \
-         {stores} stores, {unknown} not understood, {full} blocks opened for too many; left out for changing nothing: {stayed} stores, {copied_same} parts of copies, {records} copies of descriptors; \
-         the busiest stores (left out/changed): {}",
-        crate::titlewrite::busiest()
+        "copies of descriptors left out for changing nothing, since the start: {}",
+        crate::descriptor::COPIED_SAME.load(std::sync::atomic::Ordering::Relaxed)
     );
     // Where the wall clock of a frame goes: the phases of a frame, the
     // processor time of the whole process, and what each submitting and

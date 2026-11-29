@@ -56,8 +56,9 @@ fn build() -> [u8; 32] {
         }
         let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
         bytes.extend_from_slice(&limit.to_le_bytes());
-        // Which group barriers wait is part of the translation too.
-        bytes.push(victory_shader::emit::group_sync());
+        // Which group barriers wait is part of the translation too: every
+        // one waits for the whole group (2).
+        bytes.push(2);
         // So are the switches that pick the form of a wave64 program:
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
@@ -77,7 +78,7 @@ fn build() -> [u8; 32] {
             bytes.push(0);
         }
         // And which clean-up passes ran over the translated code.
-        bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        bytes.extend_from_slice(&victory_shader::emit::SHADER_OPT.to_le_bytes());
         bytes
     });
     let mut hash = blake3::Hasher::new();

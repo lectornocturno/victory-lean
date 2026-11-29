@@ -166,7 +166,6 @@ pub(crate) fn set(this: This, value: u64) {
     }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
-    let _called = crate::timeline::span("a fence set");
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     #[cfg(windows)]

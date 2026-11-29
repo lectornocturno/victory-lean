@@ -557,13 +557,6 @@ impl Work for Job {
         // `VICTORY_SYNC_AT_SUBMIT=alt`: the phase for the asks of what comes in.
         crate::descriptor::at_submit_tick();
         let began = Instant::now();
-        let _doing = crate::timeline::span(match self {
-            Job::Run(..) => "the line: a submission",
-            Job::Joined(..) => "the line: submissions joined",
-            Job::Present(..) => "the line: a present",
-            Job::Signal(..) => "the line: a signal",
-            _ => "the line: a wait that is met",
-        });
         if forced {
             STATS[FORCED].fetch_add(1, Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -805,7 +798,6 @@ pub(super) fn submit(this: This, lists: &[This]) {
 fn room(queued: u64) {
     if queued > runs_most() as u64 {
         let began = Instant::now();
-        let _waiting = crate::timeline::span("a submission waits for room in the line");
         LANE.wait_runs(runs_most());
         STATS[ROOM].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
@@ -875,7 +867,6 @@ pub(super) fn present(
     STATS[PRESENTS].fetch_add(1, Relaxed);
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
-    let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }

@@ -497,8 +497,7 @@ pub(crate) fn levels_waiting(start: u64) {
 }
 
 /// Placed textures (by the start of their memory) filled while the runtime
-/// was remapping with less than was mapped of them
-/// (`crate::texture::fill_unlocked`), whose slots the next texture pass
+/// was remapping with less than was mapped of them, whose slots the next texture pass
 /// makes due again; and how often in a row that was, which ends it: memory
 /// that is shown and cannot be read would be uploaded again every frame.
 static SHORT: Mutex<(std::collections::BTreeSet<u64>, std::collections::BTreeMap<u64, u32>)> =
@@ -1750,20 +1749,6 @@ impl HostHeap {
         (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
     }
 
-    /// Every title slot of the queue that is due at `frame`, and whether
-    /// it was uploaded before (in part, or whole and waiting for another
-    /// look): for the card accounting line
-    /// (`crate::resource::card_accounting`).
-    pub(crate) fn texture_slots_all_due(&self, frame: u64) -> Vec<(u32, bool)> {
-        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        textures
-            .slots
-            .iter()
-            .filter(|(_, w)| w.due <= frame)
-            .map(|(&index, w)| (index, w.mapped > 0 || w.checked.2 != 0))
-            .collect()
-    }
-
     /// The texture view of title slot `index` (as handed out with `write`)
     /// was brought up to date: due again from frame `again` (uploaded with
     /// that many bytes of its memory there, not all), or not until the
@@ -2032,7 +2017,6 @@ impl HostHeap {
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
         }
-        crate::tiles::STATS[10].fetch_add(slots.len() as u64, std::sync::atomic::Ordering::Relaxed);
         slots.len()
     }
 
@@ -2119,9 +2103,6 @@ impl HostHeap {
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
-
-    /// What was a stand-in repaint (a switch, off). LEAN-SWEEP
-    pub(crate) fn show_null_repaint(&self, _index: u32, _view: &View, _why: crate::shownull::Why) {}
 
     /// Whether host slot `index` shows the placed texture the title's record
     /// at `handle` views, by an earlier view of it.
@@ -2851,17 +2832,6 @@ impl HostHeap {
         }
     }
 
-    /// What was a census wait (a switch, off). LEAN-SWEEP
-    pub(crate) fn memwait_start(&self, _index: u32, _why: crate::memcount::WaitWhy, _history: u8) {}
-
-    /// What was a census wait (a switch, off). LEAN-SWEEP
-    pub(crate) fn memwait_dropped(&self, _index: u32) {}
-
-    /// What was a census stamp (a switch, off): false. LEAN-SWEEP
-    pub(crate) fn memseen_first(&self, _index: u32, _which: usize) -> bool {
-        false
-    }
-
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -3259,24 +3229,6 @@ impl HostHeap {
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
         let shown = self.kept_in(index)?;
         Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))
-    }
-
-    /// What the queue of textures picked by index knows of title slot
-    /// `index` at `frame`, in a few words (diagnostics).
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn texture_slot_state(&self, index: u32, frame: u64) -> String {
-        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        match textures.slots.get(&index) {
-            None => "not queued".into(),
-            Some(w) => format!(
-                "queued due={} written@{} looks={} part_mapped={} recheck={}",
-                if w.due <= frame { "now".to_string() } else { format!("@{}", w.due) },
-                w.written,
-                w.looks,
-                w.mapped,
-                w.checked.2 != 0
-            ),
-        }
     }
 
     /// The view host slot `index` was made from, in a few words, with the
@@ -4400,17 +4352,6 @@ fn same_bytes(old: u64, new: u64) {
             seen[0], seen[1], seen[2], seen[3], seen[4], seen[5]
         );
     }
-}
-
-/// For `crate::popwatch`, since the start: slots made null as they were
-/// written with another texture, such that kept the old one, slots given the
-/// neutral texture, slots made null as their memory was another's.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn pop_causes() -> [u64; 4] {
-    use std::sync::atomic::Ordering::Relaxed;
-    let all: u64 = REWRITTEN[..4].iter().map(|n| n.load(Relaxed)).sum();
-    let kept = REWRITTEN[4].load(Relaxed);
-    [all.saturating_sub(kept), kept, LATE[3].load(Relaxed), STALE[0].load(Relaxed)]
 }
 
 /// The records last seen of a heap, held ([`HostHeap::copied_begin`]).
@@ -5663,11 +5604,6 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
             made.listed = listed;
         }
     });
-}
-
-/// Whether a list makes a view its tables hold once: always. LEAN-SWEEP
-pub(crate) fn list_views() -> bool {
-    true
 }
 
 #[cfg(test)]

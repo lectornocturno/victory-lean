@@ -37,24 +37,10 @@ const PAGE: usize = 4096;
 /// About this many bytes to a job.
 const JOB: usize = 256 << 10;
 
-/// See the file.
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        crate::safecopy::on()
-    })
-}
-
 /// How many threads land, the relay's own counted.
 fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4))
-}
-
-/// Whether pieces an earlier fetch holds as they are now are left out
-/// ([`Had`]): no, counted only (`VICTORY_LAND_SKIP` cut). // LEAN-SWEEP
-pub(crate) fn skip_on() -> bool {
-    false
 }
 
 /// Since the last frame-rate line; microseconds first.
@@ -224,8 +210,6 @@ impl Pool {
             let _ = std::thread::Builder::new().name(format!("{name}-{i}")).spawn(move || {
                 if name == "victory-land" {
                     crate::cores::keep_helper_on_fast_cores(name);
-                } else {
-                    crate::cores::keep_many_on_fast_cores(name);
                 }
                 pool.help()
             });
@@ -242,10 +226,8 @@ impl Pool {
             };
             state.running += 1;
             drop(state);
-            let working = crate::timeline::span("a landing's job");
             // SAFETY: counted in `running`, so `each` has not returned.
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
-            working.end();
             state = self.state();
             state.running -= 1;
             state.panicked |= ran.is_err();
@@ -262,7 +244,6 @@ impl Pool {
             (0..count).for_each(f);
             return;
         }
-        let _spread = crate::timeline::span("landing: spread over threads");
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
@@ -538,7 +519,7 @@ pub(crate) unsafe fn piece(
         let last = differing.iter().rposition(|&d| d).unwrap_or(first);
         let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
         let opening = crate::clock::Instant::now();
-        crate::watch::landing(from, to - from);
+        crate::watch::writing(from, to - from);
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);
@@ -602,7 +583,7 @@ pub(crate) unsafe fn piece(
     count(stat::DWORDS, dwords);
     count(stat::MISSING, missing);
     crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
-    crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    crate::shadow::PUT[1].fetch_add(dwords * 4, Ordering::Relaxed);
     dwords * 4
 }
 

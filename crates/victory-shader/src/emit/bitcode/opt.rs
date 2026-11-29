@@ -27,7 +27,7 @@
 //!   store may fall between any two reads or before both: the title's code
 //!   cannot tell which).
 //!
-//! Every pass of [`MODULE`] runs (`emit::shader_opt()`, part of the shader
+//! Every pass of [`MODULE`] runs (`emit::SHADER_OPT`, part of the shader
 //! cache's key).
 
 use std::collections::HashMap;

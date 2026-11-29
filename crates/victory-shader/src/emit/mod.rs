@@ -144,19 +144,9 @@ pub fn loop_limit() -> u32 {
     })
 }
 
-/// Which of a translated program's group barriers wait for the whole group: every one (the
-/// shader cache keys on this).
-pub fn group_sync() -> u8 {
-    // LEAN-SWEEP
-    2
-}
-
 /// The clean-up passes that run over a translated program before it is written
-/// (`bitcode::opt`): [`bitcode::opt::DEFAULT`] (the shader cache keys on this).
-pub fn shader_opt() -> u32 {
-    // LEAN-SWEEP
-    bitcode::opt::DEFAULT
-}
+/// (`bitcode::opt`; the shader cache keys on this).
+pub const SHADER_OPT: u32 = bitcode::opt::DEFAULT;
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD RDNA,
 /// [`set_host_rdna`]): which of the console's float instructions are written as the one host

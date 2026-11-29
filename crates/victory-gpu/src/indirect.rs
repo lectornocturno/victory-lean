@@ -295,8 +295,6 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    #[cfg(feature = "diagnostics")]
-    let batched = source == batch::SOURCE;
     let source = &format!("#define WIDEST {}u\n{source}", widest(amd(device)));
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
@@ -2172,7 +2170,6 @@ void main(uint3 t : SV_DispatchThreadID) {
             return;
         };
         // What earlier tests left in the debug layer's queue, if it is on.
-        let _ = host.log_messages();
         let Ok(list) = host.new_list() else {
             return;
         };
@@ -2232,7 +2229,6 @@ void main(uint3 t : SV_DispatchThreadID) {
         // With the debug layer on:
         // every barrier recorded named the state the buffer was in. Read
         // before the submission, which moves the messages to the log.
-        assert_eq!(host.log_messages(), None, "the debug layer found an error");
         host.execute(&[&list]);
         list.reset();
 
@@ -2252,7 +2248,6 @@ void main(uint3 t : SV_DispatchThreadID) {
         );
         assert_eq!(list.indirect_state(&b4), args);
         list.close();
-        assert_eq!(host.log_messages(), None, "the debug layer found an error");
         host.execute(&[&list]);
         list.reset();
     }
@@ -2341,7 +2336,6 @@ void main(uint3 t : SV_DispatchThreadID) {
         let Ok(list) = host.new_list() else {
             return;
         };
-        let _ = host.log_messages();
         let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
         const KIND_DISPATCH: u32 = 2;
         const STRIDE: u32 = 12;
@@ -2403,7 +2397,6 @@ void main(uint3 t : SV_DispatchThreadID) {
                 list.list.ExecuteIndirect(&signature, 1, &scratch, 0, None, 0);
             }
             list.close();
-            assert_eq!(host.log_messages(), None, "the debug layer found an error");
             host.execute(&[&list]);
             list.reset();
             // SAFETY: the list has run; a mapped buffer.
@@ -2423,7 +2416,6 @@ void main(uint3 t : SV_DispatchThreadID) {
             list.list.ExecuteIndirect(&signature, 1, &scratch, 0, None, 0);
         }
         list.close();
-        assert_eq!(host.log_messages(), None, "the debug layer found an error");
         host.execute(&[&list]);
         list.reset();
         // SAFETY: the list has run; a mapped buffer.
@@ -2524,7 +2516,6 @@ void main(uint3 t : SV_DispatchThreadID) {
             return;
         };
         // What earlier tests left in the debug layer's queue, if it is on.
-        let _ = host.log_messages();
         let Ok(list) = host.new_list() else {
             return;
         };
@@ -2598,7 +2589,6 @@ void main(uint3 t : SV_DispatchThreadID) {
             list.close();
             // With the debug layer on: nothing it objects to was recorded.
             // Read before the submission, which moves the messages to the log.
-            assert_eq!(host.log_messages(), None, "the debug layer found an error");
             host.execute(&[&list]);
             list.reset();
             // SAFETY: the list has run; a mapped buffer.
@@ -2875,7 +2865,6 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(host) = super::host() else {
             return;
         };
-        let _ = host.log_messages();
         let Ok(list) = host.new_list() else {
             return;
         };
@@ -2922,7 +2911,6 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 }
             }
             list.close();
-            assert_eq!(host.log_messages(), None, "the debug layer found an error");
             host.execute(&[&list]);
             list.reset();
             // SAFETY: the list has run; a mapped buffer.

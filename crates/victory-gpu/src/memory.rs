@@ -844,8 +844,6 @@ pub(crate) fn ready(
     written: &[u64],
     constants: &[u32],
     use_: Use,
-    // LEAN-SWEEP: no longer read; the caller still passes it.
-    _threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {

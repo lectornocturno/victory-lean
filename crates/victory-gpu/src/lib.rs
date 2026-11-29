@@ -30,8 +30,6 @@ pub mod console;
 mod cast;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod faultbook;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;
@@ -55,11 +53,7 @@ pub mod list;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
-mod picked;
-#[cfg(windows)]
 mod pool;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod popwatch;
 #[cfg(windows)]
 mod primitive;
 pub mod query;
@@ -79,26 +73,15 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
-mod memcount;
-#[cfg(windows)]
-mod shownull;
-#[cfg(windows)]
 pub mod native;
 #[cfg(windows)]
 mod shadow;
-#[cfg(windows)]
-mod tiles;
 pub mod signature;
 mod switch;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod ab;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
 mod texture;
-pub mod timeline;
-#[cfg(windows)]
-pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
@@ -110,13 +93,6 @@ mod texback;
 pub use host::on_failure;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use capture::ask as capture_next_frame;
-
-/// Whether `switch` is on now, if it is one of those turned on and off while
-/// the title runs: none are. LEAN-SWEEP
-#[cfg(all(windows, feature = "diagnostics"))]
-pub fn switched(_switch: &str) -> Option<bool> {
-    None
-}
 
 /// Jobs put in the submission line and jobs begun by our thread, for the
 /// stall watch (diagnostics).

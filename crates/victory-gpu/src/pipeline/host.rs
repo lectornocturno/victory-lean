@@ -344,16 +344,6 @@ pub(crate) struct Input {
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
 
-/// Whether the title's root SRVs are bound as one-view tables of the
-/// buffer's host copy, whose reads past its end return zeros, rather than
-/// as root descriptors, which have no size: a mesh shader's vertex fetch
-/// has no record limit, and a read past the copy reaches whatever the host
-/// placed after it (memory it has freed: the device is removed, upstream
-/// PR #493). Always. LEAN-SWEEP
-pub(crate) fn bounded_root_srvs() -> bool {
-    true
-}
-
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -625,7 +615,6 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
-                    host.log_messages();
                     return None;
                 }
             };
@@ -678,7 +667,6 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
-                    host.log_messages();
                     return None;
                 }
             };
@@ -775,7 +763,6 @@ impl HostPipeline {
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
-            host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
             made = make(&desc, &name(None));
@@ -784,7 +771,6 @@ impl HostPipeline {
             Ok(pso) => pso,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
-                host.log_messages();
                 return None;
             }
         };

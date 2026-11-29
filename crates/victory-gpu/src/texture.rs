@@ -80,10 +80,8 @@ pub(crate) struct Staging {
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// How many bytes of the texture's memory were mapped when a list last
-    /// recorded an upload of it ([`fill_unlocked`]; 0: not asked).
+    /// recorded an upload of it (a refresh that does not wait; 0: not asked).
     expected: std::sync::atomic::AtomicU64,
-    /// What was levels on demand (a switch, off): always false. LEAN-SWEEP
-    pub(crate) on_demand: bool,
     /// Recorded for a one-shot decoration bake (`BAKING`): submission-time
     /// refresh must wait for title memory to stop remapping
     /// (`title_memory_reading`) instead of taking `no_wait()` /
@@ -280,7 +278,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !first && before.is_none() {
         return true;
     }
-    card_writes(list, placed, to, None);
     crate::list::ensure_state(list, placed, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
@@ -357,31 +354,26 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 ///
 /// What changes for the picture: a texture that arrives while the runtime
 /// is remapping may show a frame later. A staging buffer that holds nothing
-/// yet is filled with what is there all the same ([`fill_unlocked`]): a list
+/// yet is filled with what is there all the same: a list
 /// has recorded the upload from it by then.
 fn no_wait() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_some_and(|v| v == "1"))
 }
 
-/// A refresh that does not wait ([`no_wait`]) and finds a page missing
-/// fills a staging buffer that was never filled from the pages that are
-/// there.
-///
-/// Left for the next refresh, it was uploaded as it was: the upload is
-/// recorded before the refresh, and a texture picked by index has no next
-/// refresh (its staging buffer goes with the upload). A texture the title
-/// holds only the smaller levels of is never all there, so whenever the
-/// runtime was remapping at that moment, its levels became zeros on the
-/// card, good ones too: of 16,135 textures a recorded frame's slots show,
-/// 2,382 had zeros in the first level shown; 137 of that frame's 787 repeated
-/// uploads put zeros over a filled level (run pic1-1; 68,700 refreshes left
-/// in the 150 s of world of run play1).
-///
-/// Whether such a refresh fills such a buffer: always. LEAN-SWEEP
-pub(crate) fn fill_unlocked() -> bool {
-    true
-}
+// A refresh that does not wait ([`no_wait`]) and finds a page missing
+// fills a staging buffer that was never filled from the pages that are
+// there.
+//
+// Left for the next refresh, it was uploaded as it was: the upload is
+// recorded before the refresh, and a texture picked by index has no next
+// refresh (its staging buffer goes with the upload). A texture the title
+// holds only the smaller levels of is never all there, so whenever the
+// runtime was remapping at that moment, its levels became zeros on the
+// card, good ones too: of 16,135 textures a recorded frame's slots show,
+// 2,382 had zeros in the first level shown; 137 of that frame's 787 repeated
+// uploads put zeros over a filled level (run pic1-1; 68,700 refreshes left
+// in the 150 s of world of run play1).
 
 /// Since the last frame-rate line, with [`no_wait`]: refreshes that read
 /// through the kernel because title memory was being remapped, and those
@@ -926,22 +918,6 @@ fn record_upload(
     }
 }
 
-/// What was a read-back check of host copies made smaller (a switch, off).
-/// LEAN-SWEEP
-pub(crate) fn room_check_slot(_list: &HostList, _resource: This) {}
-
-/// Since the start: checks recorded, compared, alike, differing, and
-/// differing where the title memory changed in between (always zeros now).
-/// LEAN-SWEEP
-pub(crate) static ROOM_CHECKS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
-
-/// What was a read-back of level 0 of a host copy made smaller: never made.
-/// LEAN-SWEEP
-pub(crate) struct RoomCheck;
-
-/// LEAN-SWEEP
-pub(crate) fn room_check_land(_c: &RoomCheck) {}
-
 fn fill_plane(
     layout: &victory_formats::texture::Layout,
     at: usize,
@@ -1010,10 +986,6 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     }
 }
 
-/// What was the step that gave levels written by the card their memory
-/// (levels on demand, a switch, off). LEAN-SWEEP
-pub(crate) fn card_writes(_list: &HostList, _resource: This, _texture: &ID3D12Resource, _level: Option<u32>) {}
-
 impl Staging {
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
@@ -1039,7 +1011,6 @@ impl Staging {
     pub(crate) fn refresh(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         let started = crate::clock::Instant::now();
-        let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now();
         let preparing = &crate::host::PREPARING;
         let us = started.elapsed().as_micros() as u64;
@@ -1359,18 +1330,6 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     u64::from_le_bytes(first) | 1
 }
 
-/// Whether a title texture has a staging buffer: a list recorded its
-/// upload, and the lists that sample it check it at submission.
-/// For the frame listing: whether a list has uploaded `resource`'s staging
-/// buffer, and whether it was detiled since. None: it has none.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
-    use std::sync::atomic::Ordering::Relaxed;
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let staging = map.as_ref()?.get(&(resource as usize))?;
-    Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
-}
-
 /// The first level a title texture's staging buffer holds; `u32::MAX`
 /// without one.
 fn staged_from(resource: This) -> u32 {
@@ -1633,7 +1592,6 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         uploaded: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
-        on_demand: false,
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
     map.insert(resource as usize, s.clone());

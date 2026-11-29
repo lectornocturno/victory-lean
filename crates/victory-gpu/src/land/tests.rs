@@ -148,7 +148,7 @@ fn only_what_a_fetch_behind_the_flight_brought_is_left_out() {
 /// out, wherever it begins and ends.
 #[test]
 fn a_piece_lands_what_the_card_wrote_in_its_parts() {
-    assert!(crate::safecopy::on());
+    crate::safecopy::install();
     let title = Title::new(2 * BLOCK);
     let mut random = Random(5);
     for round in 0..300usize {
@@ -219,7 +219,7 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
 #[test]
 fn a_piece_waits_for_a_change_of_mapping() {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
-    assert!(crate::safecopy::on());
+    crate::safecopy::install();
     // SAFETY: a reservation of ours, nothing of it committed.
     let at = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE, PAGE_NOACCESS) } as usize;
     assert_ne!(at, 0);
@@ -257,7 +257,7 @@ fn a_piece_waits_for_a_change_of_mapping() {
 /// last of it (no note is lost).
 #[test]
 fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
-    assert!(crate::safecopy::on());
+    crate::safecopy::install();
     const BLOCKS: usize = 24;
     const LEN: usize = BLOCKS * BLOCK;
     let title = Title::new(LEN);
@@ -361,7 +361,7 @@ fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
 #[test]
 #[ignore]
 fn what_landing_costs() {
-    assert!(crate::safecopy::on());
+    crate::safecopy::install();
     const HEAP: usize = 2784 * BLOCK;
     const COUNT: usize = 1536;
     let title = Title::new(HEAP);
@@ -418,7 +418,7 @@ fn what_landing_costs() {
                 guards = guards.min(t.elapsed().as_secs_f64() * 1e3);
                 let t = std::time::Instant::now();
                 if guarded == 1 {
-                    pieces.iter().for_each(|block| crate::watch::landing(title.at + block * BLOCK, BLOCK));
+                    pieces.iter().for_each(|block| crate::watch::writing(title.at + block * BLOCK, BLOCK));
                 }
                 opening = opening.min(t.elapsed().as_secs_f64() * 1e3);
                 let all: Vec<(usize, usize, usize)> = pieces

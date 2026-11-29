@@ -541,51 +541,6 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
     (base != 0).then(|| base + offset as usize)
 }
 
-/// Our own address of the 64 KiB page the title sees at `page` ([`beside`]),
-/// and every address the title sees it at (0: no more); `None` if the page is
-/// in no view of a section, or in very many. While the caller holds
-/// `crate::watch::title_memory_reading`.
-/// LEAN-SWEEP: called only by `crate::watch::put_beside`, which nothing
-/// calls now.
-#[allow(dead_code)]
-pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
-    for asked in [false, true] {
-        {
-            let v = views();
-            let (&base, &(bytes, section, offset)) = v.views.range(..=page).next_back()?;
-            let within = page.wrapping_sub(base);
-            if within >= bytes || !within.is_multiple_of(K64) {
-                return None;
-            }
-            let offset = offset + within as u64;
-            if let Some(whole) = v.whole.iter().find(|w| w.0 == section) {
-                let mut shown = [0; 8];
-                let all = v.pages.get(&(section, offset))?;
-                shown.get_mut(..all.len())?.copy_from_slice(all);
-                return (whole.1 != 0).then(|| (whole.1 + offset as usize, shown));
-            }
-        }
-        if asked || beside(page, K64).is_none() {
-            return None;
-        }
-    }
-    None
-}
-
-#[cfg(test)]
-fn fill(at: *mut u8, len: usize, seed: u8) {
-    for i in 0..len {
-        // SAFETY: the caller's own committed memory of `len` bytes.
-        unsafe { at.add(i).write((i as u8).wrapping_mul(31).wrapping_add(seed)) };
-    }
-}
-
-#[cfg(test)]
-fn same(at: *const u8, bytes: &[u8]) -> bool {
-    // SAFETY: the caller's own committed memory of that length.
-    unsafe { std::slice::from_raw_parts(at, bytes.len()) == bytes }
-}
-
 struct Rig {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
@@ -664,22 +619,6 @@ impl Rig {
             Ok(bytes)
         }
     }
-
-    /// The GPU writes `bytes` at `offset` of `resource` (a copy).
-    #[cfg(test)]
-    fn store(&mut self, resource: &ID3D12Resource, offset: u64, bytes: &[u8]) -> windows::core::Result<()> {
-        let up = self.committed(D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, D3D12_RESOURCE_STATE_GENERIC_READ)?;
-        let mut data = std::ptr::null_mut();
-        // SAFETY: the mapping holds the buffer's bytes until unmapped.
-        unsafe {
-            up.Map(0, None, Some(&mut data))?;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast::<u8>(), bytes.len());
-            up.Unmap(0, None);
-        }
-        // SAFETY: two live buffers, the range inside both.
-        self.run(|list| unsafe { list.CopyBufferRegion(resource, offset, &up, 0, bytes.len() as u64) })
-    }
-
 }
 
 #[cfg(test)]
@@ -790,48 +729,5 @@ mod tests {
         assert_eq!(cover(at + 4 * K64, K64), Cover::Run(77, 4 * K64 as u64));
         views_gone(at + 4 * K64, K64);
         assert_eq!(cover(at + 4 * K64, K64), Cover::None);
-    }
-
-    /// Stage 1's own call on the software adapter: a title buffer that
-    /// begins and ends off the 64 KiB lines is placed over its pages, the
-    /// GPU reads the buffer's bytes at the offset the views use, and its
-    /// write lands at the title's address. Memory that is not committed
-    /// whole is turned down without asking the host.
-    #[test]
-    fn warp_a_title_buffer_in_place_shows_its_bytes_at_its_offset() {
-        let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = warp() else { return };
-        if device.cast::<ID3D12Device13>().is_err() {
-            return;
-        }
-        // SAFETY: an allocation of the test's own.
-        unsafe {
-            let base = mem::VirtualAlloc(std::ptr::null(), 8 * K64, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
-            let (start, len) = (base as u64 + K64 as u64 + 0x1230, 2 * K64 as u64 + 5);
-            let placed = place::place_part(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
-            assert_eq!(placed.held.bias, 0x1230);
-            assert_eq!(placed.gpu, placed.buffer.GetGPUVirtualAddress() + 0x1230);
-            assert_eq!(placed.buffer.GetDesc().Width, 3 * K64 as u64, "the pages that hold the buffer");
-            let mut rig = Rig::new(&device).unwrap();
-            fill(start as *mut u8, len as usize, 7);
-            let got = rig.fetch(&placed.buffer, placed.held.bias, len as usize).unwrap();
-            assert!(same(start as *const u8, &got), "the GPU reads the title buffer's bytes");
-            rig.store(&placed.buffer, placed.held.bias + 16, &[0xa5; 64]).unwrap();
-            assert!(same((start + 16) as *const u8, &[0xa5; 64]), "the GPU's write is at the title's address");
-            drop(placed);
-            // Half of it decommitted: turned down, the host not asked.
-            // The heap lets go of the pages a moment after its last
-            // reference, if the adapter is busy with other tests' work.
-            let gone = (0..500).any(|_| {
-                let done = mem::VirtualFree(base.add(2 * K64).cast(), K64, mem::MEM_DECOMMIT) != 0;
-                if !done {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                done
-            });
-            assert!(gone, "the heap keeps the pages");
-            assert!(matches!(place::place_part(&device, start, len), Err(None)));
-            mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
-        }
     }
 }

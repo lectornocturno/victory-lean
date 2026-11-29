@@ -136,9 +136,6 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
-    /// Whether it stores through a view it picks from the heap by an index,
-    /// once asked (`crate::picked`).
-    pub(crate) picks: std::sync::atomic::AtomicU8,
 }
 
 #[cfg(windows)]
@@ -176,13 +173,6 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
-    /// The console programs of the container; `None` if they are not known.
-    pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
-        use victory_shader::{Container, FourCC};
-        let c = Container::parse(&self.container).ok()?;
-        let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
-        victory_shader::native_programs(part.data).ok()
-    }
 }
 
 #[cfg(windows)]
@@ -220,7 +210,6 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
-        picks: Default::default(),
     })
 }
 
@@ -240,36 +229,16 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
         .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
 }
 
-/// What was keeping the builder's stores out of title memory (a switch,
-/// off): false. LEAN-SWEEP
-#[cfg(windows)]
-pub(crate) fn builder_quarantined(_this: This) -> bool {
-    false
-}
-
 /// Whether the title's pipeline `this` is one of the structure builder's.
+/// The builder never runs: the compute pipelines of the console's
+/// ray-tracing structure builder (its programs are the ones with a spilled
+/// user-data table) run all or none. Its stages feed each other through
+/// memory: a stage that runs on what a dropped stage never wrote computes its
+/// store offsets from garbage, and those stores land on the title's own
+/// objects (run 98).
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
-}
-
-/// A stage of the builder was dropped after all: nothing to do, the builder
-/// never runs. LEAN-SWEEP
-#[cfg(windows)]
-pub(crate) fn builder_rests(_why: &'static str) {}
-
-/// At a dispatch of a builder pipeline: whether the builder runs. It does
-/// not (a switch asked for it; off in every play build). LEAN-SWEEP
-///
-/// What it was for: the compute pipelines of the console's ray-tracing
-/// structure builder (its programs are the ones with a spilled user-data
-/// table) run all or none. Its stages feed each other through memory: a
-/// stage that runs on what a dropped stage never wrote computes its store
-/// offsets from garbage, and those stores land on the title's own objects
-/// (run 98).
-#[cfg(windows)]
-pub(crate) fn builder_runs() -> bool {
-    false
 }
 
 /// Whether a console program can store to buffer memory: it has a buffer,
@@ -381,13 +350,6 @@ pub(crate) fn making() -> u64 {
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
-
-/// What was skipping pipelines by shader hash (a switch, off): none is.
-/// LEAN-SWEEP
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn is_skipped(_this: This) -> bool {
-    false
-}
 
 /// Counts a draw or dispatch of `this` dropped for want of a host pipeline
 /// (diagnostics).

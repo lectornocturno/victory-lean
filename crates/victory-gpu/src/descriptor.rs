@@ -348,8 +348,6 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                     last = crate::clock::Instant::now();
                     Over(if cover { covers } else { 0 })
                 });
-                let _round =
-                    crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
                 ROUND_SINCE_MS.store(now_ms().max(1), std::sync::atomic::Ordering::Relaxed);
                 let _ = std::panic::catch_unwind(sync_heaps);
                 ROUND_SINCE_MS.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1573,7 +1571,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
         unsafe {
-            crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize)
+            put(dst as *mut u8, src as *const u8, len as usize)
         };
         // SAFETY: as above.
         #[cfg(not(windows))]
@@ -1584,6 +1582,28 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         for i in 0..u64::from(count) {
             mirror(dst + i * step);
         }
+    }
+}
+
+/// Diagnostics, since the start: descriptors copied onto themselves.
+#[cfg(windows)]
+pub(crate) static COPIED_SAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Bytes of the title's that we put into its memory for it (a descriptor it
+/// has copied): as a copy of its own, but what is there already is never
+/// written.
+///
+/// # Safety
+/// `[from, from + n)` and `[to, to + n)` are the title's.
+#[cfg(windows)]
+unsafe fn put(to: *mut u8, from: *const u8, n: usize) {
+    // SAFETY: by the caller.
+    unsafe {
+        if std::slice::from_raw_parts(to.cast_const(), n) == std::slice::from_raw_parts(from, n) {
+            COPIED_SAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        std::ptr::copy(from, to, n);
     }
 }
 

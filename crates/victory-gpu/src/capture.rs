@@ -61,9 +61,6 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     }
 }
 
-/// At the present of `frame`: the draws run on the host so far. Nothing to do (`VICTORY_CAPTURE_WORLD` cut). // LEAN-SWEEP
-pub(crate) fn frame_drew(_frame: u64, _drawn: u64) {}
-
 /// A capture asked for from outside (`ask`): set until a frame takes it.
 static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The frame that took the last request (it is asked about more than once).
@@ -284,9 +281,6 @@ pub(crate) fn save_read_back(
         buffer.Unmap(0, None);
     }
 }
-
-/// At the present of frame `frame`: nothing to save (`VICTORY_DUMP_TARGETS` cut). // LEAN-SWEEP
-pub(crate) fn dump_targets(_frame: u64) {}
 
 /// Pixels per side of the grid [`probe`] reads.
 const GRID: u32 = 4;

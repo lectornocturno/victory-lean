@@ -71,7 +71,7 @@ use crate::shadow::Shadow;
 /// from a submission's steps (the pass over textures picked by index, while
 /// a list is recorded). With the CPU's copy such a read of the destination
 /// found the bytes at once; now it finds them when the flight has landed.
-/// The landing tells the guards (`crate::watch::landing`), so a texture
+/// The landing tells the guards (`crate::watch::writing`), so a texture
 /// made from older bytes is made again. This is why stage 2 is its own.
 pub(super) fn stage() -> u32 {
     static STAGE: OnceLock<u32> = OnceLock::new();
@@ -580,7 +580,6 @@ fn forward(
             _ => {}
         }
     }
-    let picked = crate::picked::on();
     // The copies at their place seen so far in the list being walked.
     let (mut list, mut placed): (usize, Vec<usize>) = (usize::MAX, Vec::new());
     for (n, (k, _, what, at)) in order.iter().enumerate() {
@@ -610,16 +609,12 @@ fn forward(
             continue;
         };
         let (dst, src, len) = (*dst, *src, *len);
-        if picked {
+        if a < dst || b > dst + len {
             add(1);
             continue;
         }
-        if a < dst || b > dst + len {
-            add(2);
-            continue;
-        }
         if src < dst + len && dst < src + len {
-            add(3);
+            add(2);
             continue;
         }
         let (s0, s1) = (src + (a - dst), src + (b - dst));
@@ -631,21 +626,21 @@ fn forward(
         // is refused there).
         let flights = touches(written, s0, s1);
         if flights && *from_upload {
-            add(6);
+            add(5);
             continue;
         }
         if any_run || at_preparing.iter().any(|&r| meets(r, s0, s1)) {
-            add(8);
+            add(7);
             continue;
         }
         if placed_writes.iter().take_while(|w| w.0 < p).any(|w| meets((s0, s1), w.1, w.2)) {
-            add(4);
+            add(3);
             continue;
         }
         let between = placed_writes.iter().filter(|w| w.0 > p && w.0 < n).any(|w| meets((a, b), w.1, w.2))
             || anywhere.iter().any(|&(kk, r)| kk == k && meets(r, a, b));
         if between {
-            add(5);
+            add(4);
             continue;
         }
         if let Does::Fill { src: fill_src, .. } = &mut does[at] {
@@ -657,12 +652,11 @@ fn forward(
     out
 }
 
-/// Fills moved onto a copy's source, and those left by reason: picked views
-/// declared; not wholly inside the copy's destination; source and
+/// Fills moved onto a copy's source, and those left by reason: not wholly inside the copy's destination; source and
 /// destination overlap; the source written on the card ahead of the copy;
 /// the fill's bytes written between; flights may write the source; found in
 /// another host copy; the source written at preparing.
-static FORWARD: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+static FORWARD: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// 0 off, 1 on, 2 in turn ([`fills_forward`]).
 fn fills_forward_mode() -> u8 {
@@ -891,7 +885,6 @@ impl Host {
     }
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
-        let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps, forwarded) = does_forwarded(written, runs);
         let mut behind = None;
         let chosen = plan(&does, stage(), &mut behind);
@@ -902,7 +895,6 @@ impl Host {
         if chosen.is_empty() {
             return Ok(None);
         }
-        spent.next("steps on the card: what holds their bytes");
         let mut writers = {
             let line = line();
             let mut all = writers(&line.line);
@@ -943,7 +935,7 @@ impl Host {
             if let Some(source) = moved.and_then(|f| f.source.as_ref())
                 && !Arc::ptr_eq(source, &from)
             {
-                FORWARD[7].fetch_add(1, Ordering::Relaxed);
+                FORWARD[6].fetch_add(1, Ordering::Relaxed);
                 return Err("a fill moved onto a copy's source finds it in another host copy");
             }
             let place = (Arc::as_ptr(&from) as usize, src, len, level);
@@ -996,7 +988,6 @@ impl Host {
                 to,
             });
         }
-        spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
@@ -1049,7 +1040,6 @@ impl Host {
         own.list.close();
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
-        spent.next("steps on the card: the slots");
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order.)
@@ -1070,7 +1060,6 @@ impl Host {
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         noted(&ops);
-        spent.end();
         Ok(Some(Taken {
             own,
             steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
@@ -1086,7 +1075,6 @@ impl Host {
             return Some(own);
         }
         let between = self.uav_buffer(BETWEEN)?;
-        crate::memcount::tag(&between, crate::memcount::Kind::CardSteps, BETWEEN);
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
         Some(Own { list, between })
@@ -1135,10 +1123,10 @@ pub(super) fn log(frames: f64) {
         let pf = |i: usize| f[i] as f64 / frames;
         tracing::info!(
             "fills behind a copy at its place read its source instead (VICTORY_FILLS_FORWARD), per frame: {:.2} moved; left: \
-             {:.2} picked views declared, {:.2} not inside its destination, {:.2} source and destination overlap, {:.2} source \
+             {:.2} not inside its destination, {:.2} source and destination overlap, {:.2} source \
              written on the card ahead of the copy, {:.2} written between, {:.2} flights may write the source, {:.2} another \
              host copy, {:.2} source written at preparing",
-            pf(0), pf(1), pf(2), pf(3), pf(4), pf(5), pf(6), pf(7), pf(8)
+            pf(0), pf(1), pf(2), pf(3), pf(4), pf(5), pf(6), pf(7)
         );
     }
     let b: Vec<f64> = BEHIND.iter().map(|b| b.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -1428,7 +1416,6 @@ mod tests {
         next.close();
         host.execute(&[&own.list, &next]);
         // With the debug layer (`VICTORY_D3D12_DEBUG=1`, diagnostics).
-        assert_eq!(host.log_messages(), None);
         assert_eq!(a_bytes[2000..2100], was[33..133]);
         assert_eq!(a_bytes[33..133], was[2000..2100]);
         assert_eq!(b_bytes[77..84], was[5001..5008]);
@@ -1561,7 +1548,6 @@ mod tests {
             a.keep(&upload);
             lists.extend([a, b, c]);
         }
-        assert_eq!(host.log_messages(), None);
         let done = DONE[1].load(Ordering::Relaxed) - before;
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));

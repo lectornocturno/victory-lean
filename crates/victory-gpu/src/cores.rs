@@ -53,10 +53,6 @@ pub(crate) fn keep_helper_on_fast_cores(what: &str) {
     ask(what);
 }
 
-/// Threads whose work is ahead of what a frame waits for are not asked for
-/// (more of them than the fast cores run at a time). LEAN-SWEEP
-pub(crate) fn keep_many_on_fast_cores(_what: &str) {}
-
 fn ask(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
     static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
