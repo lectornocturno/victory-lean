@@ -1554,7 +1554,20 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     title_vm::virtual_free(address, size, kind)
 }
 
+/// The title-side capture's freezer ([`victory_gpu::TitleFreezer`]).
+#[cfg(feature = "diagnostics")]
+fn freeze_title(most_ms: u64) -> (Box<dyn std::any::Any + Send>, [u32; 3]) {
+    struct Held(victory_loader::Frozen);
+    // SAFETY: thread handles, used from any thread.
+    unsafe impl Send for Held {}
+    let f = victory_loader::freeze_title(std::time::Duration::from_millis(most_ms));
+    let counts = f.counts;
+    (Box::new(Held(f)), counts)
+}
+
 pub(crate) fn module() -> HleModule {
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::set_title_freezer(freeze_title);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],

@@ -75,6 +75,9 @@ pub const R_CARD: u8 = 9;
 /// Upload memory (`AllocateUploadX` blocks: the core's, outside title
 /// memory) the title wrote since the last point, by block.
 pub const R_UPLOAD: u8 = 10;
+/// At a window's start: the lists whose calls of the pre-roll the player
+/// must replay first (open, or closed and not submitted yet).
+pub const R_OPEN: u8 = 11;
 
 /// Outs the recorder adds to a return record: a resource's GPU address
 /// (creates), a fence value's address (`CreateFence`).
@@ -205,7 +208,19 @@ struct Capture {
     /// In a window: the upload blocks handed out (list, address, bytes,
     /// the call's sequence number, the hash last written down).
     uploads: Mutex<Vec<(u64, u64, u64, u64, Option<[u8; 32]>)>>,
+    /// The frame before a window: every call recorded (`FLAG_PREROLL`).
+    preroll: AtomicBool,
+    /// In the pre-roll: lists by object, their state (`LIST_*`) and the
+    /// sequence number of their reset in it (0: begun before it).
+    lists: Mutex<HashMap<u64, (u8, u64)>>,
 }
+
+/// List states in [`R_OPEN`].
+pub const LIST_OPEN: u8 = 1;
+pub const LIST_CLOSED: u8 = 2;
+/// Calls of it came in the pre-roll but its reset came before: its calls
+/// are not all there.
+pub const LIST_INCOMPLETE: u8 = 3;
 
 /// What a frame of a window counted.
 #[derive(Default, Clone)]
@@ -229,6 +244,10 @@ struct FrameCount {
     slots: u64,
     unknown_slots: u64,
     point_us: u64,
+    /// Over the points: threads held, left running, tries outside title
+    /// code; microseconds held after the hashing (the call and the drain).
+    frozen: [u64; 3],
+    held_us: u64,
     flags: [u64; 8],
     /// The core's counters at the frame's end: list calls recorded, calls
     /// translated, and their resets.
@@ -370,6 +389,8 @@ impl Capture {
             reference_base: AtomicU64::new(u64::MAX),
             card: Mutex::new(Vec::new()),
             uploads: Mutex::new(Vec::new()),
+            preroll: AtomicBool::new(false),
+            lists: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -462,7 +483,7 @@ impl Out {
         self.seq += 1;
         let len = (r.len() - 4) as u32;
         r[..4].copy_from_slice(&len.to_le_bytes());
-        if r.len() >= 13 && matches!(r[4], R_CALL | R_NOTE | R_MARK | R_DIRTY | R_IMAGE | R_WRITES | R_SLOTS | R_CARD | R_UPLOAD) {
+        if r.len() >= 13 && matches!(r[4], R_CALL | R_NOTE | R_MARK | R_DIRTY | R_IMAGE | R_WRITES | R_SLOTS | R_CARD | R_UPLOAD | R_OPEN) {
             r[5..13].copy_from_slice(&self.seq.to_le_bytes());
         }
         self.bytes += r.len() as u64;
@@ -623,6 +644,11 @@ impl Ctx {
 
 thread_local!(static BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(1 << 16)));
 
+/// The title held still by this thread's point, until its call is done
+/// (and, for a submission, the card has read what it reads).
+type Held = (Box<dyn std::any::Any + Send>, std::time::Instant);
+thread_local!(static HELD: RefCell<Option<Held>> = const { RefCell::new(None) });
+
 extern "system" fn before(ctx: &mut Ctx) -> usize {
     let cap = capture().expect("a stub runs only with the capture on");
     let gate = cap.gate.load(Acquire);
@@ -632,7 +658,9 @@ extern "system" fn before(ctx: &mut Ctx) -> usize {
     let slot = &cap.slots[ctx.id as usize];
     let orig = slot.orig.load(Acquire);
     ctx.seq = 0;
-    let window = cap.window.load(Acquire);
+    let in_window = cap.window.load(Acquire);
+    // The pre-roll records like a window, without its points.
+    let window = in_window || cap.preroll.load(Acquire);
     let class = slot.method.map_or(Class::Frame, |m| m.class);
     if let Some(m) = slot.method {
         keep_views(cap, m, ctx);
@@ -640,7 +668,8 @@ extern "system" fn before(ctx: &mut Ctx) -> usize {
             return orig;
         }
     }
-    if class == Class::Release && !window {
+    // (Releases stay journal calls in the pre-roll: written when they free.)
+    if class == Class::Release && !in_window {
         ctx.seq = DEFERRED;
         return orig;
     }
@@ -653,14 +682,44 @@ extern "system" fn before(ctx: &mut Ctx) -> usize {
         return orig;
     }
     let mut pre = Vec::new();
-    if window && class == Class::Submit {
+    if in_window && class == Class::Submit {
         dirty(cap);
         pre = at_point(cap, WHY_SUBMIT);
-    } else if window && slot.method.is_some_and(|m| m.family == "fence" && m.slot == 10) {
+    } else if in_window && slot.method.is_some_and(|m| m.family == "fence" && m.slot == 10) {
         pre = at_point(cap, WHY_SIGNAL);
     }
-    ctx.seq = record_call(cap, slot, ctx, window, pre);
+    ctx.seq = record_call(cap, slot, ctx, in_window, pre);
+    if !in_window && window {
+        preroll_list(cap, slot, ctx);
+    }
     orig
+}
+
+/// In the pre-roll: what a call does to its list's state.
+fn preroll_list(cap: &Capture, slot: &Slot, ctx: &Ctx) {
+    let Some(m) = slot.method else { return };
+    let mut lists = lock(&cap.lists);
+    match (m.family, m.slot) {
+        ("list", 10 | 137) => {
+            lists.insert(ctx.arg(0), (LIST_OPEN, ctx.seq));
+        }
+        ("list", 9) => {
+            lists.entry(ctx.arg(0)).or_insert((LIST_INCOMPLETE, 0)).0 =
+                if lists.get(&ctx.arg(0)).is_some_and(|l| l.0 == LIST_INCOMPLETE) { LIST_INCOMPLETE } else { LIST_CLOSED };
+        }
+        (f, _) if f.starts_with("list") => {
+            lists.entry(ctx.arg(0)).or_insert((LIST_INCOMPLETE, 0));
+        }
+        ("queue", 10 | 33) => {
+            let (n, p) = (ctx.arg(1) as u32 as usize, ctx.arg(2));
+            if p != 0 && n <= 4096 {
+                for k in 0..n {
+                    lists.remove(&word(bytes(p, n * 8), k * 8));
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The core put card results into title memory `[at, at + len)` (a landing,
@@ -707,12 +766,26 @@ fn journaled(cap: &Capture, m: &Method, ctx: &Ctx) -> bool {
 /// to be written right before the call.
 fn at_point(cap: &Capture, why: u8) -> Vec<Vec<u8>> {
     let began = std::time::Instant::now();
+    // Every other title thread held still from here until the call is done
+    // and the card has read what it reads (`after`): what is written down
+    // is what the card reads.
+    // The locks the hashing needs are taken before the title is held (a
+    // held thread could be waiting to take one).
+    mem::warm();
     let mut seen = lock(&cap.seen);
+    let reading = crate::watch::title_memory_reading();
+    // (A point's hashing and drain take well under this; past it a held
+    // thread is what the drain waits for, and the watchdog lets them go.)
+    let frozen = crate::freeze_title(4_000);
+    let counts = frozen.as_ref().map_or([0; 3], |f| f.1);
+    if let Some((f, _)) = frozen {
+        HELD.with(|h| *h.borrow_mut() = Some((f, began)));
+    }
     let p = {
-        let _reading = crate::watch::title_memory_reading();
         let lay = mem::layout(&lock(&cap.model));
         mem::point(lay, &mut seen)
     };
+    drop(reading);
     drop(seen);
     let (window, frame) = {
         let out = lock(&cap.out);
@@ -809,19 +882,41 @@ fn at_point(cap: &Capture, why: u8) -> Vec<Vec<u8>> {
     c.slots += p.slots.len() as u64;
     c.unknown_slots += p.unknown_slots;
     c.point_us += began.elapsed().as_micros() as u64;
+    c.frozen[0] += u64::from(counts[0]);
+    c.frozen[1] += u64::from(counts[1]);
+    c.frozen[2] += u64::from(counts[2]);
     let _ = p.us;
     records
 }
 
 extern "system" fn after(ctx: &mut Ctx) {
+    let held = HELD.with(|h| h.borrow_mut().take());
+    if let Some((frozen, _)) = held {
+        let cap = capture().expect("a stub runs only with the capture on");
+        let submit = cap.slots[ctx.id as usize].method.is_some_and(|m| m.class == Class::Submit);
+        let t = std::time::Instant::now();
+        if submit {
+            // Until the card has read what the submission reads.
+            crate::queue::before_sync();
+            crate::host::settle_now(crate::host::WHY_SYNC);
+        }
+        drop(frozen);
+        lock(&cap.out).count.held_us += t.elapsed().as_micros() as u64;
+    }
     if ctx.seq == 0 {
         return;
     }
     let cap = capture().expect("a stub runs only with the capture on");
     let slot = &cap.slots[ctx.id as usize];
     if ctx.seq == PRESENT_ONLY {
-        if cap.folder.join("go").exists() {
-            begin_window(cap);
+        let go = cap.folder.join("go");
+        if go.exists() {
+            // The frame from here is recorded whole; the window begins at
+            // its present.
+            let _ = std::fs::remove_file(&go);
+            lock(&cap.lists).clear();
+            cap.preroll.store(true, Release);
+            tracing::info!("title capture: pre-roll frame begins (go found)");
         } else {
             let _ = lock(&cap.out).w.flush();
         }
@@ -901,6 +996,10 @@ extern "system" fn after(ctx: &mut Ctx) {
     out.put(&mut r);
     if present {
         presented(cap, &mut out);
+        if cap.preroll.load(Acquire) && !cap.window.load(Acquire) {
+            drop(out);
+            begin_window(cap);
+        }
     }
 }
 
@@ -978,7 +1077,15 @@ fn record_call(cap: &Capture, slot: &Slot, ctx: &Ctx, window: bool, pre: Vec<Vec
     BUF.with(|b| {
         let mut b = b.borrow_mut();
         b.clear();
-        let mut e = Enc { b: &mut *b, blobs: 0, flags: if window { schema::FLAG_WINDOW } else { 0 } };
+        let flags = if window {
+            schema::FLAG_WINDOW
+        } else if cap.preroll.load(Relaxed) && slot.method.is_none_or(|m| m.class != Class::Journal) {
+            // (Journal calls stay journal calls: what they make is made.)
+            schema::FLAG_PREROLL
+        } else {
+            0
+        };
+        let mut e = Enc { b: &mut *b, blobs: 0, flags };
         e.b.extend_from_slice(&[0; 4]);
         e.b.push(R_CALL);
         e.b.extend_from_slice(&[0; 8]);
@@ -1439,7 +1546,6 @@ fn presented(cap: &Capture, out: &mut Out) {
 /// first.
 fn begin_window(cap: &Capture) {
     let began = std::time::Instant::now();
-    let _ = std::fs::remove_file(cap.folder.join("go"));
     crate::queue::before_sync();
     crate::host::settle_now(crate::host::WHY_SYNC);
     cap.gate.store(thread(), Release);
@@ -1466,6 +1572,24 @@ fn begin_window(cap: &Capture) {
         out.start_core = core;
         out.asked = crate::watch::asking_now();
         mark(cap, &mut out, MARK_START, core);
+        // The lists whose pre-roll calls come first.
+        let lists = std::mem::take(&mut *lock(&cap.lists));
+        cap.preroll.store(false, Release);
+        let mut r = Vec::with_capacity(32 + lists.len() * 17);
+        r.extend_from_slice(&[0; 4]);
+        r.push(R_OPEN);
+        r.extend_from_slice(&[0; 8]);
+        r.extend_from_slice(&out.window_no.to_le_bytes());
+        r.extend_from_slice(&(lists.len() as u32).to_le_bytes());
+        let mut incomplete = 0;
+        for (list, (state, seq)) in &lists {
+            r.extend_from_slice(&list.to_le_bytes());
+            r.push(*state);
+            r.extend_from_slice(&seq.to_le_bytes());
+            incomplete += u32::from(*state == LIST_INCOMPLETE);
+        }
+        out.put(&mut r);
+        tracing::info!(lists = lists.len(), incomplete, "title capture: lists open at the window's start");
         lock(&cap.card).clear();
         lock(&cap.uploads).clear();
         out.window_no
@@ -1479,12 +1603,17 @@ fn begin_window(cap: &Capture) {
         rounds,
         queued,
     };
+    mem::warm();
     let image = {
         let mut seen = lock(&cap.seen);
         let _reading = crate::watch::title_memory_reading();
         let model = lock(&cap.model).clone();
-        mem::write_image(&path, &model, &mut seen, &info, began)
+        // (Writing the image takes several seconds.)
+        let frozen = crate::freeze_title(60_000);
+        let image = mem::write_image(&path, &model, &mut seen, &info, began);
+        (image, frozen.as_ref().map_or([0; 3], |f| f.1))
     };
+    let (image, image_frozen) = image;
     let stats = match image {
         Ok(s) => s,
         Err(e) => {
@@ -1530,6 +1659,7 @@ fn begin_window(cap: &Capture) {
         idle,
         rounds,
         stall_ms = format_args!("{:.1}", stall.as_secs_f64() * 1e3),
+        held = ?image_frozen,
         "title capture: start image written; frame window begins"
     );
 }
@@ -1603,6 +1733,14 @@ fn summary(cap: &Capture, out: &mut Out) {
             f.slots,
             f.unknown_slots,
             f.point_us as f64 / 1e3
+        );
+        let _ = writeln!(
+            s,
+            "       title held at points: {} thread-holds, {} left running, {} retries; {:.1} ms held through the calls and drains",
+            f.frozen[0],
+            f.frozen[1],
+            f.frozen[2],
+            f.held_us as f64 / 1e3
         );
         last = f.core;
     }

@@ -61,6 +61,12 @@ pub(crate) fn attached(base: usize) {
     });
 }
 
+/// Every title image mapped: base and bytes.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn image_ranges() -> Vec<(usize, usize)> {
+    images().iter().map(|m| (m.image.base(), m.image.info().size_of_image as usize)).collect()
+}
+
 pub(crate) fn detached(base: usize) {
     if let Some(m) = images().iter_mut().find(|m| m.image.base() == base) {
         m.attached = false;

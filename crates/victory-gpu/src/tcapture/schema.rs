@@ -186,6 +186,9 @@ pub const FLAG_STREAM_UNKNOWN: u8 = 4;
 pub const FLAG_VIEW_UNKNOWN: u8 = 8;
 /// A method the core has that the schema does not describe.
 pub const FLAG_NO_SCHEMA: u8 = 16;
+/// A call of the pre-roll: the frame before a window, recorded whole so
+/// that lists begun before the window's start are there ([`super::R_OPEN`]).
+pub const FLAG_PREROLL: u8 = 32;
 
 use A::*;
 use Class::*;

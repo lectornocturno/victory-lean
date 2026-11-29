@@ -383,35 +383,95 @@ fn workers() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 12)
 }
 
-/// Reads `units` on several threads; `keep(unit, hash, page)` says whether a
-/// page's bytes are wanted. Per unit: its hashes, and the wanted pages'
-/// bytes in order.
-fn scan(units: &[Unit], keep: &(dyn Fn(&Unit, usize, u64) -> bool + Sync)) -> Vec<([u64; 16], Vec<u8>)> {
-    let n = workers();
-    let per = units.len().div_ceil(n).max(1);
-    std::thread::scope(|s| {
-        let parts: Vec<_> = units
-            .chunks(per)
-            .map(|part| {
-                s.spawn(move || {
-                    let mut buf = vec![0u8; K64 as usize];
-                    part.iter()
-                        .map(|u| {
-                            let hashes = read_unit(u, &mut buf);
-                            let mut bytes = Vec::new();
-                            for k in 0..u.pages as usize {
-                                if hashes[k] != UNREAD && keep(u, k, hashes[k]) {
-                                    bytes.extend_from_slice(&buf[k * 4096..(k + 1) * 4096]);
+/// One part of a scan for a worker of the pool: raw pointers into the
+/// caller's data, which waits until every part is done ([`scan`]).
+struct Part {
+    units: *const Unit,
+    len: usize,
+    keep: *const (dyn Fn(&Unit, usize, u64) -> bool + Sync),
+    out: *mut ([u64; 16], Vec<u8>),
+    done: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+}
+// SAFETY: the caller keeps what the pointers name alive and untouched until
+// the part reports done; parts write disjoint outputs.
+unsafe impl Send for Part {}
+
+/// The scan's threads, made once (a thread made while the title is held
+/// would run the title's thread-attach code).
+fn pool() -> &'static Vec<std::sync::Mutex<std::sync::mpsc::Sender<Part>>> {
+    static POOL: std::sync::OnceLock<Vec<std::sync::Mutex<std::sync::mpsc::Sender<Part>>>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        (0..workers())
+            .map(|k| {
+                let (tx, rx) = std::sync::mpsc::channel::<Part>();
+                std::thread::Builder::new()
+                    .name(format!("victory-tcap-scan-{k}"))
+                    .spawn(move || {
+                        let mut buf = vec![0u8; K64 as usize];
+                        while let Ok(p) = rx.recv() {
+                            // SAFETY: see `Part`.
+                            let (units, keep) = unsafe { (std::slice::from_raw_parts(p.units, p.len), &*p.keep) };
+                            for (i, u) in units.iter().enumerate() {
+                                let hashes = read_unit(u, &mut buf);
+                                let mut bytes = Vec::new();
+                                for k in 0..u.pages as usize {
+                                    if hashes[k] != UNREAD && keep(u, k, hashes[k]) {
+                                        bytes.extend_from_slice(&buf[k * 4096..(k + 1) * 4096]);
+                                    }
                                 }
+                                // SAFETY: this part's own output slot.
+                                unsafe { p.out.add(i).write((hashes, bytes)) };
                             }
-                            (hashes, bytes)
-                        })
-                        .collect::<Vec<_>>()
-                })
+                            let (lock, cv) = &*p.done;
+                            *lock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                            cv.notify_all();
+                        }
+                    })
+                    .expect("scan thread");
+                std::sync::Mutex::new(tx)
             })
-            .collect();
-        parts.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+            .collect()
     })
+}
+
+/// Makes the scan's threads now, before the title is held.
+pub(super) fn warm() {
+    let _ = pool();
+}
+
+/// Reads `units` on the pool's threads; `keep(unit, hash, page)` says
+/// whether a page's bytes are wanted. Per unit: its hashes, and the wanted
+/// pages' bytes in order.
+fn scan(units: &[Unit], keep: &(dyn Fn(&Unit, usize, u64) -> bool + Sync)) -> Vec<([u64; 16], Vec<u8>)> {
+    let pool = pool();
+    let mut out: Vec<([u64; 16], Vec<u8>)> = Vec::with_capacity(units.len());
+    let per = units.len().div_ceil(pool.len()).max(1);
+    let done = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+    let mut parts = 0;
+    // SAFETY: a `dyn` pointer of the caller's closure; it outlives the wait
+    // below (lifetime erased only for the trip to the workers).
+    let keep: *const (dyn Fn(&Unit, usize, u64) -> bool + Sync) = unsafe { std::mem::transmute(keep) };
+    for (k, chunk) in units.chunks(per).enumerate() {
+        let part = Part {
+            units: chunk.as_ptr(),
+            len: chunk.len(),
+            keep,
+            // SAFETY: inside `out`'s room; parts cover disjoint ranges.
+            out: unsafe { out.as_mut_ptr().add(k * per) },
+            done: done.clone(),
+        };
+        let _ = pool[k % pool.len()].lock().unwrap_or_else(|e| e.into_inner()).send(part);
+        parts += 1;
+    }
+    let (lock, cv) = &*done;
+    let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while *n < parts {
+        n = cv.wait(n).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(n);
+    // SAFETY: every slot was written by its part.
+    unsafe { out.set_len(units.len()) };
+    out
 }
 
 // ---- Descriptor slots ----
