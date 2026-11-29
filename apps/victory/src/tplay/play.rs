@@ -227,6 +227,8 @@ struct Player {
     preroll_releases: Vec<(Call, Return, u64)>,
     /// Descriptor heaps: where the run had them and where the play has them.
     heap_ranges: Vec<(u64, u64)>,
+    /// Memory waits played: address, comparison, reference, 64-bit, frame.
+    value_waits: Vec<(u64, u32, u64, bool, u32)>,
     /// References the play took for an object beyond its making.
     extra_refs: HashMap<u64, u32>,
     /// Calls of the pre-roll frame (with their returns), in return order.
@@ -593,6 +595,10 @@ impl Player {
             return;
         };
         let key = m.key();
+        if m.name.starts_with("WaitOnMemory") && c.args.len() >= 4 {
+            let wide = m.name.contains("64");
+            self.value_waits.push((self.tr(c.args[1]), c.args[2] as u32, c.args[3], wide, self.frame + 1));
+        }
         self.last_call = format!("seq {} {key} (window frame {})", c.seq, self.frame + 1);
         if c.flags & (schema::FLAG_MISSING | schema::FLAG_NO_SCHEMA) != 0 {
             self.skip(&key, "a slot the core has not written");
@@ -623,6 +629,33 @@ impl Player {
         }
     }
 
+    /// The memory waits the play gave the core whose value is not there now.
+    fn unmet_value_waits(&self, when: &str) {
+        let mut n = 0;
+        for &(at, cmp, reference, wide, frame) in &self.value_waits {
+            // SAFETY: title memory the play holds (the waits name it).
+            let v = unsafe { if wide { (at as *const u64).read_volatile() } else { u64::from((at as *const u32).read_volatile()) } };
+            let (v2, r2) = if wide { (v, reference) } else { (v & 0xffff_ffff, reference & 0xffff_ffff) };
+            let met = match cmp {
+                2 => v2 < r2,
+                3 => v2 == r2,
+                4 => v2 <= r2,
+                5 => v2 > r2,
+                6 => v2 != r2,
+                7 => v2 >= r2,
+                1 => false,
+                _ => true,
+            };
+            if !met {
+                n += 1;
+                if n <= 10 {
+                    println!("  memory wait not met {when}: frame {frame}, comparison {cmp}, wants {reference}, memory holds {v}");
+                }
+            }
+        }
+        println!("memory waits not met {when}: {n} of {}", self.value_waits.len());
+    }
+
     /// Waits until the play's fence for `rec` has reached `value` (10 s at
     /// most: a value the play never reaches is counted).
     fn wait_fence(&mut self, key: &str, rec: u64, value: u64) {
@@ -638,6 +671,8 @@ impl Player {
             }
             if began.elapsed().as_secs() >= 10 {
                 self.counts.fence_timeouts += 1;
+                println!("a title fence wait not reached in 10 s: {key} wants {value}, the fence is at {done}");
+                self.unmet_value_waits("at the fence wait");
                 break;
             }
             std::thread::sleep(std::time::Duration::from_micros(200));
@@ -1595,6 +1630,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         preroll_releases: Vec::new(),
         heap_ranges: Vec::new(),
         extra_refs: HashMap::new(),
+        value_waits: Vec::new(),
         keep_card_writes: o.keep_card_writes,
         serial: o.serial,
         folder,
@@ -1766,6 +1802,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     // the card is still at work on what the play gave it).
     if let Some(h) = std::env::var("TPLAY_HOLD").ok().and_then(|v| v.parse::<u64>().ok()) {
         println!("holding {h} s after the last call");
+        p.unmet_value_waits("at the end");
         std::thread::sleep(std::time::Duration::from_secs(h));
         println!("held {h} s: the card {}", if victory_hle::settle() { "is idle" } else { "is not idle" });
     }
