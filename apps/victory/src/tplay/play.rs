@@ -1679,7 +1679,9 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         preroll: Vec::new(),
         preroll_releases: Vec::new(),
         heap_ranges: Vec::new(),
-        value_targets: first.value_targets.clone(),
+        // Behind a switch since the capture's card ranges carry the card's
+        // token writes (R_CARD).
+        value_targets: if std::env::var_os("TPLAY_TOKEN_GUARD").is_some() { first.value_targets.clone() } else { Vec::new() },
         extra_refs: HashMap::new(),
         value_waits: Vec::new(),
         keep_card_writes: o.keep_card_writes,
