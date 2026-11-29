@@ -63,6 +63,7 @@ Reader: `victory_gpu::tcapture::read` (`victory_hle::tcapture::read`): `open(dir
 | 6 IMAGE | window u32, bytes u64, stall_us u64 | `image-<w>.bin` written; comes right after MARK start |
 | 7 WRITES | call_seq u64, thread u32, window u32, frame u32, why u8 (1 submit, 2 CPU fence signal), n u32, (address u64, len u32, bytes)[] | title memory that changed since the last point, whole 4 KiB pages; apply before call `call_seq` |
 | 9 CARD | call_seq u64, thread u32, window u32, frame u32, n u32, (address u64, len u64)[] | title memory the old core put card results into since the last point (landings, copies back), before that point's WRITES: WRITES pages overlapping it hold the recorded card's results |
+| 10 UPLOAD | call_seq u64, thread u32, window u32, frame u32, n u32, (alloc_seq u64, address u64, len u32, bytes)[] | upload blocks (`AllocateUploadX`: core memory outside title memory) the title wrote since the last point, each whole; `alloc_seq` = the `AllocateUploadX` call, `address` = its recorded result; write into the player's block before `call_seq` |
 | 8 SLOTS | call_seq u64, thread u32, window u32, frame u32, n u32, slot records | descriptor slots changed by title CPU code, decoded; write before `call_seq` |
 
 Slot record (`slot.rs`): handle u64, kind u8, payload: 1 CBV (address u64, size u32), 2 SRV (resource u64, has u8, desc
