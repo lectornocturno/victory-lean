@@ -13,7 +13,7 @@ use super::schema::{self, A, Method, Nested, St};
 pub use super::slot::{Slot, SlotView};
 use super::{
     MAGIC, MARK_END, MARK_PRESENT, MARK_START, NOTE_NAMES, R_CALL, R_CARD, R_DIRTY, R_IMAGE, R_MARK, R_NOTE, R_OPEN, R_RETURN,
-    R_SLOTS, R_UPLOAD, R_WRITES,
+    R_HEAP_DATA, R_SLOTS, R_UPLOAD, R_WRITES,
 };
 
 struct Cursor<'a> {
@@ -389,6 +389,20 @@ pub struct Writes {
 pub const WHY_SUBMIT: u8 = super::WHY_SUBMIT;
 pub const WHY_SIGNAL: u8 = super::WHY_SIGNAL;
 
+/// Other data in the pages of descriptor heaps that changed since the last
+/// point (`R_HEAP_DATA`): to write raw before `call_seq`, after the point's
+/// slots.
+#[derive(Clone, Debug)]
+pub struct HeapData {
+    pub seq: u64,
+    pub call_seq: u64,
+    pub thread: u32,
+    pub window: u32,
+    pub frame: u32,
+    /// (address in the run, bytes): each run in one heap or in none.
+    pub runs: Vec<(u64, Vec<u8>)>,
+}
+
 /// Descriptor slots the title changed with its own CPU code since the last
 /// point (`R_SLOTS`), decoded: to write through the core before `call_seq`.
 #[derive(Clone, Debug)]
@@ -461,6 +475,7 @@ pub enum Record {
     Image(ImageRef),
     Writes(Writes),
     Slots(Slots),
+    HeapData(HeapData),
     /// A record type this reader does not know (skipped).
     Unknown(u8),
 }
@@ -665,6 +680,22 @@ pub fn parse(body: &[u8]) -> Result<Record, String> {
             r.done().then_some(Record::Writes(Writes { seq, call_seq, thread, window, frame, why, runs }))
         })()
         .ok_or_else(|| cut("writes")),
+        R_HEAP_DATA => (|| {
+            let seq = r.u64()?;
+            let call_seq = r.u64()?;
+            let thread = r.u32()?;
+            let window = r.u32()?;
+            let frame = r.u32()?;
+            let n = r.u32()? as usize;
+            let mut runs = Vec::with_capacity(n);
+            for _ in 0..n {
+                let at = r.u64()?;
+                let len = r.u32()? as usize;
+                runs.push((at, r.take(len)?.to_vec()));
+            }
+            r.done().then_some(Record::HeapData(HeapData { seq, call_seq, thread, window, frame, runs }))
+        })()
+        .ok_or_else(|| cut("heap data")),
         R_SLOTS => (|| {
             let seq = r.u64()?;
             let call_seq = r.u64()?;
@@ -905,6 +936,10 @@ pub struct Image {
     pub views: Vec<View>,
     pub heaps: Vec<Heap>,
     pub slots: Vec<Slot>,
+    /// Other data in the heaps' pages (`C_HEAP_DATA`): (address in the
+    /// run, bytes), to write raw after the slots. `None`: a capture from
+    /// before the chunk (its heap pages hold descriptors only).
+    pub heap_data: Option<Vec<(u64, Vec<u8>)>>,
     pub fences: Vec<Fence>,
     pub objects: Vec<Object>,
     pub chunks: Vec<Chunk>,
@@ -929,6 +964,7 @@ pub const C_FENCES: u32 = 9;
 pub const C_OBJECTS: u32 = 10;
 pub const C_SKIPPED: u32 = 11;
 pub const C_TEXTURE: u32 = 12;
+pub const C_HEAP_DATA: u32 = 13;
 
 /// Reads the start image of window `window` of the capture in `dir` (its
 /// folder or `calls.bin`): everything but the memory bytes, which
@@ -1131,6 +1167,21 @@ pub fn image(dir: &Path, window: u32) -> Result<Image, String> {
                         .push((|| Some(Skipped { at: c.u64()?, len: c.u64()?, reason: c.u32()? }))().ok_or_else(bad)?);
                 }
             }
+            C_HEAP_DATA => {
+                let n = c.u32().ok_or_else(bad)?;
+                let mut runs = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    runs.push(
+                        (|| {
+                            let at = c.u64()?;
+                            let len = c.u32()? as usize;
+                            Some((at, c.take(len)?.to_vec()))
+                        })()
+                        .ok_or_else(bad)?,
+                    );
+                }
+                img.heap_data = Some(runs);
+            }
             other => img.unknown_chunks.push(other),
         }
     }
@@ -1264,6 +1315,7 @@ struct Frame {
     upload_bytes: u64,
     upload_blocks: u64,
     slots: u64,
+    heap_data_bytes: u64,
     core: [u64; 4],
     time_ns: u64,
 }
@@ -1435,6 +1487,12 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
                 }
                 in_window = true;
             }
+            Record::HeapData(d) => {
+                if let Some((_, f)) = current.as_mut() {
+                    f.heap_data_bytes += d.runs.iter().map(|r| r.1.len() as u64).sum::<u64>();
+                }
+                in_window = true;
+            }
             Record::Unknown(t) => {
                 *unread.entry(format!("(record of unknown type {t})")).or_default() += 1;
             }
@@ -1548,6 +1606,19 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
                     img.slots.len(),
                     kinds.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")
                 );
+                match &img.heap_data {
+                    Some(d) => {
+                        let _ = writeln!(
+                            t,
+                            "  other data in heap pages: {} runs, {:.1} KB",
+                            d.len(),
+                            d.iter().map(|r| r.1.len() as u64).sum::<u64>() as f64 / 1e3
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(t, "  other data in heap pages: not in this capture (older recorder)");
+                    }
+                }
                 let _ = writeln!(t, "  fences {}, resources/heaps {}, unreadable ranges {}", img.fences.len(), img.objects.len(), img.skipped.len());
                 let tex_bytes: u64 = img.textures.iter().flat_map(|x| x.subs.iter()).map(|s| s.bytes).sum();
                 let _ = writeln!(
@@ -1574,7 +1645,7 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
         let _ = writeln!(t, "window {w}: {} frames", frames.len());
         let _ = writeln!(
             t,
-            "  frame      calls  list-calls  core-recorded  core-translated   MB  submissions  dirty-64K  dirty-4K  write-points  cpu-write-MB  card-wrote-MB  upload-blocks/KB  slots-changed  ms"
+            "  frame      calls  list-calls  core-recorded  core-translated   MB  submissions  dirty-64K  dirty-4K  write-points  cpu-write-MB  card-wrote-MB  upload-blocks/KB  slots-changed  heap-data-KB  ms"
         );
         let mut last = *start;
         let mut last_ns = *start_ns;
@@ -1588,7 +1659,7 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
             };
             let _ = writeln!(
                 t,
-                "  {:5} {:10} {:11} {:>14} {:>16} {:5.1} {:12} {:10} {:9} {:13} {:13.1} {:14.1} {:>16} {:14} {:5.1}",
+                "  {:5} {:10} {:11} {:>14} {:>16} {:5.1} {:12} {:10} {:9} {:13} {:13.1} {:14.1} {:>16} {:14} {:13.1} {:5.1}",
                 k + 1,
                 f.calls,
                 f.list_calls,
@@ -1603,6 +1674,7 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
                 f.card_bytes as f64 / 1e6,
                 format!("{}/{:.1}", f.upload_blocks, f.upload_bytes as f64 / 1e3),
                 f.slots,
+                f.heap_data_bytes as f64 / 1e3,
                 f.time_ns.saturating_sub(last_ns) as f64 / 1e6
             );
             last = f.core;

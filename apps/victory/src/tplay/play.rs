@@ -56,6 +56,13 @@ struct Switches {
     /// Not `TPLAY_NO_SLOTS_AHEAD`: a point's descriptor slots also
     /// written where the stretch of calls they were found after begins.
     slots_ahead: bool,
+    /// `TPLAY_HEAP_DATA_AHEAD`: a point's other heap page data also
+    /// written ahead, with its slots (it is read when lists run, so its
+    /// own point is in time; this is for a comparison).
+    heap_data_ahead: bool,
+    /// `TPLAY_NO_HEAP_DATA`: the capture's other heap page data left out
+    /// (as a capture from before it plays).
+    no_heap_data: bool,
     /// `TPLAY_NULL_BYTES`: slots the capture holds as no descriptor get
     /// the 16 bytes it kept of them written raw.
     null_bytes: bool,
@@ -84,6 +91,8 @@ impl Switches {
             preroll_views: open_before_image || set("TPLAY_PREROLL_VIEWS"),
             slots_ahead: !set("TPLAY_NO_SLOTS_AHEAD"),
             null_bytes: set("TPLAY_NULL_BYTES"),
+            heap_data_ahead: set("TPLAY_HEAP_DATA_AHEAD"),
+            no_heap_data: set("TPLAY_NO_HEAP_DATA"),
             skip_draws: std::env::var("TPLAY_SKIP_DRAWS")
                 .unwrap_or_default()
                 .split(',')
@@ -113,6 +122,8 @@ impl Switches {
             ("TPLAY_NO_SLOTS_AHEAD", !self.slots_ahead),
             ("TPLAY_SKIP_DRAWS", !self.skip_draws.is_empty()),
             ("TPLAY_NULL_BYTES", self.null_bytes),
+            ("TPLAY_HEAP_DATA_AHEAD", self.heap_data_ahead),
+            ("TPLAY_NO_HEAP_DATA", self.no_heap_data),
             ("TPLAY_NO_PRELOAD", self.no_preload_targets || !self.no_preload.is_empty()),
         ] {
             if set {
@@ -340,6 +351,9 @@ struct Counts {
     /// Slots of a later point's record written ahead: written, made
     /// empty, left (their skips are counted with an "ahead: " key).
     slots_ahead: (u64, u64, u64),
+    /// Other data in heap pages: bytes written of the image, at points,
+    /// ahead; bytes refused (outside what the play holds).
+    heap_data: [u64; 4],
     /// Lists submitted with no call recorded on them since they were last
     /// submitted.
     lists_submitted_empty: u64,
@@ -356,6 +370,11 @@ struct Player {
     reserved_notes: bool,
     /// The window's slot records to write ahead (`First::slots_ahead`).
     slots_ahead: HashMap<u64, Vec<read::Slot>>,
+    /// The window's heap page data records, as `slots_ahead`.
+    heap_ahead: HashMap<u64, Vec<(u64, Vec<u8>)>>,
+    /// The capture carries the other data of heap pages: a slot made
+    /// empty keeps what lies behind its record's place.
+    heap_data: bool,
     /// Slots are being written ahead (for the counters).
     ahead_now: bool,
     /// The summary file is to be written again (a point was applied).
@@ -459,6 +478,8 @@ struct First {
     /// The window's slot records by the point before theirs (the call it
     /// comes before; 0 for the window's first stretch).
     slots_ahead: HashMap<u64, Vec<read::Slot>>,
+    /// As `slots_ahead`, the heap page data records.
+    heap_ahead: HashMap<u64, Vec<(u64, Vec<u8>)>>,
 }
 
 /// The resources a present's planes name (the recorder's copies: the planes
@@ -503,6 +524,7 @@ fn first_pass(path: &Path) -> Result<First> {
     let mut made: HashMap<u64, u64> = HashMap::new();
     let mut reserved: Vec<(u64, u64, bool, bool)> = Vec::new();
     let mut slots_ahead: HashMap<u64, Vec<read::Slot>> = HashMap::new();
+    let mut heap_ahead: HashMap<u64, Vec<(u64, Vec<u8>)>> = HashMap::new();
     // The point whose records are being read, and the one before it.
     let (mut point, mut point_before) = (0u64, 0u64);
     while let Some((_, r)) = rd.next() {
@@ -512,6 +534,7 @@ fn first_pass(path: &Path) -> Result<First> {
             Record::Uploads(u) => Some(u.call_seq),
             Record::CardWrote(c) => Some(c.call_seq),
             Record::Slots(s) => Some(s.call_seq),
+            Record::HeapData(d) => Some(d.call_seq),
             _ => None,
         };
         if let Some(at) = at
@@ -522,6 +545,7 @@ fn first_pass(path: &Path) -> Result<First> {
         }
         match r {
             Record::Slots(s) => slots_ahead.entry(point_before).or_default().extend(s.slots),
+            Record::HeapData(d) => heap_ahead.entry(point_before).or_default().extend(d.runs),
             Record::Note(n) if n.kind == 9 => views.push((n.a, n.b)),
             Record::Note(n) if n.kind == 1 => allocated.push((n.a, n.a + n.b)),
             Record::Note(n) if n.kind == 12 && n.c as u32 & 0x4000 == 0 => reserved.push((n.a, n.b, placeholder(n.c as u32), n.c >> 63 != 0)),
@@ -560,7 +584,7 @@ fn first_pass(path: &Path) -> Result<First> {
         // Format 2: every reservation named.
         let pools = reserved.iter().filter(|r| r.2 && r.3).map(|r| (r.0, r.0 + r.1)).collect();
         let allocated = reserved.iter().filter(|r| !r.2).map(|r| (r.0, r.0 + r.1)).collect();
-        return Ok(First { pools, allocated, heap_start, reserved_notes: true, value_targets, present_planes, slots_ahead });
+        return Ok(First { pools, allocated, heap_start, reserved_notes: true, value_targets, present_planes, slots_ahead, heap_ahead });
     }
     // Pools: runs of views no more than 1 GiB apart, on 2 MiB bounds.
     views.sort_unstable();
@@ -582,7 +606,7 @@ fn first_pass(path: &Path) -> Result<First> {
         }
     }
     pools.retain(|p| p.1 > p.0);
-    Ok(First { pools, allocated, heap_start, reserved_notes: false, value_targets, present_planes, slots_ahead })
+    Ok(First { pools, allocated, heap_start, reserved_notes: false, value_targets, present_planes, slots_ahead, heap_ahead })
 }
 
 impl Player {
@@ -849,7 +873,8 @@ impl Player {
     /// still applied at its own point (a slot a device call of the stretch
     /// wrote in between ends as the title left it).
     fn apply_slots_ahead(&mut self, point: u64) {
-        let Some(slots) = self.slots_ahead.remove(&point) else { return };
+        let data = self.heap_ahead.remove(&point);
+        let slots = self.slots_ahead.remove(&point).unwrap_or_default();
         if !self.sw.slots_ahead {
             return;
         }
@@ -865,6 +890,34 @@ impl Player {
         self.counts.slots_ahead.0 += w;
         self.counts.slots_ahead.1 += c;
         self.counts.slots_ahead.2 += slots.len() as u64 - w - c;
+        if let Some(runs) = data.filter(|_| self.sw.heap_data_ahead) {
+            self.write_heap_data(&runs, 2);
+        }
+    }
+
+    /// Other data of heap pages (title constants and buffers between the
+    /// descriptors, what lies beside a heap in its edge pages), written
+    /// raw at its place in the play: a heap's bytes where the play's heap
+    /// is, the rest only into title memory the player holds. `which`: the
+    /// counter (0 image, 1 point, 2 ahead).
+    fn write_heap_data(&mut self, runs: &[(u64, Vec<u8>)], which: usize) {
+        if self.sw.no_heap_data {
+            return;
+        }
+        for (at, b) in runs {
+            let to = self.tr(*at);
+            let len = b.len() as u64;
+            let in_heap = self.slot_heaps.iter().any(|h| to >= h.0 && to + len <= h.1);
+            let held = to == *at && self.held.iter().any(|&(s, e)| to >= s && to + len <= e);
+            if !in_heap && !held {
+                self.counts.heap_data[3] += len;
+                continue;
+            }
+            // SAFETY: a live heap of the play's core, or title memory the
+            // player holds; the run lies in it.
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), to as *mut u8, b.len()) };
+            self.counts.heap_data[which] += len;
+        }
     }
 
     fn exec(&mut self, c: Call, r: Return) {
@@ -1664,8 +1717,13 @@ impl Player {
         }
         self.give_preroll_signals();
         let slots = img.slots.len();
+        self.heap_data = img.heap_data.is_some() && !self.sw.no_heap_data;
         for slot in &img.slots {
             self.write_slot(slot, true);
+        }
+        // What else the heaps' pages held, over what the slot writes left.
+        if let Some(runs) = &img.heap_data {
+            self.write_heap_data(runs, 0);
         }
         // Textures the card wrote: their texels into the core's host copies.
         let (mut subs, mut sub_failed, mut tex_bytes) = (0u64, 0u64, 0u64);
@@ -1828,6 +1886,7 @@ impl Player {
                     self.write_slot(slot, false);
                 }
             }
+            Record::HeapData(d) => self.write_heap_data(&d.runs, 1),
             _ => {}
         }
     }
@@ -1844,11 +1903,29 @@ impl Player {
     /// zero bytes where the play does not know the heap's type.
     fn clear_slot(&mut self, handle: u64, recorded: u64, image: bool) {
         let zeros = [0u64; 32];
-        if let Some(&(_, _, kind)) = self.slot_heaps.iter().find(|h| handle >= h.0 && handle < h.1) {
+        if let Some(&(_, end, kind)) = self.slot_heaps.iter().find(|h| handle >= h.0 && handle < h.1) {
+            // What lies behind the record's place in the slot is the
+            // title's other data (the run's core left it alone; the copy
+            // of an empty slot writes the whole slot): kept.
+            let (record, step) = match kind {
+                0 => (16usize, 32usize),
+                2 | 3 => (48, 128),
+                _ => (16, 16),
+            };
+            let mut tail = [0u8; 128];
+            let keep = self.heap_data && step > record && handle + step as u64 <= end;
+            if keep {
+                // SAFETY: the slot, `step` bytes of a live heap.
+                unsafe { std::ptr::copy_nonoverlapping((handle as usize + record) as *const u8, tail.as_mut_ptr(), step - record) };
+            }
             // SAFETY: the device's CopyDescriptorsSimple (slot 24): one
             // slot of the heap's type from 256 zero bytes of ours to a
             // slot of a live heap.
             unsafe { call(self.device, 24, &[1, handle, zeros.as_ptr() as u64, u64::from(kind)]) };
+            if keep && tail[..step - record].iter().any(|&x| x != 0) {
+                // SAFETY: as above.
+                unsafe { std::ptr::copy_nonoverlapping(tail.as_ptr(), (handle as usize + record) as *mut u8, step - record) };
+            }
         } else if handle != recorded || self.in_title(handle, 16) {
             // SAFETY: a slot (16 bytes at least) of a heap the core put
             // elsewhere than the run's, or one in title memory.
@@ -2230,6 +2307,16 @@ fn summary(
     let _ = writeln!(s, "upload memory written\t{:.1} KB", p.counts.upload_bytes as f64 / 1e3);
     let _ = writeln!(s, "resources not at their recorded GPU address\t{} (mapped by range)", p.counts.objects_elsewhere);
     let _ = writeln!(s, "descriptor slots written\t{}", p.counts.slots_written);
+    let hd = p.counts.heap_data;
+    let _ = writeln!(
+        s,
+        "other data in heap pages written\t{:.1} KB of the start image, {:.1} KB at points, {:.1} KB ahead; {:.1} KB refused (in no heap, not in memory the player holds){}",
+        hd[0] as f64 / 1e3,
+        hd[1] as f64 / 1e3,
+        hd[2] as f64 / 1e3,
+        hd[3] as f64 / 1e3,
+        if p.heap_data { "" } else { "; none in this capture (or left out)" }
+    );
     let _ = writeln!(
         s,
         "slots of the next point written ahead\t{} written, {} made empty, {} left",
@@ -2341,6 +2428,8 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         value_targets: if sw.token_guard { first.value_targets.clone() } else { Vec::new() },
         sw,
         slots_ahead: std::mem::take(&mut first.slots_ahead),
+        heap_ahead: std::mem::take(&mut first.heap_ahead),
+        heap_data: false,
         ahead_now: false,
         snapshot: false,
         slot_heaps: Vec::new(),
@@ -2408,7 +2497,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         };
         match r {
             Record::Call(c) => {
-                if p.slots_ahead.contains_key(&c.seq) {
+                if p.slots_ahead.contains_key(&c.seq) || p.heap_ahead.contains_key(&c.seq) {
                     // (What was handed over so far read first.)
                     p.wait_translated("before slots written ahead");
                     p.apply_slots_ahead(c.seq);
@@ -2496,6 +2585,10 @@ pub(crate) fn play(o: Options) -> Result<bool> {
             }
             Record::Slots(ref sl) => {
                 let seq = sl.call_seq;
+                p.before.entry(seq).or_default().push(r);
+            }
+            Record::HeapData(ref d) => {
+                let seq = d.call_seq;
                 p.before.entry(seq).or_default().push(r);
             }
             Record::Mark(read::Mark { kind, window, .. }) => match kind {

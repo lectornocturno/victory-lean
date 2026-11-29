@@ -78,6 +78,10 @@ pub const R_UPLOAD: u8 = 10;
 /// At a window's start: the lists whose calls of the pre-roll the player
 /// must replay first (open, or closed and not submitted yet).
 pub const R_OPEN: u8 = 11;
+/// Other data in the pages of descriptor heaps (title constants and
+/// buffers kept between descriptors, what lies beside a heap in its edge
+/// pages) that changed since the last point; after that point's `R_SLOTS`.
+pub const R_HEAP_DATA: u8 = 12;
 
 /// Outs the recorder adds to a return record: a resource's GPU address
 /// (creates), a fence value's address (`CreateFence`).
@@ -243,6 +247,8 @@ struct FrameCount {
     upload_bytes: u64,
     slots: u64,
     unknown_slots: u64,
+    /// Other data in heap pages written down at the points, bytes.
+    heap_data_bytes: u64,
     point_us: u64,
     /// Over the points: threads held, left running, tries outside title
     /// code; microseconds held after the hashing (the call and the drain).
@@ -483,7 +489,7 @@ impl Out {
         self.seq += 1;
         let len = (r.len() - 4) as u32;
         r[..4].copy_from_slice(&len.to_le_bytes());
-        if r.len() >= 13 && matches!(r[4], R_CALL | R_NOTE | R_MARK | R_DIRTY | R_IMAGE | R_WRITES | R_SLOTS | R_CARD | R_UPLOAD | R_OPEN) {
+        if r.len() >= 13 && matches!(r[4], R_CALL | R_NOTE | R_MARK | R_DIRTY | R_IMAGE | R_WRITES | R_SLOTS | R_CARD | R_UPLOAD | R_OPEN | R_HEAP_DATA) {
             r[5..13].copy_from_slice(&self.seq.to_le_bytes());
         }
         self.bytes += r.len() as u64;
@@ -875,8 +881,20 @@ fn at_point(cap: &Capture, why: u8) -> Vec<Vec<u8>> {
         }
         records.push(r);
     }
+    let heap_data_bytes: u64 = p.heap_data.iter().map(|r| r.1.len() as u64).sum();
+    if !p.heap_data.is_empty() {
+        let mut r = head(R_HEAP_DATA);
+        r.extend_from_slice(&(p.heap_data.len() as u32).to_le_bytes());
+        for (at, b) in &p.heap_data {
+            r.extend_from_slice(&at.to_le_bytes());
+            r.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            r.extend_from_slice(b);
+        }
+        records.push(r);
+    }
     let mut out = lock(&cap.out);
     let c = &mut out.count;
+    c.heap_data_bytes += heap_data_bytes;
     c.points += 1;
     c.write_bytes += bytes;
     c.slots += p.slots.len() as u64;
@@ -1678,12 +1696,14 @@ fn summary(cap: &Capture, out: &mut Out) {
     if let Some((i, stall, idle, rounds)) = out.image {
         let _ = writeln!(
             s,
-            "start image: {:.1} MB file, {:.1} MB stored of {:.1} MB spanned, slots {} (unknown {}), unread pages {}, stall {:.1} ms, idle {idle} after {rounds} rounds",
+            "start image: {:.1} MB file, {:.1} MB stored of {:.1} MB spanned, slots {} (unknown {}), other data in heap pages {} runs {:.1} KB, unread pages {}, stall {:.1} ms, idle {idle} after {rounds} rounds",
             i.bytes as f64 / 1e6,
             i.stored as f64 / 1e6,
             i.spanned as f64 / 1e6,
             i.slots,
             i.unknown_slots,
+            i.heap_data.0,
+            i.heap_data.1 as f64 / 1e3,
             i.unread_pages,
             stall as f64 / 1e3
         );
@@ -1734,12 +1754,13 @@ fn summary(cap: &Capture, out: &mut Out) {
         let _ = writeln!(s, "       dirty per submission (pages/4K parts): {}", per.join(" "));
         let _ = writeln!(
             s,
-            "       points {}: CPU writes {:.1} MB, upload memory {:.3} MB, slots changed by CPU {} (unknown {}), {:.1} ms spent",
+            "       points {}: CPU writes {:.1} MB, upload memory {:.3} MB, slots changed by CPU {} (unknown {}), other data in heap pages {:.1} KB, {:.1} ms spent",
             f.points,
             f.write_bytes as f64 / 1e6,
             f.upload_bytes as f64 / 1e6,
             f.slots,
             f.unknown_slots,
+            f.heap_data_bytes as f64 / 1e3,
             f.point_us as f64 / 1e3
         );
         let _ = writeln!(

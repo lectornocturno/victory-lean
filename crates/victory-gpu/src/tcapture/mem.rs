@@ -559,6 +559,96 @@ fn heap_bytes(h: &HeapInfo) -> Option<Vec<u8>> {
     unsafe { crate::safecopy::copy(b.as_mut_ptr(), h.start as *const u8, len) }.then_some(b)
 }
 
+// ---- Other data in descriptor heap pages ----
+
+/// Bytes of a piece of heap page data (records and other data are told
+/// apart piece by piece).
+const PIECE: usize = 16;
+
+/// The pages descriptor heaps lie in, as the title's other data sees them:
+/// the title keeps constants and small buffers in the memory of its view
+/// heap, between the descriptors and in what a descriptor leaves of its
+/// slot, and the pages' edges hold whatever lies beside a heap. Per joined
+/// page range: its start, its bytes with the old core's records zeroed,
+/// and which pieces are (part of) a record. `None` for a range that cannot
+/// be read.
+fn heap_page_data(heaps: &[HeapInfo]) -> Vec<(u64, Option<(Vec<u8>, Vec<bool>)>)> {
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for r in heap_pages(heaps) {
+        match ranges.last_mut() {
+            Some(last) if r.0 <= last.1 => last.1 = last.1.max(r.1),
+            _ => ranges.push(r),
+        }
+    }
+    ranges
+        .into_iter()
+        .map(|(s, e)| {
+            let len = (e - s) as usize;
+            let mut b = vec![0u8; len];
+            // SAFETY (both): copies that fail instead of faulting.
+            if !unsafe { crate::safecopy::copy(b.as_mut_ptr(), s as *const u8, len) } {
+                // Page by page: a page that cannot be read stays zero.
+                let mut any = false;
+                for k in (0..len).step_by(K4 as usize) {
+                    any |= unsafe { crate::safecopy::copy(b[k..].as_mut_ptr(), (s as usize + k) as *const u8, K4 as usize) };
+                }
+                if !any {
+                    return (s, None);
+                }
+            }
+            let mut record = vec![false; len / PIECE];
+            for h in heaps.iter().filter(|h| h.start >= s && h.end() <= e) {
+                let step = h.increment as usize;
+                let look = slot_bytes(h);
+                for k in 0..h.count as usize {
+                    let at = (h.start - s) as usize + k * step;
+                    if matches!(&b[at..at + 4], b"vVIE" | b"vRTV" | b"vDSV") {
+                        b[at..at + look].fill(0);
+                        record[at / PIECE..(at + look).div_ceil(PIECE)].fill(true);
+                    }
+                }
+            }
+            (s, Some((b, record)))
+        })
+        .collect()
+}
+
+/// The runs of heap page data that differ from `before` (nothing seen: all
+/// that is not zero), cut at the heaps' ends so that a run lies in one
+/// heap or in none; `seen` is brought up to date.
+fn heap_data_runs(heaps: &[HeapInfo], seen: &mut HashMap<u64, Vec<u8>>) -> Vec<(u64, Vec<u8>)> {
+    let mut cuts: Vec<u64> = heaps.iter().flat_map(|h| [h.start, h.end()]).collect();
+    cuts.sort_unstable();
+    let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
+    for (start, data) in heap_page_data(heaps) {
+        let Some((now, record)) = data else { continue };
+        let before = seen.get(&start).filter(|b| b.len() == now.len());
+        let mut open = false;
+        for (i, piece) in now.chunks_exact(PIECE).enumerate() {
+            let at = start + (i * PIECE) as u64;
+            let changed = !record[i]
+                && match before {
+                    Some(b) => b[i * PIECE..(i + 1) * PIECE] != *piece,
+                    None => piece.iter().any(|&x| x != 0),
+                };
+            if !changed {
+                open = false;
+                continue;
+            }
+            // (A cut inside a piece: a heap not on 16 bytes; the piece goes
+            // with the run it starts in.)
+            if open && cuts.binary_search(&at).is_err() {
+                runs.last_mut().unwrap().1.extend_from_slice(piece);
+            } else {
+                runs.push((at, piece.to_vec()));
+                open = true;
+            }
+        }
+        seen.insert(start, now);
+    }
+    runs
+}
+
 // ---- The diff state ----
 
 /// What the last point saw.
@@ -569,6 +659,8 @@ pub(super) struct Seen {
     /// Descriptor heap → its memory as last seen.
     shadows: HashMap<u64, Vec<u8>>,
     heaps: Vec<HeapInfo>,
+    /// Heap page range → its other data as last seen (`heap_page_data`).
+    heap_data: HashMap<u64, Vec<u8>>,
 }
 
 impl Seen {
@@ -597,6 +689,8 @@ pub(super) struct ImageStats {
     pub(super) spanned: u64,
     pub(super) slots: u64,
     pub(super) unknown_slots: u64,
+    /// Other data in heap pages: runs, bytes.
+    pub(super) heap_data: (u64, u64),
     pub(super) unread_pages: u64,
     pub(super) flush: super::flush::FlushStats,
 }
@@ -721,6 +815,21 @@ pub(super) fn write_image(
     b.extend_from_slice(&slots);
     f.chunk(C_SLOTS, &b)?;
     drop(slots);
+    // What else the heaps' pages hold (after the slots: the player writes
+    // it over what its slot writes left).
+    seen.heap_data.clear();
+    let data = heap_data_runs(&lay.heaps, &mut seen.heap_data);
+    b.clear();
+    b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    for (at, bytes) in &data {
+        b.extend_from_slice(&at.to_le_bytes());
+        b.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        b.extend_from_slice(bytes);
+        stats.heap_data.1 += bytes.len() as u64;
+    }
+    stats.heap_data.0 = data.len() as u64;
+    f.chunk(C_HEAP_DATA, &b)?;
+    drop(data);
 
     // Fences and objects with memory.
     b.clear();
@@ -844,6 +953,8 @@ pub(super) struct Point {
     /// (address, bytes) runs of changed pages.
     pub(super) runs: Vec<(u64, Vec<u8>)>,
     pub(super) slots: Vec<Slot>,
+    /// (address, bytes) runs of other data in heap pages that changed.
+    pub(super) heap_data: Vec<(u64, Vec<u8>)>,
     pub(super) unknown_slots: u64,
     pub(super) us: u64,
 }
@@ -916,8 +1027,9 @@ pub(super) fn point(lay: Layout, seen: &mut Seen) -> Point {
         }
         *before = now;
     }
+    let heap_data = heap_data_runs(&lay.heaps, &mut seen.heap_data);
     seen.heaps = lay.heaps;
-    Point { runs, slots, unknown_slots, us: began.elapsed().as_micros() as u64 }
+    Point { runs, slots, heap_data, unknown_slots, us: began.elapsed().as_micros() as u64 }
 }
 
 #[cfg(test)]
