@@ -3,7 +3,6 @@
 //! read, every call that cannot be read named, per-frame call counts.
 
 mod play;
-mod rec;
 
 use std::path::PathBuf;
 

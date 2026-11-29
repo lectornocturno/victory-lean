@@ -15,7 +15,7 @@ use victory_hle::modules::xmem;
 use victory_hle::tcapture::schema::{self, A, Method, Nested, St};
 use victory_hle::tcapture::{MARK_END, MARK_PRESENT, MARK_START};
 
-use super::rec::{Call, Header, Reader, Rec, Return};
+use victory_hle::tcapture::read::{self, Call, Record, Return, SlotView};
 
 /// Bytes per page of the title's physical memory.
 const PAGE: u64 = 64 << 10;
@@ -84,6 +84,19 @@ std::arch::global_asm!(
 
 unsafe extern "C" {
     fn victory_tplay_call(f: usize, args: *const u64) -> u64;
+}
+
+/// Method `slot` of `object` with `args` after it.
+///
+/// # Safety
+/// A live object of the core whose table has a method at `slot` taking
+/// these arguments.
+unsafe fn call(object: u64, slot: usize, args: &[u64]) -> u64 {
+    let mut all = [0u64; 16];
+    all[0] = object;
+    all[1..=args.len()].copy_from_slice(args);
+    // SAFETY: as the caller says.
+    unsafe { victory_tplay_call(*(*(object as *const *const usize)).add(slot), all.as_ptr()) }
 }
 
 fn word(b: &[u8], at: usize) -> u64 {
@@ -167,13 +180,25 @@ struct Counts {
     skipped: BTreeMap<String, u64>,
     errors: BTreeMap<String, u64>,
     first_errors: Vec<String>,
-    notes_played: [u64; 12],
-    notes_ignored: [u64; 12],
+    notes_played: [u64; 16],
+    notes_ignored: [u64; 16],
+    slots_written: u64,
+    slots_skipped: BTreeMap<String, u64>,
+    writes_applied: u64,
+    write_bytes: u64,
     memory_failures: u64,
 }
 
 struct Player {
-    hdr: Header,
+    methods: Vec<(String, Option<&'static Method>)>,
+    /// The device the player made.
+    device: u64,
+    /// The capture names every reservation (format 2): allocations are
+    /// played from those.
+    reserved_notes: bool,
+    /// CPU writes and descriptor slots to apply before a call (by its
+    /// sequence number).
+    before: HashMap<u64, Vec<Record>>,
     folder: PathBuf,
     objs: HashMap<u64, u64>,
     /// Recorded address ranges the core chose (descriptor heaps it
@@ -197,17 +222,25 @@ struct Player {
     calls_played: u64,
 }
 
+/// Whether an `XMemVirtualAlloc` kind is a pool placeholder (64 KiB pages,
+/// not committed), as `xmem` decides.
+fn placeholder(kind: u32) -> bool {
+    const PAGES_64K: u32 = 0x2000_0000 | 0x40_0000;
+    kind & PAGES_64K == PAGES_64K && kind & 0x1000 == 0
+}
+
 /// The first pass: the pools (from the views mapped in them), the title's
 /// allocations, the descriptor heaps' starts.
 struct First {
     pools: Vec<(u64, u64)>,
     allocated: Vec<(u64, u64)>,
     heap_start: HashMap<u64, u64>,
+    reserved_notes: bool,
 }
 
 fn first_pass(path: &Path) -> Result<First> {
-    let (mut rd, hdr) = Reader::open(path)?;
-    let ix = |key: &str| hdr.methods.iter().position(|m| m.0 == key).map(|i| i as u16);
+    let mut rd = read::open(path).map_err(anyhow::Error::msg)?;
+    let ix = |key: &str| rd.methods.iter().position(|m| m.0 == key).map(|i| i as u16);
     let create = ix("device.14 CreateDescriptorHeap");
     let start = ix("descriptor_heap.9 GetCPUDescriptorHandleForHeapStart");
     let mut views: Vec<(u64, u64)> = Vec::new();
@@ -216,17 +249,20 @@ fn first_pass(path: &Path) -> Result<First> {
     // Calls waiting for their return: (method index, this).
     let mut waiting: HashMap<u64, (u16, u64)> = HashMap::new();
     let mut made: HashMap<u64, u64> = HashMap::new();
-    while let Some(r) = rd.next() {
+    let mut reserved: Vec<(u64, u64, bool, bool)> = Vec::new();
+    while let Some((_, r)) = rd.next() {
+        let Ok(r) = r else { continue };
         match r {
-            Rec::Note { kind: 9, v, .. } => views.push((v[0], v[1])),
-            Rec::Note { kind: 1, v, .. } => allocated.push((v[0], v[0] + v[1])),
-            Rec::Call(c) if Some(c.ix) == create || Some(c.ix) == start => {
+            Record::Note(n) if n.kind == 9 => views.push((n.a, n.b)),
+            Record::Note(n) if n.kind == 1 => allocated.push((n.a, n.a + n.b)),
+            Record::Note(n) if n.kind == 12 && n.c as u32 & 0x4000 == 0 => reserved.push((n.a, n.b, placeholder(n.c as u32), n.c >> 63 != 0)),
+            Record::Call(c) if Some(c.ix) == create || Some(c.ix) == start => {
                 waiting.insert(c.seq, (c.ix, c.args.first().copied().unwrap_or(0)));
             }
-            Rec::Return(r) => {
+            Record::Return(r) => {
                 if let Some((ix, this)) = waiting.remove(&r.seq) {
                     if Some(ix) == create {
-                        if let Some(&(_, heap)) = r.outs.first() {
+                        if let Some(heap) = r.out(3) {
                             made.insert(heap, r.seq);
                         }
                     } else if let Some(&seq) = made.get(&this) {
@@ -234,9 +270,15 @@ fn first_pass(path: &Path) -> Result<First> {
                     }
                 }
             }
-            Rec::Mark { kind: MARK_START, .. } => break,
+            Record::Mark(m) if m.kind == MARK_START => break,
             _ => {}
         }
+    }
+    if !reserved.is_empty() {
+        // Format 2: every reservation named.
+        let pools = reserved.iter().filter(|r| r.2 && r.3).map(|r| (r.0, r.0 + r.1)).collect();
+        let allocated = reserved.iter().filter(|r| !r.2).map(|r| (r.0, r.0 + r.1)).collect();
+        return Ok(First { pools, allocated, heap_start, reserved_notes: true });
     }
     // Pools: runs of views no more than 1 GiB apart, on 2 MiB bounds.
     views.sort_unstable();
@@ -258,7 +300,7 @@ fn first_pass(path: &Path) -> Result<First> {
         }
     }
     pools.retain(|p| p.1 > p.0);
-    Ok(First { pools, allocated, heap_start })
+    Ok(First { pools, allocated, heap_start, reserved_notes: false })
 }
 
 impl Player {
@@ -494,7 +536,12 @@ impl Player {
     }
 
     fn exec(&mut self, c: Call, r: Return) {
-        let entry = self.hdr.methods.get(c.ix as usize);
+        if let Some(list) = self.before.remove(&c.seq) {
+            for rec in list {
+                self.apply(rec);
+            }
+        }
+        let entry = self.methods.get(c.ix as usize);
         let Some(m) = entry.and_then(|e| e.1) else {
             let key = entry.map_or_else(|| format!("table {} slot {}", c.table, c.slot), |e| e.0.clone());
             self.skip(&key, "no schema");
@@ -669,6 +716,27 @@ impl Player {
                 self.counts.first_errors.push(format!("seq {}: {key} returned {:#010x} (run: {:#010x})", c.seq, rax as u32, r.rax as u32));
             }
         }
+        if m.name == "D3D12XboxCreateDevice" {
+            self.device = outs[3];
+        }
+        // The addresses the core chose for what it made.
+        if let (Some(rec), Some(&new_obj)) = (r.out(read::OUT_GPU_ADDRESS), r.outs.iter().find(|o| (o.0 as usize) < 16 && matches!(m.args.get(o.0 as usize), Some(A::Out))).map(|o| &outs[o.0 as usize])) {
+            if new_obj != 0 {
+                // SAFETY: a resource the core just made; slot 11 is its GPU address.
+                let new = unsafe { call(new_obj, 11, &[]) };
+                let len = m.args.iter().position(|a| matches!(a, A::S(s) if s.name.starts_with("D3D12_RESOURCE_DESC")))
+                    .and_then(|at| c.blobs.iter().find(|(t, _)| *t == at as u16))
+                    .map_or(1, |(_, b)| word(b, 16));
+                self.range(rec, new, len);
+            }
+        }
+        if let (Some(rec), Some(new_obj)) = (r.out(read::OUT_FENCE_ADDRESS), r.out(4).map(|_| outs[4])) {
+            if new_obj != 0 {
+                // SAFETY: a fence the core just made; slot 12 is its value's address.
+                let new = unsafe { call(new_obj, 12, &[]) };
+                self.range(rec, new, 8);
+            }
+        }
         for &(i, rec) in &r.outs {
             let i = i as usize;
             if i >= 16 || !matches!(m.args.get(i), Some(A::Out)) {
@@ -722,14 +790,23 @@ impl Player {
     /// A title memory notification outside the core's calls: the same
     /// change made through the OS layer.
     fn note(&mut self, thread: u32, kind: u8, v: [u64; 4]) {
-        let k = (kind as usize).min(11);
+        let k = (kind as usize).min(15);
         if self.in_call.get(&thread).copied().unwrap_or(0) > 0 {
             // The core's own doing (a page-mapping copy): it does it again.
             self.counts.notes_ignored[k] += 1;
             return;
         }
         let ok = match kind {
-            1 => xmem::player_reserve(v[0] as usize, v[1] as usize),
+            1 if !self.reserved_notes => xmem::player_reserve(v[0] as usize, v[1] as usize),
+            // Every reservation (format 2): pools as placeholders, the rest
+            // committed (a commit in a reservation commits again).
+            12 if v[2] as u32 & 0x4000 == 0 => {
+                if placeholder(v[2] as u32) {
+                    v[2] >> 63 == 0 || xmem::player_pool(v[0] as usize, v[1] as usize)
+                } else {
+                    xmem::player_reserve(v[0] as usize, v[1] as usize)
+                }
+            }
             7 => {
                 let mut n = (v[1] / PAGE) as usize;
                 let mut pages = vec![0usize; n];
@@ -755,6 +832,154 @@ impl Player {
         if !ok {
             self.counts.memory_failures += 1;
         }
+    }
+}
+
+impl Player {
+    /// The start image of window `w`: title memory as it was, the fences'
+    /// values, the descriptor heaps' and resources' places, every
+    /// descriptor slot written through the core.
+    fn load_image(&mut self, w: u32) -> Result<()> {
+        let img = read::image(&self.folder, w).map_err(anyhow::Error::msg)?;
+        // Where the core put what it made (the recorded addresses map to
+        // these): descriptor heaps it allocated, resource memory.
+        for h in &img.heaps {
+            if let Some(new) = self.obj(h.object).filter(|&n| n != 0) {
+                // SAFETY: a descriptor heap of the core; slot 9 is its start.
+                let start = unsafe { call(new, 9, &[]) };
+                self.range(h.start, start, u64::from(h.count) * u64::from(h.increment));
+            }
+        }
+        for o in &img.objects {
+            if let Some(&(len, new)) = self.ranges.get(&o.address) {
+                if len < o.bytes {
+                    self.ranges.insert(o.address, (o.bytes, new));
+                }
+            }
+        }
+        let mut bytes = 0u64;
+        let mut refused = 0u64;
+        for i in 0..img.chunks.len() {
+            let origin = img.chunks[i].origin;
+            for (at, b) in img.chunk_runs(i).map_err(anyhow::Error::msg)? {
+                let to = if origin == read::ORIGIN_OBJECT { self.tr(at) } else { at };
+                if origin == read::ORIGIN_OBJECT && to == at && !self.in_title(at, b.len() as u64) {
+                    refused += 1;
+                    continue;
+                }
+                // SAFETY: title memory the player reserved and mapped as the
+                // run had it (or the core's memory for the object).
+                unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), to as *mut u8, b.len()) };
+                bytes += b.len() as u64;
+            }
+        }
+        let mut fences = 0;
+        for f in &img.fences {
+            if let Some(new) = self.obj(f.object).filter(|&n| n != 0) {
+                // SAFETY: a fence of the core; slot 10 is its CPU signal.
+                unsafe { call(new, 10, &[f.value]) };
+                fences += 1;
+            }
+        }
+        let slots = img.slots.len();
+        for slot in &img.slots {
+            self.write_slot(slot);
+        }
+        println!(
+            "start image {w}: {:.1} MB of memory ({refused} runs of objects not made), {fences} fences, {} heaps, {slots} slots ({} written), {} skipped ranges",
+            bytes as f64 / 1e6,
+            img.heaps.len(),
+            self.counts.slots_written,
+            img.skipped.len()
+        );
+        Ok(())
+    }
+
+    /// CPU writes or descriptor slots recorded before a call.
+    fn apply(&mut self, r: Record) {
+        match r {
+            Record::Writes(w) => {
+                for (at, b) in w.runs {
+                    let to = self.tr(at);
+                    // SAFETY: title memory (or upload memory of the core)
+                    // the title wrote at this point of the run.
+                    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), to as *mut u8, b.len()) };
+                    self.counts.write_bytes += b.len() as u64;
+                }
+                self.counts.writes_applied += 1;
+            }
+            Record::Slots(sl) => {
+                for slot in &sl.slots {
+                    self.write_slot(slot);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn slot_skip(&mut self, why: &str) {
+        *self.counts.slots_skipped.entry(why.to_owned()).or_default() += 1;
+    }
+
+    /// One descriptor slot, through the core's create call for its kind.
+    fn write_slot(&mut self, slot: &read::Slot) {
+        let handle = self.tr(slot.handle);
+        let dev = self.device;
+        if dev == 0 {
+            return self.slot_skip("no device");
+        }
+        let mut arena = Arena::default();
+        let mut words = |w: &[u32], _extra: usize| -> u64 {
+            let b: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            arena.put(&b, 64).as_mut_ptr() as u64
+        };
+        let res = |p: &Player, r: u64| p.obj(r);
+        // SAFETY (each call): the device's own create-view methods with
+        // descriptions in the API's layout and a handle in a live heap.
+        match &slot.view {
+            SlotView::Empty => return self.slot_skip("empty (left as the image has it)"),
+            SlotView::Stale { .. } => return self.slot_skip("stale (a released resource)"),
+            SlotView::Unknown(_) => return self.slot_skip("unknown encoding"),
+            SlotView::Constant { address, size } => {
+                let a = self.tr(*address);
+                let p = words(&[a as u32, (a >> 32) as u32, *size, 0], 0);
+                unsafe { call(dev, 17, &[p, handle]) };
+            }
+            SlotView::Shader { resource, desc } => {
+                let Some(r) = res(self, *resource) else { return self.slot_skip("resource not made") };
+                let d = desc.as_ref().map_or(0, |d| words(d, 0));
+                unsafe { call(dev, 18, &[r, d, handle]) };
+            }
+            SlotView::Unordered { resource, counter, desc } => {
+                let (Some(r), Some(c)) = (res(self, *resource), res(self, *counter)) else {
+                    return self.slot_skip("resource not made");
+                };
+                let d = desc.as_ref().map_or(0, |d| words(d, 0));
+                unsafe { call(dev, 19, &[r, c, d, handle]) };
+            }
+            SlotView::Sampler(d) => {
+                let d = words(d, 0);
+                unsafe { call(dev, 22, &[d, handle]) };
+            }
+            SlotView::ConsoleSampler(d) => {
+                let d = words(d, 0);
+                unsafe { call(dev, 61, &[d, handle]) };
+            }
+            SlotView::Placed { unordered, resource, desc } => {
+                let r = words(resource, 0);
+                // SAFETY: the copy just made, 56 bytes.
+                self.words(unsafe { std::slice::from_raw_parts_mut(r as *mut u8, 56) });
+                let d = words(desc, 0);
+                unsafe { call(dev, if *unordered { 71 } else { 70 }, &[r, d, handle]) };
+            }
+            SlotView::RenderTarget { resource, desc } | SlotView::DepthStencil { resource, desc } => {
+                let Some(r) = res(self, *resource) else { return self.slot_skip("resource not made") };
+                let d = desc.as_ref().map_or(0, |d| words(d, 0));
+                let slot_no = if matches!(slot.view, SlotView::RenderTarget { .. }) { 20 } else { 21 };
+                unsafe { call(dev, slot_no, &[r, d, handle]) };
+            }
+        }
+        self.counts.slots_written += 1;
     }
 }
 
@@ -867,9 +1092,12 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     let first = first_pass(&o.capture)?;
     let t_first = t0.elapsed();
     let folder = if o.capture.is_dir() { o.capture.clone() } else { o.capture.parent().unwrap_or(Path::new(".")).to_owned() };
-    let (mut rd, hdr) = Reader::open(&o.capture)?;
+    let mut rd = read::open(&o.capture).map_err(anyhow::Error::msg)?;
     let mut p = Player {
-        hdr,
+        methods: std::mem::take(&mut rd.methods),
+        device: 0,
+        reserved_notes: first.reserved_notes,
+        before: HashMap::new(),
         folder,
         objs: HashMap::new(),
         ranges: BTreeMap::new(),
@@ -887,7 +1115,8 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         calls_played: 0,
     };
     let mut pools_ok = 0;
-    for &(s, e) in &first.pools {
+    // Format 2 reserves them in order with the rest (notes `reserved`).
+    for &(s, e) in first.pools.iter().filter(|_| !first.reserved_notes) {
         if xmem::player_pool(s as usize, (e - s) as usize) {
             pools_ok += 1;
         }
@@ -900,28 +1129,45 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         first.allocated.len(),
         p.heap_start.len()
     );
+    // Frames before `a` are played too (their state is the next one's);
+    // the play stops after `b`.
     let (lo, hi) = o.frames.unwrap_or((1, u32::MAX));
     let mut t_window = None;
     let mut reached_end = false;
     let mut last_report = Instant::now();
-    while let Some(r) = rd.next() {
+    let mut t_image = 0u128;
+    while let Some((_, r)) = rd.next() {
+        let Ok(r) = r else {
+            p.counts.memory_failures += 0;
+            continue;
+        };
         match r {
-            Rec::Call(c) => {
+            Record::Call(c) => {
                 *p.in_call.entry(c.thread).or_default() += 1;
                 p.pending.insert(c.seq, c);
             }
-            Rec::Return(r) => {
+            Record::Return(r) => {
                 let Some(c) = p.pending.remove(&r.seq) else { continue };
                 if let Some(n) = p.in_call.get_mut(&c.thread) {
                     *n = n.saturating_sub(1);
                 }
-                let in_frames = !p.window || (p.frame + 1 >= lo && p.frame < hi);
-                if in_frames {
-                    p.exec(c, r);
-                }
+                p.exec(c, r);
             }
-            Rec::Note { thread, kind, v } => p.note(thread, kind, v),
-            Rec::Mark { kind, window, .. } => match kind {
+            Record::Note(n) => p.note(n.thread, n.kind, [n.a, n.b, n.c, n.d]),
+            Record::Image(i) => {
+                let t = Instant::now();
+                p.load_image(i.window)?;
+                t_image = t.elapsed().as_millis();
+            }
+            Record::Writes(ref w) => {
+                let seq = w.call_seq;
+                p.before.entry(seq).or_default().push(r);
+            }
+            Record::Slots(ref sl) => {
+                let seq = sl.call_seq;
+                p.before.entry(seq).or_default().push(r);
+            }
+            Record::Mark(read::Mark { kind, window, .. }) => match kind {
                 MARK_START if !p.window => {
                     println!(
                         "window {window} starts after {:.1} s: {} calls played, {} objects live",
@@ -957,7 +1203,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
                 "... {:.0} s: {:.1} of {:.1} GB read, {} calls played",
                 t0.elapsed().as_secs_f64(),
                 rd.pos as f64 / 1e9,
-                rd.total as f64 / 1e9,
+                rd.total_bytes as f64 / 1e9,
                 p.calls_played
             );
         }
@@ -978,11 +1224,18 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     let _ = writeln!(s, "objects live\t{}", p.objs.len());
     let _ = writeln!(s, "device errors\t{errors}");
     let _ = writeln!(s, "memory failures\t{}", p.counts.memory_failures);
+    let _ = writeln!(s, "start image ms\t{t_image}");
+    let _ = writeln!(s, "CPU writes applied\t{} ({:.1} MB)", p.counts.writes_applied, p.counts.write_bytes as f64 / 1e6);
+    let _ = writeln!(s, "descriptor slots written\t{}", p.counts.slots_written);
+    for (k, n) in &p.counts.slots_skipped {
+        let _ = writeln!(s, "  slots skipped {n:10}  {k}");
+    }
     let _ = writeln!(s, "play ms\t{} (first pass {}, window {})", t_play.as_millis(), t_first.as_millis(), t_window.map_or(0, |t| t.elapsed().as_millis()));
     let _ = writeln!(s, "peak memory\tcommit {:.2} GB, working set {:.2} GB", peak_commit as f64 / 1e9, peak_ws as f64 / 1e9);
     let names = victory_hle::tcapture::NOTE_NAMES;
-    let _ = writeln!(s, "notes played\t{}", (1..12).filter(|&k| p.counts.notes_played[k] > 0).map(|k| format!("{} {}", names[k], p.counts.notes_played[k])).collect::<Vec<_>>().join(", "));
-    let _ = writeln!(s, "notes left\t{}", (1..12).filter(|&k| p.counts.notes_ignored[k] > 0).map(|k| format!("{} {}", names[k], p.counts.notes_ignored[k])).collect::<Vec<_>>().join(", "));
+    let names = |k: usize| names.get(k).copied().unwrap_or("?");
+    let _ = writeln!(s, "notes played\t{}", (1..16).filter(|&k| p.counts.notes_played[k] > 0).map(|k| format!("{} {}", names(k), p.counts.notes_played[k])).collect::<Vec<_>>().join(", "));
+    let _ = writeln!(s, "notes left\t{}", (1..16).filter(|&k| p.counts.notes_ignored[k] > 0).map(|k| format!("{} {}", names(k), p.counts.notes_ignored[k])).collect::<Vec<_>>().join(", "));
     let _ = writeln!(s, "calls by method:");
     for (k, n) in &p.counts.played {
         let _ = writeln!(s, "  {n:10}  {k}");
