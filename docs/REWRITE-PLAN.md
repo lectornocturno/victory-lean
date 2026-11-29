@@ -70,6 +70,12 @@ Decision (PM):
 - Either ceiling **> 33 ms**: stop. No rewrite of ours reaches the goal. Re-plan around the card or the title's own
   work.
 
+Status (2026-11-29): Gate 0 measured; card ceiling 32.0-32.2 ms (frame 1), 34.5-35.3 ms (driving frame). Report and
+addendum in `/mnt/M.2/gta6/victory-lean/p0/` (`GATE0-REPORT.md`, `GATE0-ADDENDUM.md`). Addendum: our shader
+translation's own additions cost the driving frame **~3.4 ms at most** (64-to-32 split 2.8, loop counters 0.6,
+clamps and address lookups ~0), under the 5 ms needed to put a locked 30 while driving back in the goal. Ray tracing
+would add ~25-30 ms (inferred from another fork's public figure, not this stack). Decision with the PM.
+
 ### Gate 1: the memory mechanism is safe
 "One copy of memory" depends on placing card memory at the title's addresses. Measured so far: driver error lines in
 20 of 22 placement runs, one machine freeze (cause not established), and no fair speed result on the current route.
