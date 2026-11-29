@@ -118,6 +118,23 @@ pub fn title_vm_reserved(at: usize, len: usize, kind: u32, protect: u32, flags: 
     let _ = (at, len, kind, protect, flags, no_base);
 }
 
+/// For the title-side capture: what holds every title thread but the
+/// caller still (dropping it lets them go), with its counts (suspended,
+/// left running, retries). Given by the runtime, which knows the title's
+/// images.
+pub type TitleFreezer = fn() -> (Box<dyn std::any::Any + Send>, [u32; 3]);
+static TITLE_FREEZER: std::sync::OnceLock<TitleFreezer> = std::sync::OnceLock::new();
+
+/// Sets the [`TitleFreezer`] (once).
+pub fn set_title_freezer(f: TitleFreezer) {
+    let _ = TITLE_FREEZER.set(f);
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn freeze_title() -> Option<(Box<dyn std::any::Any + Send>, [u32; 3])> {
+    TITLE_FREEZER.get().map(|f| f())
+}
+
 /// For the title-side capture: the title's own `VirtualFree`.
 pub fn title_vm_released(at: usize, len: usize, kind: u32) {
     #[cfg(all(windows, feature = "diagnostics"))]

@@ -229,6 +229,10 @@ struct FrameCount {
     slots: u64,
     unknown_slots: u64,
     point_us: u64,
+    /// Over the points: threads held, left running, tries outside title
+    /// code; microseconds held after the hashing (the call and the drain).
+    frozen: [u64; 3],
+    held_us: u64,
     flags: [u64; 8],
     /// The core's counters at the frame's end: list calls recorded, calls
     /// translated, and their resets.
@@ -623,6 +627,11 @@ impl Ctx {
 
 thread_local!(static BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(1 << 16)));
 
+/// The title held still by this thread's point, until its call is done
+/// (and, for a submission, the card has read what it reads).
+type Held = (Box<dyn std::any::Any + Send>, std::time::Instant);
+thread_local!(static HELD: RefCell<Option<Held>> = const { RefCell::new(None) });
+
 extern "system" fn before(ctx: &mut Ctx) -> usize {
     let cap = capture().expect("a stub runs only with the capture on");
     let gate = cap.gate.load(Acquire);
@@ -707,6 +716,14 @@ fn journaled(cap: &Capture, m: &Method, ctx: &Ctx) -> bool {
 /// to be written right before the call.
 fn at_point(cap: &Capture, why: u8) -> Vec<Vec<u8>> {
     let began = std::time::Instant::now();
+    // Every other title thread held still from here until the call is done
+    // and the card has read what it reads (`after`): what is written down
+    // is what the card reads.
+    let frozen = crate::freeze_title();
+    let counts = frozen.as_ref().map_or([0; 3], |f| f.1);
+    if let Some((f, _)) = frozen {
+        HELD.with(|h| *h.borrow_mut() = Some((f, began)));
+    }
     let mut seen = lock(&cap.seen);
     let p = {
         let _reading = crate::watch::title_memory_reading();
@@ -809,11 +826,27 @@ fn at_point(cap: &Capture, why: u8) -> Vec<Vec<u8>> {
     c.slots += p.slots.len() as u64;
     c.unknown_slots += p.unknown_slots;
     c.point_us += began.elapsed().as_micros() as u64;
+    c.frozen[0] += u64::from(counts[0]);
+    c.frozen[1] += u64::from(counts[1]);
+    c.frozen[2] += u64::from(counts[2]);
     let _ = p.us;
     records
 }
 
 extern "system" fn after(ctx: &mut Ctx) {
+    let held = HELD.with(|h| h.borrow_mut().take());
+    if let Some((frozen, _)) = held {
+        let cap = capture().expect("a stub runs only with the capture on");
+        let submit = cap.slots[ctx.id as usize].method.is_some_and(|m| m.class == Class::Submit);
+        let t = std::time::Instant::now();
+        if submit {
+            // Until the card has read what the submission reads.
+            crate::queue::before_sync();
+            crate::host::settle_now(crate::host::WHY_SYNC);
+        }
+        drop(frozen);
+        lock(&cap.out).count.held_us += t.elapsed().as_micros() as u64;
+    }
     if ctx.seq == 0 {
         return;
     }
@@ -1479,12 +1512,15 @@ fn begin_window(cap: &Capture) {
         rounds,
         queued,
     };
+    let frozen = crate::freeze_title();
     let image = {
         let mut seen = lock(&cap.seen);
         let _reading = crate::watch::title_memory_reading();
         let model = lock(&cap.model).clone();
         mem::write_image(&path, &model, &mut seen, &info, began)
     };
+    let image_frozen = frozen.as_ref().map_or([0; 3], |f| f.1);
+    drop(frozen);
     let stats = match image {
         Ok(s) => s,
         Err(e) => {
@@ -1530,6 +1566,7 @@ fn begin_window(cap: &Capture) {
         idle,
         rounds,
         stall_ms = format_args!("{:.1}", stall.as_secs_f64() * 1e3),
+        held = ?image_frozen,
         "title capture: start image written; frame window begins"
     );
 }
@@ -1603,6 +1640,14 @@ fn summary(cap: &Capture, out: &mut Out) {
             f.slots,
             f.unknown_slots,
             f.point_us as f64 / 1e3
+        );
+        let _ = writeln!(
+            s,
+            "       title held at points: {} thread-holds, {} left running, {} retries; {:.1} ms held through the calls and drains",
+            f.frozen[0],
+            f.frozen[1],
+            f.frozen[2],
+            f.held_us as f64 / 1e3
         );
         last = f.core;
     }
