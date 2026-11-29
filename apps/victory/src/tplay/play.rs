@@ -1225,6 +1225,27 @@ fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     png.extend((!crc).to_be_bytes());
 }
 
+/// Reserves the run's committed resource memory (the start image's
+/// resources below the title's own reservations, by their recorded address
+/// and size) before the play allocates anything: the player's own heap
+/// took some of those addresses otherwise. How many were reserved.
+fn hold_resource_memory(capture: &Path) -> (usize, usize) {
+    use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    let folder = if capture.is_dir() { capture.to_owned() } else { capture.parent().unwrap_or(Path::new(".")).to_owned() };
+    let Ok(img) = read::image(&folder, 1) else { return (0, 0) };
+    let (mut ok, mut all) = (0, 0);
+    for o in img.objects.iter().filter(|o| o.kind == read::OBJ_RESOURCE && o.bytes > 0 && o.address < 1 << 32) {
+        all += 1;
+        let (at, end) = (o.address & !0xffff, (o.address + o.bytes).next_multiple_of(64 << 10));
+        // SAFETY: a reservation at a fixed address of our own process.
+        let got = unsafe { VirtualAlloc(at as *const _, (end - at) as usize, MEM_RESERVE, PAGE_READWRITE) };
+        if got as u64 == at {
+            ok += 1;
+        }
+    }
+    (ok, all)
+}
+
 /// The address the next resource the core makes had in the run (title
 /// memory from the title's own allocator), 0 for none.
 static NEXT_RESOURCE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1243,7 +1264,18 @@ extern "system" fn resource_alloc(size: usize, attributes: u64) -> *mut std::ffi
     if at != 0 && at.is_multiple_of(64 << 10) {
         // SAFETY: a reservation at a fixed address of our own process
         // (refused if anything is there).
-        let got = unsafe { VirtualAlloc(at as *const _, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let mut got = unsafe { VirtualAlloc(at as *const _, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        if got.is_null() {
+            // Reserved for it at the play's start ([`hold_resource_memory`]).
+            // SAFETY: a commit in our own reservation.
+            got = unsafe { VirtualAlloc(at as *const _, size, MEM_COMMIT, PAGE_READWRITE) };
+        }
+        if got as u64 != at {
+            println!(
+                "a committed resource not at the run's address ({size} bytes): {}",
+                std::io::Error::last_os_error()
+            );
+        }
         if got as u64 == at {
             PLACED.lock().unwrap_or_else(|e| e.into_inner()).push((at, size as u64));
             PLACED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1359,6 +1391,9 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     victory_hle::take_presents(presented);
     victory_hle::wait_for_every_pipeline();
     victory_hle::use_resource_allocator(resource_alloc, resource_free);
+    // Committed resources' memory at the run's addresses, reserved before
+    // anything of the play can take those addresses.
+    let held_early = hold_resource_memory(&o.capture);
     let first = first_pass(&o.capture)?;
     let t_first = t0.elapsed();
     // The player's own image must not lie where the run had title memory
@@ -1409,6 +1444,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
             p.held.push((s, e));
         }
     }
+    println!("resource memory held early: {} of {} low resources", held_early.0, held_early.1);
     println!(
         "first pass {:.1} s: {} pools ({pools_ok} reserved, {:.1} GiB), {} allocations, {} descriptor heap starts",
         t_first.as_secs_f64(),
