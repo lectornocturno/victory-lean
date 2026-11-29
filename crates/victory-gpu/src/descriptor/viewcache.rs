@@ -1,5 +1,4 @@
-//! Host descriptors made once and copied (`VICTORY_VIEW_CACHE`; review
-//! target 3, step 1).
+//! Host descriptors made once and copied (review target 3, step 1).
 //!
 //! Every host slot was made with a fresh `Create*View`: some 75,000 a frame
 //! in the world, about a microsecond each under Wine (vkd3d-proton writes
@@ -20,15 +19,11 @@
 //! [`AGE`] frames are let go (and their references with them), so a host
 //! copy we released is held at most that long more.
 //!
-//! `VICTORY_VIEW_CACHE=1` on, `alt` twenty seconds off and twenty on in
-//! turn (each change in the log; the cache is emptied when it goes off),
-//! unset off: every view made with its host call, as before.
-//!
-//! On this line `VICTORY_VIEW_CACHE=2` (`alt2`) is level 1: of what level 2
-//! added on our own line, the heap pass ahead of the submit thread is this
-//! line's own, and the memo of buffer views' look-ups is not here (this
-//! line's buffer views have raw twins and homes of their own bytes, and no
-//! count of the buffer tables' changes to trust a remembered look-up by).
+//! On this line the cache is level 1: of what level 2 added on our own
+//! line, the heap pass ahead of the submit thread is this line's own, and the
+//! memo of buffer views' look-ups is not here (this line's buffer views have
+//! raw twins and homes of their own bytes, and no count of the buffer tables'
+//! changes to trust a remembered look-up by).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -42,54 +37,6 @@ use windows::core::Interface;
 const AGE: u64 = 8;
 /// Shards of each cache (each with its own lock and its own slots).
 const SHARDS: usize = 64;
-
-/// What `VICTORY_VIEW_CACHE` says: the level it asks for (0 off; 1 the
-/// cache; 2 the same on this line, see the module's comment), and whether
-/// in turn with off (`alt`, `alt2`).
-fn mode() -> (u8, bool) {
-    static MODE: std::sync::OnceLock<(u8, bool)> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_VIEW_CACHE").as_deref() {
-        Ok("1") => (1, false),
-        Ok("2") => (2, false),
-        Ok("alt") => (1, true),
-        Ok("alt2") => (2, true),
-        _ => (0, false),
-    })
-}
-
-/// Whether the cache (and the host heaps' slot locks, `HostHeap::mirror`)
-/// is on now.
-pub(crate) fn on() -> bool {
-    level() >= 1
-}
-
-/// The level in force now ([`mode`]).
-fn level() -> u8 {
-    match mode() {
-        (level, false) => level,
-        (level, true) => {
-            static EPOCH: std::sync::OnceLock<crate::clock::Instant> = std::sync::OnceLock::new();
-            let on = (EPOCH.get_or_init(crate::clock::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
-            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-            let last = LAST.swap(u8::from(on), Relaxed);
-            if last != u8::from(on) {
-                if !on && last == 1 {
-                    clear();
-                }
-                // (Said as `=alt` for both levels: `gamelab phases` reads it.)
-                tracing::info!(
-                    "host views copied from made ones from now (VICTORY_VIEW_CACHE=alt): {}",
-                    if !on {
-                        "off, every view made with its host call"
-                    } else {
-                        "ON"
-                    }
-                );
-            }
-            if on { level } else { 0 }
-        }
-    }
-}
 
 /// Counters: 0, 1: host view calls made (misses, and every view with the
 /// cache off) on the submit thread, on others (all counted as others here);
@@ -202,7 +149,7 @@ fn make_cache(sampler: bool) -> Option<Cache> {
             })
         })
         .collect();
-    tracing::info!(slots = count, sampler, age = AGE, "view cache made (VICTORY_VIEW_CACHE)");
+    tracing::info!(slots = count, sampler, age = AGE, "view cache made");
     Some(Cache { _heap: heap, cpu, step, kind, shards })
 }
 
@@ -213,31 +160,6 @@ fn cache(sampler: bool) -> Option<&'static Cache> {
     if sampler { &SAMPLERS } else { &VIEWS }.get_or_init(|| make_cache(sampler)).as_ref()
 }
 
-/// Lets go of every entry (the cache turned off).
-fn clear() {
-    for which in 0..2 {
-        let sampler = which == 1;
-        let made = match which {
-            0 => VIEWS.get(),
-            _ => SAMPLERS.get(),
-        };
-        let Some(Some(c)) = made else { continue };
-        let mut gone = Vec::new();
-        for (s, shard) in c.shards.iter().enumerate() {
-            let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
-            for (_, entry) in shard.map.drain() {
-                gone.push(entry._resource);
-            }
-            let total = slots(sampler) / SHARDS as u32;
-            shard.free = (s as u32 * total..(s as u32 + 1) * total).rev().collect();
-        }
-        ENTRIES.fetch_sub(gone.len() as u64, Relaxed);
-        for r in gone.into_iter().flatten() {
-            crate::host::retire(r);
-        }
-    }
-}
-
 /// Whether this is the submit thread (not told apart on this line).
 fn is_submit() -> bool {
     false
@@ -245,16 +167,13 @@ fn is_submit() -> bool {
 
 /// Puts the view `key` names at `at`: a copy of the cached one, or `make`
 /// into the cache (then copied), or `make` at `at` itself with the cache
-/// off or full.
+/// full.
 fn put(sampler: bool, key: Option<Key>, resource: Option<&ID3D12Resource>, at: D3D12_CPU_DESCRIPTOR_HANDLE, make: impl Fn(D3D12_CPU_DESCRIPTOR_HANDLE)) {
     let s = usize::from(!is_submit());
     let direct = |make: &dyn Fn(D3D12_CPU_DESCRIPTOR_HANDLE)| {
         STATS[s].fetch_add(1, Relaxed);
         make(at);
     };
-    if !on() {
-        return direct(&make);
-    }
     let Some(key) = key else {
         STATS[11].fetch_add(1, Relaxed);
         return direct(&make);
@@ -420,29 +339,28 @@ fn uav_key(resource: Option<&ID3D12Resource>, desc: Option<&D3D12_UNORDERED_ACCE
     Some(key(2, resource, Some(&w)))
 }
 
-/// `CreateShaderResourceView`, through the cache when it is on.
+/// `CreateShaderResourceView`, through the cache.
 pub(crate) fn srv(
     device: &ID3D12Device,
     resource: Option<&ID3D12Resource>,
     desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
-    let key = if on() { srv_key(resource, desc) } else { None };
+    let key = srv_key(resource, desc);
     put(false, key, resource, at, |to| {
         // SAFETY: the caller's resource and description, a slot of ours.
         unsafe { device.CreateShaderResourceView(resource, desc.map(std::ptr::from_ref), to) }
     });
 }
 
-/// `CreateUnorderedAccessView` without a counter, through the cache when
-/// it is on.
+/// `CreateUnorderedAccessView` without a counter, through the cache.
 pub(crate) fn uav(
     device: &ID3D12Device,
     resource: Option<&ID3D12Resource>,
     desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
-    let key = if on() { uav_key(resource, desc) } else { None };
+    let key = uav_key(resource, desc);
     put(false, key, resource, at, |to| {
         // SAFETY: the caller's resource and description, a slot of ours.
         unsafe { device.CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, desc.map(std::ptr::from_ref), to) }
@@ -450,7 +368,7 @@ pub(crate) fn uav(
 }
 
 /// `CreateConstantBufferView` of memory `holder` holds, through the cache
-/// when it is on (`holder`: the buffer the address lies in, which the
+/// (`holder`: the buffer the address lies in, which the
 /// entry then holds).
 pub(crate) fn cbv(
     device: &ID3D12Device,
@@ -458,7 +376,7 @@ pub(crate) fn cbv(
     desc: &D3D12_CONSTANT_BUFFER_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
-    let key = (on() && holder.is_some()).then(|| {
+    let key = holder.is_some().then(|| {
         let w = [desc.BufferLocation as u32, (desc.BufferLocation >> 32) as u32, desc.SizeInBytes];
         key(3, holder, Some(&w))
     });
@@ -468,14 +386,14 @@ pub(crate) fn cbv(
     });
 }
 
-/// `CreateSampler`, through the cache when it is on.
+/// `CreateSampler`, through the cache.
 pub(crate) fn sampler(device: &ID3D12Device, desc: &D3D12_SAMPLER_DESC, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let key = on().then(|| {
+    let key = {
         // SAFETY: 13 four-byte fields, no padding.
         let w: [u32; 13] = unsafe { std::ptr::from_ref(desc).cast::<[u32; 13]>().read_unaligned() };
         key(4, None, Some(&w))
-    });
-    put(true, key, None, at, |to| {
+    };
+    put(true, Some(key), None, at, |to| {
         // SAFETY: the caller's description, a slot of ours.
         unsafe { device.CreateSampler(desc, to) }
     });

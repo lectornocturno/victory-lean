@@ -169,21 +169,9 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads.
-fn wait_budget() -> Duration {
-    static BUDGET: OnceLock<Duration> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
-        tracing::info!(millis, "host pipeline wait budget per frame");
-        Duration::from_millis(millis)
-    })
-}
-
-/// As [`wait_budget`], for passes over the screen, which go before the
-/// others. Below the title's 30 s watchdog.
+/// Waiting allowed per title frame, over all threads, for passes over the
+/// screen. Below the title's 30 s watchdog. Other pipelines are not waited
+/// for: a draw whose pipeline is still being made is left out.
 const SCREEN_BUDGET: Duration = Duration::from_secs(10);
 
 /// Pipelines queued and not made yet.
@@ -278,15 +266,14 @@ pub(crate) fn early(p: &Arc<Pending>) {
 ///
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
-    let screen = p.screen;
-    let budget = if screen { SCREEN_BUDGET } else { wait_budget() };
-    if budget.is_zero() {
+    if !p.screen {
         return;
     }
+    let budget = SCREEN_BUDGET;
     // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
-    let spent_of = &SPENT[usize::from(screen)];
+    // taken by a thread waiting now).
+    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    let spent_of = &SPENT;
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
@@ -311,7 +298,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
-    if screen && waited > Duration::from_millis(500) {
+    if waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
             made = p.made.get().is_some(),

@@ -267,18 +267,7 @@ struct Flip {
     late: Option<u64>,
 }
 
-/// Whether a title slot shows a texture that is new to it only once the
-/// submission with its upload has finished (`VICTORY_SHOW_AFTER=1`; off).
-/// Shown at once, the lists already on the card read it by index while it is
-/// made: all three losses whose report had the address book (n08, n11, n15)
-/// were page faults in a texture made and shown in the last tenth of a
-/// second.
-pub(crate) fn show_after() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_AFTER").is_some_and(|v| v != "0"))
-}
-
-/// Slots shown late ([`show_after`]), the frames they waited, the longest;
+/// Slots shown late ([`HostHeap::texture_slot_show_after`]), the frames they waited, the longest;
 /// those that were given the neutral texture meanwhile; those not shown any
 /// more when their time came.
 static LATE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
@@ -1411,19 +1400,6 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(DYNAMIC << 2).max(DYNAMIC)
 }
 
-/// `VICTORY_SAMPLER_PAD=1`: host sampler heaps back all 2,048 slots (see
-/// [`HostHeap::new`]). Read once; heaps made earlier keep their size.
-fn sampler_pad() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_SAMPLER_PAD").is_ok_and(|v| v == "1");
-        if on {
-            tracing::info!("VICTORY_SAMPLER_PAD=1: sampler heaps padded to 2048 null-filled slots");
-        }
-        on
-    })
-}
-
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -1460,15 +1436,14 @@ impl HostHeap {
         // Shaders clamp sampler indices to 2,047 (`heap_handle_at`), not to
         // the bound heap's count: with a smaller title heap an index past
         // its count reads past the host heap (vkd3d-proton pads sampler
-        // heaps only under its robustness quirks). `VICTORY_SAMPLER_PAD=1`
-        // backs every sampler heap with all 2,048 slots, the ones past the
-        // title's count null point samplers (`fill_null` below).
-        let pad = sampler && sampler_pad();
+        // heaps only under its robustness quirks). So every sampler heap is
+        // backed with all 2,048 slots, the ones past the title's count null
+        // point samplers (`fill_null` below).
         #[cfg(feature = "diagnostics")]
         if sampler {
-            tracing::info!(count, padded = pad, "host sampler heap");
+            tracing::info!(count, padded = true, "host sampler heap");
         }
-        let (heap, count, size) = if pad {
+        let (heap, count, size) = if sampler {
             const SAMPLERS: u32 = 2048;
             match make(SAMPLERS) {
                 Ok(heap) => (heap, count.min(SAMPLERS), SAMPLERS),
@@ -2128,7 +2103,10 @@ impl HostHeap {
 
     /// The same of a slot that shows nothing of the texture the record at
     /// `handle` views, or something else: until then it shows the neutral
-    /// texture ([`show_after`]).
+    /// texture. Shown at once, the lists already on the card read it by index
+    /// while it is made: all three losses whose report had the address book
+    /// (n08, n11, n15) were page faults in a texture made and shown in the
+    /// last tenth of a second.
     pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
         if self.show_later(index, handle) {
             self.flip(list, index, handle, Some(crate::frame::current()));
@@ -2192,11 +2170,11 @@ impl HostHeap {
     }
 
     /// [`HostHeap::mirror`] of a slot whose table a draw read: a texture made
-    /// a moment ago is shown after the draw's list ([`show_after`]; the draw
-    /// reads the table's dynamic slots).
+    /// a moment ago is shown after the draw's list
+    /// ([`HostHeap::texture_slot_show_after`]; the draw reads the table's
+    /// dynamic slots).
     pub(crate) fn mirror_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        if show_after()
-            && !crate::texture::BAKING.get()
+        if !crate::texture::BAKING.get()
             && index < self.count
             && !self.texture_slot_made_from(index, handle)
             && let Some(view) = super::view(handle)
@@ -2415,7 +2393,7 @@ impl HostHeap {
                     let most = LATE[2].fetch_max(frames, Relaxed).max(frames);
                     if n == 1 || n.is_multiple_of(5000) {
                         tracing::info!(
-                            "slots shown after their texture's upload (VICTORY_SHOW_AFTER=1), since the start: {n}, {:.2} frames after they were asked for, the longest {most}; the neutral texture meanwhile in {}; {} not shown any more by then",
+                            "slots shown after their texture's upload, since the start: {n}, {:.2} frames after they were asked for, the longest {most}; the neutral texture meanwhile in {}; {} not shown any more by then",
                             all as f64 / n as f64,
                             LATE[3].load(Relaxed),
                             LATE[4].load(Relaxed)
@@ -4015,8 +3993,7 @@ fn make_twinned(
             // A view placed over the memory of a texture the host writes, in
             // another format: the written texture, through a view in that
             // format, where it is castable (`crate::cast`).
-            if crate::cast::mode() != 0
-                && let Some(source) = crate::resource::alias_of(resource)
+            if let Some(source) = crate::resource::alias_of(resource)
                 && let Some(words) = desc
             {
                 let wanted = srv_desc(words);
@@ -4024,9 +4001,7 @@ fn make_twinned(
                     super::viewcache::srv(device, Some(&texture), Some(&wanted), at);
                     return Some(Some(texture));
                 }
-            } else if crate::cast::mode() != 0
-                && let Some(words) = desc
-            {
+            } else if let Some(words) = desc {
                 // A slot on the view's own texture, in a format a written
                 // texture could be read in: that view keeps its copies.
                 crate::cast::own_slot(resource as usize, srv_desc(words).Format);

@@ -170,87 +170,21 @@ fn mirror(handle: u64) {
 #[cfg(windows)]
 const SYNC_EARLY: std::time::Duration = std::time::Duration::from_millis(4);
 
-/// `VICTORY_SYNC_AT_SUBMIT=1|alt`: a submission's round of the heaps' records
-/// is asked for when the title submits it, not when our thread comes to
-/// prepare it ([`ask_at_submit`]). The title has written its records by then;
-/// the submission waits in the line (about ten deep in the house) while the
-/// heap-sync thread, idle most of the time, does the round, so the wait at
-/// the end of the preparing (5-6 ms a frame there, run fps-prof5) goes.
-/// A round counts for every ask made before it began.
-#[cfg(windows)]
-fn at_submit_mode() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = match std::env::var("VICTORY_SYNC_AT_SUBMIT").as_deref().map(str::trim) {
-            Ok("1") => 1,
-            Ok("alt") => 2,
-            _ => 0,
-        };
-        if mode != 0 {
-            tracing::info!(
-                mode = if mode == 1 { "1" } else { "alt" },
-                period_s = crate::alt::period("VICTORY_SYNC_AT_SUBMIT"),
-                "the heaps' records asked for at the title's submit (VICTORY_SYNC_AT_SUBMIT)"
-            );
-        }
-        mode
-    })
-}
-
-/// Whether [`at_submit_mode`] is on now; with `alt` the phase changes are said.
-#[cfg(windows)]
-fn at_submit_on() -> bool {
-    match at_submit_mode() {
-        0 => false,
-        1 => true,
-        _ => {
-            let on = crate::alt::on("VICTORY_SYNC_AT_SUBMIT");
-            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-            if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
-                tracing::info!(
-                    "the heaps' records asked for at the title's submit from now (VICTORY_SYNC_AT_SUBMIT=alt): {}",
-                    if on { "ON" } else { "off, as usual" }
-                );
-            }
-            on
-        }
-    }
-}
-
-/// The phase [`at_submit_tick`] took last (with `alt`).
-#[cfg(windows)]
-static AT_SUBMIT_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Our thread, at each job of the line it begins (no lock held): takes the
-/// phase (with `alt`), so that [`ask_at_submit`], called under the line's
-/// lock, neither asks the clock nor writes to the log.
-#[cfg(windows)]
-pub(crate) fn at_submit_tick() {
-    if at_submit_mode() == 2 {
-        AT_SUBMIT_PHASE.store(at_submit_on(), std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-#[cfg(not(windows))]
+/// Our thread, at each job of the line it begins.
+// LEAN-SWEEP: called from another partition; does nothing now.
 pub(crate) fn at_submit_tick() {}
 
-/// [`at_submit_on`] as last taken, without the clock or the log.
-#[cfg(windows)]
-fn at_submit_now() -> bool {
-    match at_submit_mode() {
-        0 => false,
-        1 => true,
-        _ => AT_SUBMIT_PHASE.load(std::sync::atomic::Ordering::Relaxed),
-    }
-}
-
 /// The title puts a submission in the line: asks for a round of the heaps'
-/// records now (with [`at_submit_mode`] on), and gives back its number to be
-/// waited for when the submission is prepared (0: none asked). Called under
+/// records now, and gives back its number to be waited for when the
+/// submission is prepared (0: none asked). The title has written its records
+/// by then; the submission waits in the line (about ten deep in the house)
+/// while the heap-sync thread, idle most of the time, does the round, so the
+/// wait at the end of the preparing (5-6 ms a frame there, run fps-prof5)
+/// goes. A round counts for every ask made before it began. Called under
 /// the line's lock: takes only the rounds' lock, writes nothing to the log.
 #[cfg(windows)]
 pub(crate) fn ask_at_submit() -> u64 {
-    if !at_submit_now() || !SYNC_THREAD.load(std::sync::atomic::Ordering::Acquire) {
+    if !SYNC_THREAD.load(std::sync::atomic::Ordering::Acquire) {
         return 0;
     }
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -265,11 +199,6 @@ pub(crate) fn ask_at_submit() -> u64 {
 pub(crate) fn ask_at_submit() -> u64 {
     0
 }
-
-/// Whether the rounds count for every ask before them (set at each round's
-/// start from [`at_submit_on`]).
-#[cfg(windows)]
-static COVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 std::thread_local! {
     /// The round asked for at the title's submit of the job our thread is
@@ -311,13 +240,13 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
         let made = std::thread::Builder::new().name("victory-heap-sync".into()).spawn(|| {
             crate::cores::keep_on_fast_cores("victory-heap-sync");
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-            /// A round is over, however it ends: it counts for one ask, or
-            /// (with [`COVER`]) for every ask made before it began.
+            /// A round is over, however it ends: it counts for every ask
+            /// made before it began.
             struct Over(u64);
             impl Drop for Over {
                 fn drop(&mut self) {
                     let mut r = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-                    r.1 = if self.0 != 0 { r.1.max(self.0) } else { r.1 + 1 };
+                    r.1 = r.1.max(self.0);
                     drop(r);
                     SYNC_ROUNDS.1.notify_all();
                 }
@@ -342,11 +271,9 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 }
                 let covers = r.0;
                 drop(r);
-                COVER.store(at_submit_now(), std::sync::atomic::Ordering::Relaxed);
-                let cover = COVER.load(std::sync::atomic::Ordering::Relaxed);
                 let _over = asked.then(|| {
                     last = crate::clock::Instant::now();
-                    Over(if cover { covers } else { 0 })
+                    Over(covers)
                 });
                 ROUND_SINCE_MS.store(now_ms().max(1), std::sync::atomic::Ordering::Relaxed);
                 let _ = std::panic::catch_unwind(sync_heaps);
@@ -379,14 +306,7 @@ impl Drop for SyncedHeaps {
             return;
         };
         let began = crate::clock::Instant::now();
-        let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-        if at_submit_mode() == 0 {
-            while rounds.1 < mine {
-                rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
-            }
-        } else {
-            rounds = guarded_wait(rounds, mine);
-        }
+        let rounds = guarded_wait(SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()), mine);
         drop(rounds);
         SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     }
@@ -397,7 +317,7 @@ impl Drop for SyncedHeaps {
 #[cfg(windows)]
 static ROUND_SINCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Waits without progress (`VICTORY_SYNC_AT_SUBMIT`): the thread was between
+/// Waits without progress: the thread was between
 /// rounds with rounds asked for and was woken again; it was in one round for
 /// more than 2 s (said, and waited for).
 #[cfg(windows)]
@@ -408,8 +328,7 @@ fn now_ms() -> u64 {
     crate::clock::since_start().as_millis() as u64
 }
 
-/// The wait for round `mine` with `VICTORY_SYNC_AT_SUBMIT` set: as the old
-/// path's wait, it waits until the round is done - a submission never goes
+/// The wait for round `mine`: it waits until the round is done - a submission never goes
 /// without its records. What it adds: after 250 ms without the round, a
 /// heap-sync thread found between rounds with rounds asked for (a lost
 /// wake-up) is woken again; one in a round for more than 2 s is said once
@@ -446,8 +365,7 @@ fn guarded_wait<'a>(
                 mine,
                 waited_ms = now_ms() - start,
                 in_round_ms = in_round,
-                "the heaps' records: a round has run for more than 2 s; the submission goes on waiting for it \
-                 (VICTORY_SYNC_AT_SUBMIT)"
+                "the heaps' records: a round has run for more than 2 s; the submission goes on waiting for it"
             );
         }
     }
@@ -747,13 +665,11 @@ pub(crate) fn sync_line(frames: f64) {
         split[3] / 1e6 / frames,
         split[4] / 1e6 / frames
     );
-    if at_submit_mode() != 0 {
-        let [woken, given] = [0, 1].map(|i| SYNC_STALLS[i].load(std::sync::atomic::Ordering::Relaxed));
-        tracing::info!(
-            "the heaps' records asked for at the title's submit (VICTORY_SYNC_AT_SUBMIT), since the start: {woken} waits \
-             without progress woken again, {given} rounds of more than 2 s waited out"
-        );
-    }
+    let [woken, given] = [0, 1].map(|i| SYNC_STALLS[i].load(std::sync::atomic::Ordering::Relaxed));
+    tracing::info!(
+        "the heaps' records asked for at the title's submit, since the start: {woken} waits \
+         without progress woken again, {given} rounds of more than 2 s waited out"
+    );
 }
 
 /// Title descriptor slots in a changed byte range that have host counterparts.

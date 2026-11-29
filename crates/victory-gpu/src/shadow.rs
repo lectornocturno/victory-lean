@@ -128,7 +128,7 @@ struct Card {
 
 // The host copies of big title buffers are in the card's own memory
 // (always since run 75 showed it holds: the BVH skinning list went from
-// 50.5 to 4.5 ms on the card; `VICTORY_CARD_BUFFERS` cut).
+// 50.5 to 4.5 ms on the card).
 //
 // Every host copy was a buffer in the PC's memory that the card reads
 // and writes over the bus, so that our code can fill it and compare it.
@@ -139,7 +139,7 @@ struct Card {
 // (run 70): the time of some 170 loads one after the other, not of the
 // arithmetic.
 //
-// A title buffer of `card_limits`' size or more has two
+// A title buffer of [`CARD_LEAST`] or more has two
 // sides. Shaders see `Shadow::buffer`, in the card's memory. The CPU's
 // side (`Card::staging`, what `Shadow::data` maps) takes title memory as
 // before, and the ranges that changed in it are copied to the card's side
@@ -156,74 +156,14 @@ struct Card {
 // shaders, as before, and goes back to the title the next time a declared
 // range holds its piece (before: never).
 
-/// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
-/// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
-///
-/// - Unknown (`None`, e.g. WARP) or `<= 12 GiB` (8–12 GB cards, whose WDDM
-///   budget is below 12 GiB): `(16, 512)` MiB, matching the 12 GB baseline.
-/// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
-///   ~13.5–15.2 GiB): `(4, 2048)` MiB.
-/// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
-///   capping at 25% of local budget (at most 8 GiB) so "before" twins (up to 2x)
-///   still leave headroom for textures and render targets.
-fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
-    let Some(budget_bytes) = local_vram_budget else {
-        return (16, 512);
-    };
-    let budget_mb = budget_bytes >> 20;
-    const TWELVE_GIB_MB: u64 = 12 * 1024;
-    const TWENTY_GIB_MB: u64 = 20 * 1024;
-    if budget_mb <= TWELVE_GIB_MB {
-        (16, 512)
-    } else if budget_mb < TWENTY_GIB_MB {
-        (4, 2048)
-    } else {
-        (1, (budget_mb / 4).min(8192))
-    }
-}
-
-/// Resolve `(min_bytes, max_bytes)` from the adapter's local VRAM budget and
-/// an optional explicit MiB override from `VICTORY_CARD_BUFFERS_MB`.
-fn resolve_card_limits(local_vram_budget: Option<u64>, max_mb_override: Option<u64>) -> (u64, u64) {
-    const MIB: u64 = 1 << 20;
-    let (default_min_mb, default_max_mb) = default_card_limits_mb(local_vram_budget);
-    let min_bytes = default_min_mb.saturating_mul(MIB).max(MIB);
-    let max_bytes = max_mb_override.unwrap_or(default_max_mb).saturating_mul(MIB);
-    (min_bytes, max_bytes)
-}
-
-/// The smallest title buffer whose copy goes to the card's memory, and the
-/// most bytes of such copies (their "before" twins not counted: a copy
-/// shaders write takes its size twice), both in bytes:
-/// `VICTORY_CARD_BUFFERS_MIN_KB` and `VICTORY_CARD_BUFFERS_MB`.
-/// Defaults scale with the adapter's local VRAM budget (16 MiB / 512 MiB on
-/// `<= 12 GiB` budgets, 4 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
-/// on `>= 20 GiB` budgets), and explicit env vars always override.
-fn card_limits() -> (u64, u64) {
-    static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
-    *LIMITS.get_or_init(|| {
-        let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
-        let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let (mut min_bytes, max_bytes) = resolve_card_limits(vram_budget, env_mb("VICTORY_CARD_BUFFERS_MB"));
-        // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
-        // least size in KiB, so that it can go under 1 MiB: 64 is every title
-        // buffer. Copies under 1 MiB are nearly all there are and few bytes;
-        // in the PC's memory every load, store and atomic a shader does on
-        // them crosses the bus.
-        if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
-            && kib > 0
-        {
-            min_bytes = kib << 10;
-        }
-        tracing::info!(
-            vram_budget_mb = vram_budget.map(|b| b >> 20),
-            card_buffers_min_kb = min_bytes >> 10,
-            card_buffers_max_mb = max_bytes >> 20,
-            "card buffer limits"
-        );
-        (min_bytes, max_bytes)
-    })
-}
+/// The smallest title buffer whose copy goes to the card's memory: 64 KiB is
+/// every title buffer (after fxceless c36971b2). Copies under 1 MiB are
+/// nearly all there are and few bytes; in the PC's memory every load, store
+/// and atomic a shader does on them crosses the bus.
+const CARD_LEAST: u64 = 64 << 10;
+/// The most bytes of such copies (their "before" twins not counted: a copy
+/// shaders write takes its size twice).
+const CARD_MOST: u64 = 1280 << 20;
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -242,7 +182,7 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// the frame went from about 240 to 370-470 ms.
 ///
 /// The texture queue's rule (`resource::room`) counts the
-/// part of [`card_limits`]' second number that no copy has taken yet as
+/// part of [`CARD_MOST`] that no copy has taken yet as
 /// used, and a copy may be made up to nine tenths of the budget: the room
 /// it takes was kept for it. After the burst what is kept is what the
 /// burst left of the limit (87 MB of 1,024 in run 189).
@@ -271,7 +211,7 @@ pub(crate) fn card_room_kept() -> u64 {
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+    CARD_MOST.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
 /// The copies in the card's memory.
@@ -307,12 +247,13 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 }
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's
-/// copy, if the copy is to be there: the size is within [`card_limits`] and
+/// copy, if the copy is to be there: the size is within [`CARD_LEAST`],
+/// [`CARD_MOST`] and
 /// below 1 GiB (the compare counts in 32 bits), the host has what it takes
 /// (`Host::card_ready`), and the card has room.
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = card_limits();
-    if size < least || size >= 1 << 30 {
+    let most = CARD_MOST;
+    if size < CARD_LEAST || size >= 1 << 30 {
         return None;
     }
     let host = host()?;
@@ -324,7 +265,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     // the world loads, before the textures fill the card; the texture
     // queue's own rule (`resource::room`: nine tenths of the budget) counts
     // them, so the card's use stays where it was and the textures' share
-    // shrinks by the copies' bytes, at most `card_limits`' second number.
+    // shrinks by the copies' bytes, at most [`CARD_MOST`].
     // (The texture queue kept this copy's room free, and the copy may go up
     // to the queue's own line.)
     let hundredths = 97;
@@ -627,9 +568,9 @@ mod card_tests {
 }
 
 /// Whether the copy-back of what shaders wrote runs on a thread of its own,
-/// beside the submitting thread and outside the submission lock
-/// (`VICTORY_RELAY=1` or `2`; off by default). `crate::host::relay` says what it does; here it changes
-/// what a copy keeps:
+/// beside the submitting thread and outside the submission lock: always,
+/// but in the crate's own tests. `crate::host::relay` says what it does;
+/// here it changes what a copy keeps:
 ///
 /// - the ranges shaders may be writing are counted per submission
 ///   ([`Flights`]): a range two flights declared stays closed to refreshes
@@ -642,13 +583,10 @@ mod card_tests {
 ///   ([`card_dirty`]), so that a merge can tell the title's bytes the card
 ///   had not received from bytes the card wrote.
 pub(crate) fn relay() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // On by default (stage 2, `crate::host::relay_exact`); `VICTORY_RELAY=0`
-    // turns it off, `=1` asks for the first stage.
-    // The crate's own tests run without it unless they ask: several of
-    // them look at title memory right after a submission, which the
-    // relay's landing thread may still be writing.
-    *ON.get_or_init(|| std::env::var("VICTORY_RELAY").map_or(!cfg!(test), |v| v == "1" || v == "2"))
+    // (Stage 2, `crate::host::relay_exact`.) The crate's own tests run
+    // without it: several of them look at title memory right after a
+    // submission, which the relay's landing thread may still be writing.
+    !cfg!(test)
 }
 
 /// The submission being prepared (its number among those started): what
@@ -1116,36 +1054,9 @@ mod difference_tests {
 /// The unit shader writes are looked for and put back in.
 const PIECE: usize = 64 << 10;
 
-/// Copies `len` bytes, on several threads if they are many: a snapshot of
-/// the world's big heap is 100-170 MB per submission, 2-4 GB a frame, and
-/// one thread copies some 8 GB/s.
-///
-/// # Safety
-/// Both ranges are valid for `len` bytes and do not overlap.
-unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
-    const PER_THREAD: usize = 16 << 20;
-    let threads = (len / PER_THREAD).clamp(1, 6);
-    if threads == 1 {
-        // SAFETY: the caller's.
-        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
-        return;
-    }
-    let (src, dst, each) = (src as usize, dst as usize, len.div_ceil(threads));
-    std::thread::scope(|s| {
-        for i in 0..threads {
-            let at = (i * each).min(len);
-            let n = each.min(len - at);
-            s.spawn(move || {
-                // SAFETY: a part of the caller's ranges.
-                unsafe { std::ptr::copy_nonoverlapping((src + at) as *const u8, (dst + at) as *mut u8, n) };
-            });
-        }
-    });
-}
-
 /// Whether the snapshots of a submission's shader-written ranges, and the
 /// compare that finds what the shaders wrote, run on several threads
-/// across ranges (`VICTORY_WIDE_BACK=1`; off by default).
+/// across ranges: always.
 ///
 /// Both ran range by range on the submitting thread, a range on several
 /// threads only if it was 16 MiB or more. The ranges left on the CPU's side
@@ -1154,7 +1065,7 @@ unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
 /// ran in 563 pieces of work, none of 16 MiB: 51 ms a frame of snapshots
 /// and 35 ms of comparing, one thread, bound by one core's memory speed.
 ///
-/// With the switch a submission's snapshots are noted as it is prepared
+/// Here a submission's snapshots are noted as it is prepared
 /// and taken together when its refreshes are done, just before it goes to
 /// the card ([`take_snapshots`]), and the compares of everything declared
 /// run together after the card ([`find_all`]), both cut into pieces of
@@ -1164,10 +1075,9 @@ unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
 /// preparing (a declared range is left alone by every refresh, the title's
 /// own copies write title memory and not the copy, and the card runs the
 /// lists only afterwards).
+// LEAN-SWEEP: always true; called from another partition.
 pub(crate) fn wide_back() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // On by default; `VICTORY_WIDE_BACK=0` turns it off.
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_BACK").is_none_or(|v| v != "0"))
+    true
 }
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -1280,13 +1190,12 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
-/// With [`wide_back`]: the snapshots noted while a submission is prepared
+/// The snapshots noted while a submission is prepared
 /// (from, to, bytes), taken by [`take_snapshots`].
 static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
 
-/// With [`wide_back`], when a submission's refreshes are done and before
-/// its lists go to the card: takes the snapshots [`Shadow::writing`] noted.
-/// Nothing to do without the switch.
+/// When a submission's refreshes are done and before its lists go to the
+/// card: takes the snapshots [`Shadow::writing`] noted.
 pub(crate) fn take_snapshots() {
     let snaps = std::mem::take(&mut *SNAPS.lock().unwrap_or_else(|e| e.into_inner()));
     if snaps.is_empty() {
@@ -1330,7 +1239,7 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
     jobs
 }
 
-/// With [`wide_back`]: for each of `work` (a copy not in the card's memory
+/// For each of `work` (a copy not in the card's memory
 /// and a range `[address, end)` its shaders may have written, declared and
 /// not yet done), the 64 KiB pieces that differ from the snapshot, as
 /// [`Shadow::copy_back_with`] takes them; found on several threads.
@@ -1442,7 +1351,7 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// For the frame-rate line: where the CPU's search for shader writes goes
 /// (per frame). A copy of a title buffer can go to the card's memory,
-/// where the card does the search (`VICTORY_CARD_BUFFERS_MIN_KB`); a
+/// where the card does the search ([`CARD_LEAST`]); a
 /// window outside buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
     let c: Vec<f64> = BACK_CLASS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -2153,7 +2062,7 @@ mod piece_tests {
 /// copy never took, and the title had not written lately, was neither
 /// merged nor a reason to settle; the refresh leaves such ranges alone, and
 /// shaders read zeros there (fxceless/victory-fork#206: missing geometry
-/// with `VICTORY_RELAY`).
+/// with the relay).
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
     (a / PAGE..e.div_ceil(PAGE))
         .filter(|&page| page >= base)
@@ -2691,26 +2600,14 @@ impl Shadow {
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = before.get_or_insert_with(|| pooled(total));
-        if wide_back() {
-            // Noted, and taken with the submission's other snapshots when
-            // its refreshes are done (`take_snapshots`): the range is
-            // declared from here on, so nothing changes its bytes before
-            // then. The snapshot's memory stays where it is until the
-            // range is done with (`copy_back_done`).
-            let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
-            let (data, snapshot) = (self.data as usize, snapshot.as_mut_ptr() as usize);
-            snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, snapshot + from, to - from)));
-            return;
-        }
-        for (from, to) in parts {
-            if from < to {
-                // SAFETY: the copy's mapping and the snapshot's allocation
-                // (`pooled`) both hold `total` bytes, and `to <= total`.
-                unsafe {
-                    copy_wide(self.data.add(from), snapshot.as_mut_ptr().add(from), to - from);
-                }
-            }
-        }
+        // Noted, and taken with the submission's other snapshots when its
+        // refreshes are done (`take_snapshots`): the range is declared from
+        // here on, so nothing changes its bytes before then. The snapshot's
+        // memory stays where it is until the range is done with
+        // (`copy_back_done`).
+        let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let (data, snapshot) = (self.data as usize, snapshot.as_mut_ptr() as usize);
+        snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, snapshot + from, to - from)));
     }
 
     /// After the submission ran: copies the bytes its shaders wrote back
@@ -4699,38 +4596,8 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, resolve_card_limits, window_of,
+        WINDOW, cover, window_of,
     };
-
-    #[test]
-    fn card_limits_scale_with_local_vram_budget() {
-        const GIB: u64 = 1 << 30;
-        const MIB: u64 = 1 << 20;
-
-        // Unknown (WARP / query failure) and <= 12 GiB keep the 12 GB baseline.
-        assert_eq!(default_card_limits_mb(None), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(11 * GIB)), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 512));
-
-        // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
-        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (4, 2048));
-
-        // 24–32+ GB tier (>= 20 GiB): 1 MiB min, 25% of budget capped at 8192 MiB.
-        assert_eq!(default_card_limits_mb(Some(20 * GIB)), (1, 5120));
-        assert_eq!(default_card_limits_mb(Some(24 * GIB)), (1, 6144));
-        assert_eq!(default_card_limits_mb(Some(32 * GIB)), (1, 8192));
-        assert_eq!(default_card_limits_mb(Some(48 * GIB)), (1, 8192));
-
-        // An explicit most always wins, and saturates on overflow.
-        assert_eq!(resolve_card_limits(Some(32 * GIB), Some(4096)), (MIB, 4096 * MIB));
-        assert_eq!(resolve_card_limits(Some(12 * GIB), Some(1024)), (16 * MIB, 1024 * MIB));
-        assert_eq!(resolve_card_limits(None, Some(u64::MAX)), (16 * MIB, u64::MAX));
-        assert_eq!(resolve_card_limits(None, None), (16 * MIB, 512 * MIB));
-    }
 
     /// What windows lie over counts each byte once.
     #[test]

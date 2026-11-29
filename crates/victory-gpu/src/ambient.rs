@@ -23,14 +23,10 @@
 //! mean of the last seconds, so that turning into a dark corner is not black
 //! at once). No occlusion but the creases'.
 //!
-//! `VICTORY_AMBIENT`:
-//! - unset or `0`/`off`: the title's own output.
-//! - a number: that share of the estimate (1: all of it).
-//! - `constant:<level>`: the constant, as beloooo's fork has it.
-//!
-//! The air of a room is lit by the same probes: without rays they hold the
-//! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
-//! bounds what the air scatters by a multiple of the light around.
+//! The estimate is raised to [`LEVEL`] of itself. The air of a room is lit
+//! by the same probes: without rays they hold the sky's light indoors too, a
+//! brown veil at sunset; what the air scatters is bounded by [`AIR_MOST`]
+//! times the light around.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -74,41 +70,10 @@ pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Set {
-    Off,
-    Estimate(f32),
-    Constant(f32),
-}
-
-fn parse(set: &str) -> Set {
-    let set = set.trim();
-    let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
-    match set.strip_prefix("constant:") {
-        Some(level) => number(level).map_or(Set::Off, Set::Constant),
-        None => number(set).map_or(Set::Off, Set::Estimate),
-    }
-}
-
-fn set() -> Set {
-    static SET: OnceLock<Set> = OnceLock::new();
-    *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
-}
-
-/// Whether the stand-in is on: set, and the title's rays find nothing.
-pub(crate) fn on() -> bool {
-    set() != Set::Off
-}
-
-/// The most the air scatters, as a multiple of the light around
-/// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
-fn air() -> f32 {
-    static SET: OnceLock<f32> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let set = std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default();
-        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
-    })
-}
+/// The share of the estimate the light is raised to.
+const LEVEL: f32 = 0.8;
+/// The most the air scatters, as a multiple of the light around.
+const AIR_MOST: f32 = 1.5;
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
@@ -412,15 +377,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
-    let (level, constant) = match set() {
-        Set::Off => return false,
-        Set::Estimate(level) => (level, 0.0f32),
-        Set::Constant(level) => (0.0, level),
-    };
-    if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
-        return false;
-    }
-    if role == Role::Air && (constant > 0.0 || air() == 0.0) {
+    if role != Role::Radiance && !KEPT.load(Ordering::Relaxed) {
         return false;
     }
     static SAID: Mutex<u32> = Mutex::new(0);
@@ -428,13 +385,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if *said < 4 {
             *said += 1;
-            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
+            tracing::info!(?role, size = ?views.size, level = LEVEL, "a stand-in for the indirect light");
         }
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let [strength, radius] = [1.0f32, 0.6];
-    let floats = [level, constant, strength, radius, 0.1, 0.45];
+    // The shader's constant level stays 0: the estimate is used.
+    let floats = [LEVEL, 0.0, strength, radius, 0.1, 0.45];
     let mut words = [0u32; 12];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
@@ -443,7 +401,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.size[1];
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
-    words[10] = air().to_bits();
+    words[10] = AIR_MOST.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -469,10 +427,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
-                if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
-                }
+                run(&pass.place, 8, 9, 1);
+                run(&pass.gather, 20, 45, 1);
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
@@ -483,16 +439,6 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn settings() {
-        assert_eq!(parse(""), Set::Off);
-        assert_eq!(parse("off"), Set::Off);
-        assert_eq!(parse("0"), Set::Off);
-        assert_eq!(parse("0.8"), Set::Estimate(0.8));
-        assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
-        assert_eq!(parse("constant:nan"), Set::Off);
-    }
 
     #[test]
     fn roles_by_name() {

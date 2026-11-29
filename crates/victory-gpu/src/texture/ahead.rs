@@ -1,9 +1,10 @@
 //! First uploads of textures picked by index on a copy queue of their own
-//! (`VICTORY_UPLOAD_AHEAD`): read, detiled and copied by threads of ours as
+//! read, detiled and copied by threads of ours as
 //! soon as the texture pass has made them, and the slots that wait for them
 //! shown when the copy has run. Recorded into the pass's list, as every other
 //! upload is, the copy ran with the frame that needs it, so a slot that shows
-//! its texture only after its upload ([`crate::descriptor::host::show_after`])
+//! its texture only after its upload
+//! ([`crate::descriptor::host::HostHeap::texture_slot_show_after`])
 //! was black or grey in that frame, and in the next.
 //!
 //! Only a texture that no list has used is taken: made in the last second,
@@ -35,12 +36,6 @@ pub(crate) const LISTED: u8 = 3;
 const MOST: u64 = 96 << 20;
 /// Bytes and textures of one submission at most.
 const BATCH: (u64, usize) = (16 << 20, 64);
-
-/// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_AHEAD").is_some_and(|v| v != "0"))
-}
 
 /// An upload on its way.
 pub(crate) struct Job {
@@ -86,7 +81,7 @@ static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Takes the first upload of `resource`'s levels from `first` on, `there` of
 /// whose bytes are mapped (`u64::MAX`: not known). `None`: the list's.
 pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
-    if on() { claim(resource, first, there) } else { None }
+    claim(resource, first, there)
 }
 
 fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
@@ -125,9 +120,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         copy.ahead.store(LISTED, Relaxed);
         return turned_down();
     };
-    if super::no_wait() {
-        staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
-    }
+    staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     let job = Arc::new(Job { staging, copy, asked: crate::clock::Instant::now(), then: Mutex::new(Some(Vec::new())) });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
@@ -320,7 +313,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         let most = STATS[3].fetch_max(us, Relaxed).max(us);
         if n == 1 || n.is_multiple_of(5000) {
             tracing::info!(
-                "textures uploaded ahead of the lists (VICTORY_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists",
+                "textures uploaded ahead of the lists, since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists",
                 bytes >> 20,
                 all as f64 / n as f64 / 1e3,
                 most as f64 / 1e3,
