@@ -18,7 +18,7 @@
 //! common state, which drivers may treat as a full wait.
 //!
 //! The executions of one record without a count buffer (all the title's)
-//! are clamped in batches ([`batch`], `VICTORY_INDIRECT_BATCH`): the rest of
+//! are clamped in batches ([`batch`]): the rest of
 //! this is for the others.
 //!
 //! When a count buffer is given, threads at or past `min(max, count)` return

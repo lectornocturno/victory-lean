@@ -105,8 +105,7 @@ pub struct Options {
     pub compare: bool,
     /// The debug layer, if it is installed.
     pub debug: bool,
-    /// The system's breadcrumbs after every command, as
-    /// `VICTORY_D3D12_DRED=light` has them.
+    /// The system's breadcrumbs after every command.
     pub breadcrumbs: bool,
 }
 

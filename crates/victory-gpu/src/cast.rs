@@ -1,12 +1,12 @@
-//! Castable views (`VICTORY_CAST_VIEWS=1|alt`, off by default).
+//! Castable views.
 //!
 //! The title writes some textures as R32_UINT with compute shaders (which
 //! cannot write the shared-exponent format) and samples the same memory
 //! through views placed there in R9G9B9E5_SHAREDEXP (`crate::resource::alias_of`).
 //! On the host these are two textures, so what the shaders wrote is copied
 //! over before every read (`crate::texture::alias`: texture to buffer to
-//! texture, 83 copies a frame in a house, 4-11 ms of the card's frame). With
-//! this switch the written texture is made castable to the read format, and
+//! texture, 83 copies a frame in a house, 4-11 ms of the card's frame). Here
+//! the written texture is made castable to the read format, and
 //! the slot reads it directly through a view in that format: nothing is
 //! copied, and the bytes read are the bytes written.
 //!
@@ -26,19 +26,10 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, s};
 
-/// 0 off, 1 on, 2 in turn (`alt`: textures are made castable and slots read
-/// them for the whole run; the copies nobody reads then are still recorded in
-/// every second period, so the periods differ by the copies' cost alone), 3
-/// `make`: textures are made castable and nothing else changes (what castable
-/// creation costs the card, against a run without the switch).
+/// Castable views are always on (1).
+// LEAN-SWEEP: called from another partition; inline there.
 pub(crate) fn mode() -> u8 {
-    static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_CAST_VIEWS").as_deref().map(str::trim) {
-        Ok("1") => 1,
-        Ok("alt") => 2,
-        Ok("make") => 3,
-        _ => 0,
-    })
+    1
 }
 
 /// Counts since the last line: textures made castable, castable creations
@@ -58,7 +49,7 @@ const CASTABLE: windows::core::GUID = windows::core::GUID::from_u128(0x5c7a_57a1
 /// Whether a texture of this host format and these flags is made castable.
 pub(crate) fn makes(format: u32, flags: u32) -> bool {
     const UNORDERED: u32 = 4;
-    mode() != 0 && flags & UNORDERED != 0 && PAIRS.iter().any(|p| p.0.0 as u32 == format) && ready()
+    flags & UNORDERED != 0 && PAIRS.iter().any(|p| p.0.0 as u32 == format) && ready()
 }
 
 /// The layout a texture made castable starts in, for the state the host
@@ -149,8 +140,8 @@ fn castable(texture: &ID3D12Resource) -> bool {
 /// address; only views the title placed in memory it fills, the kind
 /// `crate::resource::alias_of` looks at): the written texture's host
 /// texture (its address), or its own texture (`None`: that view keeps its
-/// copies until it is gone). A view with no record has had no slot made
-/// with the switch on: its reads keep their copies too.
+/// copies until it is gone). A view with no record has had no slot made:
+/// its reads keep their copies too.
 static VIEWS: std::sync::Mutex<Option<std::collections::HashMap<usize, Option<usize>>>> = std::sync::Mutex::new(None);
 
 fn record(placed: usize) -> Option<Option<usize>> {
@@ -163,8 +154,7 @@ fn note(placed: usize, on: Option<usize>) {
 
 /// The title let go of `placed`: its record goes.
 pub(crate) fn forget(placed: usize) {
-    if mode() != 0
-        && let Some(m) = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    if let Some(m) = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
     {
         m.remove(&placed);
     }
@@ -173,13 +163,10 @@ pub(crate) fn forget(placed: usize) {
 /// For a slot of the title's view (`placed`, read in `format`) placed over
 /// the memory of `source`, which the host writes: the written texture, if the
 /// slot reads it through a view in `format` (castable, a pair's read format,
-/// the switch on, and no slot of the view was made on its own texture).
+/// and no slot of the view was made on its own texture).
 /// Otherwise the slot shows `placed` as before, and the view keeps its
 /// copies.
 pub(crate) fn slot_texture(placed: usize, source: usize, format: DXGI_FORMAT) -> Option<ID3D12Resource> {
-    if !matches!(mode(), 1 | 2) {
-        return None;
-    }
     if record(placed) == Some(None) {
         add(3);
         return None;
@@ -204,8 +191,7 @@ pub(crate) fn slot_texture(placed: usize, source: usize, format: DXGI_FORMAT) ->
 /// it is a view of the kind cast slots are made for, it keeps its copies
 /// until it is gone.
 pub(crate) fn own_slot(placed: usize, format: DXGI_FORMAT) {
-    if matches!(mode(), 1 | 2)
-        && PAIRS.iter().any(|p| p.1 == format)
+    if PAIRS.iter().any(|p| p.1 == format)
         && crate::resource::placed_filled(placed as crate::object::This)
     {
         add(3);
@@ -220,9 +206,6 @@ pub(crate) fn own_slot(placed: usize, format: DXGI_FORMAT) {
 /// texture (the title made another one at that address since) is counted
 /// and keeps its copies until its slots are made again.
 pub(crate) fn reads_source(placed: usize, source: usize) -> bool {
-    if !matches!(mode(), 1 | 2) {
-        return false;
-    }
     let Some(Some(on)) = record(placed) else { return false };
     match crate::resource::host_resource(source as crate::object::This) {
         Some(t) if t.as_raw() as usize == on => castable(t),
@@ -233,33 +216,11 @@ pub(crate) fn reads_source(placed: usize, source: usize) -> bool {
     }
 }
 
-/// With the switch on: a texture the host writes came or went at `address`;
+/// A texture the host writes came or went at `address`;
 /// the slots of views placed there are made again (on the texture that is
 /// there now).
 pub(crate) fn target_moved(address: u64) {
-    if matches!(mode(), 1 | 2) {
-        crate::descriptor::host::levels_changed(address);
-    }
-}
-
-/// Whether the copy of a view that [`reads_source`] is still recorded: never
-/// with `1`; with `alt` in the periods that are off (logged when it turns).
-pub(crate) fn copies_too() -> bool {
-    match mode() {
-        1 => false,
-        2 => {
-            let on = crate::alt::on("VICTORY_CAST_VIEWS");
-            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-            if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
-                tracing::info!(
-                    "views placed in another format read the written texture with no copy from now (VICTORY_CAST_VIEWS=alt): {}",
-                    if on { "ON" } else { "off, as usual (the copies are made, nothing reads them)" }
-                );
-            }
-            !on
-        }
-        _ => true,
-    }
+    crate::descriptor::host::levels_changed(address);
 }
 
 thread_local! {
@@ -270,17 +231,13 @@ thread_local! {
 /// A draw or dispatch begins to be bound.
 #[inline]
 pub(crate) fn draw_begins() {
-    if mode() != 0 {
-        DRAW_WRITES.with(|w| w.borrow_mut().clear());
-    }
+    DRAW_WRITES.with(|w| w.borrow_mut().clear());
 }
 
 /// Title texture `resource` gets unordered access in the draw being bound.
 #[inline]
 pub(crate) fn written(resource: usize) {
-    if mode() != 0 {
-        DRAW_WRITES.with(|w| w.borrow_mut().push(resource));
-    }
+    DRAW_WRITES.with(|w| w.borrow_mut().push(resource));
 }
 
 /// Whether the draw being bound gives `resource` unordered access (so far).
@@ -288,20 +245,17 @@ pub(crate) fn written_in_draw(resource: usize) -> bool {
     DRAW_WRITES.with(|w| w.borrow().contains(&resource))
 }
 
-/// A read counted for the status line: copy left out or recorded.
-pub(crate) fn read(copied: bool) {
-    add(if copied { 5 } else { 4 });
+/// A read with the copy left out, counted for the status line.
+pub(crate) fn read() {
+    add(4);
 }
 
 /// For the frame-rate line.
 pub(crate) fn log(frames: f64) {
-    if mode() == 0 {
-        return;
-    }
     let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
     let f = |i: usize| c[i] as f64 / frames;
     tracing::info!(
-        "castable views (VICTORY_CAST_VIEWS), per frame: {:.2} textures made castable, {:.2} refused, {:.2} made as before \
+        "castable views, per frame: {:.2} textures made castable, {:.2} refused, {:.2} made as before \
          for a first state not mapped; slots {:.2} on the \
          written texture, {:.2} on their own; reads {:.1} with no copy, {:.1} with the copy; {} reads of views whose \
          slots show an older written texture (since the last line)",
@@ -314,21 +268,18 @@ pub(crate) fn log(frames: f64) {
 pub(crate) const PAIRS: [(DXGI_FORMAT, DXGI_FORMAT); 1] = [(DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP)];
 
 /// Whether the driver takes castable views of [`PAIRS`] (proven once, with
-/// the switch set; false without it).
+/// once).
 pub(crate) fn ready() -> bool {
     static READY: OnceLock<bool> = OnceLock::new();
     *READY.get_or_init(|| {
-        if mode() == 0 {
-            return false;
-        }
         let Some(host) = crate::host::host() else { return false };
         match probe(&host.device) {
             Ok(()) => {
-                tracing::info!("castable views (VICTORY_CAST_VIEWS): the probe passed: R32_UINT written, read through an R9G9B9E5_SHAREDEXP view with the values written");
+                tracing::info!("castable views: the probe passed: R32_UINT written, read through an R9G9B9E5_SHAREDEXP view with the values written");
                 true
             }
             Err(why) => {
-                tracing::warn!(why, "castable views (VICTORY_CAST_VIEWS): the probe failed; the copies stay");
+                tracing::warn!(why, "castable views: the probe failed; the copies stay");
                 false
             }
         }

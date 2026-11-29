@@ -205,7 +205,7 @@ struct BakeList(HostList);
 unsafe impl Send for BakeList {}
 
 /// Serializes synchronous one-shot ped/decoration bake uploads across
-/// concurrent `VICTORY_THIN=1` recording threads and owns the reusable
+/// concurrent recording threads and owns the reusable
 /// upload-only host command list.
 static BAKE_UPLOAD: std::sync::Mutex<Option<BakeList>> = std::sync::Mutex::new(None);
 
@@ -241,7 +241,7 @@ const BAKE_GEOMETRY_SHADERS: [&str; 2] = ["089d6271be6650ef", "d4111a6e6ea49d91"
 /// made for a bake draw.
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-/// A run of indirect records clamped in one pass ([`windows`]): the host
+/// A run of indirect records clamped in one pass ([`WINDOW_MOST`]): the host
 /// copy they came from (its number), their kind and stride, the offset of
 /// the first in that copy, how many, and the list's scratch buffer that
 /// holds them clamped, record `i` at `i * step`.
@@ -251,19 +251,17 @@ struct Window {
     kind: u32,
     stride: u32,
     /// How far apart the records are in the copy, and in the scratch
-    /// buffer: what the title walks them by ([`windows`]).
+    /// buffer: what the title walks them by ([`WINDOW_MOST`]).
     step: u32,
     base: u64,
     records: u32,
     scratch: ID3D12Resource,
 }
 
-/// The most records clamped in one pass ([`windows`]).
-const WINDOW_MOST: u64 = 64;
-
-/// Whether indirect draws that read record after record of one argument
-/// buffer are clamped a window at a time (`VICTORY_INDIRECT_WINDOW=1`; off
-/// by default).
+/// The most records clamped in one pass.
+///
+/// Indirect draws that read record after record of one argument buffer are
+/// clamped a window at a time.
 ///
 /// The title issues its mesh draws one record per call, each from the next
 /// slot of the same argument buffer: 3,460 a frame in gameplay, and before
@@ -272,7 +270,7 @@ const WINDOW_MOST: u64 = 64;
 /// the timing run of the lit scene (run 79) a shadow draw of next to
 /// nothing cost 14-16 microseconds, 4,126 records a frame.
 ///
-/// With the switch, when a draw asks for a record a short step after the
+/// When a draw asks for a record a short step after the
 /// one drawn before, the clamp takes that record and the ones that step
 /// apart after it (16, then twice as many each time, [`WINDOW_MOST`] at
 /// most, never past the buffer) into
@@ -290,8 +288,7 @@ const WINDOW_MOST: u64 = 64;
 /// words of a mesh dispatch) for records it keeps 32 bytes apart (2,173 of
 /// a frame's 3,349 mesh records in run 87's listed frame; 283 are 16
 /// apart, which ends a window). Walked by the named stride the window
-/// never opened: run 87, with the switch, still clamped 5,068 records a
-/// frame one at a time.
+/// never opened: run 87 still clamped 5,068 records a frame one at a time.
 ///
 /// What it costs the guard against garbage records: nothing against a
 /// hang (every record is bounded as before and charged to the list's
@@ -303,14 +300,11 @@ const WINDOW_MOST: u64 = 64;
 /// (`crate::indirect::bound_ahead`); a tail record that looks real is
 /// charged what it asks, a few thousand of 2^27. And arguments the title's CPU side changes are seen as
 /// before, at the next submission.
-fn windows() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1"))
-}
+const WINDOW_MOST: u64 = 64;
 
-/// Whether indirect executions of one record are clamped in batches
-/// (`crate::indirect::batch`; `VICTORY_INDIRECT_BATCH=0`: each on its own,
-/// or in windows ([`windows`])).
+/// Indirect executions of one record are clamped in batches
+/// (`crate::indirect::batch`; what a batch cannot take goes in windows,
+/// [`WINDOW_MOST`]).
 ///
 /// A frame of gameplay has 4,809 indirect executions (a capture: 3,523 mesh
 /// draws, 948 dispatches, 338 draws), and with the windows still 2,355
@@ -329,27 +323,17 @@ fn windows() -> bool {
 /// ours: there is nothing between them to wait for but draws that store to
 /// no buffer.
 ///
-/// `VICTORY_INDIRECT_BATCH=2`: a dispatch does not end the batch before the
-/// title waits for it (a barrier, or a pipeline sync) or draws: what a
-/// dispatch writes is not there for a later command without a wait, and
-/// dispatches the title runs side by side (its tile classes, up to 92 at a
-/// time) are not held up by waits of ours. Off: whether the title has ways
-/// to wait that do not pass through its lists' methods is not known.
-fn batches() -> u8 {
-    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
-        Ok("0") => 0,
-        Ok("2") => 2,
-        _ => 1,
-    })
-}
-
-/// The records clamped by the pass opened last ([`batches`]).
+/// A dispatch does not end the batch before the title waits for it (a
+/// barrier, or a pipeline sync) or draws: what a dispatch writes is not there
+/// for a later command without a wait, and dispatches the title runs side by
+/// side (its tile classes, up to 92 at a time) are not held up by waits of
+/// ours.
+///
+/// The records clamped by the pass opened last.
 struct Batch {
     table: crate::indirect::batch::Table,
     scratch: ID3D12Resource,
-    /// Dispatches since, which may have written arguments
-    /// (`VICTORY_INDIRECT_BATCH=2`).
+    /// Dispatches since, which may have written arguments.
     wrote: bool,
 }
 
@@ -404,10 +388,10 @@ pub(crate) struct State {
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
     /// The indirect records clamped last, if later draws may still read
-    /// them ([`windows`]).
+    /// them ([`WINDOW_MOST`]).
     window: Option<Window>,
     /// The records clamped in a batch, if later executions may still read
-    /// them ([`batches`]).
+    /// them ([`Batch`]).
     batch: Option<Batch>,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
@@ -1915,9 +1899,9 @@ impl State {
         Some(gpu)
     }
 
-    /// Ensures textures claimed by background copy-queue uploads
-    /// (`VICTORY_UPLOAD_AHEAD=1`) or deferred behind the `neutral()` gray
-    /// stand-in (`VICTORY_SHOW_AFTER=1` / `shows_other`) have finished
+    /// Ensures textures claimed by background copy-queue uploads or deferred
+    /// behind the `neutral()` gray stand-in (shown after their upload, or
+    /// `shows_other`) have finished
     /// uploading and flipped to their real descriptors before a one-shot
     /// decoration bake draw samples them.
     fn flush_for_bake(
@@ -2059,7 +2043,7 @@ impl State {
     /// of its own before every draw whose pixel shader is one of the
     /// title's bake programs. For decoration bakes, uploads run synchronously
     /// on a dedicated internal command list and descriptors are published only
-    /// after the GPU copy finishes so concurrent `VICTORY_THIN=1` lists can
+    /// after the GPU copy finishes so concurrent lists can
     /// never submit a bake draw ahead of its texture uploads.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
         if compute {
@@ -2237,7 +2221,7 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
-        // The card's memory as last asked by `VICTORY_ROOM` (once a pass).
+        // The card's memory as last asked for making textures smaller (once a pass).
         let mut room_memory: Option<Option<(u64, u64)>> = None;
         let mut room_smaller = 0u32;
         crate::resource::reduce_next(None);
@@ -2245,8 +2229,7 @@ impl State {
         // now (`full_card_pass`).
         if room {
             host.texture_slots_room(frame);
-            // Copies made smaller for want of room grow back
-            // (`VICTORY_ROOM`).
+            // Copies made smaller for want of room grow back.
             crate::resource::grow_reduced(memory);
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
@@ -2342,7 +2325,7 @@ impl State {
         }
         let mut served = true;
         for (index, write) in due {
-            // What `VICTORY_ROOM` lets be made smaller holds for this slot's
+            // What is let be made smaller holds for this slot's
             // texture only, to the end of this iteration whichever way it
             // ends (`resource::reduce_next`).
             let _reduce = crate::resource::ReduceScope;
@@ -2466,9 +2449,9 @@ impl State {
             crate::resource::reduce_next(None);
             if !room {
                 let has_its_texture = heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
-                // `VICTORY_ROOM=1`: made without its largest levels instead
+                // Made without its largest levels instead
                 // (`resource::room_cut`), when it can be.
-                let smaller = (!has_its_texture && crate::resource::room_on())
+                let smaller = (!has_its_texture)
                     .then(|| {
                         let view = heap.handle(index).and_then(crate::descriptor::view)?;
                         let placed = crate::descriptor::host::placed_texture(&view);
@@ -2489,12 +2472,11 @@ impl State {
                         crate::resource::room_cut(resource, share).map(|cut| (resource, cut))
                     })
                     .flatten();
-                // `VICTORY_ROOM=2`: a texture whose host copy holds what the
-                // view shows takes no more of the card: made as one already
-                // made from this view is.
+                // A texture whose host copy holds what the view shows takes
+                // no more of the card: made as one already made from this
+                // view is.
                 let holds = !has_its_texture
                     && smaller.is_none()
-                    && crate::resource::room_mode() == 2
                     && heap.handle(index).and_then(crate::descriptor::view).is_some_and(|view| {
                         let placed = crate::descriptor::host::placed_texture(&view);
                         match placed.as_ref().unwrap_or(&view) {
@@ -2552,14 +2534,12 @@ impl State {
             let sync_bake = sync.is_some();
             let shows_other = !baking
                 && !sync_bake
-                && crate::resource::held_only()
                 && heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
             let late = !shows_other
                 && !baking
                 && !sync_bake
-                && crate::descriptor::host::show_after()
                 && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
             let (view, bake_key) = if sync_bake {
                 match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
@@ -2873,7 +2853,6 @@ impl State {
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
             && self.ambient(list, p, role)
         {
             self.host_pipeline = 0;
@@ -3456,8 +3435,8 @@ impl State {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
-    /// With the 1440p output (the runner sets it up whenever
-    /// `VICTORY_RENDER_1080P=1`, as the best build does): the frontend's last triangle is drawn
+    /// With the 1440p output (the runner sets it up with the Series X
+    /// console profile): the frontend's last triangle is drawn
     /// in output pixels, but some screens project it against the legacy
     /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
     /// the projection lands on the 2560x1440 target. The scissor and target
@@ -3626,9 +3605,8 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
-        match &mut self.batch {
-            Some(batch) if batches() == 2 => batch.wrote = true,
-            batch => *batch = None,
+        if let Some(batch) = &mut self.batch {
+            batch.wrote = true;
         }
     }
 
@@ -3654,7 +3632,7 @@ impl State {
     }
 
     /// Where the clamped record of `kind` at `arguments` of the copy `args`
-    /// is, from the open batch or a new one ([`batches`]). `None` if it
+    /// is, from the open batch or a new one ([`Batch`]). `None` if it
     /// cannot be clamped in one.
     fn batched(
         &mut self,
@@ -3665,7 +3643,7 @@ impl State {
     ) -> Option<(ID3D12Resource, u64)> {
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
-        // Another host list, or this one after its reset ([`windows`]).
+        // Another host list, or this one after its reset ([`WINDOW_MOST`]).
         if list.first_use(BATCH_USE) {
             self.batch = None;
         }
@@ -3769,8 +3747,8 @@ impl State {
             why("no host signature");
             return false;
         };
-        // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        // One record without a count: clamped in a batch ([`Batch`]).
+        let batch = if max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -3779,14 +3757,13 @@ impl State {
         if batch.is_some() {
             self.window = None;
         }
-        // A window of records clamped in one pass (`windows`): for single
+        // A window of records clamped in one pass ([`WINDOW_MOST`]): for single
         // records without a count buffer, drawn by shaders that store to no
         // buffer. Anything else ends the window: it uses the scratch buffer
         // or may write the arguments.
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
-        let windowed = windows()
-            && kind != DISPATCH
+        let windowed = kind != DISPATCH
             && max == 1
             && count.is_none()
             && !p.stages.iter().any(|stage| stage.translated().stores);
@@ -4121,21 +4098,14 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 // Read through the written texture (`crate::cast`): its
                 // copy only when asked for, it in a state shaders read.
                 if crate::cast::reads_source(*resource, source as usize) {
-                    // (As the copy alone was made: at the list's first read
-                    // and after the written texture was used in another way.)
-                    let read_already = list.is_in(source, SHADER_RESOURCE);
-                    let copy = crate::cast::copies_too() && !read_already;
-                    if copy {
-                        crate::texture::alias(list, *resource as This, source);
-                    }
-                    crate::cast::read(copy);
+                    crate::cast::read();
                     // A draw that also writes it (a view of it with unordered
                     // access, before or after this one) keeps it in that
                     // state: no flip back and forth within the draw.
                     if !crate::cast::written_in_draw(source as usize) {
                         crate::list::ensure_state(list, source, SHADER_RESOURCE);
                     }
-                    cast_read = !copy;
+                    cast_read = true;
                     true
                 } else {
                     crate::texture::alias(list, *resource as This, source)

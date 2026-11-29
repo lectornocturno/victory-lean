@@ -84,8 +84,7 @@ pub(crate) struct Staging {
     expected: std::sync::atomic::AtomicU64,
     /// Recorded for a one-shot decoration bake (`BAKING`): submission-time
     /// refresh must wait for title memory to stop remapping
-    /// (`title_memory_reading`) instead of taking `no_wait()` /
-    /// `refresh_unlocked()` or the 30-frame partial-read throttle.
+    /// (`title_memory_reading`) instead of taking `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
 }
 
@@ -332,36 +331,31 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     true
 }
 
-/// Whether a texture refresh that finds the runtime remapping title memory
-/// goes on without waiting for it (`VICTORY_TEXTURE_NO_WAIT=1`; off by
-/// default).
-///
-/// A texture whose memory is all mapped is read in place, under a lock
-/// the runtime takes alone while it changes a mapping
-/// (`crate::watch::title_memory_reading`), so that no page goes away under
-/// the read. While the world streams in the runtime remaps all the time,
-/// and each of the frame's 150-360 refreshes waited for it: runs 99-101
-/// have 4, 15 and 16 frame lines with over 300 ms of "textures", up to
-/// 3,708 ms, and on every one of them the wait for this lock is the whole
-/// of it (1,345 of 1,381 ms; 3,630 of 3,708; the write-watch askings 3-12
-/// ms, the texture's own lock 0).
-///
-/// With the switch the refresh asks for the lock without waiting. If the
-/// runtime has it, the texture is read through the kernel instead, which
-/// needs no lock: it fails if a page is not there, and then the texture is
-/// left as it is and read at its next refresh, a frame later. A read
-/// through the kernel costs about 0.6 ms a megabyte against 0.3 in place.
-///
-/// What changes for the picture: a texture that arrives while the runtime
-/// is remapping may show a frame later. A staging buffer that holds nothing
-/// yet is filled with what is there all the same: a list
-/// has recorded the upload from it by then.
-fn no_wait() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_some_and(|v| v == "1"))
-}
+// A texture refresh that finds the runtime remapping title memory goes on
+// without waiting for it.
+//
+// A texture whose memory is all mapped is read in place, under a lock
+// the runtime takes alone while it changes a mapping
+// (`crate::watch::title_memory_reading`), so that no page goes away under
+// the read. While the world streams in the runtime remaps all the time,
+// and each of the frame's 150-360 refreshes waited for it: runs 99-101
+// have 4, 15 and 16 frame lines with over 300 ms of "textures", up to
+// 3,708 ms, and on every one of them the wait for this lock is the whole
+// of it (1,345 of 1,381 ms; 3,630 of 3,708; the write-watch askings 3-12
+// ms, the texture's own lock 0).
+//
+// The refresh asks for the lock without waiting. If the
+// runtime has it, the texture is read through the kernel instead, which
+// needs no lock: it fails if a page is not there, and then the texture is
+// left as it is and read at its next refresh, a frame later. A read
+// through the kernel costs about 0.6 ms a megabyte against 0.3 in place.
+//
+// What changes for the picture: a texture that arrives while the runtime
+// is remapping may show a frame later. A staging buffer that holds nothing
+// yet is filled with what is there all the same: a list
+// has recorded the upload from it by then.
 
-// A refresh that does not wait ([`no_wait`]) and finds a page missing
+// A refresh that does not wait (above) and finds a page missing
 // fills a staging buffer that was never filled from the pages that are
 // there.
 //
@@ -375,7 +369,7 @@ fn no_wait() -> bool {
 // uploads put zeros over a filled level (run pic1-1; 68,700 refreshes left
 // in the 150 s of world of run play1).
 
-/// Since the last frame-rate line, with [`no_wait`]: refreshes that read
+/// Since the last frame-rate line: refreshes that read
 /// through the kernel because title memory was being remapped, and those
 /// left for the next refresh because a page was not there; staging buffers
 /// filled from the pages there, and of them those that
@@ -679,7 +673,6 @@ pub(crate) struct Digest(u128);
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
-    let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -742,10 +735,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // copy is recorded on the prelude that runs just before the list. A change found at submission
     // is on the card for this very list, not for the next one that samples
     // the texture; and the record-time look at `uploaded` / `dirty` below,
-    // which lists recorded on other threads (`VICTORY_THIN`) or refreshed
-    // ahead of their part (`VICTORY_JOIN_PARTS`) raced, is not needed.
+    // which lists recorded on other threads or refreshed ahead of their
+    // part raced, is not needed.
     // (After Belobug 5d6bd841.)
-    if no_wait() && (!staging.uploaded.load(Relaxed) || staging.dirty.load(Relaxed)) {
+    if !staging.uploaded.load(Relaxed) || staging.dirty.load(Relaxed) {
         let there = match picking {
             Some(there) if there != u64::MAX => there,
             _ => mapped_bytes(staging.memory, staging.read),
@@ -845,25 +838,7 @@ fn record_upload(
     source: &ID3D12Resource,
     base: u64,
 ) {
-    use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
-    // A texture cut from a block may lie where another did: what the card
-    // holds of that one is done with before the first upload into this one.
-    if crate::pool::on() && !staging.uploaded.load(Relaxed) {
-        let aliasing = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                    pResourceBefore: std::mem::ManuallyDrop::new(None),
-                    // SAFETY: a borrowed pointer the barrier never releases.
-                    pResourceAfter: unsafe { std::mem::transmute_copy(texture) },
-                }),
-            },
-        };
-        // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[aliasing]) };
-    }
     crate::list::ensure_state(list, resource, COPY_DEST);
     // The staging/plane upload buffer lives until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
@@ -1110,10 +1085,10 @@ impl Staging {
         // stays mapped (see `crate::watch::title_memory_reading`; without
         // it a page went between the asking and the read in runs 71 and
         // 74).
-        let _mapped = if no_wait() && !exact {
+        let _mapped = if !exact {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
-            // all (`no_wait`).
+            // all.
             let Some(mapped) = crate::watch::title_memory_reading_now() else {
                 return self.refresh_unlocked(last, size);
             };
@@ -1175,7 +1150,7 @@ impl Staging {
         size
     }
 
-    /// A refresh while the runtime is remapping title memory ([`no_wait`]):
+    /// A refresh while the runtime is remapping title memory (it does not wait):
     /// the texture is read through the kernel, which fails if a page of it
     /// is not there at this moment. Then a staging buffer that was filled
     /// before keeps what it holds and the texture is looked at again at its

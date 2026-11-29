@@ -334,8 +334,7 @@ struct Batch {
     base: u64,
 }
 
-/// The list with its clamps done in batches, as `crate::draw` does with
-/// `VICTORY_INDIRECT_BATCH`: one pass at the first execution after a
+/// The list with its clamps done in batches, as `crate::draw` does: one pass at the first execution after a
 /// point where arguments may have changed (a wait for shader writes, with
 /// dispatches since the batch before it; or a draw, with dispatches since
 /// the last wait). `careful`: before indirect dispatches too, with

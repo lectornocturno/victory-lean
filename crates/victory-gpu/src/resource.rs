@@ -482,7 +482,7 @@ fn twin_texture(
     let made = unsafe {
         host.device.CreateCommittedResource(
             &heap,
-            crate::host::not_resident(),
+            D3D12_HEAP_FLAG_NONE,
             (&raw const d).cast(),
             D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
             None,
@@ -496,7 +496,6 @@ fn twin_texture(
         TWINS[1].fetch_add(1, Relaxed);
         return None;
     };
-    let _ = crate::host::resident(&host.device, &texture);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -543,7 +542,7 @@ fn twin_texture(
         let made = unsafe {
             host.device.CreateCommittedResource(
                 &heap,
-                crate::host::not_resident(),
+                D3D12_HEAP_FLAG_NONE,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
                 None,
@@ -554,7 +553,6 @@ fn twin_texture(
             tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
         }
         texture.map(|texture| {
-            let _ = crate::host::resident(&host.device, &texture);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -1147,11 +1145,11 @@ pub(crate) struct HostTexture {
     /// Whether its contents come from title memory ([`fills`]): counted in
     /// [`KINDS`] while it lives.
     filled: bool,
-    /// The title's level its level 0 is ([`held_only`]): larger levels have
+    /// The title's level its level 0 is: larger levels have
     /// no place in it.
     pub(crate) base: u32,
-    /// Made from a later level than its views ask for, for want of room
-    /// (`VICTORY_ROOM=1`): not grown again while the card has none.
+    /// Made from a later level than its views ask for, for want of room:
+    /// not grown again while the card has none.
     pub(crate) reduced: bool,
     /// For such a copy: the level its views asked it to begin at.
     pub(crate) reduced_from: u32,
@@ -1213,52 +1211,17 @@ struct Hosted {
     grown: std::sync::atomic::AtomicBool,
 }
 
-/// Whether a texture the title places in memory is read, kept and uploaded
-/// from the first level its views show on (`VICTORY_HELD_LEVELS=0`: whole,
-/// as before). Such a title describes every level of a texture and views it
-/// from the first one it holds; the memory of the larger ones is the next
-/// texture's, or nothing. Of two recorded world frames the levels some slot
-/// shows are 1.2 and 1.6 GB of the 6.3 and 6.7 GB of such host copies, and
-/// most of what was found "changed" and uploaded again was other textures'
-/// bytes.
+/// A texture the title places in memory is read, kept and uploaded from the
+/// first level its views show on. Such a title describes every level of a
+/// texture and views it from the first one it holds; the memory of the
+/// larger ones is the next texture's, or nothing. Of two recorded world
+/// frames the levels some slot shows are 1.2 and 1.6 GB of the 6.3 and 6.7
+/// GB of such host copies, and most of what was found "changed" and uploaded
+/// again was other textures' bytes.
+// LEAN-SWEEP: always true; called from another partition.
 #[cfg(windows)]
 pub(crate) fn held_only() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0")
-    })
-}
-
-/// Room recovery, part 1 (`VICTORY_ROOM=1`; off by default): a texture the
-/// card has no room for is made without its largest levels instead of
-/// waiting ([`room_cut`], [`reducible`]), so that a pinned card shows blurry
-/// textures where it showed none. Only placed, block-compressed 2D textures
-/// the title fills and that are held from a later level already
-/// ([`held_only`]): their views are rebased the same way, and integer
-/// texel reads of such textures (which a smaller copy would answer from the
-/// wrong level) are not expected of block-compressed ones.
-#[cfg(windows)]
-pub(crate) fn room_on() -> bool {
-    room_mode() >= 1
-}
-
-/// `VICTORY_ROOM`'s value: 0 off, 1 made smaller ([`room_on`]), 2 that and
-/// a slot whose texture has a host copy that holds the levels its view shows
-/// is made without room ([`holds_view`]: it takes none of the card's memory).
-#[cfg(windows)]
-pub(crate) fn room_mode() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = match std::env::var("VICTORY_ROOM").as_deref() {
-            Ok("1") => 1,
-            Ok("2") => 2,
-            _ => 0,
-        };
-        if mode > 0 {
-            tracing::info!(mode, "VICTORY_ROOM: textures the card has no room for are made without their largest levels (2: and slots of textures with a host copy that holds their view are made)");
-        }
-        mode
-    })
+    true
 }
 
 /// Whether `this` has a host copy already that holds the levels a view
@@ -1277,19 +1240,28 @@ pub(crate) fn holds_view(this: This, first: u32) -> bool {
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else { return false };
     // (A copy made smaller holds every view: views of it are rebased.)
-    host.reduced || !held_only() || !r.host.placed.load(Relaxed) || host.base == 0 || host.base <= base_level(&r.desc, first)
+    host.reduced || !r.host.placed.load(Relaxed) || host.base == 0 || host.base <= base_level(&r.desc, first)
 }
 
-/// Since the start: textures made smaller ([`room_on`]), the levels left
-/// out, the bytes that saved; refused all the same (not reducible, past the
-/// hard line); copies made smaller kept from growing while the card has no
-/// room; every texture the room rule refused (with the switch off too); and
-/// slots made without room as their texture's host copy holds the view
-/// (`VICTORY_ROOM=2`).
+/// Room recovery: a texture the card has no room for is made without its
+/// largest levels instead of waiting ([`room_cut`], [`reducible`]), so that
+/// a pinned card shows blurry textures where it showed none. Only placed,
+/// block-compressed 2D textures the title fills and that are held from a
+/// later level already: their views are rebased the same way, and integer
+/// texel reads of such textures (which a smaller copy would answer from the
+/// wrong level) are not expected of block-compressed ones. And a slot whose
+/// texture has a host copy that holds the levels its view shows is made
+/// without room ([`holds_view`]: it takes none of the card's memory).
+///
+/// Since the start: textures made smaller, the levels left out, the bytes
+/// that saved; refused all the same (not reducible, past the hard line);
+/// copies made smaller kept from growing while the card has no room; every
+/// texture the room rule refused; and slots made without room as their
+/// texture's host copy holds the view.
 #[cfg(windows)]
 pub(crate) static ROOM: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 
-/// Title textures whose host copy was made smaller ([`room_on`]), oldest
+/// Title textures whose host copy was made smaller, oldest
 /// first, for [`grow_reduced`]. A texture that went or was made anew is
 /// passed over there.
 #[cfg(windows)]
@@ -1305,7 +1277,7 @@ static REDUCED: std::sync::Mutex<std::collections::VecDeque<usize>> = std::sync:
 #[cfg(windows)]
 pub(crate) fn grow_reduced(memory: Option<[u64; 4]>) {
     use std::sync::atomic::Ordering::Relaxed;
-    if !room_on() || room_share(memory).is_none_or(|share| share >= 80) {
+    if room_share(memory).is_none_or(|share| share >= 80) {
         return;
     }
     let mut reduced = REDUCED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1398,7 +1370,7 @@ fn reduce_asked(this: This) -> Option<u32> {
 }
 
 /// The level a texture of `desc` is made from while the card has no room
-/// ([`room_on`]): its largest side at most 1,024 under 95 % of the room
+/// ([`ROOM`]): its largest side at most 1,024 under 95 % of the room
 /// counted as [`room`] counts it, 512 under 98 %, else 256; at least one
 /// level less than it has. `None` past 99 % of the budget really in use
 /// (nothing more may be made at all) or for a texture that cannot be made
@@ -1441,7 +1413,7 @@ pub(crate) fn room_cut(this: This, shares: Option<(u64, u64)>) -> Option<u32> {
     Some(cut)
 }
 
-/// Whether `this` may be made from level `cut` on ([`room_on`]): a placed
+/// Whether `this` may be made from level `cut` on ([`ROOM`]): a placed
 /// 2D texture the title fills, block-compressed, one slice, more than one
 /// level, not made yet, not an alias: the largest cut up to `cut` that has
 /// a whole level to begin at.
@@ -1453,7 +1425,7 @@ fn reducible(this: This, cut: u32) -> Option<u32> {
         ROOM_WHY[n].fetch_add(1, Relaxed);
         None
     };
-    if this.is_null() || !held_only() {
+    if this.is_null() {
         return why(0);
     }
     let r = resource(this);
@@ -1550,7 +1522,7 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
 /// [`placed_bytes`]. Remembered: asked for every slot that is looked at.
 #[cfg(windows)]
 pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
-    if first == 0 || !held_only() {
+    if first == 0 {
         return placed_bytes(desc);
     }
     type Known = std::collections::HashMap<([u32; 14], u32), Option<u64>>;
@@ -1590,7 +1562,7 @@ pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::
 #[cfg(windows)]
 pub(crate) fn want_level(this: This, first: u32) {
     use std::sync::atomic::Ordering::Relaxed;
-    if this.is_null() || !held_only() {
+    if this.is_null() {
         return;
     }
     let r = resource(this);
@@ -1789,13 +1761,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        // The levels views show ([`held_only`]), those of the slots shaders
+        // The levels views show, those of the slots shaders
         // pick by index among them.
         let mut base = 0;
-        // Made smaller for want of room (`VICTORY_ROOM=1`, [`reduce_next`]):
+        // Made smaller for want of room ([`reduce_next`]):
         // the base the views ask for, raised to the level the pass chose.
         let mut reduced_from = None;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        if shape_fits && r.host.placed.load(Relaxed) && alias_of(this).is_none() {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -1924,10 +1896,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     }
 }
 
+/// The card memory kept for render targets the host writes, in bytes.
+#[cfg(windows)]
+const TARGETS_ROOM: u64 = 1536 << 20;
+
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
-/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
-/// before) less what such copies hold now.
+/// not made yet: [`TARGETS_ROOM`] less what such copies hold now.
 ///
 /// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
 /// to 2,352 MB right after its first frame, 2,800 to 3,100 MB two minutes
@@ -1944,16 +1919,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
-    });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    most.saturating_sub(targets)
+    TARGETS_ROOM.saturating_sub(targets)
 }
 
 /// [`room_share`], and the plain share of the budget in use.
@@ -2480,7 +2448,7 @@ fn host_texture(
                 crate::cast::create(
                     &host.device,
                     &heap,
-                    crate::host::not_resident(),
+                    D3D12_HEAP_FLAG_NONE,
                     (&raw const d).cast(),
                     initial,
                     clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
@@ -2496,7 +2464,7 @@ fn host_texture(
             unsafe {
                 host.device.CreateCommittedResource(
                     &heap,
-                    crate::host::not_resident(),
+                    D3D12_HEAP_FLAG_NONE,
                     (&raw const d).cast(),
                     initial,
                     // The same layout: format, then color or depth and stencil.
@@ -2509,13 +2477,6 @@ fn host_texture(
     if let Err(e) = &made {
         crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, desc = ?d, "no host texture");
-    }
-    if made.is_ok()
-        && let Some(t) = &texture
-        && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
-    {
-        tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
-        texture = None;
     }
     if let Some(t) = &texture {
         crate::host::name(t, || {
@@ -4456,7 +4417,7 @@ float4 lit() : SV_Target { return 1.0; }
     #[test]
     fn a_placed_texture_is_kept_from_the_level_viewed() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-        if crate::host::host().is_none() || !held_only() {
+        if crate::host::host().is_none() {
             return;
         }
         // 256x256 BC7, nine levels, 4 KiB blocks.
