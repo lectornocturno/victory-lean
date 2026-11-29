@@ -4727,7 +4727,16 @@ impl Host {
             let uploads =
                 list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads) {
+            #[cfg(feature = "diagnostics")]
+            let stitching = crate::clock::Instant::now();
+            let prelude = list.prelude(&uploads);
+            #[cfg(feature = "diagnostics")]
+            {
+                STITCH[0].fetch_add(stitching.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                STITCH[1].fetch_add(1, Ordering::Relaxed);
+                STITCH[2].fetch_add(u64::from(prelude.is_some()), Ordering::Relaxed);
+            }
+            if let Some(prelude) = prelude {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -6329,9 +6338,24 @@ impl Split {
     }
 }
 
+/// Gate 0: the state stitch between lists ([`HostList::prelude`], on the
+/// submitting thread): nanoseconds, lists, preludes made. Its time is also
+/// inside "the lists' steps" of the split.
+#[cfg(feature = "diagnostics")]
+static STITCH: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// The split of the preparing, per frame, for the frame-rate line.
 #[cfg(feature = "diagnostics")]
 fn split_line(frames: f64) {
+    {
+        let t: Vec<f64> = STITCH.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "gate0 stitch per frame, the submitting thread: {:.2} ms making preludes for {:.1} lists ({:.1} preludes made)",
+            t[0] / 1e6,
+            t[1],
+            t[2]
+        );
+    }
     let ms: Vec<f64> = SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let f: Vec<f64> = FLUSHES.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
