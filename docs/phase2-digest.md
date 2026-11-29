@@ -15,10 +15,20 @@ Report: `/mnt/M.2/gta6/victory-lean/p0/GATE0-REPORT.md`. PM decision: go.
 - Rig facts Phase 2 must not relearn: early fence tells with the card running fault the card; see the report.
 - *Open for the Gate 0 owner: anything decided since the report (interval override, RT in scope?).*
 
-## 2. Gate 1: the memory mechanism (owner: Gate 1 session; NOT STARTED or not recorded)
-Plan: same-build A/B with placement as the only change (≥ 2 headless runs each way), standalone reproduction of the
-driver error lines. Pass/fail decides whether "one copy of memory" stands as designed.
-- *To fill: result, runs, driver errors traced or not, speed.*
+## 2. Gate 1: the memory mechanism (owner: Gate 1 session; RESULT IN, PM decision pending)
+Report: `/mnt/M.2/gta6/victory-lean/gate1/GATE1-REPORT.md`. **Fails both pass conditions as written.**
+- Mechanism tested: card memory mapped at the title's address by the driver (`VK_EXT_map_memory_placed` via our
+  vkd3d-proton patch), big private write-combined title buffers only. Lean has no placement code; the test ran the
+  victory-linux build `gdkcand5`, placement switch the only difference, 3 runs each, house headless (no city state
+  exists: saves load by story position; city judgement needs a PM desk drive).
+- Speed (M): light views 46.0 -> 50.1 ms (+4.1, spread ≤ 0.7); heavy views no measurable change. Cause not measured.
+- Driver lines (M): NVRM VA-mapping errors in 3/3 placement runs, 1-4 s after the placements; 0/3 without. The same
+  error kind, same driver address band, also appears without placement (late in 7/572 game runs, at exit of replays and
+  runs, boots before placement existed): placement triggers an existing driver fault rather than creating one (I).
+- Standalone reproduction: synthetic heap churn in its own prefix, 8 processes, 0 lines: **not reproduced** (open).
+- For Phase 2 (I): "one copy of memory" cannot assume placed card memory at title addresses is free or safe on this
+  driver. Alternatives already measured on the old line: in-place reads of title memory (`inplace.rs`), tiled
+  reserved buffers over card heaps for the pool's page views (UpdateTileMappings, probe clean).
 
 ## 3. Phase 1: the bench (owner: Phase 1 control session; IN PROGRESS)
 ### Tools and how to use them
