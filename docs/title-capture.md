@@ -81,7 +81,16 @@ section, offset); 5 memory (at u64, pages u32 of 4 KiB, origin u8 (0 reservation
 mapping), bitmap, the bytes of the pages set in it; a section page shown at several addresses is stored once, at
 one of them); 7 descriptor heaps (object, kind u32, count u32, flags u32, increment u32, start u64); 8 slot table
 (n u32, slot records); 9 fences (object, address, value); 10 resources/heaps (object, kind u8, GPU address, core
-memory bytes); 11 unreadable ranges (at, len, reason u32). Unknown tags: skip.
+memory bytes); 11 unreadable ranges (at, len, reason u32); 12 texture (milestone 3, below). Unknown tags: skip.
+
+Milestone 3 (flush), in the image after the memory chunks: memory chunks of origin 3 = buffer pages where the old
+core's host copy (copies shaders were declared to write, and copies reached by address) differs from title memory
+after the settle; apply after the others. Chunk 12, one per texture the old core never fills from title memory
+(render target, depth, unordered access) that has a host copy: object u64, title format u32, host format u32,
+dimension u32, width u64, height u32, depth/array u32, mips u32, base u32 (title level of host level 0), nsub u32;
+nsub × (level (title's), slice, plane, width, height, depth, row_bytes, rows per slice, 0, bytes u64); then each
+subresource's texels, rows packed. Reader: `Image::textures`, `Image::texture_sub(t, s)`. Player: write them with
+`victory_gpu::tcapture::preload_texture(resource, level, slice, plane, row_bytes, rows, depth, &texels)`.
 
 `reference/presents.tsv`: `# hash=blake3`, header `n frame w h format hash`; one line per present of the window
 (n 1-based, frame = core present count, format = DXGI number); hash over the read-back pixels with rows packed

@@ -2545,6 +2545,19 @@ pub(crate) fn tcapture_resource(this: This) -> (u64, Option<(u64, u64)>) {
     (r.data() as u64, memory)
 }
 
+/// For the title-side capture: of a title texture the card writes (one the
+/// title does not fill: render target, depth, unordered access), its
+/// title format and its host copy if made. `None` for buffers and for
+/// textures the title fills.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn tcapture_card_texture(this: This) -> Option<(u32, std::sync::Arc<HostTexture>)> {
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || fills(&r.desc) {
+        return None;
+    }
+    Some((r.desc.format, made_copy(this)?))
+}
+
 /// For the title-side capture: memory heap `this`'s memory (start, bytes).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn tcapture_heap(this: This) -> (u64, u64) {

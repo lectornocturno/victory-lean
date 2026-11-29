@@ -507,15 +507,16 @@ pub(super) struct ImageStats {
     pub(super) slots: u64,
     pub(super) unknown_slots: u64,
     pub(super) unread_pages: u64,
+    pub(super) flush: super::flush::FlushStats,
 }
 
-struct ImageFile {
+pub(super) struct ImageFile {
     w: std::io::BufWriter<std::fs::File>,
     bytes: u64,
 }
 
 impl ImageFile {
-    fn chunk(&mut self, tag: u32, body: &[u8]) -> std::io::Result<()> {
+    pub(super) fn chunk(&mut self, tag: u32, body: &[u8]) -> std::io::Result<()> {
         self.w.write_all(&tag.to_le_bytes())?;
         self.w.write_all(&(body.len() as u64).to_le_bytes())?;
         self.w.write_all(body)?;
@@ -534,12 +535,6 @@ pub(super) struct StartInfo {
     pub(super) queued: u64,
 }
 
-/// Milestone 3 goes here: state the card produced in earlier frames that the
-/// old core holds in its host copies (shader-written buffers and textures),
-/// flushed into the image before title memory is read. Nothing yet.
-fn flush_card_state(_f: &mut ImageFile) -> std::io::Result<()> {
-    Ok(())
-}
 
 /// Writes `image-<window>.bin` from what title memory holds now, and makes
 /// it the last point seen. Title memory must not be remapped meanwhile
@@ -664,8 +659,6 @@ pub(super) fn write_image(
     }
     f.chunk(C_OBJECTS, &b)?;
 
-    flush_card_state(&mut f)?;
-
     // Memory, in batches of units read on several threads.
     seen.hashes.clear();
     let mut skipped: Vec<(u64, u64)> = Vec::new();
@@ -727,6 +720,9 @@ pub(super) fn write_image(
             i = j;
         }
     }
+    // Milestone 3: what the card produced in earlier frames, from the old
+    // core's host copies, after title memory (it overrides it).
+    stats.flush = super::flush::write(&mut f, model)?;
     b.clear();
     b.extend_from_slice(&(skipped.len() as u32).to_le_bytes());
     for (at, len) in &skipped {

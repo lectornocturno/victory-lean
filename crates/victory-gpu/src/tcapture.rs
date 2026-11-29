@@ -29,6 +29,7 @@
 //! per-frame counts beside the core's own counters. Layout:
 //! `docs/title-capture.md`, "Format".
 
+mod flush;
 mod mem;
 pub mod read;
 pub mod schema;
@@ -121,6 +122,8 @@ pub const NOTE_NAMES: [&str; 14] = [
     "reserved",
     "released",
 ];
+
+pub use flush::preload_texture;
 
 /// Whether the capture is on (`VICTORY_TCAPTURE`).
 #[inline]
@@ -1430,6 +1433,12 @@ fn begin_window(cap: &Capture) {
         slots = stats.slots,
         unknown_slots = stats.unknown_slots,
         unread_pages = stats.unread_pages,
+        flush_buffers = stats.flush.buffers,
+        flush_buffer_mb = format_args!("{:.1}", stats.flush.buffer_pages as f64 * 4096.0 / 1e6),
+        flush_textures = stats.flush.textures,
+        flush_texture_mb = format_args!("{:.1}", stats.flush.texture_bytes as f64 / 1e6),
+        flush_skipped = stats.flush.skipped,
+        flush_ms = format_args!("{:.1}", stats.flush.us as f64 / 1e3),
         idle,
         rounds,
         stall_ms = format_args!("{:.1}", stall.as_secs_f64() * 1e3),
@@ -1453,6 +1462,19 @@ fn summary(cap: &Capture, out: &mut Out) {
             i.unknown_slots,
             i.unread_pages,
             stall as f64 / 1e3
+        );
+        let fl = i.flush;
+        let _ = writeln!(
+            s,
+            "flush: {} copies looked at ({:.1} MB), {} pages differ ({:.1} MB); {} textures ({:.1} MB); {} not read; {:.1} ms",
+            fl.buffers,
+            fl.buffer_bytes as f64 / 1e6,
+            fl.buffer_pages,
+            fl.buffer_pages as f64 * 4096.0 / 1e6,
+            fl.textures,
+            fl.texture_bytes as f64 / 1e6,
+            fl.skipped,
+            fl.us as f64 / 1e3
         );
     }
     let _ = writeln!(
