@@ -264,6 +264,30 @@ fn read_back_of(
     }
 }
 
+/// Hands a frame read back by [`read_back`] to the title-side capture as
+/// its window's present `n`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn reference_read_back(
+    n: u32,
+    frame: u64,
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    let f = footprint.Footprint;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy finished (the submission was waited for); the
+    // mapping spans the footprint's rows.
+    unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            return;
+        }
+        let len = f.RowPitch as usize * f.Height as usize;
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
+        crate::tcapture::save_reference(n, frame, f.Width, f.Height, f.RowPitch as usize, f.Format.0 as u32, rows);
+        buffer.Unmap(0, None);
+    }
+}
+
 /// Saves a frame read back by [`read_back`] (8-bit color only).
 pub(crate) fn save_read_back(
     frame: u64,
