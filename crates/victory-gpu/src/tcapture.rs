@@ -719,6 +719,11 @@ fn at_point(cap: &Capture, why: u8) -> Vec<Vec<u8>> {
     // Every other title thread held still from here until the call is done
     // and the card has read what it reads (`after`): what is written down
     // is what the card reads.
+    // The locks the hashing needs are taken before the title is held (a
+    // held thread could be waiting to take one).
+    mem::warm();
+    let mut seen = lock(&cap.seen);
+    let reading = crate::watch::title_memory_reading();
     // (A point's hashing and drain take well under this; past it a held
     // thread is what the drain waits for, and the watchdog lets them go.)
     let frozen = crate::freeze_title(4_000);
@@ -726,12 +731,11 @@ fn at_point(cap: &Capture, why: u8) -> Vec<Vec<u8>> {
     if let Some((f, _)) = frozen {
         HELD.with(|h| *h.borrow_mut() = Some((f, began)));
     }
-    let mut seen = lock(&cap.seen);
     let p = {
-        let _reading = crate::watch::title_memory_reading();
         let lay = mem::layout(&lock(&cap.model));
         mem::point(lay, &mut seen)
     };
+    drop(reading);
     drop(seen);
     let (window, frame) = {
         let out = lock(&cap.out);
@@ -1514,16 +1518,17 @@ fn begin_window(cap: &Capture) {
         rounds,
         queued,
     };
-    // (Writing the image takes several seconds.)
-    let frozen = crate::freeze_title(60_000);
+    mem::warm();
     let image = {
         let mut seen = lock(&cap.seen);
         let _reading = crate::watch::title_memory_reading();
         let model = lock(&cap.model).clone();
-        mem::write_image(&path, &model, &mut seen, &info, began)
+        // (Writing the image takes several seconds.)
+        let frozen = crate::freeze_title(60_000);
+        let image = mem::write_image(&path, &model, &mut seen, &info, began);
+        (image, frozen.as_ref().map_or([0; 3], |f| f.1))
     };
-    let image_frozen = frozen.as_ref().map_or([0; 3], |f| f.1);
-    drop(frozen);
+    let (image, image_frozen) = image;
     let stats = match image {
         Ok(s) => s,
         Err(e) => {
