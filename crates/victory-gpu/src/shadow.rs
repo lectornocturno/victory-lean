@@ -725,7 +725,9 @@ impl Flights {
 /// Nothing is stored into `now`'s source: the card may be writing it for a
 /// later flight at this moment, and a store there, even of the value just
 /// read, could undo that write. (The merge of a waited-for submission
-/// stores every byte of a differing stretch back into the copy.)
+/// stores every byte of a differing stretch back into the copy.) Kept for
+/// the tests, as the model the landing threads' merge is checked against.
+#[cfg(test)]
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
     let mut differs = 0u8;
     for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
@@ -1113,16 +1115,6 @@ mod difference_tests {
 
 /// The unit shader writes are looked for and put back in.
 const PIECE: usize = 64 << 10;
-
-/// Calls `f` with `[from, to)` cut at multiples of [`PIECE`].
-fn for_pieces_of(from: usize, to: usize, mut f: impl FnMut(usize, usize)) {
-    let mut at = from;
-    while at < to {
-        let next = ((at / PIECE + 1) * PIECE).min(to);
-        f(at, next);
-        at = next;
-    }
-}
 
 /// Copies `len` bytes, on several threads if they are many: a snapshot of
 /// the world's big heap is 100-170 MB per submission, 2-4 GB a frame, and
@@ -3566,18 +3558,6 @@ impl Shadow {
         self.data
     }
 
-    /// Diagnostics: of a copy in the card's memory, what its CPU side holds
-    /// at offsets `[at, at + len)` (cut to the copy).
-    pub(crate) fn card_held(&self, at: usize, len: usize) -> Vec<u8> {
-        let to = (at + len).min(self.len as usize);
-        if self.card.is_none() || at >= to {
-            return Vec::new();
-        }
-        // SAFETY: inside the mapping; the caller holds the submission lock,
-        // under which it is written but for what is being landed.
-        unsafe { std::slice::from_raw_parts(self.data.add(at).cast_const(), to - at) }.to_vec()
-    }
-
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
     /// card side's bytes from before if made yet, and their size.
     pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
@@ -3703,7 +3683,9 @@ impl Shadow {
     /// title wrote. Under the CPU side's lock (the snapshot's, which such
     /// a copy has no other use for), as [`Shadow::merge_under_writes`].
     /// `title` is scratch memory. Returns the bytes written to title
-    /// memory.
+    /// memory. Kept for the tests: the landing threads' merge
+    /// ([`Shadow::land_card`]) is checked against it.
+    #[cfg(test)]
     pub(crate) fn card_merge_relay(&self, at: usize, gpu: &[u8], fetched_after: u64, title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
         let Some(card) = &self.card else {

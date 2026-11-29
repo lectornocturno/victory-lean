@@ -4727,9 +4727,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
-                    #[allow(unused_mut)]
-                    let mut sent: Vec<Option<ID3D12CommandList>> = vec![Some(list.cast()?)];
-                    self.queue.ExecuteCommandLists(&sent);
+                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
@@ -5390,14 +5388,14 @@ impl Host {
             self.card_done(card);
         }
         #[cfg(feature = "diagnostics")]
-        if !back.is_empty() {
+        if !declared.is_empty() {
             crate::copystat::add(crate::copystat::C::BackSubmissions, 1);
         }
         // Nothing of this submission goes back to the title: no range of
         // shader writes, no value written when it is done. The wait for
         // such a one is only for order and for what the card still holds.
         #[cfg(feature = "diagnostics")]
-        if back.is_empty() && runs.iter().all(|l| l.deferred().writes.is_empty()) {
+        if declared.is_empty() && runs.iter().all(|l| l.deferred().writes.is_empty()) {
             use crate::copystat::{C, add};
             add(C::NothingBack, 1);
             add(C::NothingBackUs, gpu.as_micros() as u64);
@@ -7815,38 +7813,6 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     // rests on).
     crate::safecopy::install();
     unsafe { crate::safecopy::copy(dst, src, len) }
-}
-
-/// Copies host memory into title memory after a submission (what shaders
-/// wrote), leaving pages that are not mapped alone.
-pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
-    let since = crate::watch::changes();
-    let write = |at: usize, n: usize| {
-        let from = src.wrapping_add(at - dst as usize);
-        // SAFETY: the source is ours; a destination page that is not there,
-        // or not writable, fails the copy (`install` installs what it rests on).
-        crate::safecopy::install();
-        unsafe { crate::safecopy::copy(at as *mut u8, from, n) }
-    };
-    if len == 0 || write(dst as usize, len) {
-        return;
-    }
-    for_pieces(dst as usize, len, 64 << 10, |at, n| {
-        if !write(at, n) {
-            for_pieces(at, n, 4 << 10, |at, n| {
-                if write(at, n) {
-                    return;
-                }
-                // The write fails where a refresh guarded the block again
-                // since the caller opened it; and any where the runtime was
-                // changing a mapping.
-                crate::watch::writing(at, n);
-                if !write(at, n) && !crate::watch::again_after_change(since, || write(at, n)) {
-                    crate::watch::lost("a host copy's bytes", at, n);
-                }
-            });
-        }
-    });
 }
 
 /// Calls `f` with the pieces of `[start, start + len)` cut at multiples of

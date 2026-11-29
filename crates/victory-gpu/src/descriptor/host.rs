@@ -230,7 +230,7 @@ pub(crate) fn first_viewed(start: u64) -> Option<u32> {
         .min()
 }
 
-/// Levels on demand (`crate::tiles`): where the placed textures start
+/// Where the placed textures start
 /// whose first level with memory changed since a texture pass last took
 /// them ([`HostHeap::texture_views_remade`]).
 static RESHOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -478,9 +478,9 @@ fn record_key(handle: u64) -> u64 {
     if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
 }
 
-/// Levels on demand (`crate::tiles`): where the placed textures start
-/// whose last upload left a held level without tiles (the card had no
-/// room, or no heap could be had), and when (`crate::host::moment`). A
+/// Where the placed textures start
+/// whose last upload left a held level without its bytes (the card had no
+/// room), and when (`crate::host::moment`). A
 /// texture pass makes their slots due again once the card has room
 /// ([`HostHeap::texture_slots_waiting`]).
 static WAITING: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::collections::BTreeMap::new());
@@ -1964,15 +1964,7 @@ impl HostHeap {
         self.made.get(index) == Some(key) && self.kept_in(index).is_some()
     }
 
-    /// Levels on demand (`crate::tiles`): makes again the host slots of the
-    /// placed textures whose first level with memory changed since the
-    /// last call ([`levels_changed`]), each from the view it was made
-    /// from, so that it shows the texture from that level ([`make`]). Only
-    /// slots that are made; a slot draws read through a table is made by
-    /// its draw. Returns how many it made.
-    /// shortcut: the starts are kept in one place for all heaps; the heap
-    /// whose pass runs first takes them (a title has one view heap).
-    /// Levels on demand (`crate::tiles`): the card has room, so the slots
+    /// The card has room, so the slots
     /// of up to [`Self::WAITING_A_PASS`] placed textures whose upload left
     /// a held level without tiles at least a second ago
     /// ([`levels_waiting`]) are due again from the next frame, as memory
@@ -2026,6 +2018,14 @@ impl HostHeap {
     /// gives nothing is a whole texture staged and copied for nothing.
     const WAITING_A_PASS: usize = 128;
 
+    /// Makes again the host slots of the
+    /// placed textures whose first level with memory changed since the
+    /// last call ([`levels_changed`]), each from the view it was made
+    /// from, so that it shows the texture from that level ([`make`]). Only
+    /// slots that are made; a slot draws read through a table is made by
+    /// its draw. Returns how many it made.
+    /// shortcut: the starts are kept in one place for all heaps; the heap
+    /// whose pass runs first takes them (a title has one view heap).
     pub(crate) fn texture_views_remade(&self) -> usize {
         if self.sampler {
             return 0;

@@ -709,20 +709,6 @@ impl Bits {
         }
     }
 
-    /// Sixty-four of them.
-    fn word(&self, word: usize) -> u64 {
-        self.piece(word).map_or(0, |piece| piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::SeqCst))
-    }
-
-    /// Whether it was set, and is no more.
-    fn take(&self, block: usize) -> bool {
-        self.any(block, block + 1) && {
-            let (word, bit) = (block / 64, 1 << (block % 64));
-            self.piece(word)
-                .is_some_and(|piece| piece[word % Bits::WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0)
-        }
-    }
-
     fn clear(&self, block: usize) {
         let word = block / 64;
         if let Some(piece) = self.piece(word) {
