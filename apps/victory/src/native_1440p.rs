@@ -1,15 +1,17 @@
 //! A 2560x1440 SDR display for the supported Series X retail image (the title
 //! 1.0.2.1): the title presents at 3840x2160 on Series X, its scene drawn at
-//! 2560x1440 and scaled up by its own temporal pass. With 1440p asked for
-//! (`VICTORY_RENDER_1080P=1`: a 1920x1080 scene scaled to 1440p), the image's SDR display mode, the scanout
-//! reservation, the temporal scene scale and the Settings viewport load are
-//! patched before it is mapped: the title then makes a 1440p output, and no
-//! 4K pass runs.
+//! 2560x1440 and scaled up by its own temporal pass. With the Series X
+//! profile (a 1920x1080 scene scaled to 1440p) the image's SDR display mode,
+//! the scanout reservation, the temporal scene scale and the interface's
+//! size code are patched before it is mapped: the title then makes a 1440p
+//! output with its interface on a 3840x2160 plane of its own, and no 4K pass
+//! runs.
 //!
 //! From DexNom's fork (DexNom/VIctory, `apps/victory/src/native_1440p.rs`,
 //! GPL-3.0-or-later), its native 1440p part only, as carried by
-//! trustno1-coder/VIctory-NVIDIA and fxceless/victory-fork (6b3ce6ce). Every field is checked
-//! against the stock bytes first: another build is refused, not patched.
+//! trustno1-coder/VIctory-NVIDIA and fxceless/victory-fork (6b3ce6ce); the
+//! interface plane is ours. Every field is checked against the stock bytes
+//! first: another build is refused, not patched.
 
 use anyhow::{Context, Result, ensure};
 use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
@@ -22,16 +24,12 @@ const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: [u8; 16] = [0, 15, 0, 0, 112, 8, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0];
 const SCANOUT_RESERVATION: u32 = 0x0247_ad4a;
 const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
-const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
 
-/// Patches `image` for a 2560x1440 output; the scene is drawn at 1920x1080.
-/// Returns the scene's size.
-///
-/// With `ui_plane` the title also draws its interface on a plane of its own
-/// at 3840x2160 (see [`UI_PLANE_SITES`]), presented over the 2560x1440
-/// scene plane; the Settings viewport load is then left stock. Without it
-/// the image is patched exactly as before.
-pub(super) fn prepare(image: &mut PreparedImage, ui_plane: bool) -> Result<(u32, u32)> {
+/// Patches `image` for a 2560x1440 output; the scene is drawn at 1920x1080,
+/// and the interface on a plane of its own at 3840x2160 (see
+/// [`UI_PLANE_SITES`]), presented over the 2560x1440 scene plane. Returns
+/// the scene's size.
+pub(super) fn prepare(image: &mut PreparedImage) -> Result<(u32, u32)> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "1440p output is only known for the retail build {RETAIL_BUILD}"
@@ -47,49 +45,34 @@ pub(super) fn prepare(image: &mut PreparedImage, ui_plane: bool) -> Result<(u32,
         *field::<4>(image, TEMPORAL_SCALE)? == (2.0f32 / 3.0).to_le_bytes(),
         "unexpected Series X temporal scene scale"
     );
-    ensure!(*field::<8>(image, UI_VIEWPORT_LOAD)? == STOCK_UI_VIEWPORT_LOAD, "unexpected Settings viewport size load");
-    if ui_plane {
-        for site in UI_PLANE_SITES {
-            ensure!(field_slice(image, site.rva, site.stock.len())? == site.stock, "unexpected {} code", site.name);
-        }
+    for site in UI_PLANE_SITES {
+        ensure!(field_slice(image, site.rva, site.stock.len())? == site.stock, "unexpected {} code", site.name);
     }
 
     let mode = field::<16>(image, SDR_MODE)?;
     mode[..4].copy_from_slice(&WIDTH.to_le_bytes());
     mode[4..8].copy_from_slice(&HEIGHT.to_le_bytes());
 
-    // Two 64 KiB-aligned, tiled RGBA8 scanout buffers (two more at 3840x2160
-    // for the interface plane). The reservation is rounded to 2 MiB,
+    // Two 64 KiB-aligned, tiled RGBA8 scanout buffers, and two more at
+    // 3840x2160 for the interface plane. The reservation is rounded to 2 MiB,
     // matching the title's allocation check.
-    let mut buffers = 2 * scanout_buffer_size(WIDTH, HEIGHT)?;
-    if ui_plane {
-        buffers += 2 * scanout_buffer_size(UI_PLANE_WIDTH, UI_PLANE_HEIGHT)?;
-    }
+    let buffers =
+        2 * scanout_buffer_size(WIDTH, HEIGHT)? + 2 * scanout_buffer_size(UI_PLANE_WIDTH, UI_PLANE_HEIGHT)?;
     let pool_size = u32::try_from(buffers.next_multiple_of(2 << 20))?;
     field::<5>(image, SCANOUT_RESERVATION)?[1..].copy_from_slice(&pool_size.to_le_bytes());
 
     let (render_width, render_height) = (1920, 1080);
     *field::<4>(image, TEMPORAL_SCALE)? = (render_width as f32 / WIDTH as f32).to_le_bytes();
 
-    if ui_plane {
-        // A real 3840x2160 interface plane: the stock load of the second
-        // size is the right one, the viewport load stays as it is.
-        for site in UI_PLANE_SITES {
-            let new = (site.new)();
-            debug_assert_eq!(new.len(), site.stock.len());
-            field_slice(image, site.rva, site.stock.len())?.copy_from_slice(&new);
-        }
-    } else {
-        // Settings lays out its preview panels with a viewport setter of its
-        // own that loads the legacy UI size (3840x2160) even when a 1440p UI
-        // surface was made: it reads the selected SDR mode instead.
-        let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
-        field::<8>(image, UI_VIEWPORT_LOAD)?[4..].copy_from_slice(&displacement.to_le_bytes());
+    // A real 3840x2160 interface plane: the Settings viewport load of the
+    // second size stays stock, it is the right one.
+    for site in UI_PLANE_SITES {
+        let new = (site.new)();
+        debug_assert_eq!(new.len(), site.stock.len());
+        field_slice(image, site.rva, site.stock.len())?.copy_from_slice(&new);
     }
     Ok((render_width, render_height))
 }
-
-const STOCK_UI_VIEWPORT_LOAD: [u8; 8] = [0xc5, 0xfb, 0x10, 0x0d, 0x10, 0xf0, 0x13, 0x05];
 
 /// One 64 KiB-aligned, tiled RGBA8 scanout buffer of `width` x `height`,
 /// rounded up to 64 KiB.

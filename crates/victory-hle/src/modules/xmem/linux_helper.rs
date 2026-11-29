@@ -1,6 +1,6 @@
 //! Linux only: the native helper (`linux/helper/`, a Wine unix library paired
 //! with the builtin PE `victory_linux.dll`) for the native remaps
-//! (`VICTORY_NATIVE_REMAP=1`): loading it, the pool sections' unix fds, and
+//! (`super::native_remap`): loading it, the pool sections' unix fds, and
 //! the self-test of guard faults on native pages.
 //!
 //! The helper must be found as a Wine builtin: `WINEDLLPATH` must name the

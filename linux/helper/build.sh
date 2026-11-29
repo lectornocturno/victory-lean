@@ -2,7 +2,7 @@
 # Builds the native helper: victory_linux.dll (PE, marked as Wine builtin) and
 # victory_linux.so (unix library), both into $1 (default: ./out). At launch,
 # WINEDLLPATH must name that folder; victory.exe loads the DLL by its full path
-# from there (VICTORY_NATIVE_REMAP=1) and Wine pairs it with the .so.
+# from there (always, under Wine) and Wine pairs it with the .so.
 # Links against Proton's ntdll.so (by soname only; no rpath).
 # `build.sh <out> probe` also builds probe.exe, the standalone test.
 set -eu

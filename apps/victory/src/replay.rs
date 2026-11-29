@@ -53,8 +53,8 @@ pub(crate) struct Replay {
     /// Leave out the argument clamps: what they bound is kept from a first run.
     #[arg(long)]
     skip_clamps: bool,
-    /// The argument clamps in batches, as VICTORY_INDIRECT_BATCH does (2:
-    /// a wait before every indirect dispatch).
+    /// The argument clamps in batches (2: a wait before every indirect
+    /// dispatch).
     #[arg(long, num_args = 0..=1, default_missing_value = "1", default_value_t = 0)]
     batch_clamps: u32,
     /// Leave out the hash and compare passes over card buffers.
@@ -85,10 +85,10 @@ pub(crate) struct Replay {
     /// idle between them, as it does while the title prepares the next.
     #[arg(long, default_value_t = 0.0)]
     pace: f64,
-    /// Keep the card's clocks up meanwhile (VICTORY_CARD_AWAKE=1).
+    /// Keep the card's clocks up meanwhile, as a run of the title does.
     #[arg(long)]
     awake: bool,
-    /// The system's breadcrumbs after every command (VICTORY_D3D12_DRED=light).
+    /// The system's breadcrumbs after every command.
     #[arg(long)]
     breadcrumbs: bool,
     /// Run only these lists, by their place in the frame (`3..7`, or `5`);

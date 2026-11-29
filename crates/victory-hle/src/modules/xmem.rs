@@ -10,7 +10,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
@@ -32,7 +32,7 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
-/// Linux only, off by default: the native helper (`VICTORY_NATIVE_REMAP=1`).
+/// Linux only: the native helper ([`native_remap`]).
 mod linux_helper;
 /// The title's own memory questions and frees, for native remapping.
 mod title_vm;
@@ -52,29 +52,25 @@ pub(crate) fn on_wine() -> bool {
     *WINE
 }
 
-/// `VICTORY_NATIVE_REMAP=1` (Linux, with the helper: `WINEDLLPATH` naming its
-/// folder): the title's physical-page views in its pool reservations are
-/// mapped by the helper (`mmap` of the section's file in place, about a
-/// microsecond) and not by Wine (a placeholder split, a view mapped and one
-/// unmapped, each through wineserver, whose cost grows with every view
-/// alive). Wine keeps seeing its placeholder there; `victory_gpu::native`
-/// answers questions about that memory and changes its protection. Off by
-/// default; set for the whole run (views mapped one way cannot be taken over
-/// by the other mid-run).
+/// On Linux, with the helper (`WINEDLLPATH` naming its folder): the title's
+/// physical-page views in its pool reservations are mapped by the helper
+/// (`mmap` of the section's file in place, about a microsecond) and not by
+/// Wine (a placeholder split, a view mapped and one unmapped, each through
+/// wineserver, whose cost grows with every view alive). Wine keeps seeing
+/// its placeholder there; `victory_gpu::native` answers questions about that
+/// memory and changes its protection. Decided once for the whole run (views
+/// mapped one way cannot be taken over by the other mid-run); on Windows, or
+/// without the helper, Wine or the host maps them.
 fn native_remap() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
-        if !std::env::var_os("VICTORY_NATIVE_REMAP").is_some_and(|v| v == "1") {
-            return false;
-        }
         if !on_wine() {
-            tracing::warn!("VICTORY_NATIVE_REMAP=1 needs Linux (Wine): off");
             return false;
         }
         let ops = linux_helper::native_ops();
         if ops.is_some()
             && let Err(e) = linux_helper::fault_selftest()
         {
-            tracing::warn!("VICTORY_NATIVE_REMAP=1 but guard faults on native pages would not reach our handler ({e}): remaps go through Wine");
+            tracing::warn!("guard faults on native pages would not reach our handler ({e}): remaps go through Wine");
             return false;
         }
         match ops {
@@ -82,11 +78,11 @@ fn native_remap() -> bool {
                 tracing::info!("native remap: fault self-test passed (a write to a read-only native page reached our handler as a write and went on)");
                 victory_gpu::native::enable(ops);
                 victory_loader::set_memory_query(victory_gpu::native::query);
-                tracing::info!("native remap ON (VICTORY_NATIVE_REMAP=1): pool views are mapped by the Linux helper");
+                tracing::info!("native remap on: pool views are mapped by the Linux helper");
                 true
             }
             None => {
-                tracing::warn!("VICTORY_NATIVE_REMAP=1 but the Linux helper is not there (WINEDLLPATH): remaps go through Wine");
+                tracing::warn!("the Linux helper is not there (WINEDLLPATH): remaps go through Wine");
                 false
             }
         }
@@ -1065,7 +1061,6 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
-    let _busy = Busy::begin();
     let mut physical = physical();
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
@@ -1115,16 +1110,6 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
-    if side_by_side() > 1 && n > 1 {
-        // Read before any lock is taken, as in `XMemMapPhysicalPages`.
-        let wanted: Vec<(usize, usize)> = (0..n)
-            // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
-            .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
-            .collect();
-        if wanted.iter().all(|w| w.0 % PAGE == 0) {
-            return scatter(&wanted).into();
-        }
-    }
     for i in 0..n {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
         let (address, page) = unsafe {
@@ -1151,7 +1136,6 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
-    let _busy = Busy::begin();
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
@@ -1174,398 +1158,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     lift_thread();
-    if side_by_side() <= 1 {
-        return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
-    }
-    // By the page: the address, and the one whose page it is to show.
-    let pages: Vec<(usize, Option<usize>)> = ranges
-        .iter()
-        .flat_map(|&(to, from, len)| {
-            (0..len as usize).step_by(PAGE).map(move |k| (to as usize + k, (from != 0).then_some(from as usize + k)))
-        })
-        .collect();
-    if pages.iter().any(|p| p.0 % PAGE != 0 || p.1.is_some_and(|from| from % PAGE != 0)) {
-        return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
-    }
-    let mut ok = true;
-    let mut at = 0;
-    while at < pages.len() {
-        let _busy = Busy::begin();
-        let mut physical = physical();
-        let mut ops: Vec<Op> = Vec::new();
-        let mut touched = std::collections::HashSet::new();
-        for &(to, from) in &pages[at..] {
-            // A page the group changes already, or one it would be mapped
-            // from: after it.
-            if ops.len() == GROUP || touched.contains(&to) || from.is_some_and(|from| touched.contains(&from)) {
-                break;
-            }
-            let slice = from.map(|from| physical.slice_at(from));
-            ok &= !matches!(slice, Some(None));
-            touched.insert(to);
-            ops.push(Op::new(to, slice.flatten()));
-            at += 1;
-        }
-        let _changing = victory_gpu::title_memory_remapping();
-        ok &= change(&mut physical, ops);
-    }
-    ok
-}
-
-/// Maps (page number not 0) or unmaps each address; false if a page is not
-/// the title's or the host refuses one.
-fn scatter(wanted: &[(usize, usize)]) -> bool {
-    let mut ok = true;
-    let mut at = 0;
-    while at < wanted.len() {
-        let _busy = Busy::begin();
-        let mut ops: Vec<Op> = Vec::new();
-        let mut physical = physical();
-        {
-            let table = page_table();
-            let mut touched = std::collections::HashSet::new();
-            for &(to, page) in &wanted[at..] {
-                if ops.len() == GROUP || !touched.insert(to) {
-                    break;
-                }
-                let slice = table.pages.get(&page).cloned();
-                if page != 0 && slice.is_none() {
-                    tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
-                    ok = false;
-                }
-                ops.push(Op::new(to, slice));
-                at += 1;
-            }
-        }
-        let _changing = victory_gpu::title_memory_remapping();
-        ok &= change(&mut physical, ops);
-    }
-    ok
-}
-
-/// Pages changed under the locks at once.
-const GROUP: usize = 64;
-
-/// How many threads map a group of pages side by side (`VICTORY_MAP_THREADS`;
-/// 8 unless set; 1: the caller alone, a page after the other; `auto`: 1 while
-/// mapping takes little of the time, [`WIDE`] while the title streams as fast
-/// as its pages are mapped, [`Busy`]).
-///
-/// shortcut: `auto` is not the default. The intro's diner was there in time
-/// with it (one run, textures-d3), but in the dorm, where each call takes 0.3
-/// ms of something that only one at a time gets (until a step of the mission,
-/// after which it takes 0.01), 16 threads map no more pages than one, and the
-/// groups hold the mapping lock: 260 ms a frame against 125 (textures-d4, -d2).
-///
-/// Mapping and unmapping a view wait for a lock that every protection change
-/// of a view takes too, and our guards make 100,000 of those a second, from
-/// many threads, in the world: 0.2 to 4 ms a page. One thread stands in that
-/// queue once at a time. In a bench (60,000 views, five threads changing
-/// protections) one thread mapped 1,500 pages a second, eight 30,000.
-fn side_by_side() -> usize {
-    match asked_threads() {
-        Some(n) => n,
-        None if BUSY.2.load(Ordering::Relaxed) => WIDE,
-        None => 1,
-    }
-}
-
-/// Threads while the title streams fast: they stand in the host's queue side
-/// by side, each for a millisecond or two a page in the world's first seconds.
-const WIDE: usize = 16;
-
-/// `VICTORY_MAP_THREADS` as a number; `None`: by how much there is to map.
-fn asked_threads() -> Option<usize> {
-    static ASKED: LazyLock<Option<usize>> = LazyLock::new(|| {
-        match std::env::var("VICTORY_MAP_THREADS") {
-            Ok(v) if v.trim() == "auto" => None,
-            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).clamp(1, 32)),
-        }
-    });
-    *ASKED
-}
-
-/// Of the window under way: when it began, the nanoseconds spent mapping in
-/// it; and whether the last one was busy.
-static BUSY: (Mutex<Option<std::time::Instant>>, AtomicU64, std::sync::atomic::AtomicBool) =
-    (Mutex::new(None), AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false));
-
-/// Counts the time a mapping call of the title's takes, as long as it lives.
-/// More than a quarter of a window, and the calls are what loading waits for
-/// (one thread of the title's makes them); less than a twentieth, they are
-/// not any more.
-struct Busy(std::time::Instant);
-
-impl Busy {
-    fn begin() -> Busy {
-        Busy(std::time::Instant::now())
-    }
-}
-
-/// Whether mapping is busy after a window of `window` with `spent` in it.
-fn busy_after(was: bool, spent: std::time::Duration, window: std::time::Duration) -> bool {
-    spent * if was { 20 } else { 4 } > window
-}
-
-impl Drop for Busy {
-    fn drop(&mut self) {
-        const WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
-        let now = std::time::Instant::now();
-        let all = BUSY.1.fetch_add((now - self.0).as_nanos() as u64, Ordering::Relaxed) + (now - self.0).as_nanos() as u64;
-        let mut began = BUSY.0.lock().unwrap_or_else(|e| e.into_inner());
-        let window = now - *began.get_or_insert(self.0);
-        if window < WINDOW {
-            return;
-        }
-        *began = Some(now);
-        BUSY.1.store(0, Ordering::Relaxed);
-        let was = BUSY.2.load(Ordering::Relaxed);
-        let is = busy_after(was, std::time::Duration::from_nanos(all), window);
-        if was != is {
-            BUSY.2.store(is, Ordering::Relaxed);
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            if asked_threads().is_none() && SAID.fetch_add(1, Ordering::Relaxed) < 200 {
-                tracing::info!(
-                    "title pages are mapped by {} (VICTORY_MAP_THREADS): {:.0} ms of the last {:.0} ms went into mapping calls",
-                    if is { "several threads" } else { "the caller alone" },
-                    all as f64 / 1e6,
-                    window.as_secs_f64() * 1e3
-                );
-            }
-        }
-    }
-}
-
-/// A page of address space to unmap and, with a slice, map anew.
-struct Op {
-    at: usize,
-    slice: Option<Slice>,
-    /// A view of this page alone is there, to be unmapped.
-    had: bool,
-    /// The placeholder is the page's own (or will be, after the unmapping).
-    own: bool,
-}
-
-impl Op {
-    fn new(at: usize, slice: Option<Slice>) -> Op {
-        Op { at, slice, had: false, own: false }
-    }
-
-    /// The system calls; whether the host did as asked.
-    fn run(&self) -> bool {
-        if self.had {
-            // SAFETY: a view we mapped; it becomes a placeholder again.
-            let gone = unsafe {
-                UnmapViewOfFile2(
-                    GetCurrentProcess(),
-                    MEMORY_MAPPED_VIEW_ADDRESS { Value: self.at as *mut c_void },
-                    MEM_PRESERVE_PLACEHOLDER,
-                )
-            };
-            if gone == 0 {
-                return false;
-            }
-        }
-        let Some(slice) = &self.slice else {
-            return true;
-        };
-        show(self.at, PAGE, slice, self.own)
-    }
-}
-
-/// Does `ops`, each of another page, side by side: first what is noted of
-/// the pages goes, then the system calls, then what is there now is noted.
-/// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
-/// held.
-fn change(physical: &mut Physical, ops: Vec<Op>) -> bool {
-    // Pages in a pool reservation with [`native_remap`]: a helper call of a
-    // microsecond each, made here one after the other (no Wine call to wait
-    // for side by side).
-    let mut ok = true;
-    let mut ops: Vec<Op> = if victory_gpu::native::on() {
-        let (native, host): (Vec<Op>, Vec<Op>) =
-            ops.into_iter().partition(|op| victory_gpu::native::in_pool(op.at, PAGE));
-        for op in native {
-            unmap(physical, op.at, PAGE);
-            if let Some(slice) = op.slice {
-                ok &= map(physical, op.at, PAGE, slice);
-            }
-        }
-        host
-    } else {
-        ops
-    };
-    for op in &mut ops {
-        let there = physical
-            .views
-            .range(..=op.at)
-            .next_back()
-            .filter(|(base, view)| op.at < **base + view.0)
-            .map(|(base, view)| (*base, view.0));
-        match there {
-            Some((base, PAGE)) if base == op.at => {
-                if let Some((size, slice)) = physical.views.remove(&op.at) {
-                    shown_mut().forget(op.at, size, &slice);
-                }
-                victory_gpu::title_memory_unmapping(op.at, PAGE);
-                physical.holes.remove(&op.at);
-                (op.had, op.own) = (true, true);
-            }
-            // Part of a larger view.
-            Some(_) => {
-                unmap(physical, op.at, PAGE);
-            }
-            None => {}
-        }
-        if op.had {
-            continue;
-        }
-        op.own = physical.holes.remove(&op.at) == Some(PAGE);
-        if op.slice.is_some() && !op.own {
-            // Cut out of a larger placeholder here, not side by side: a
-            // thread that maps a piece while others cut the same one can
-            // fail.
-            split(op.at, PAGE);
-            op.own = true;
-        }
-    }
-    let done = pool::all(ops);
-    for (op, done) in done {
-        match op.slice {
-            Some(slice) if done => {
-                // As in `map`.
-                shown_mut().note(op.at, PAGE, &slice);
-                victory_gpu::title_memory_remapped(op.at, PAGE);
-                victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
-                physical.views.insert(op.at, (PAGE, slice));
-            }
-            None if op.had && done => {
-                physical.holes.insert(op.at, PAGE);
-            }
-            _ => ok &= done,
-        }
-    }
-    ok
-}
-
-/// The threads that do the system calls of [`change`].
-mod pool {
-    use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Condvar, Mutex, OnceLock};
-
-    use super::{Op, side_by_side};
-
-    struct Batch {
-        ops: Vec<(Op, AtomicBool)>,
-        next: AtomicUsize,
-        /// Ops not done yet.
-        left: AtomicUsize,
-        over: (Mutex<bool>, Condvar),
-    }
-
-    impl Batch {
-        /// Does ops until none is left to begin.
-        fn work(&self) {
-            loop {
-                let i = self.next.fetch_add(1, Ordering::Relaxed);
-                let Some((op, done)) = self.ops.get(i) else {
-                    return;
-                };
-                done.store(op.run(), Ordering::Release);
-                if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    *self.over.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                    self.over.1.notify_all();
-                }
-            }
-        }
-    }
-
-    struct Pool {
-        batches: Mutex<VecDeque<Arc<Batch>>>,
-        more: Condvar,
-    }
-
-    fn pool() -> &'static Pool {
-        static POOL: OnceLock<Pool> = OnceLock::new();
-        static STARTED: std::sync::Once = std::sync::Once::new();
-        let pool = POOL.get_or_init(|| Pool { batches: Mutex::default(), more: Condvar::new() });
-        STARTED.call_once(|| {
-            let started = (1..super::asked_threads().unwrap_or(super::WIDE).max(side_by_side()))
-                .filter(|i| std::thread::Builder::new().name(format!("mapping {i}")).spawn(|| serve(pool)).is_ok())
-                .count();
-            tracing::info!(started, "threads that map pages side by side (VICTORY_MAP_THREADS=1: none)");
-        });
-        pool
-    }
-
-    fn serve(pool: &Pool) {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-        };
-        // SAFETY: a plain call on our own thread.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-        let mut batches = pool.batches.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            let Some(batch) = batches.front().cloned() else {
-                batches = pool.more.wait(batches).unwrap_or_else(|e| e.into_inner());
-                continue;
-            };
-            if batch.next.load(Ordering::Relaxed) >= batch.ops.len() {
-                // All begun: nobody needs to see it any more.
-                if batches.front().is_some_and(|b| Arc::ptr_eq(b, &batch)) {
-                    batches.pop_front();
-                }
-                continue;
-            }
-            drop(batches);
-            batch.work();
-            batches = pool.batches.lock().unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    /// Runs `ops`; each with whether the host did it.
-    pub(super) fn all(ops: Vec<Op>) -> Vec<(Op, bool)> {
-        // Waking the others takes longer than a few quick calls.
-        if ops.len() < 3 {
-            return ops
-                .into_iter()
-                .map(|op| {
-                    let done = op.run();
-                    (op, done)
-                })
-                .collect();
-        }
-        let n = ops.len();
-        let batch = Arc::new(Batch {
-            ops: ops.into_iter().map(|op| (op, AtomicBool::new(false))).collect(),
-            next: AtomicUsize::new(0),
-            left: AtomicUsize::new(n),
-            over: Default::default(),
-        });
-        let pool = pool();
-        pool.batches.lock().unwrap_or_else(|e| e.into_inner()).push_back(batch.clone());
-        if n > side_by_side() {
-            pool.more.notify_all();
-        } else {
-            (1..n).for_each(|_| pool.more.notify_one());
-        }
-        batch.work();
-        let mut over = batch.over.0.lock().unwrap_or_else(|e| e.into_inner());
-        while !*over {
-            over = batch.over.1.wait(over).unwrap_or_else(|e| e.into_inner());
-        }
-        drop(over);
-        // No worker changes it any more (one may still hold it for a moment).
-        batch
-            .ops
-            .iter()
-            .map(|(op, done)| {
-                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own };
-                (op, done.load(Ordering::Acquire))
-            })
-            .collect()
-    }
+    ranges.iter().all(|&(to, from, len)| map_alias(to, from, len))
 }
 
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
@@ -2542,15 +2135,6 @@ mod tests {
         }
         assert!(shown_at(&pages, 0, 3 * PAGE).is_empty());
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
-    }
-
-    #[test]
-    fn mapping_is_busy_from_a_quarter_of_the_time_to_a_twentieth() {
-        let ms = std::time::Duration::from_millis;
-        assert!(!busy_after(false, ms(60), ms(250)) && busy_after(false, ms(70), ms(250)));
-        assert!(busy_after(true, ms(15), ms(250)) && !busy_after(true, ms(12), ms(250)));
-        // A window without a call, then one short one.
-        assert!(!busy_after(true, ms(5), ms(4000)));
     }
 
     #[test]
