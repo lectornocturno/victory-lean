@@ -1165,10 +1165,6 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
-    /// What the list holds, and its card times, for the frame budget
-    /// ([`budget`]).
-    #[cfg(feature = "diagnostics")]
-    pub(crate) contents: budget::Contents,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -3444,8 +3440,6 @@ fn late_helper() {
         // SAFETY: our fence and event.
         unsafe {
             if host.fence.SetEventOnCompletion(target, event).is_ok() {
-                #[cfg(feature = "diagnostics")]
-                let _card = crate::timeline::card_wait(Some(target));
                 WaitForSingleObject(event, INFINITE);
             }
         }
@@ -3603,8 +3597,6 @@ fn relay_worker() {
             Ok(items) => host.relay_land(items, &mut fetch),
             Err(target) => {
                 let waiting = crate::clock::Instant::now();
-                #[cfg(feature = "diagnostics")]
-                let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
                 let waited = unsafe {
                     host.fence.SetEventOnCompletion(target, event).map(|()| {
@@ -3847,11 +3839,7 @@ mod torn;
 mod traffic;
 pub(crate) mod upcheck;
 #[cfg(feature = "diagnostics")]
-mod stamps;
-#[cfg(feature = "diagnostics")]
 pub(crate) mod budget;
-#[cfg(feature = "diagnostics")]
-pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 
 #[cfg(test)]
 mod late_tests {
@@ -4179,10 +4167,6 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
         let list = self.make_list();
-        #[cfg(feature = "diagnostics")]
-        if let Ok(list) = &list {
-            budget::begin(list);
-        }
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -4284,8 +4268,6 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
-                #[cfg(feature = "diagnostics")]
-                contents: budget::Contents::default(),
             })
         }
     }
@@ -4570,16 +4552,7 @@ impl Host {
                         sent.insert(0, Some(front));
                         sent.push(Some(behind));
                     }
-                    #[cfg(feature = "diagnostics")]
-                    let own = budget::own_stamp();
-                    #[cfg(feature = "diagnostics")]
-                    if let Some((ahead, behind)) = own.and_then(stamps::lists) {
-                        sent.insert(0, Some(ahead));
-                        sent.push(Some(behind));
-                    }
                     self.queue.ExecuteCommandLists(&sent);
-                    #[cfg(feature = "diagnostics")]
-                    budget::own("send", own);
                     Ok(())
                 })()
             };
@@ -4940,8 +4913,6 @@ impl Host {
                     queue.Signal(&fence, sent)?;
                     meanwhile();
                     fence.SetEventOnCompletion(sent, event)?;
-                    #[cfg(feature = "diagnostics")]
-                    let _card = crate::timeline::card_wait(None);
                     WaitForSingleObject(event, INFINITE);
                     return Ok(behind);
                 }
@@ -4957,24 +4928,13 @@ impl Host {
                     Some([front, behind]) => vec![Some(front), lists[0].clone(), Some(behind)],
                     None => lists.to_vec(),
                 };
-                #[cfg(feature = "diagnostics")]
-                let own = budget::own_stamp();
-                #[cfg(feature = "diagnostics")]
-                if let Some((ahead, behind)) = own.and_then(stamps::lists) {
-                    fetched.insert(0, Some(ahead));
-                    fetched.push(Some(behind));
-                }
                 self.queue.ExecuteCommandLists(&fetched);
-                #[cfg(feature = "diagnostics")]
-                budget::own("fetch", own);
                 let after = *order;
                 drop(order);
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
                 meanwhile();
                 fence.SetEventOnCompletion(sent, event)?;
-                #[cfg(feature = "diagnostics")]
-                let _card = crate::timeline::card_wait(None);
                 WaitForSingleObject(event, INFINITE);
                 Ok(after)
             })()
@@ -5264,16 +5224,7 @@ impl Host {
                     list.Close()?;
                     #[allow(unused_mut)]
                     let mut sent: Vec<Option<ID3D12CommandList>> = vec![Some(list.cast()?)];
-                    #[cfg(feature = "diagnostics")]
-                    let own = budget::own_stamp();
-                    #[cfg(feature = "diagnostics")]
-                    if let Some((ahead, behind)) = own.and_then(stamps::lists) {
-                        sent.insert(0, Some(ahead));
-                        sent.push(Some(behind));
-                    }
                     self.queue.ExecuteCommandLists(&sent);
-                    #[cfg(feature = "diagnostics")]
-                    budget::own("card back", own);
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
@@ -5554,8 +5505,6 @@ impl Host {
                     match self.fence.SetEventOnCompletion(*submitted, self.event) {
                         Ok(()) => {
                             working(false);
-                            #[cfg(feature = "diagnostics")]
-                            let _card = crate::timeline::card_wait(Some(*submitted));
                             WaitForSingleObject(self.event, INFINITE);
                             stood(waiting);
                             working(true);
@@ -5857,18 +5806,12 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
-        #[cfg(feature = "diagnostics")]
-        let mut preludes = 0usize;
         for list in runs {
             let uploads =
                 list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
-                #[cfg(feature = "diagnostics")]
-                {
-                    preludes += 1;
-                }
             }
             lists.push(list.list.cast().ok());
         }
@@ -5914,8 +5857,6 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
-        #[cfg(feature = "diagnostics")]
-        let compared = card.as_ref().is_some_and(|c| c.check.is_some());
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             #[cfg(feature = "diagnostics")]
             let stamps = self.stamp_lists(spans::Kind::Compare);
@@ -5937,17 +5878,6 @@ impl Host {
         split.part(15);
         let prepared = crate::clock::Instant::now();
         stage.next("submit: sending");
-        // When it runs on the card, for the timeline.
-        #[cfg(feature = "diagnostics")]
-        let stamp = stamps::take();
-        #[cfg(feature = "diagnostics")]
-        if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
-            lists.insert(0, Some(ahead));
-            lists.push(Some(behind));
-            firsts.iter_mut().for_each(|first| *first += 1);
-        }
-        #[cfg(feature = "diagnostics")]
-        let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
@@ -5967,10 +5897,6 @@ impl Host {
                 self.queue.Signal(&self.fence, *submitted)
             };
             awake::sent(&self.device);
-            #[cfg(feature = "diagnostics")]
-            crate::timeline::sent(sending, *submitted, stamp);
-            #[cfg(feature = "diagnostics")]
-            budget::submitted(*submitted, stamp, runs, preludes, compared);
             self.card_sent();
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
@@ -6024,17 +5950,9 @@ impl Host {
                     .queue
                     .Signal(&self.fence, *submitted)
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
-                #[cfg(feature = "diagnostics")]
-                crate::timeline::sent(sending, *submitted, stamp);
-                #[cfg(feature = "diagnostics")]
-                if i == 0 {
-                    budget::submitted(*submitted, stamp, runs, preludes, compared);
-                }
                 match waited {
                     Ok(()) => {
                         working(false);
-                        #[cfg(feature = "diagnostics")]
-                        let _card = crate::timeline::card_wait(Some(*submitted));
                         WaitForSingleObject(self.event, INFINITE);
                         stood(started);
                         working(true);
@@ -6535,8 +6453,6 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
-        #[cfg(feature = "diagnostics")]
-        budget::close(self);
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -6604,8 +6520,6 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
-        #[cfg(feature = "diagnostics")]
-        budget::begin(self);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }

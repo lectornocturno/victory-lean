@@ -437,8 +437,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
-    #[cfg(all(windows, feature = "diagnostics"))]
-    crate::timeline::title_thread();
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
@@ -675,8 +673,6 @@ impl Written {
             }
             Written::SystemTimestamp => system_timestamp(),
         };
-        #[cfg(all(windows, feature = "diagnostics"))]
-        crate::timeline::told("written when its list had run", at as usize, value);
         // SAFETY: the title names writable GPU memory (unified with ours).
         unsafe {
             if bytes == 4 {
@@ -725,8 +721,6 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     let called = crate::timeline::span("the title's Present");
-    #[cfg(all(windows, feature = "diagnostics"))]
-    crate::timeline::title_thread();
     // Submissions sent to the card and not waited for are settled first,
     // and what that frees runs in its own order, before anything is forced.
     #[cfg(windows)]
@@ -822,8 +816,6 @@ extern "system" fn present(
             Shown { frame, resource },
         );
         called.end();
-        #[cfg(feature = "diagnostics")]
-        frame_ends();
         return S_OK;
     }
     #[cfg(windows)]
@@ -866,15 +858,7 @@ extern "system" fn present(
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
     called.end();
-    #[cfg(all(windows, feature = "diagnostics"))]
-    frame_ends();
     S_OK
-}
-
-/// Diagnostics: the title's present is over.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn frame_ends() {
-    crate::timeline::presented();
 }
 
 /// The frame a present shows, and the title's resource it shows.
