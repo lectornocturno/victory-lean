@@ -189,6 +189,7 @@ struct Counts {
     writes_applied: u64,
     write_refused: u64,
     card_bytes_left: u64,
+    upload_bytes: u64,
     objects_elsewhere: u64,
     placed_resources: u64,
     unsettled_presents: u64,
@@ -211,6 +212,9 @@ struct Player {
     /// The ranges the run's card wrote before the next CPU-write point.
     card: Vec<(u64, u64)>,
     keep_card_writes: bool,
+    /// Upload memory this play's core handed out, by the AllocateUploadX
+    /// call's sequence number.
+    uploads: HashMap<u64, u64>,
     folder: PathBuf,
     objs: HashMap<u64, u64>,
     /// Recorded address ranges the core chose (descriptor heaps it
@@ -818,7 +822,10 @@ impl Player {
                 let len = self.res_size.get(&c.args[0]).copied().unwrap_or(1);
                 self.range(r.rax, rax, len);
             }
-            ("list+", "AllocateUploadX") => self.range(r.rax, rax, c.args[1]),
+            ("list+", "AllocateUploadX") => {
+                self.range(r.rax, rax, c.args[1]);
+                self.uploads.insert(c.seq, rax);
+            }
             _ => {}
         }
         Ok(())
@@ -993,6 +1000,18 @@ impl Player {
     fn apply(&mut self, r: Record) {
         match r {
             Record::CardWrote(c) => self.card = c.ranges,
+            Record::Uploads(u) => {
+                for (alloc, at, b) in u.blocks {
+                    let to = self.uploads.get(&alloc).copied().unwrap_or_else(|| self.tr(at));
+                    if to == 0 {
+                        continue;
+                    }
+                    // SAFETY: upload memory of this core the play's
+                    // AllocateUploadX handed out, `b.len()` bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), to as *mut u8, b.len()) };
+                    self.counts.upload_bytes += b.len() as u64;
+                }
+            }
             Record::Writes(w) => {
                 let card = std::mem::take(&mut self.card);
                 for (at, b) in w.runs {
@@ -1288,6 +1307,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
         reserved_notes: first.reserved_notes,
         before: HashMap::new(),
         card: Vec::new(),
+        uploads: HashMap::new(),
         keep_card_writes: o.keep_card_writes,
         folder,
         objs: HashMap::new(),
@@ -1353,6 +1373,10 @@ pub(crate) fn play(o: Options) -> Result<bool> {
             }
             Record::Writes(ref w) => {
                 let seq = w.call_seq;
+                p.before.entry(seq).or_default().push(r);
+            }
+            Record::Uploads(ref u) => {
+                let seq = u.call_seq;
                 p.before.entry(seq).or_default().push(r);
             }
             Record::CardWrote(ref cw) => {
@@ -1438,6 +1462,7 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     let _ = writeln!(s, "memory failures\t{}", p.counts.memory_failures);
     let _ = writeln!(s, "start image ms\t{t_image}");
     let _ = writeln!(s, "CPU writes applied\t{} ({:.1} MB; {} runs outside memory the player holds; {:.1} MB the run's card wrote left to this card)", p.counts.writes_applied, p.counts.write_bytes as f64 / 1e6, p.counts.write_refused, p.counts.card_bytes_left as f64 / 1e6);
+    let _ = writeln!(s, "upload memory written\t{:.1} KB", p.counts.upload_bytes as f64 / 1e3);
     let _ = writeln!(s, "resources not at their recorded GPU address\t{} (mapped by range)", p.counts.objects_elsewhere);
     let _ = writeln!(s, "descriptor slots written\t{}", p.counts.slots_written);
     let (t, ok, bad, tb, fb) = p.counts.preloaded;
