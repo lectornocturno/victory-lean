@@ -187,6 +187,12 @@ pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
 extern "system" fn creation_flags(this: This) -> u32 {
     fence(this).flags
 }
+/// Where the value of fence `this` lives (the title-side capture).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn value_address(this: This) -> u64 {
+    (&raw const fence(this).value) as u64
+}
+
 /// Where the value lives (GPU addresses are CPU addresses).
 extern "system" fn gpu_address(this: This) -> u64 {
     (&raw const fence(this).value) as u64

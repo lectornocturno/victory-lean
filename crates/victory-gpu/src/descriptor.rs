@@ -105,6 +105,12 @@ impl Heap {
             .as_ref()
     }
 
+    /// For the title-side capture: type, count, flags, first handle.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn tcapture_info(&self) -> (u32, u32, u32, u64) {
+        (self.desc.kind, self.desc.count, self.desc.flags, self.start)
+    }
+
     /// The handle of descriptor `index` of this heap.
     #[cfg(windows)]
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
@@ -796,6 +802,12 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
+    /// For the title-side capture: the description, if one was given.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn described(&self) -> Option<[u32; 6]> {
+        (self.described != 0).then_some(self.desc)
+    }
+
     /// All the view it records is made from: records with equal keys have
     /// equal views (of the same host texture).
     #[cfg(windows)]
