@@ -1,0 +1,17 @@
+# Known failures for `victory tbench`: expected differences, reported as
+# "known" instead of failing the bench. Anything not listed here that fails
+# is a failure (tbench exits non-zero).
+#
+# One entry per (capture, check):
+#
+#   [[known]]
+#   capture = "house-k2"            # the capture folder's name (or its full path)
+#   check = "reference.presents"    # a check name as bench-result.tsv lists it
+#   reason = "why it is expected, and what would end it"
+#
+# Checks: play, reference.presents, reference.checksums, last.presents,
+# last.checksums. A listed check that passes again is reported as
+# "no longer fails": remove its entry.
+#
+# Hard rule: reasons name no game data (no addresses, offsets, strings or
+# shader names); counts and check names are fine.

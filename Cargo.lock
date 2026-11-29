@@ -636,6 +636,7 @@ dependencies = [
  "blake3",
  "clap",
  "memchr",
+ "victory-bench",
  "victory-core",
  "victory-formats",
  "victory-game",
@@ -644,6 +645,17 @@ dependencies = [
  "victory-pe",
  "victory-shader",
  "walkdir",
+]
+
+[[package]]
+name = "victory-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "tempfile",
+ "toml",
+ "zlib-rs",
 ]
 
 [[package]]

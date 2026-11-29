@@ -11,6 +11,8 @@ mod replay;
 mod tplay;
 mod run;
 mod shader;
+mod tbench;
+mod tcompare;
 mod translate;
 #[cfg(windows)]
 mod warm;
@@ -155,6 +157,12 @@ enum Command {
     /// (diagnostics builds; only `--dry` so far).
     #[cfg(all(windows, feature = "diagnostics"))]
     Tplay(tplay::Tplay),
+    /// Compare two title-capture plays (presents, checksums); exit 1 when
+    /// a present is below the floor or a checksum differs.
+    Tcompare(tcompare::Tcompare),
+    /// Every capture through the player, compared with its reference and
+    /// the last good run, known failures applied.
+    Tbench(tbench::Tbench),
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -222,6 +230,8 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Tplay(options) => tplay::run(options),
+        Command::Tcompare(options) => tcompare::run(options),
+        Command::Tbench(options) => tbench::run(options),
         Command::Config => show_config(),
     }
 }
