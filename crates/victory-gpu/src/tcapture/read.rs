@@ -272,7 +272,13 @@ fn check(m: &Method, args: &[u64], blobs: &mut Blobs) -> Result<(), String> {
 /// Reads the capture in `path` (its folder or `calls.bin`).
 pub fn dry(path: &Path) -> Result<Dry, String> {
     let file = if path.is_dir() { path.join("calls.bin") } else { path.to_owned() };
-    let data = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    use std::io::{Read, Seek};
+    let err = |e: std::io::Error| format!("{}: {e}", file.display());
+    let mut f = std::fs::File::open(&file).map_err(err)?;
+    let total = f.metadata().map_err(err)?.len();
+    // The header is a few kilobytes; records are read one at a time.
+    let mut data = vec![0; total.min(1 << 20) as usize];
+    f.read_exact(&mut data).map_err(err)?;
     let mut c = Cursor { b: &data, at: 0 };
     if c.take(8) != Some(&MAGIC[..]) {
         return Err("not a title capture".into());
@@ -315,16 +321,24 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
     let mut order_breaks = 0u64;
     let mut truncated = 0usize;
 
-    while c.at < data.len() {
-        let start = c.at;
-        let Some(len) = c.u32() else {
-            truncated = data.len() - start;
+    f.seek(std::io::SeekFrom::Start(header as u64)).map_err(err)?;
+    let mut rd = std::io::BufReader::with_capacity(16 << 20, f);
+    let mut pos = header as u64;
+    let mut buf = Vec::new();
+    while pos < total {
+        let mut len = [0u8; 4];
+        if rd.read_exact(&mut len).is_err() {
+            truncated = (total - pos) as usize;
             break;
-        };
-        let Some(body) = c.take(len as usize) else {
-            truncated = data.len() - start;
+        }
+        let len = u32::from_le_bytes(len);
+        buf.resize(len as usize, 0);
+        if rd.read_exact(&mut buf).is_err() {
+            truncated = (total - pos) as usize;
             break;
-        };
+        }
+        pos += 4 + u64::from(len);
+        let body = &buf[..];
         records += 1;
         let size = 4 + len as u64;
         let mut r = Cursor { b: body, at: 0 };
@@ -512,7 +526,7 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
     }
 
     let mut t = String::new();
-    let _ = writeln!(t, "title capture {} (format {version}): {:.1} MB, {records} records", file.display(), data.len() as f64 / 1e6);
+    let _ = writeln!(t, "title capture {} (format {version}): {:.1} MB, {records} records", file.display(), total as f64 / 1e6);
     let _ = writeln!(
         t,
         "header {header} bytes: {} methods ({} known to this build), {} tables",

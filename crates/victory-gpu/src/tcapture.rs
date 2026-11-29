@@ -424,6 +424,8 @@ const _: () = {
 /// A `Release` whose record waits for its result (it is written only if it
 /// frees the object, outside a window).
 const DEFERRED: u64 = u64::MAX;
+/// A present outside a window: only looked at for `go`.
+const PRESENT_ONLY: u64 = u64::MAX - 1;
 
 // Stubs: 16 bytes each, `mov eax, <id>; jmp victory_tcap_common`. The
 // trampoline: arguments 1-4 and the vector registers saved into a `Ctx` at
@@ -549,6 +551,11 @@ extern "system" fn before(ctx: &mut Ctx) -> usize {
         ctx.seq = DEFERRED;
         return orig;
     }
+    if !window && class == Class::Present {
+        // Not written down, but it may begin a window.
+        ctx.seq = PRESENT_ONLY;
+        return orig;
+    }
     if !window && class != Class::Journal {
         return orig;
     }
@@ -565,6 +572,11 @@ extern "system" fn after(ctx: &mut Ctx) {
     }
     let cap = capture().expect("a stub runs only with the capture on");
     let slot = &cap.slots[ctx.id as usize];
+    if ctx.seq == PRESENT_ONLY {
+        let mut out = lock(&cap.out);
+        presented(cap, &mut out);
+        return;
+    }
     if ctx.seq == DEFERRED {
         // Written only when it frees the object.
         if ctx.rax as u32 != 0 {
