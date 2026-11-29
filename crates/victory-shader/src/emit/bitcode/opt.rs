@@ -27,8 +27,8 @@
 //!   store may fall between any two reads or before both: the title's code
 //!   cannot tell which).
 //!
-//! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
-//! the translation and so of the shader cache's key.
+//! Every pass of [`MODULE`] runs (`emit::shader_opt()`, part of the shader
+//! cache's key).
 
 use std::collections::HashMap;
 
@@ -52,22 +52,10 @@ pub const LOADS: u32 = 16;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
-/// Not a pass over the module either: the lowering reads the dwords of one
-/// console load (`s_buffer_load_dwordx2` to `x16` from an SRV, a
-/// `global_load_dwordx2` to `x4`) by one call for every four of them, not
-/// by a call each (`lower.rs`, `raw_dwords`). The same bytes are read.
-/// From fxceless/victory-fork c36971b2. On an RX 7900 XTX it is worth nothing:
-/// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
-/// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
-pub const WIDE: u32 = 64;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
-/// Every pass.
-pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=127` asks
-/// for it).
-pub const DEFAULT: u32 = ALL & !WIDE;
+/// The passes that run (63).
+pub const DEFAULT: u32 = MODULE | FIRST;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -227,7 +215,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 }
 
 impl Module {
-    /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    /// Runs the clean-up passes named in `passes` ([`MODULE`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
             // Values merged in one round can make two joins the same in
@@ -1425,7 +1413,7 @@ mod tests {
         let sel = m.select(b, une, sel, p);
         m.call(b, writes, vec![sel, p]);
         m.terminate(b, Term::Ret);
-        m.optimise(ALL);
+        m.optimise(MODULE);
         // Two inputs, x + 0.0, * 1.0, x + y and the store: y + x and the
         // selects are gone.
         assert_eq!(body(&m, b), 6);
@@ -1612,7 +1600,7 @@ mod tests {
         let q = m.phi(join, i32t);
         m.set_phi(q, vec![(p, meet), (y, other)]);
         m.call(join, writes, vec![q, q]);
-        m.optimise(ALL);
+        m.optimise(MODULE);
         assert!(matches!(m.blocks[then].term, Some(Term::Br(t)) if t == deep));
         assert_eq!(stores(&m, meet), [[x, x]]);
         assert!(m.blocks[meet].phis.is_empty());
@@ -2208,14 +2196,14 @@ mod tests {
                 LOADS,
                 FOLD | FACTS,
                 FOLD | REUSE | DEAD,
-                ALL,
+                MODULE,
             ] {
                 let mut m = random_program(seed);
                 m.optimise(passes);
                 for (i, want) in inputs.iter().zip(&expected) {
                     assert_eq!(&run(&m, i), want, "seed {seed}, passes {passes}");
                 }
-                if passes == ALL {
+                if passes == MODULE {
                     let left: usize = m.blocks.iter().map(|b| b.body.len() + b.phis.len()).sum();
                     removed += written - left;
                 }

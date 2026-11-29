@@ -1,6 +1,4 @@
-//! Where every thread is: `VICTORY_STACKS=<seconds>[,<seconds>...]` prints
-//! each thread's unwound stack as `module+rva` that many seconds after
-//! [`dump_stacks_on_schedule`], to find what a title waits on.
+//! Where every thread is: each thread's unwound stack, for the profiler.
 
 use std::ffi::c_void;
 
@@ -15,41 +13,10 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
-    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, ResumeThread, SuspendThread,
 };
 
-use crate::crash::{MAX_FRAMES, locate, unwind_into, unwind_ours_into};
-
-/// Reads `VICTORY_STACKS` and, if set, starts a thread that prints every
-/// thread's stack at each listed time (seconds from now).
-pub fn dump_stacks_on_schedule() {
-    let Ok(list) = std::env::var("VICTORY_STACKS") else {
-        return;
-    };
-    let times = schedule(&list);
-    let start = std::time::Instant::now();
-    std::thread::spawn(move || {
-        for at in times {
-            std::thread::sleep(at.saturating_sub(start.elapsed()));
-            dump_stacks();
-        }
-    });
-}
-
-/// The times in a `VICTORY_STACKS` list (seconds, comma-separated), in
-/// order. Negative times are now; times no `Duration` holds (`inf`, `NaN`,
-/// `1e20`) are left out instead of panicking the dump thread.
-fn schedule(list: &str) -> Vec<std::time::Duration> {
-    let mut times: Vec<_> = list
-        .split(',')
-        .filter_map(|t| t.trim().parse::<f64>().ok())
-        .filter(|t| !t.is_nan())
-        .filter_map(|t| std::time::Duration::try_from_secs_f64(t.max(0.0)).ok())
-        .collect();
-    times.sort();
-    times
-}
+use crate::crash::{MAX_FRAMES, unwind_into};
 
 /// `THREAD_BASIC_INFORMATION` (ntddk).
 #[repr(C)]
@@ -97,83 +64,8 @@ pub(crate) fn other_threads() -> Vec<u32> {
     ids
 }
 
-/// `VICTORY_STALL_WATCH=1`: when jobs wait in the submission line and our
-/// thread has begun none for 2 s, every thread's stack is printed by the
-/// stack scan (at most three times, 20 s apart). `progress`: (jobs in the
-/// line or being done, by the line's own count; jobs begun).
-pub fn stall_watch(progress: fn() -> (u64, u64)) {
-    if std::env::var_os("VICTORY_STALL_WATCH").is_none_or(|v| v != "1") {
-        return;
-    }
-    std::thread::spawn(move || {
-        let (mut last_begun, mut since, mut dumps, mut last_dump) =
-            (0u64, std::time::Instant::now(), 0, None::<std::time::Instant>);
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            let (pending, begun) = progress();
-            if begun != last_begun || pending == 0 {
-                (last_begun, since) = (begun, std::time::Instant::now());
-                continue;
-            }
-            if since.elapsed() >= std::time::Duration::from_secs(2)
-                && dumps < 3
-                && last_dump.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(20))
-            {
-                eprintln!("VIctory: stall watch: {pending} jobs in the line, none begun for {:?}", since.elapsed());
-                dump_stacks_with(true);
-                dumps += 1;
-                last_dump = Some(std::time::Instant::now());
-            }
-        }
-    });
-}
-
-/// Prints every other thread's stack to stderr. Each thread is suspended
-/// only while its context is read and unwound into a buffer allocated
-/// beforehand (it may hold the heap lock).
-pub fn dump_stacks() {
-    dump_stacks_with(ours_only());
-}
-
-/// [`dump_stacks`]; `scan`: walk each stack by the scan for return addresses
-/// into our image ([`crate::crash::unwind_ours_into`]) instead of the
-/// unwinder, which can fault on frames in Wine's ntdll.
-fn dump_stacks_with(scan: bool) {
-    let ids = other_threads();
-    eprintln!("VIctory: stacks of {} threads", ids.len());
-    for id in ids {
-        // SAFETY: opens a thread of our own process.
-        let thread = unsafe {
-            OpenThread(
-                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
-                0,
-                id,
-            )
-        };
-        if thread.is_null() {
-            continue;
-        }
-        let (frames, (priority, base, affinity)) = frames_walked(thread, scan);
-        eprintln!(
-            "  thread {id} \"{}\" start {} priority {priority} (base {base}) affinity {affinity:#x}",
-            name_of(thread),
-            locate(start_of(thread))
-        );
-        for (i, pc) in frames.into_iter().enumerate() {
-            eprintln!("    #{i:<2} {}", locate(pc as usize));
-        }
-        // SAFETY: we opened it.
-        unsafe { CloseHandle(thread) };
-    }
-}
-
 /// The thread's frames and its current and base scheduling priority (0-31).
 pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
-    frames_walked(thread, ours_only())
-}
-
-/// [`frames_of`], with the walk chosen by the caller.
-fn frames_walked(thread: HANDLE, scan: bool) -> (Vec<u64>, (i32, i32, usize)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     let mut info: BasicInfo = BasicInfo {
         exit_status: 0,
@@ -215,22 +107,11 @@ fn frames_walked(thread: HANDLE, scan: bool) -> (Vec<u64>, (i32, i32, usize)) {
     // the unwinder's own.
     unsafe {
         if GetThreadContext(thread, &mut context.0) != 0 {
-            if scan {
-                unwind_ours_into(context.0, low, high, &mut frames);
-            } else {
-                unwind_into(context.0, low, high, &mut frames);
-            }
+            unwind_into(context.0, low, high, &mut frames);
         }
         ResumeThread(thread);
     }
     (frames, (info.priority, info.base_priority, info.affinity))
-}
-
-/// With `VICTORY_PROFILE_THREADS` set, the profiler's and `dump_stacks`'s walk
-/// is the stack scan ([`unwind_ours_into`]) instead of the unwinder.
-pub(crate) fn ours_only() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PROFILE_THREADS").is_some_and(|v| !v.is_empty()))
 }
 
 pub(crate) fn start_of(thread: HANDLE) -> usize {
@@ -265,6 +146,9 @@ pub(crate) fn name_of(thread: HANDLE) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    };
 
     #[test]
     fn another_threads_stack_unwinds_to_its_start() {
@@ -291,22 +175,7 @@ mod tests {
         assert!(start_of(thread) != 0);
         // SAFETY: opened above.
         unsafe { CloseHandle(thread) };
-        dump_stacks();
         stop_tx.send(()).unwrap();
         parked.join().unwrap();
-    }
-
-    /// Times no `Duration` holds are left out instead of panicking the dump
-    /// thread (`from_secs_f64` panicked on `inf`); the rest come in order.
-    #[test]
-    fn schedules_skip_times_out_of_range() {
-        let secs = |list| {
-            schedule(list)
-                .iter()
-                .map(|d| d.as_secs_f64())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(secs("30, 5,x,-2,inf,NaN,1e20"), [0.0, 5.0, 30.0]);
-        assert!(schedule("").is_empty());
     }
 }

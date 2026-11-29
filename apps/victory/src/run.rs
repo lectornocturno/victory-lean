@@ -9,22 +9,11 @@ use crate::{Console, Unimplemented};
 mod native_1440p;
 
 #[cfg(any(windows, test))]
-const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
-
-#[cfg(any(windows, test))]
-fn skip_cpu_check(value: Option<&str>) -> bool {
-    value == Some("1")
-}
-
-#[cfg(any(windows, test))]
-fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()> {
-    if has_avx2 || skip_cpu_check(skip_env) {
+fn check_cpu_features_with(has_avx2: bool) -> Result<()> {
+    if has_avx2 {
         return Ok(());
     }
-    anyhow::bail!(
-        "this CPU does not support AVX2, which Xbox Series titles require; \
-         set {SKIP_CPU_CHECK_ENV}=1 to bypass this check (for example under CPU emulation such as Intel SDE)"
-    );
+    anyhow::bail!("this CPU does not support AVX2, which Xbox Series titles require");
 }
 
 /// Pre-flight check before executing title code: Xbox Series binaries are
@@ -35,8 +24,7 @@ fn check_cpu_features() -> Result<()> {
     let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
     #[cfg(not(target_arch = "x86_64"))]
     let has_avx2 = true;
-    let skip = std::env::var(SKIP_CPU_CHECK_ENV).ok();
-    check_cpu_features_with(has_avx2, skip.as_deref())
+    check_cpu_features_with(has_avx2)
 }
 
 #[cfg(windows)]
@@ -65,27 +53,22 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
-    // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
-    // patched image goes to a folder of its own, beside the stock one.
+    // A 1440p output instead of the Series X's 4K one (`native_1440p`), with
+    // a 1080p scene: the patched image goes to a folder of its own, beside
+    // the stock one.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
-    let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
     // The interface on a 3840x2160 plane of its own over the 1440p scene
     // (`VICTORY_UI_PLANE=1`, off; with the 1440p output only).
     let ui_plane = std::env::var("VICTORY_UI_PLANE").as_deref() == Ok("1");
-    if ui_plane && !native_1440p {
+    if ui_plane && !render_1080p {
         println!("display        VICTORY_UI_PLANE=1 ignored: it needs the 1440p output");
     }
-    let images = if native_1440p {
+    let images = if render_1080p {
         anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
-        if ui_plane {
-            anyhow::ensure!(
-                std::env::var("VICTORY_UI_FIX").ok().filter(|v| !v.trim().is_empty()).is_none(),
-                "VICTORY_UI_PLANE=1 and VICTORY_UI_FIX are alternatives: set only one"
-            );
-        }
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p, ui_plane)?;
+        let (w, h) = native_1440p::prepare(&mut prepared, ui_plane)?;
         // SAFETY: nothing else runs yet; the title and the display mode list
-        // read these later.
+        // read these later (the 1440p output's own settings for the GPU and
+        // interface code, not switches of the user's).
         unsafe {
             std::env::set_var("VICTORY_DISPLAY_MODE", format!("{}x{}", native_1440p::WIDTH, native_1440p::HEIGHT));
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
@@ -98,26 +81,8 @@ pub fn run(
                 native_1440p::HEIGHT
             );
         }
-        // Interface scale candidates (`VICTORY_UI_FIX=canvas[,anchor]`, off).
-        let ui_fix = std::env::var("VICTORY_UI_FIX").ok().filter(|v| !v.trim().is_empty());
-        let ui = match ui_fix {
-            Some(parts) => {
-                let applied = native_1440p::prepare_interface(&mut prepared, &parts)?;
-                println!("display        interface scale for the output: {}", applied.join(", "));
-                format!("-ui-{}", applied.join("-"))
-            }
-            None if ui_plane => "-ui-plane".to_string(),
-            None => String::new(),
-        };
-        let folder = if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" };
-        cfg.cache_subdir(&format!("{folder}{ui}"))?
-    } else if let Some(scale) = std::env::var("VICTORY_SCENE_SCALE").ok().and_then(|v| v.trim().parse::<f32>().ok()) {
-        // The stock 4K output with a smaller scene (`VICTORY_SCENE_SCALE=0.5`:
-        // a 1920x1080 scene; stock is 2/3).
-        anyhow::ensure!(matches!(console, Console::SeriesX), "the scene scale needs the Series X profile");
-        let (w, h) = native_1440p::prepare_scene_scale(&mut prepared, scale)?;
-        println!("display        3840x2160 SDR, scene {w}x{h} (VICTORY_SCENE_SCALE={scale})");
-        cfg.cache_subdir(&format!("images/scene-{w}x{h}"))?
+        let ui = if ui_plane { "-ui-plane" } else { "" };
+        cfg.cache_subdir(&format!("images/1080p-to-1440p-sdr{ui}"))?
     } else {
         cfg.cache_subdir("images")?
     };
@@ -127,7 +92,6 @@ pub fn run(
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
     // physical memory: run 65's memory map).
-    let image_name = prepared.file_name();
     drop(prepared);
     drop(original);
     victory_hle::runtime::set_main_image(image.base());
@@ -222,11 +186,6 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
-    if execute {
-        let size = image.info().size_of_image as usize;
-        // SAFETY: the image stays mapped, and nothing of it has run yet.
-        unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
-    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -235,7 +194,7 @@ pub fn run(
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
-    diagnostics(&image, &cfg);
+    diagnostics();
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -256,89 +215,11 @@ pub fn run(
     Ok(())
 }
 
-/// The debugging aids (README): scheduled stack dumps, watched values and
-/// memory saved on a crash.
+/// The debugging aids (README): the profiler and the timing probe.
 #[cfg(all(windows, feature = "diagnostics"))]
-fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) {
-    victory_loader::dump_stacks_on_schedule();
+fn diagnostics() {
     victory_loader::profile_on_schedule(victory_hle::frame_phase);
-    victory_loader::stall_watch(victory_hle::submit_progress);
-    victory_hle::modules::audio::capture::start();
-    watch(image.base(), image.info().size_of_image as usize);
-    poke(image.base(), image.info().size_of_image as usize);
-    // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
-    // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
-    let size = image.info().size_of_image as usize;
-    let ranges = std::env::var("VICTORY_CRASH_SAVE").unwrap_or_default();
-    let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
-    victory_loader::save_on_crash(
-        ranges
-            .split(',')
-            .filter_map(|r| r.split_once(':'))
-            .filter_map(|(rva, len)| Some((hex(rva)?, hex(len)?)))
-            .filter(|&(rva, len)| rva.checked_add(len).is_some_and(|end| end <= size))
-            .map(|(rva, len)| {
-                let file = cfg.cache_dir.join(format!("crash-{rva:x}.bin"));
-                (image.base() + rva, len, file)
-            })
-            .collect(),
-    );
-}
-
-/// Debugging aid: `VICTORY_WATCH=<rva>,...` (hex) logs the u32 at each
-/// title+rva whenever it changes, polled every 5 ms (an engine's state, say).
-#[cfg(all(windows, feature = "diagnostics"))]
-fn watch(base: usize, size: usize) {
-    let Ok(list) = std::env::var("VICTORY_WATCH") else {
-        return;
-    };
-    let rvas: Vec<usize> = list
-        .split(',')
-        .filter_map(|r| usize::from_str_radix(r.trim().trim_start_matches("0x"), 16).ok())
-        .filter(|&rva| rva + 4 <= size)
-        .collect();
-    std::thread::spawn(move || {
-        let mut seen = vec![None; rvas.len()];
-        loop {
-            for (&rva, seen) in rvas.iter().zip(&mut seen) {
-                // SAFETY: four bytes inside the mapped image, checked above.
-                let value = unsafe { ((base + rva) as *const u32).read_volatile() };
-                if *seen != Some(value) {
-                    eprintln!("VIctory: title+{rva:#x} = {value:#x}");
-                    *seen = Some(value);
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    });
-}
-
-/// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
-/// each title+rva twice a second. A title that ends itself when its main
-/// loop has not ticked for a while (Grand Theft Auto VI: 30 s) runs on
-/// through slower frames with its tick flag poked. The address must be
-/// writable title data.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn poke(base: usize, size: usize) {
-    let Ok(list) = std::env::var("VICTORY_POKE") else {
-        return;
-    };
-    let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
-    let pokes: Vec<(usize, u8)> = list
-        .split(',')
-        .filter_map(|p| p.split_once(':'))
-        .filter_map(|(rva, byte)| Some((hex(rva)?, u8::try_from(hex(byte)?).ok()?)))
-        .filter(|&(rva, _)| rva < size)
-        .collect();
-    std::thread::spawn(move || {
-        loop {
-            for &(rva, byte) in &pokes {
-                // SAFETY: a byte inside the mapped image, checked above.
-                unsafe { ((base + rva) as *mut u8).write_volatile(byte) };
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-    });
+    victory_hle::modules::audio::timing_probe();
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.
@@ -550,10 +431,8 @@ mod tests {
 
     #[test]
     fn cpu_feature_check_matches_host() {
-        let skip = std::env::var(super::SKIP_CPU_CHECK_ENV).ok();
         #[cfg(target_arch = "x86_64")]
-        let expected_ok =
-            std::arch::is_x86_feature_detected!("avx2") || skip.as_deref() == Some("1");
+        let expected_ok = std::arch::is_x86_feature_detected!("avx2");
         #[cfg(not(target_arch = "x86_64"))]
         let expected_ok = true;
         assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
@@ -562,29 +441,19 @@ mod tests {
 
 #[cfg(test)]
 mod cpu_check_tests {
-    use super::{SKIP_CPU_CHECK_ENV, check_cpu_features_with};
+    use super::check_cpu_features_with;
 
     #[test]
     fn avx2_present_passes() {
-        assert!(check_cpu_features_with(true, None).is_ok());
-        assert!(check_cpu_features_with(true, Some("0")).is_ok());
-        assert!(check_cpu_features_with(true, Some("1")).is_ok());
+        assert!(check_cpu_features_with(true).is_ok());
     }
 
     #[test]
     fn avx2_missing_fails_with_clear_error() {
-        for skip in [None, Some(""), Some("0"), Some("true")] {
-            let err = check_cpu_features_with(false, skip).unwrap_err();
-            let msg = err.to_string();
-            assert!(msg.contains("AVX2"), "unexpected error: {msg}");
-            assert!(msg.contains("Xbox Series"), "unexpected error: {msg}");
-            assert!(msg.contains(SKIP_CPU_CHECK_ENV), "unexpected error: {msg}");
-        }
-    }
-
-    #[test]
-    fn skip_env_var_bypasses_missing_avx2() {
-        assert!(check_cpu_features_with(false, Some("1")).is_ok());
+        let err = check_cpu_features_with(false).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("AVX2"), "unexpected error: {msg}");
+        assert!(msg.contains("Xbox Series"), "unexpected error: {msg}");
     }
 }
 

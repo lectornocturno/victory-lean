@@ -15,18 +15,13 @@ use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 
 const CONTINUE_EXECUTION: i32 = -1;
 
-/// Whether what Windows said about memory is remembered per thread (the regions it found
-/// writable, the code bytes it found readable) and not asked again at every emulated
-/// instruction. A query walks the pages of the region it answers for: asked from outside, it
-/// took 2-9 ms in the title's heaps of 0.6-2.2 GB and 89 ms in its 6.2 GB page pool (run 30),
-/// and the title zeroes blocks of them with `clzero` loops all through a frame: six of its
-/// threads spent 25-78 % of their time inside that query (runs 29 and 30), about 27 s of
-/// processor time in Windows per 9 s frame. On by default; `VICTORY_CLZERO_ASK=1` asks every
-/// time, as before.
-fn remembers() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CLZERO_ASK").is_none_or(|v| v != "1"))
-}
+// What Windows said about memory is remembered per thread (the regions it found
+// writable, the code bytes it found readable) and not asked again at every emulated
+// instruction. A query walks the pages of the region it answers for: asked from outside, it
+// took 2-9 ms in the title's heaps of 0.6-2.2 GB and 89 ms in its 6.2 GB page pool (run 30),
+// and the title zeroes blocks of them with `clzero` loops all through a frame: six of its
+// threads spent 25-78 % of their time inside that query (runs 29 and 30), about 27 s of
+// processor time in Windows per 9 s frame.
 
 /// Answers a remembered region gives before Windows is asked about it again: one freed or
 /// protected meanwhile is forgotten then.
@@ -46,34 +41,18 @@ static EMULATED: AtomicU64 = AtomicU64::new(0);
 static ASKED: AtomicU64 = AtomicU64::new(0);
 static ZEROED: AtomicU64 = AtomicU64::new(0);
 
-/// Whether `monitorx` and `mwaitx` are replaced in the title's code the first time they fault
-/// (`monitorx` by a 3-byte no-op, `mwaitx` by `pause` and a no-op), so that they never fault
-/// again. Emulated, each pass of such a wait loop is two trips into Windows and back, through
-/// every vectored handler, and no lighter a wait for it: the emulation does no more than
-/// `pause` either, and the loop looks at its value again after it. On by default;
-/// `VICTORY_PATCH_WAITS=0` emulates each time, as before.
-fn patches_waits() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_WAITS").is_none_or(|v| v != "0"))
-}
-
-/// What replaces the 3 bytes of a wait instruction.
+/// What replaces the 3 bytes of a wait instruction: `monitorx` and `mwaitx` are replaced in
+/// the title's code the first time they fault (`monitorx` by a 3-byte no-op, `mwaitx` by
+/// `pause` and a no-op), so that they never fault again. Emulated, each pass of such a wait
+/// loop is two trips into Windows and back, through every vectored handler, and no lighter a
+/// wait for it: the emulation does no more than `pause` either, and the loop looks at its
+/// value again after it.
 fn wait_patch(what: ConsoleOnly) -> Option<[u8; 3]> {
     match what {
         ConsoleOnly::Monitorx => Some([0x0f, 0x1f, 0x00]),
         ConsoleOnly::Mwaitx => Some([0xf3, 0x90, 0x90]),
         _ => None,
     }
-}
-
-/// Whether a `clzero` loop ([`ConsoleOnly::ClzeroLoop`]) is replaced the first time it faults
-/// by a jump to the same loop with plain stores ([`clzero_stub`]). Run cpu-5 (the dorm): 25,000
-/// exceptions a second, 2,100 a frame, at five such loops of one function of the title, for
-/// some kilobytes each; ten times what the wait instructions raised. On by default;
-/// `VICTORY_PATCH_CLZERO=0` emulates each time, as before.
-fn patches_clzero() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_CLZERO").is_none_or(|v| v != "0"))
 }
 
 /// `jmp rel32` at `at` to `to`, if it reaches.
@@ -334,21 +313,18 @@ fn writable(va: usize, bytes: usize) -> bool {
 }
 
 /// Where the committed, writable memory that `va` lies in ends, at most `end`; None if `va`
-/// is not in such memory. A region found is remembered ([`remembers`]).
+/// is not in such memory. A region found is remembered.
 /// shortcut: a remembered region that was freed or protected since is written all the same
 /// for up to [`ANSWERS`] answers: the write then faults inside the handler, which the guard
 /// on view memory opens as it does any write, and which is a crash otherwise (as the
 /// unchecked single-line emulation behind this one already is).
 fn writable_to(va: usize, end: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
-    let remember = remembers();
-    if remember {
-        let (regions, answers) = WRITABLE.with(Cell::get);
-        if let Some(&(_, to)) = regions.iter().find(|&&(from, to)| from <= va && va < to) {
-            let next = if answers >= ANSWERS { ([(0, 0); 4], 0) } else { (regions, answers + 1) };
-            WRITABLE.with(|w| w.set(next));
-            return Some(to.min(end));
-        }
+    let (regions, answers) = WRITABLE.with(Cell::get);
+    if let Some(&(_, to)) = regions.iter().find(|&&(from, to)| from <= va && va < to) {
+        let next = if answers >= ANSWERS { ([(0, 0); 4], 0) } else { (regions, answers + 1) };
+        WRITABLE.with(|w| w.set(next));
+        return Some(to.min(end));
     }
     // SAFETY: plain data filled in by the query.
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -358,14 +334,12 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
         return None;
     }
     let (from, to) = (m.BaseAddress as usize, m.BaseAddress as usize + m.RegionSize);
-    if remember {
-        WRITABLE.with(|w| {
-            let (mut regions, answers) = w.get();
-            regions.rotate_right(1);
-            regions[0] = (from, to);
-            w.set((regions, answers));
-        });
-    }
+    WRITABLE.with(|w| {
+        let (mut regions, answers) = w.get();
+        regions.rotate_right(1);
+        regions[0] = (from, to);
+        w.set((regions, answers));
+    });
     Some(to.min(end))
 }
 
@@ -378,7 +352,7 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
 pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     let rip = ctx.Rip as usize;
     // The same few instructions fault again and again: their bytes are asked about once.
-    let known = if remembers() { CODE.with(Cell::get) } else { [(0, 0); 8] };
+    let known = CODE.with(Cell::get);
     let n = match known.iter().find(|&&(at, n)| at == rip && n > 0) {
         Some(&(_, n)) => n,
         None => {
@@ -386,12 +360,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                 return 0;
             }
             let n = (1..=16).rev().find(|&n| readable(rip, n)).unwrap_or(0);
-            if remembers() {
-                let mut known = known;
-                known.rotate_right(1);
-                known[0] = (rip, n);
-                CODE.with(|c| c.set(known));
-            }
+            let mut known = known;
+            known.rotate_right(1);
+            known[0] = (rip, n);
+            CODE.with(|c| c.set(known));
             n
         }
     };
@@ -429,7 +401,6 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => {
             // Without a prefix, so 3 bytes: replaced, the next pass does not fault.
             if len == 3
-                && patches_waits()
                 && let Some(new) = wait_patch(what)
                 // SAFETY: the title's code, where the instruction just faulted; both
                 // replacements are waits that wait for nothing, as the emulation is.
@@ -454,7 +425,6 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             // the whole `clzero; add rax,40h; cmp rax,end; jb` loop at once
             // (and not again: the next time it is plain stores)
             if len == 12
-                && patches_clzero()
                 // SAFETY: the title's code, where the loop's first instruction just faulted.
                 && unsafe { patch_clzero(rip, &code[..12]) }
             {
@@ -593,16 +563,14 @@ mod tests {
                 assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
                 assert_eq!(context.Rip, rip as u64 + 3);
             }
-            if patches_waits() {
-                let now = std::slice::from_raw_parts(page.add(6), 7);
-                assert_eq!(now, [0x0f, 0x1f, 0x00, 0xf3, 0x90, 0x90, 0xc3]);
-                // They run now.
-                let run: extern "system" fn() = std::mem::transmute(page.add(6));
-                run();
-                // A second thread that faulted at the same place meanwhile.
-                assert!(patch(at + 6, [0x0f, 0x01, 0xfa], [0x0f, 0x1f, 0x00]));
-                assert!(!patch(at + 46, [0x0f, 0x01, 0xfa], [0x0f, 0x1f, 0x00]), "crosses its sixteen bytes");
-            }
+            let now = std::slice::from_raw_parts(page.add(6), 7);
+            assert_eq!(now, [0x0f, 0x1f, 0x00, 0xf3, 0x90, 0x90, 0xc3]);
+            // They run now.
+            let run: extern "system" fn() = std::mem::transmute(page.add(6));
+            run();
+            // A second thread that faulted at the same place meanwhile.
+            assert!(patch(at + 6, [0x0f, 0x01, 0xfa], [0x0f, 0x1f, 0x00]));
+            assert!(!patch(at + 46, [0x0f, 0x01, 0xfa], [0x0f, 0x1f, 0x00]), "crosses its sixteen bytes");
             assert_eq!(std::slice::from_raw_parts(page.add(46), 3), [0x0f, 0x01, 0xfa]);
             let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
             VirtualQuery(page.cast(), &mut m, size_of_val(&m));
@@ -649,20 +617,18 @@ mod tests {
                 context.R8 = context.Rdx;
                 assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
                 assert_eq!((context.Rip, context.Rax), (page as u64 + 28, first as u64 + 128));
-                if patches_clzero() {
-                    assert_eq!(*((page + 16) as *const u8), 0xe9, "a jump");
-                    block.fill(0xaa);
-                    let run: extern "system" fn(usize, usize) -> usize = std::mem::transmute(page);
-                    // From inside a line to inside the third: whole lines, one past the end.
-                    assert_eq!(run(first + 8, first + 130), first + 8 + 128);
-                    let at = first - base;
-                    assert!(block[at..at + 128].iter().all(|&b| b == 0));
-                    assert!(block[..at].iter().chain(&block[at + 128..]).all(|&b| b == 0xaa));
-                    // An end at the start: one line.
-                    block.fill(0xaa);
-                    assert_eq!(run(first, first), first + 64);
-                    assert!(block[at..at + 64].iter().all(|&b| b == 0) && block[at + 64] == 0xaa);
-                }
+                assert_eq!(*((page + 16) as *const u8), 0xe9, "a jump");
+                block.fill(0xaa);
+                let run: extern "system" fn(usize, usize) -> usize = std::mem::transmute(page);
+                // From inside a line to inside the third: whole lines, one past the end.
+                assert_eq!(run(first + 8, first + 130), first + 8 + 128);
+                let at = first - base;
+                assert!(block[at..at + 128].iter().all(|&b| b == 0));
+                assert!(block[..at].iter().chain(&block[at + 128..]).all(|&b| b == 0xaa));
+                // An end at the start: one line.
+                block.fill(0xaa);
+                assert_eq!(run(first, first), first + 64);
+                assert!(block[at..at + 64].iter().all(|&b| b == 0) && block[at + 64] == 0xaa);
                 VirtualFree(page as *mut _, 0, MEM_RELEASE);
             }
         }

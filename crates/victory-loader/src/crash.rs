@@ -30,18 +30,6 @@ const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
 pub(crate) const MAX_FRAMES: usize = 40;
 
-/// Memory saved to files when a crash is reported: (address, length, file).
-#[cfg(feature = "diagnostics")]
-static SAVE: std::sync::OnceLock<Vec<(usize, usize, std::path::PathBuf)>> =
-    std::sync::OnceLock::new();
-
-/// Debugging aid: on a reported crash, also write each `[address, address
-/// + len)` (readable title memory, e.g. an engine table) to its file.
-#[cfg(feature = "diagnostics")]
-pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
-    let _ = SAVE.set(ranges);
-}
-
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
@@ -625,16 +613,6 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         text.push_str(&said);
         append_to_log(&text);
     }
-    #[cfg(feature = "diagnostics")]
-    for (address, len, file) in SAVE.get().into_iter().flatten() {
-        // SAFETY: the caller of `save_on_crash` named readable memory.
-        let bytes = unsafe { std::slice::from_raw_parts(*address as *const u8, *len) };
-        let saved = std::fs::write(file, bytes);
-        eprintln!(
-            "  saved {address:#x}+{len:#x} to {} ({saved:?})",
-            file.display()
-        );
-    }
 }
 
 /// Return addresses of the faulting thread's frames, from the faulting
@@ -653,60 +631,6 @@ fn unwind(context: CONTEXT) -> Vec<u64> {
 /// A `CONTEXT` at the 16-byte alignment the unwind and capture functions need.
 #[repr(C, align(16))]
 pub(crate) struct Aligned16(pub(crate) CONTEXT);
-
-/// The stack walk of the profiler with `VICTORY_PROFILE_THREADS`, and of the
-/// stall watch: no unwinder at all (under Wine `RtlVirtualUnwind` faulted on sampled
-/// threads' frames, ntdll's and ours). The innermost address as it was, then
-/// every word on the stack above the thread's pointer that is a return
-/// address into our image (right after a call instruction), innermost first.
-/// A scan: the innermost of ours are right, a stale word may come between
-/// the outer ones.
-pub(crate) fn unwind_ours_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
-    let (start, end) = our_code();
-    let ours = |a: u64| (a as usize) >= start && (a as usize) < end;
-    frames.push(context.Rip);
-    /// How far up the stack return addresses are looked for.
-    const SCAN: usize = 256 * 1024;
-    let limit = high.min((context.Rsp as usize).saturating_add(SCAN));
-    let mut at = context.Rsp as usize;
-    while at >= low && at + 8 <= limit && frames.len() < MAX_FRAMES {
-        // SAFETY: inside this thread's committed stack (above its pointer).
-        let word = unsafe { (at as *const u64).read() };
-        if ours(word) && after_call(word as usize, start) {
-            frames.push(word);
-        }
-        at += 8;
-    }
-}
-
-/// Whether the bytes before `at` (in our image, from `start`) end in a call.
-fn after_call(at: usize, start: usize) -> bool {
-    if at < start + 7 {
-        return false;
-    }
-    // SAFETY: inside our mapped image.
-    let b = |back: usize| unsafe { ((at - back) as *const u8).read() };
-    b(5) == 0xE8
-        || (b(2) == 0xFF && b(1) & 0x38 == 0x10)
-        || (b(3) == 0xFF && b(2) & 0x38 == 0x10)
-        || (b(6) == 0xFF && b(5) & 0x38 == 0x10)
-        || (b(7) == 0xFF && b(6) & 0x38 == 0x10)
-}
-
-/// Our image's range (from its headers), read once.
-pub(crate) fn our_code() -> (usize, usize) {
-    static RANGE: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
-    *RANGE.get_or_init(|| {
-        // SAFETY: our own image's headers, mapped for the process's life.
-        unsafe {
-            let base = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as usize;
-            let pe = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
-            // SizeOfImage: optional header (+24) at +56.
-            let size = ((pe + 24 + 56) as *const u32).read_unaligned() as usize;
-            (base, base + size)
-        }
-    })
-}
 
 /// [`unwind`] for any thread of the process, its stack being `low..high`;
 /// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`

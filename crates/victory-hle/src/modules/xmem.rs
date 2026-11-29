@@ -491,13 +491,10 @@ impl Section {
     /// title's own mapping calls (about 100,000 views of one page) and our
     /// guards asking for the same lock. One view of the section, kept,
     /// costs that once per page.
-    /// `VICTORY_SECTION_WINDOW=0`: a view for each write, as before.
     fn window(&self, index: usize, n: usize) -> Option<usize> {
         use std::sync::atomic::Ordering;
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
-        if !*ON || index + n > self.pages {
+        if index + n > self.pages {
             return None;
         }
         let base = *self.window.get_or_init(|| {
@@ -543,10 +540,10 @@ impl Section {
                 word.load(Ordering::Acquire) & bit != 0
             })
         };
-        if lean() && done() {
+        if done() {
             return true;
         }
-        if !counted(Call::Commit, || commit(base, len)) {
+        if !commit(base, len) {
             return false;
         }
         for p in pages {
@@ -686,13 +683,6 @@ impl Shown {
     }
 }
 
-/// See [`pages_written`].
-pub(crate) fn stream_notice() -> bool {
-    static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("VICTORY_STREAM_NOTICE").is_none_or(|v| v != "0"));
-    *ON
-}
-
 /// The views, changed by the title's mapping calls; held for as long as
 /// those take (the host maps, commits and unmaps under it).
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(Default::default);
@@ -769,9 +759,6 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    if linux_helper::enabled() {
-        linux_helper::probe_later();
-    }
     let section = Arc::new(Section {
         handle,
         pages: n,
@@ -904,21 +891,6 @@ pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
         .is_some_and(|pages| pages.iter().all(|page| table.pages.contains_key(page)))
 }
 
-/// Where the title sees the pages under bytes `[offset, offset + len)` now,
-/// in order (for the streaming trace: whether that changed while a request
-/// wrote them).
-pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
-    let numbers = pages.get(offset / PAGE..(offset + len).div_ceil(PAGE)).unwrap_or_default();
-    let slices: Vec<Slice> = {
-        let table = page_table();
-        numbers.iter().filter_map(|n| table.pages.get(n)).cloned().collect()
-    };
-    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
-    let mut at: Vec<(usize, usize)> = slices.iter().flat_map(|slice| shown.at(slice)).collect();
-    at.sort_unstable();
-    at
-}
-
 /// Copies `data` into physical pages, from `offset` bytes into the first,
 /// whether or not they are mapped anywhere (DirectStorage destinations).
 /// One view per run of consecutive pages, not one per page: each view
@@ -1041,127 +1013,37 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
 /// sees them, so that what it copied there before they arrived (a texture
 /// uploaded when its view was written holds whatever the pages held then)
 /// is copied again. Call when the bytes are there.
-/// `VICTORY_STREAM_NOTICE=0`: not told; what is then done is
-/// `VICTORY_PAGE_WRITES`' to say (`victory_gpu::title_memory_written`).
 pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     if len == 0 {
         return;
     }
     for (at, bytes) in shown_at(pages, offset, len) {
-        if stream_notice() {
-            victory_gpu::kernel_will_write(at, bytes);
-        } else {
-            victory_gpu::title_memory_written(at, bytes, true);
-        }
+        victory_gpu::kernel_will_write(at, bytes);
     }
 }
 
-/// What the title's mapping calls cost since the last asking, for the
-/// streaming log, counted only while that log is on: calls, pages,
-/// milliseconds in all, the longest one's and waiting for the lock; the same
-/// of the GPU's page-mapping copies ([`map_alias`]; calls and milliseconds);
-/// and by system call (unmap, split, map, commit) how many and their
-/// milliseconds.
-static MAPPING: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
-
-pub(crate) fn map_costs() -> Option<String> {
-    let n: [u64; 15] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
-    let time = |i: usize| matches!(i, 2 | 3 | 4 | 6 | 8 | 10 | 12 | 14);
-    (n[0] + n[5] > 0).then(|| {
-        let all: Vec<String> = n
-            .iter()
-            .enumerate()
-            .map(|(i, &n)| if time(i) { n / 1_000_000 } else { n })
-            .map(|n| n.to_string())
-            .collect();
-        all.join("\t")
-    })
-}
-
-/// The system calls that change a mapping, as [`MAPPING`] counts them.
-#[derive(Clone, Copy)]
-enum Call {
-    Unmap = 7,
-    Split = 9,
-    Map = 11,
-    Commit = 13,
-}
-
-/// Runs `f`, a system call, and counts it while the streaming log is on.
-fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
-    if !super::dstorage::stream_log::on() {
-        return f();
-    }
-    let started = std::time::Instant::now();
-    let done = f();
-    MAPPING[call as usize].fetch_add(1, Ordering::Relaxed);
-    MAPPING[call as usize + 1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    done
-}
-
-/// Counts a mapping call when dropped.
-struct Costed {
-    started: std::time::Instant,
-    /// `None`: a copy of mappings.
-    pages: Option<usize>,
-    waited: u64,
-}
-
-impl Costed {
-    fn begin(pages: Option<usize>) -> Option<Costed> {
-        super::dstorage::stream_log::on().then(|| Costed { started: std::time::Instant::now(), pages, waited: 0 })
-    }
-}
-
-impl Drop for Costed {
-    fn drop(&mut self) {
-        let ns = self.started.elapsed().as_nanos() as u64;
-        let Some(pages) = self.pages else {
-            MAPPING[5].fetch_add(1, Ordering::Relaxed);
-            MAPPING[6].fetch_add(ns, Ordering::Relaxed);
-            return;
-        };
-        for (i, n) in [1, pages as u64, ns].into_iter().enumerate() {
-            MAPPING[i].fetch_add(n, Ordering::Relaxed);
-        }
-        MAPPING[3].fetch_max(ns, Ordering::Relaxed);
-        MAPPING[4].fetch_add(self.waited, Ordering::Relaxed);
-    }
-}
-
-/// Whether a mapping change asks the host only for what it needs: no split
-/// of a placeholder that is already the view's own, no commit of section
-/// pages that are committed (`VICTORY_MAP_LEAN=0`: both every time, as
-/// before).
-///
-/// All of the title's streaming goes through one thread, which maps the
-/// pages of a batch and then submits it. Each call waits for the process's
-/// one address-space lock, behind the guards' and the driver's: 200 to 400
-/// us a page in the world against 10 in a menu, 2 to 4 s of every 5 s of
-/// that thread (runs stream-1 and -2; all six stacks taken of it in the
-/// opening were in these calls), so that models came as fast as their pages
-/// could be mapped. A page took up to four calls (unmap, split, map,
-/// commit), twice: the title maps a page into its pool and then has the GPU
-/// map it into its tiled heap.
-fn lean() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MAP_LEAN").is_none_or(|v| v != "0"));
-    *ON
-}
+// A mapping change asks the host only for what it needs: no split of a
+// placeholder that is already the view's own, no commit of section pages
+// that are committed.
+//
+// All of the title's streaming goes through one thread, which maps the
+// pages of a batch and then submits it. Each call waits for the process's
+// one address-space lock, behind the guards' and the driver's: 200 to 400
+// us a page in the world against 10 in a menu, 2 to 4 s of every 5 s of
+// that thread (runs stream-1 and -2; all six stacks taken of it in the
+// opening were in these calls), so that models came as fast as their pages
+// could be mapped. A page took up to four calls (unmap, split, map,
+// commit), twice: the title maps a page into its pool and then has the GPU
+// map it into its tiled heap.
 
 /// The title's streaming thread runs below normal priority, as do sixteen
 /// workers of ours when pipelines are made; on the console nothing else
 /// wants its core. Called where that thread maps and submits: lifts a
-/// thread that is below normal to above it (`VICTORY_STREAM_PRIORITY=0`:
-/// left as the title set it).
+/// thread that is below normal to above it.
 pub(crate) fn lift_thread() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
-    static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("VICTORY_STREAM_PRIORITY").is_none_or(|v| v != "0"));
-    if !*ON {
-        return;
-    }
     // SAFETY: plain calls on this thread.
     unsafe {
         let thread = GetCurrentThread();
@@ -1183,13 +1065,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
-    let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
     let mut physical = physical();
-    if let Some(costed) = &mut costed {
-        costed.waited = costed.started.elapsed().as_nanos() as u64;
-    }
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
@@ -1274,7 +1152,6 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
-    let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
@@ -1297,7 +1174,6 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
-    let _costed = Costed::begin(None);
     lift_thread();
     if side_by_side() <= 1 {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
@@ -1344,12 +1220,8 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
     let mut at = 0;
     while at < wanted.len() {
         let _busy = Busy::begin();
-        let mut costed = Costed::begin(None);
         let mut ops: Vec<Op> = Vec::new();
         let mut physical = physical();
-        if let Some(costed) = &mut costed {
-            costed.waited = costed.started.elapsed().as_nanos() as u64;
-        }
         {
             let table = page_table();
             let mut touched = std::collections::HashSet::new();
@@ -1365,9 +1237,6 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
                 ops.push(Op::new(to, slice));
                 at += 1;
             }
-        }
-        if let Some(costed) = &mut costed {
-            costed.pages = Some(ops.len());
         }
         let _changing = victory_gpu::title_memory_remapping();
         ok &= change(&mut physical, ops);
@@ -1492,13 +1361,13 @@ impl Op {
     fn run(&self) -> bool {
         if self.had {
             // SAFETY: a view we mapped; it becomes a placeholder again.
-            let gone = counted(Call::Unmap, || unsafe {
+            let gone = unsafe {
                 UnmapViewOfFile2(
                     GetCurrentProcess(),
                     MEMORY_MAPPED_VIEW_ADDRESS { Value: self.at as *mut c_void },
                     MEM_PRESERVE_PLACEHOLDER,
                 )
-            });
+            };
             if gone == 0 {
                 return false;
             }
@@ -1546,7 +1415,7 @@ fn change(physical: &mut Physical, ops: Vec<Op>) -> bool {
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
-                (op.had, op.own) = (true, lean());
+                (op.had, op.own) = (true, true);
             }
             // Part of a larger view.
             Some(_) => {
@@ -1557,7 +1426,7 @@ fn change(physical: &mut Physical, ops: Vec<Op>) -> bool {
         if op.had {
             continue;
         }
-        op.own = physical.holes.remove(&op.at) == Some(PAGE) && lean();
+        op.own = physical.holes.remove(&op.at) == Some(PAGE);
         if op.slice.is_some() && !op.own {
             // Cut out of a larger placeholder here, not side by side: a
             // thread that maps a piece while others cut the same one can
@@ -1713,7 +1582,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             return false;
         }
     } else {
-        let own = physical.holes.remove(&base) == Some(len) && lean();
+        let own = physical.holes.remove(&base) == Some(len);
         if !show(base, len, &slice, own) {
             return false;
         }
@@ -1731,7 +1600,7 @@ fn show_native(base: usize, len: usize, slice: &Slice) -> bool {
         return false;
     };
     victory_gpu::native::note_file(slice.section.handle as usize, fd);
-    let ok = counted(Call::Map, || victory_gpu::native::map(base, len, fd, (slice.index * PAGE) as u64));
+    let ok = victory_gpu::native::map(base, len, fd, (slice.index * PAGE) as u64);
     if !ok {
         tracing::warn!(len, "mapping physical pages natively failed");
     }
@@ -1756,13 +1625,13 @@ fn note_view(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
 /// harmlessly when the range is the whole placeholder).
 fn split(base: usize, len: usize) {
     // SAFETY: acts only on a placeholder.
-    counted(Call::Split, || unsafe {
+    unsafe {
         VirtualFree(
             base as *mut c_void,
             len,
             MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
         )
-    });
+    };
 }
 
 /// The system calls of [`map`]; `own`: the placeholder at `base` is `len`
@@ -1770,7 +1639,7 @@ fn split(base: usize, len: usize) {
 fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
-        counted(Call::Map, || unsafe {
+        unsafe {
             MapViewOfFile3(
                 slice.section.handle,
                 GetCurrentProcess(),
@@ -1782,7 +1651,7 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
                 std::ptr::null_mut(),
                 0,
             )
-        })
+        }
     };
     let mut view = if own { map_view() } else { MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() } };
     if view.Value as usize != base {
@@ -1903,7 +1772,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         // noted again as views of its own.
         if victory_gpu::native::is_native_view(at) {
             let (from, to) = (at.max(base), (at + size).min(end));
-            let ok = counted(Call::Unmap, || victory_gpu::native::unmap(at, size, from, to));
+            let ok = victory_gpu::native::unmap(at, size, from, to);
             if !ok {
                 // Still mapped as a whole: noted so again.
                 tracing::warn!(len = to - from, "unmapping physical pages natively failed");
@@ -1920,7 +1789,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             continue;
         }
         // SAFETY: a view we mapped; it becomes a placeholder again.
-        let gone = counted(Call::Unmap, || unsafe {
+        let gone = unsafe {
             UnmapViewOfFile2(
                 GetCurrentProcess(),
                 MEMORY_MAPPED_VIEW_ADDRESS {
@@ -1928,7 +1797,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 },
                 MEM_PRESERVE_PLACEHOLDER,
             )
-        });
+        };
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
