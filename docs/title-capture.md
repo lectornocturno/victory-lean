@@ -64,6 +64,7 @@ Reader: `victory_gpu::tcapture::read` (`victory_hle::tcapture::read`): `open(dir
 | 7 WRITES | call_seq u64, thread u32, window u32, frame u32, why u8 (1 submit, 2 CPU fence signal), n u32, (address u64, len u32, bytes)[] | title memory that changed since the last point, whole 4 KiB pages; apply before call `call_seq` |
 | 9 CARD | call_seq u64, thread u32, window u32, frame u32, n u32, (address u64, len u64)[] | title memory the old core put card results into since the last point (landings, copies back), before that point's WRITES: WRITES pages overlapping it hold the recorded card's results |
 | 10 UPLOAD | call_seq u64, thread u32, window u32, frame u32, n u32, (alloc_seq u64, address u64, len u32, bytes)[] | upload blocks (`AllocateUploadX`: core memory outside title memory) the title wrote since the last point, each whole; `alloc_seq` = the `AllocateUploadX` call, `address` = its recorded result; write into the player's block before `call_seq` |
+| 11 OPEN | window u32, n u32, (list u64, state u8 (1 open, 2 closed, 3 incomplete), reset_seq u64)[] | right after MARK start: lists whose pre-roll calls the player replays first, from `reset_seq` on |
 | 8 SLOTS | call_seq u64, thread u32, window u32, frame u32, n u32, slot records | descriptor slots changed by title CPU code, decoded; write before `call_seq` |
 
 Slot record (`slot.rs`): handle u64, kind u8, payload: 1 CBV (address u64, size u32), 2 SRV (resource u64, has u8, desc
@@ -73,6 +74,12 @@ u32[10]), 3 UAV (resource, counter u64, has, desc u32[10]), 4 sampler u32[13], 5
 
 Cost (house, M, `p1/m2/house1`): start image 7.8 GB (12.1 GB spanned, zero pages skipped), 3.6 s stall; each point
 hashes all of it (~0.57 s, 13-17 s per frame), so windows are slow but complete; CPU writes ~320-365 MB per frame.
+Pre-roll: `go` starts a pre-roll at the next present; the frame after it is recorded whole (calls flagged
+`FLAG_PREROLL` = 32, journal-class calls and freeing releases stay unflagged journal calls), and the window (image,
+MARK start, OPEN) begins at the pre-roll's present. Lists begun in that frame and not submitted by then are named in
+OPEN; replay their pre-roll calls before the window's. Each window point holds every other title thread still
+(suspended where it runs title code or ntdll) from before the hashing until the submission is drained, so a point's
+WRITES are what the card reads; a watchdog lets them go after 4 s (60 s for the image).
 Outside windows the journal no longer has view writes (`Create*View`, samplers, `CopyDescriptors*`), `Map`, nor
 repeated `GetGPUAddressX` of one fence: the start image's slot table and fence table carry their state.
 
