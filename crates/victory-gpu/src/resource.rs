@@ -440,10 +440,7 @@ pub(crate) fn twin_plane_resource<'a>(
 /// or R8 for the stencil plane of a format that has one, with unordered
 /// access only. A format with a stencil plane gets a twin for its depth
 /// plane too, R16 for the console's 16-bit depth-stencil formats and R32
-/// otherwise. `VICTORY_DEPTH_TWINS=0` makes none (such views stay null),
-/// `VICTORY_DEPTH_TWINS=stencil` only those of formats with a stencil
-/// plane, `VICTORY_DEPTH_TWINS=nodepth` none for the depth planes of such
-/// formats.
+/// otherwise.
 #[cfg(windows)]
 fn twin_texture(
     desc: &ResourceDesc,
@@ -459,22 +456,12 @@ fn twin_texture(
     if desc.dimension == BUFFER || desc.flags & DEPTH_AND_UNORDERED != DEPTH_AND_UNORDERED {
         return None;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").is_none_or(|v| v != "0")) {
-        return None;
-    }
     // R32G8X24 and R24G8 typeless: depth with a stencil plane, whose twin
     // is R8 typeless.
     const WITH_STENCIL: [u32; 2] = [19, 44];
     const R8_TYPELESS: u32 = 60;
     let typeless = family(pc_format(desc.format));
     let stencil = WITH_STENCIL.contains(&typeless);
-    static STENCIL_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let stencil_only = *STENCIL_ONLY
-        .get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").is_some_and(|v| v == "stencil"));
-    if !stencil && stencil_only {
-        return None;
-    }
     if !(stencil || ONE_PLANE.contains(&typeless)) || desc.sample_count > 1 {
         TWINS[1].fetch_add(1, Relaxed);
         return None;
@@ -545,10 +532,7 @@ fn twin_texture(
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
     // 120), whose shaders write 16-bit steps, R32 typeless (39) otherwise.
-    static NO_PLANE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let no_plane = *NO_PLANE
-        .get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").is_some_and(|v| v == "nodepth"));
-    let plane = if stencil && !no_plane {
+    let plane = if stencil {
         d.format = if (118..=120).contains(&desc.format) {
             53
         } else {
@@ -1296,11 +1280,8 @@ pub(crate) fn holds_view(this: This, first: u32) -> bool {
     }
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else { return false };
-    // (A copy made smaller holds every view: views of it are rebased.
-    // `VICTORY_ROOM_HOLD_REDUCED=0`: not, as the first version; for comparing.)
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let reduced = host.reduced && !*OFF.get_or_init(|| std::env::var_os("VICTORY_ROOM_HOLD_REDUCED").is_some_and(|v| v == "0"));
-    reduced || !held_only() || !r.host.placed.load(Relaxed) || host.base == 0 || host.base <= base_level(&r.desc, first)
+    // (A copy made smaller holds every view: views of it are rebased.)
+    host.reduced || !held_only() || !r.host.placed.load(Relaxed) || host.base == 0 || host.base <= base_level(&r.desc, first)
 }
 
 /// Since the start: textures made smaller ([`room_on`]), the levels left
@@ -1410,12 +1391,7 @@ pub(crate) struct ReduceScope;
 #[cfg(windows)]
 impl Drop for ReduceScope {
     fn drop(&mut self) {
-        // (`VICTORY_ROOM_SCOPE=0`: kept to the next slot's room test, as the
-        // first version did; for comparing.)
-        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*KEEP.get_or_init(|| std::env::var_os("VICTORY_ROOM_SCOPE").is_some_and(|v| v == "0")) {
-            REDUCE.set((0, 0));
-        }
+        REDUCE.set((0, 0));
     }
 }
 
@@ -1450,10 +1426,6 @@ pub(crate) fn room_cut(this: This, shares: Option<(u64, u64)>) -> Option<u32> {
         return None;
     }
     let r = resource(this);
-    // (`VICTORY_ROOM_CAP_RAW=1`: the size by the plain share too, as the
-    // first version did; for comparing the two.)
-    static RAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let share = if *RAW.get_or_init(|| std::env::var_os("VICTORY_ROOM_CAP_RAW").is_some_and(|v| v == "1")) { raw } else { share };
     let cap = match share {
         0..95 => 1024,
         95..98 => 512,
@@ -1696,8 +1668,6 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// one layer were found at first, and the programs behind the others read
 /// the title's unwritten memory - the sky light cache's second stage wrote
 /// all zeros from a first stage that held light (run 88).
-/// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
-/// of one level and one layer, as at first.
 /// Whether `this` is a texture the title placed in memory it fills (the
 /// kind [`alias_of`] looks at; `crate::cast`).
 #[cfg(windows)]
@@ -1713,22 +1683,15 @@ pub(crate) fn placed_filled(this: This) -> bool {
 #[cfg(windows)]
 pub(crate) fn alias_of(this: This) -> Option<This> {
     use std::sync::atomic::Ordering::Relaxed;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if this.is_null()
-        || !*ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "0"))
-    {
+    if this.is_null() {
         return None;
     }
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole =
-        *WHOLE.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "1"));
     let r = resource(this);
     // A level count of 0 asks for a full chain: not counted here.
     let one = |d: &ResourceDesc| {
         d.dimension != BUFFER
             && d.mip_levels >= 1
             && d.depth_or_array_size >= 1
-            && (whole || (d.mip_levels == 1 && d.depth_or_array_size == 1))
             && d.sample_count <= 1
     };
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
@@ -1775,15 +1738,6 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     same.then_some(other)
 }
 
-/// Whether host copies are made on first use. On by default;
-/// `VICTORY_LAZY_TEXTURES=0` makes each when the title creates its texture,
-/// as before.
-#[cfg(windows)]
-fn lazy() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TEXTURES").is_none_or(|v| v != "0"))
-}
-
 /// Whether a texture described by `desc` takes its contents from title
 /// memory: one the host neither renders to nor writes (no target, depth or
 /// unordered access flag). Its host copy can be made again from that
@@ -1805,7 +1759,7 @@ pub(crate) fn title_fills(this: This) -> bool {
 /// (`crate::descriptor::make_waiting`).
 #[cfg(windows)]
 pub(crate) fn host_waits(this: This) -> bool {
-    if this.is_null() || !lazy() {
+    if this.is_null() {
         return false;
     }
     let r = resource(this);
@@ -2009,24 +1963,15 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
 /// memory in use by this process is under nine tenths of the budget the system
-/// gives it ([`room_percent`] says another share; `VICTORY_TEXTURE_BUDGET_MB`
-/// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
-/// which ended runs 20 and 24.
+/// gives it ([`ROOM_PERCENT`]). Past the budget the system moves the card's
+/// memory into the PC's, which ended runs 20 and 24.
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
-    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
-    });
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    if let Some(limit) = limit {
-        return filled < limit;
-    }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
         return true;
@@ -2038,7 +1983,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // used.
         Some([budget, used, ..]) => {
             used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+                < budget / 100 * ROOM_PERCENT
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -2076,8 +2021,7 @@ pub(crate) fn targets_room_kept() -> u64 {
     most.saturating_sub(targets)
 }
 
-/// [`room_share`], and the plain share of the budget in use (with
-/// `VICTORY_TEXTURE_BUDGET_MB` set, its share stands for both).
+/// [`room_share`], and the plain share of the budget in use.
 #[cfg(windows)]
 pub(crate) fn room_shares(memory: Option<[u64; 4]>) -> Option<(u64, u64)> {
     let share = room_share(memory)?;
@@ -2088,19 +2032,9 @@ pub(crate) fn room_shares(memory: Option<[u64; 4]>) -> Option<(u64, u64)> {
 /// The share of the room [`room`] measures, in percent: what is in use of
 /// the card's budget counted as `room` counts it (less what our own blocks
 /// have free, with the room kept for targets and title buffer copies not
-/// made yet), or the bytes of the copies against `VICTORY_TEXTURE_BUDGET_MB`
-/// when that is set. `None` without a budget.
+/// made yet). `None` without a budget.
 #[cfg(windows)]
 pub(crate) fn room_share(memory: Option<[u64; 4]>) -> Option<u64> {
-    use std::sync::atomic::Ordering::Relaxed;
-    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok().and_then(|mb| mb.trim().parse::<u64>().ok()).map(|mb| mb << 20)
-    });
-    if let Some(limit) = limit {
-        let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-        return Some(filled * 100 / limit.max(1));
-    }
     let [budget, used, ..] = memory?;
     let used = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
     Some(used * 100 / budget.max(1))
@@ -2125,34 +2059,25 @@ pub(crate) fn room_lately() -> bool {
 }
 
 /// The share of the card's budget, in percent, up to which host copies of
-/// textures picked by index are made ([`room`]): 90 unless
-/// `VICTORY_TEXTURE_ROOM_PERCENT` says another (50 to 97). At 90 about a
-/// tenth of the budget, 1,020 MB of 10,200, stays unused while thousands of
-/// textures wait (runs 170-174); the card copies of title buffers from
-/// 1 MiB up take 449 MB more of the card than before (941 against 492),
-/// and 94 gives the textures about that much back.
+/// textures picked by index are made ([`room`]). At 90 about a tenth of the
+/// budget, 1,020 MB of 10,200, stays unused while thousands of textures
+/// wait (runs 170-174); the card copies of title buffers from 1 MiB up take
+/// 449 MB more of the card than before (941 against 492), and 94 gives the
+/// textures about that much back.
 #[cfg(windows)]
-fn room_percent() -> u64 {
-    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *PERCENT.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |percent| percent.clamp(50, 97))
-    })
-}
+const ROOM_PERCENT: u64 = 90;
 
 /// For the card accounting line ([`card_accounting`]): the title texture
 /// made for a view of memory at `address` with the resource description
 /// `desc`, if there is one ([`texture_at`] makes it; this does not).
 #[cfg(windows)]
 pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
-    // Without the filler words and with them: whichever `texture_at` keeps.
+    // Without the filler words, as `texture_at` keeps them.
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
     let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
+    map.get(&(address, key)).map(|&r| r as This)
 }
 
 /// For the card accounting line: whether title texture `this` has a host
@@ -2381,15 +2306,10 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// makes the list or the slot hold it) is protected by that idle time alone.
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
-/// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
-        return;
-    }
     // Copies replaced by ones with more levels, as any let go.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2402,17 +2322,14 @@ pub(crate) fn let_go_idle() {
         }
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
-    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let keep = *KEEP
-        .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
+        Some([budget, used, ..]) => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
             crate::host::vram_keep(budget, used)
         }
-        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+        None => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
@@ -2432,15 +2349,12 @@ pub(crate) fn let_go_idle() {
         by_age.sort_unstable();
     }
     // Without one, while textures are kept for minutes, a part of them at
-    // each look, the next one at the next: a play has over 100,000
-    // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
+    // each look, the next one at the next: a play has over 100,000.
     const PART: usize = 8192;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let part = if most != u64::MAX {
         0
-    } else if whole || idle_ms < 60_000 {
+    } else if idle_ms < 60_000 {
         usize::MAX
     } else {
         PART
@@ -3105,9 +3019,6 @@ fn hand_out_resource(
                 .insert(resource.data() as u64, at);
             crate::cast::target_moved(resource.data() as u64);
         }
-        if !lazy() {
-            let _ = hosted(at as This, true);
-        }
     }
     #[cfg(windows)]
     if desc.dimension == BUFFER {
@@ -3433,14 +3344,10 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // its stack held, and two views of one texture that differed only in
     // them each got a resource and a host copy of their own, on a card
     // that fills at world entry. They are not part of what a texture is.
-    // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
-    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let raw = *desc;
     let mut key = *desc;
-    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
-        key[1] = 0;
-        key[13] = 0;
-    }
+    key[1] = 0;
+    key[13] = 0;
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
@@ -4206,9 +4113,7 @@ mod tests {
     /// a colour twin, and the host copies one into the other, both ways: a
     /// pattern put into the twin is copied to the depth texture, the twin
     /// is overwritten with zeros, and the pattern comes back from the depth
-    /// texture. A copy the host does not allow ends the test (with the
-    /// debug layer's message under `VICTORY_D3D12_DEBUG=1` in a diagnostics
-    /// build).
+    /// texture. A copy the host does not allow ends the test.
     #[cfg(windows)]
     #[test]
     fn a_depth_texture_and_its_twin_copy_into_each_other() {
