@@ -221,7 +221,28 @@ impl Card {
         let mirror = mirror.ok_or("no mirror")?;
         // SAFETY: a buffer.
         let mirror_va = unsafe { mirror.GetGPUVirtualAddress() };
-        let ring_res = committed(device, D3D12_HEAP_TYPE_UPLOAD, RING_BYTES, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        // The ring lives in card memory (a `GPU_UPLOAD` heap) unless
+        // `VICTORY_RING=upload`: game runs set vkd3d-proton's `no_upload_hvv`,
+        // which puts ordinary upload heaps in PC memory, and copies out of
+        // those ran at ~3.4 GB/s in the house (20 MB a frame = 6 ms of card
+        // time; harness `scatter`: 63 GB/s from `GPU_UPLOAD` either way). If
+        // the card refuses it, the ordinary upload heap serves, said loudly.
+        let want_card = !std::env::var("VICTORY_RING").is_ok_and(|v| v == "upload");
+        let in_card = want_card.then(|| committed(device, D3D12_HEAP_TYPE_GPU_UPLOAD, RING_BYTES, D3D12_RESOURCE_STATE_COMMON));
+        let ring_res = match in_card {
+            Some(Ok(r)) => {
+                tracing::info!(mib = RING_BYTES >> 20, "mirror: the upload ring is in card memory (GPU_UPLOAD)");
+                r
+            }
+            other => {
+                if let Some(Err(e)) = other {
+                    tracing::error!(error = e, "mirror: no GPU_UPLOAD ring; it stays an ordinary upload heap (page copies cross the bus)");
+                } else {
+                    tracing::info!("mirror: the upload ring is an ordinary upload heap (VICTORY_RING=upload)");
+                }
+                committed(device, D3D12_HEAP_TYPE_UPLOAD, RING_BYTES, D3D12_RESOURCE_STATE_GENERIC_READ)?
+            }
+        };
         let ring_ptr = map(&ring_res)?;
         let rb_res = committed(device, D3D12_HEAP_TYPE_READBACK, READBACK_BYTES, D3D12_RESOURCE_STATE_COPY_DEST)?;
         let rb_ptr = map(&rb_res)?;
