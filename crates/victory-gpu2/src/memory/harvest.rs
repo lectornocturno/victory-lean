@@ -527,10 +527,22 @@ impl Spine {
                         *tiles.entry(p / TILE * TILE).or_default() |= 1 << ((p % TILE) / PAGE);
                     }
                 } else {
-                    whole_unwatched += len / TILE;
+                    // Write watching cannot see this range. Tiles that show a
+                    // view's page are the guards' (step 2: a write faults and
+                    // marks the page dirty; mapped memory cannot be
+                    // write-watched at all), so they are left to them; only
+                    // the rest goes up whole. (Before, a 194 MB mapped range
+                    // at the house went up whole at every harvest: ~2,960
+                    // tiles, 4-6 GB a frame.)
                     os.unwatched(at as usize, len as usize);
+                    let p = self.physical();
                     for k in 0..len / TILE {
-                        tiles.insert(at + k * TILE, WHOLE);
+                        let t = at + k * TILE;
+                        if p.page_at(t as usize).is_some() {
+                            continue;
+                        }
+                        whole_unwatched += 1;
+                        tiles.insert(t, WHOLE);
                     }
                 }
             }
@@ -777,6 +789,8 @@ pub(crate) mod tests {
         pub mem: HashMap<u64, Vec<u8>>,
         pub watched: HashSet<u64>,
         pub readonly: HashSet<usize>,
+        /// Ranges write watching fails for (mapped memory).
+        pub unwatchable: Vec<(u64, u64)>,
     }
 
     impl FakeOs {
@@ -803,6 +817,9 @@ pub(crate) mod tests {
     impl Os for FakeOs {
         fn write_watch(&mut self, at: usize, len: usize, out: &mut Vec<usize>) -> bool {
             let (a, b) = (at as u64, (at + len) as u64);
+            if self.unwatchable.iter().any(|&(u0, u1)| u0 < b && a < u1) {
+                return false;
+            }
             let hit: Vec<u64> = self.watched.iter().copied().filter(|p| (a..b).contains(p)).collect();
             for p in hit {
                 self.watched.remove(&p);
@@ -845,6 +862,32 @@ pub(crate) mod tests {
         assert_eq!(plan.runs, vec![PageRun { address: 0x100_0000, tiles: 1 }]);
         let again = s.harvest(2, &mut os, &ring, &mut mem, || false);
         assert!(again.copies.is_empty(), "reset by the first");
+    }
+
+    /// A watched region write watching cannot see (mapped memory): tiles
+    /// that show a view's page are left to the guards (only a write fault
+    /// sends them); the rest go up whole every time.
+    #[test]
+    fn an_unwatchable_range_leaves_view_tiles_to_the_guards() {
+        let (s, mut os, ring, mut mem) = setup();
+        let base = 0x100_0000u64;
+        s.dir.add(base, 3 * TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 3);
+        os.unwatchable.push((base, base + 3 * TILE));
+        // Tiles 0 and 1 show pages of a section; tile 2 shows none.
+        s.physical().view(base as usize, 2 * TILE as usize, 7, 0);
+        let first = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        let _ = first; // the views' first harvest sends them (newly shown)
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        let sent: Vec<u64> = p.copies.iter().map(|c| c.mirror).collect();
+        assert_eq!(sent, vec![2 * TILE], "only the tile no view shows goes up whole: {sent:?}");
+        assert_eq!(p.whole_unwatched, 1);
+        // A guarded view page the title writes goes up through its fault.
+        assert!(s.physical().write_fault(base as usize + 100, &mut os));
+        let p = s.harvest(3, &mut os, &ring, &mut mem, || false);
+        let mut sent: Vec<u64> = p.copies.iter().map(|c| c.mirror).collect();
+        sent.sort_unstable();
+        assert_eq!(sent, vec![0, 2 * TILE], "{sent:?}");
     }
 
     #[test]
