@@ -108,6 +108,12 @@ pub const TABLE_BYTES: u64 = WINDOW_TILES * 4;
 const ROW_GROUPS: u32 = 1024;
 
 /// The slots of `R`: handed out in order, never given back.
+///
+/// shortcut: a slot stays with its card tile for good (a card tile is never
+/// un-told, also when its memory is freed), so `R` only fills. A tile that
+/// finds it full ([`TileRef::whole_send`] gives None) has no slot and falls
+/// back to the whole-range readback at every harvest that names it (ledger:
+/// `Slots`; said loudly once, counted `rb_noref_bytes` and `ref_no_room`).
 #[derive(Debug)]
 pub struct Slots {
     count: u32,
@@ -371,6 +377,11 @@ pub fn out_bytes(cap: u32) -> u64 {
 /// the blocks it left are all still different in `R`, their ranges are
 /// carried into the next set, and that set's compare takes everything left
 /// in one go, not a cap at a time.
+///
+/// shortcut: the copy to staging is fixed by the cap, whatever is found, so
+/// one burst makes every harvest of the next 64 copy twice its size; and a
+/// find over the cap overflows: its results land a harvest later
+/// (`narrow::land_set`; ledger: `Caps`).
 #[derive(Debug)]
 pub struct Caps {
     recent: VecDeque<u32>,
@@ -685,6 +696,9 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 
     /// The variant a pass starts with: `VICTORY_COMPARE_SHADER` (0 to 4),
     /// else 0 (the one the harness proof passed with first).
+    ///
+    /// shortcut: all five are compiled into the pass at init and kept until
+    /// a run names the one to keep (ledger: `first_variant`).
     fn first_variant() -> usize {
         std::env::var("VICTORY_COMPARE_SHADER").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v < VARIANTS.len()).unwrap_or(0)
     }

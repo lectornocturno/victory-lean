@@ -26,7 +26,9 @@
 //!   the out buffer took (an **overflow**), the blocks not taken stayed
 //!   different in the reference: the set's ranges are carried, the next
 //!   harvest compares them again and its cap is at least what the card
-//!   reported, so their results land one harvest later (shortcut, ledger).
+//!   reported. shortcut: the results in the blocks not taken land a harvest
+//!   later (or later still, a ceiling at a time, when more differ than the
+//!   out buffer holds; ledger: `land_set`).
 //! - **`through`.** The readback list of harvest `H` (numbered by the first
 //!   epoch it serves) runs after the sync lists of every harvest numbered
 //!   below `H`: the line sends harvests' card work in epoch order, oldest
@@ -245,7 +247,8 @@ pub(crate) fn land_set(s: &Spine, set: &compare::Set, out: &[u8], after: u64, st
     let lost = |why: &str| {
         for &(a, len) in &set.ranges {
             // resend: the reference took these blocks' card results and the
-            // buffer that should name them cannot be trusted.
+            // buffer that should name them cannot be trusted. shortcut: the
+            // card results on the set's tiles are lost (ledger: guards).
             s.resend(a, len, Src::CompareLost);
         }
         tracing::error!(why, ranges = set.ranges.len(), bytes = set.ranges.iter().map(|r| r.1).sum::<u64>(), "readback: a compare's out buffer cannot be trusted; the card results it took are lost and its ranges go up whole from title memory");

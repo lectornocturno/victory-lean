@@ -114,6 +114,10 @@ pub struct Card {
 
 /// The size of the compare's reference: `VICTORY_REF_MB` (64 to 1024;
 /// default 1024).
+///
+/// shortcut: at most 1 GiB (16,384 slots, never given back: `compare::Slots`),
+/// and card memory committed beside the mirror's room, not counted in it
+/// (ledger: `ref_bytes`; said at init).
 fn ref_bytes() -> u64 {
     let mb = std::env::var("VICTORY_REF_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024).clamp(64, 1024);
     mb << 20
@@ -136,10 +140,10 @@ fn cap_blocks() -> u32 {
 /// `Some(true)` through root views (`root`).
 fn scatter_asked() -> Option<bool> {
     match std::env::var("VICTORY_SCATTER").as_deref() {
-        // On by default since 2.8b (for the PM to confirm): with list
-        // translation on, one copy a run is 0.5-1.8 M copy commands a frame
-        // at the house; the pass brings that to hundreds (run s28b-r9-on1).
-        // `0` gives the copies back.
+        // shortcut: on by default since 2.8b (for the PM to confirm; ledger:
+        // `scatter_asked`): with list translation on, one copy a run is
+        // 0.5-1.8 M copy commands a frame at the house; the pass brings
+        // that to hundreds (run s28b-r9-on1). `0` gives the copies back.
         Ok("1") | Err(_) => Some(false),
         Ok("root") => Some(true),
         Ok("" | "0") => None,
@@ -529,6 +533,11 @@ impl Card {
 
     /// Whether `VICTORY_COMPARE` asks for the card-side compare: `1` (off
     /// by default until its harness proofs and a house run have passed).
+    ///
+    /// shortcut: built and off by default; on, it is a find pass the PM
+    /// approved (`find_passes` counts it) and costs 13 ms of card time a
+    /// frame at the house against 3 ms for all our passes (ledger:
+    /// `Card::compare_asked`; the default is the PM's).
     pub fn compare_asked() -> bool {
         std::env::var("VICTORY_COMPARE").is_ok_and(|v| v.trim() == "1")
     }
@@ -973,6 +982,10 @@ impl Card {
                 // each as it is used (`compare::Pass::before`).
                 cmp.before(&list)?;
                 stamp(1);
+                // shortcut: a set the pass refuses (a guard) fails the
+                // whole list, so the harvest's whole-range entries are
+                // carried with it, at every harvest while it lasts (ledger:
+                // guards).
                 cmp.record(&list, views, self.ring_address(*ring_at), set)?;
                 cmp.after_compares(&list)?;
                 stamp(2);
@@ -1133,8 +1146,9 @@ impl Card {
                     // The destination cannot be bound (no region there, or
                     // the mirror's room is used up): a CPU copy at the
                     // landing, from title memory, as when neither side is
-                    // mirrored. Exact unless the card wrote the source and
-                    // those results have not landed by then: said loudly.
+                    // mirrored. shortcut: exact unless the card wrote the
+                    // source and those results have not landed by then
+                    // (ledger: `record_copy`); said loudly.
                     add(N::CopyCpuFallback, 1);
                     add(N::CopyCpuFallbackBytes, len);
                     static T: Rare = Rare::new();
