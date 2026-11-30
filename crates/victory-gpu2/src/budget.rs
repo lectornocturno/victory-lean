@@ -158,9 +158,18 @@ pub fn total(counter: Counter) -> u64 {
 
 /// What the line shows for one interval, given the totals now and at the
 /// interval's start, the frames in it and the seconds since the start.
-fn line(now: &[u64; COUNT], before: &[u64; COUNT], frames: u64, new_frames: u64, secs: u64, missing: u64) -> String {
+fn line(
+    now: &[u64; COUNT],
+    before: &[u64; COUNT],
+    frames: u64,
+    new_frames: u64,
+    secs: u64,
+    missing: u64,
+    constants: Option<crate::constants::Constants>,
+) -> String {
     use std::fmt::Write as _;
-    let mut s = format!("new core budget: t {secs} s, frames {frames} (+{new_frames}) | per frame:");
+    let mut s = format!("new core budget: t {secs} s, frames {frames} (+{new_frames}) | {}", constants_shown(constants));
+    s.push_str(" | per frame:");
     let per = new_frames.max(1) as f64;
     let shown = |s: &mut String, name: &str, unit: Unit, v: f64| {
         let _ = match unit {
@@ -196,6 +205,16 @@ fn line(now: &[u64; COUNT], before: &[u64; COUNT], frames: u64, new_frames: u64,
     s
 }
 
+/// How constants are read (`crate::constants`), loud when it is the fallback.
+fn constants_shown(constants: Option<crate::constants::Constants>) -> &'static str {
+    use crate::constants::Constants;
+    match constants {
+        Some(Constants::OffSpecCbv) => "constants cbv",
+        Some(Constants::Raw) => "constants RAW (FALLBACK: off-spec CBVs failed the probe; slower, picture changed on capture C)",
+        None => "constants undecided",
+    }
+}
+
 fn snapshot() -> [u64; COUNT] {
     std::array::from_fn(|i| TOTALS[i].load(Relaxed))
 }
@@ -218,7 +237,15 @@ pub(crate) fn start() {
                 tracing::info!(
                     target: "budget",
                     "{}",
-                    line(&now, &before, frames, frames.saturating_sub(frames_before), began.elapsed().as_secs(), missing)
+                    line(
+                        &now,
+                        &before,
+                        frames,
+                        frames.saturating_sub(frames_before),
+                        began.elapsed().as_secs(),
+                        missing,
+                        crate::constants::chosen()
+                    )
                 );
                 (before, frames_before) = (now, frames);
             }
@@ -237,11 +264,21 @@ mod tests {
     #[test]
     fn every_counter_is_on_the_line() {
         let zero = [0; COUNT];
-        let l = line(&zero, &zero, 0, 0, 0, 0);
+        let l = line(&zero, &zero, 0, 0, 0, 0, None);
         for (_, name, _, _) in SHOWN {
             assert!(l.contains(&format!(" {name} ")), "{name} missing from {l}");
         }
         assert!(l.contains("missing_calls 0"));
+    }
+
+    /// The constants path is on every line, and the fallback says so loudly.
+    #[test]
+    fn the_constants_path_is_on_the_line() {
+        use crate::constants::Constants;
+        let zero = [0; COUNT];
+        assert!(line(&zero, &zero, 0, 0, 0, 0, Some(Constants::OffSpecCbv)).contains("| constants cbv |"));
+        assert!(line(&zero, &zero, 0, 0, 0, 0, Some(Constants::Raw)).contains("constants RAW (FALLBACK"));
+        assert!(line(&zero, &zero, 0, 0, 0, 0, None).contains("constants undecided"));
     }
 
     /// Budgets are per frame over the interval; invariants are totals.
@@ -253,7 +290,7 @@ mod tests {
         before[Counter::SubmitNs as usize] = 0;
         now[Counter::SyncPoints as usize] = 5;
         before[Counter::SyncPoints as usize] = 4;
-        let l = line(&now, &before, 60, 10, 2, 0);
+        let l = line(&now, &before, 60, 10, 2, 0, None);
         assert!(l.contains("submit_ms 3.00"), "{l}");
         assert!(l.contains("sync_points 5"), "{l}");
         assert!(l.contains("frames 60 (+10)"), "{l}");
