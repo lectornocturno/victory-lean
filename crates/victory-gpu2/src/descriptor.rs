@@ -220,6 +220,13 @@ pub(crate) struct DiffWorker;
 
 impl crate::memory::DirtySubscriber for DiffWorker {
     fn dirty(&self, epoch: crate::memory::HarvestEpoch, runs: &[crate::memory::PageRun], into: &mut crate::memory::CardWork) {
+        // (No parts given: every tile whole.)
+        self.dirty_parts(epoch, runs, &crate::memory::TileParts::whole(runs), into);
+    }
+
+    /// The sync of one harvest: only records with a byte in a dirty 4 KiB
+    /// part of a dirty tile are compared.
+    fn dirty_parts(&self, epoch: crate::memory::HarvestEpoch, runs: &[crate::memory::PageRun], parts: &[crate::memory::TileParts], into: &mut crate::memory::CardWork) {
         // Descriptor writes are CPU stores into the host heaps: no card work.
         let _ = (epoch, into);
         // What the batch pays: from here, on the harvest worker's clock, to
@@ -228,14 +235,14 @@ impl crate::memory::DirtySubscriber for DiffWorker {
         #[cfg(windows)]
         {
             let synced = heap::WRITTEN.load(std::sync::atomic::Ordering::Acquire);
-            if std::panic::catch_unwind(|| sync::sync(runs)).is_err() {
+            if std::panic::catch_unwind(|| sync::sync(runs, parts)).is_err() {
                 tracing::error!("descriptor sync panicked: slots of this harvest may be missing");
             }
             SYNCED.fetch_max(synced, std::sync::atomic::Ordering::AcqRel);
             line();
         }
         #[cfg(not(windows))]
-        let _ = runs;
+        let _ = (runs, parts);
     }
 }
 

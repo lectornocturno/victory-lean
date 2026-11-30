@@ -47,7 +47,7 @@ use std::sync::{Mutex, RwLock};
 use super::directory::{Directory, RegionKind};
 use super::instr::{self, By, Src};
 use super::physical::{Physical, Protect};
-use super::{PAGE, PageRun, TILE};
+use super::{PAGE, PageRun, TILE, TileParts};
 
 /// 4 KiB parts of a tile.
 const PARTS: u64 = TILE / PAGE;
@@ -99,6 +99,9 @@ pub(crate) struct Plan {
     /// copy).
     pub scatter: Vec<ScatterPiece>,
     pub runs: Vec<PageRun>,
+    /// The dirty 4 KiB parts of every tile of `runs`, in address order (for
+    /// the subscribers that look only at what was written).
+    pub parts: Vec<TileParts>,
     pub bytes: u64,
     /// Tiles looked at; of them diffed against "last sent".
     pub tiles: u64,
@@ -1171,7 +1174,8 @@ impl Spine {
         instr::plan(&plan.counts, plan.copies.len());
         // Tracked tiles that are not bound were never copied: they are
         // handed out here alone (for the subscribers).
-        plan.runs = runs_of(tiles.iter().filter(|&(&t, &m)| m != 0 && self.watched(t)).map(|(&t, _)| t));
+        plan.parts = tiles.iter().filter(|&(&t, &m)| m != 0 && self.watched(t)).map(|(&t, &m)| TileParts { address: t, mask: m }).collect();
+        plan.runs = runs_of(plan.parts.iter().map(|p| p.address));
         plan
     }
 
@@ -1782,8 +1786,26 @@ pub(crate) mod tests {
         assert_eq!(plan.copies, vec![SyncCopy { ring: 0, mirror: PAGE, len: PAGE }]);
         assert_eq!(mem[5000 - PAGE as usize..][..3], [1, 2, 3]);
         assert_eq!(plan.runs, vec![PageRun { address: 0x100_0000, tiles: 1 }]);
+        // The subscribers' parts: the one page written, of the one bound tile.
+        assert_eq!(plan.parts, vec![TileParts { address: 0x100_0000, mask: 1 << 1 }]);
         let again = s.harvest(2, &mut os, &ring, &mut mem, || false);
         assert!(again.copies.is_empty(), "reset by the first");
+        assert!(again.parts.is_empty() && again.runs.is_empty());
+        // Pages of two tiles, two parts apart in one; a write across a page boundary: both pages.
+        os.write(0x100_0000 + 2 * PAGE - 1, &[4, 5]);
+        os.write(0x100_0000 + 9 * PAGE + 7, &[6]);
+        os.write(0x100_0000 + TILE + 15 * PAGE, &[7]);
+        let plan = s.harvest(3, &mut os, &ring, &mut mem, || false);
+        assert_eq!(
+            plan.parts,
+            vec![TileParts { address: 0x100_0000, mask: 1 << 1 | 1 << 2 | 1 << 9 }, TileParts { address: 0x100_0000 + TILE, mask: 1 << 15 }]
+        );
+        assert_eq!(plan.runs, vec![PageRun { address: 0x100_0000, tiles: 2 }], "one entry of the parts a tile of the runs");
+        // A forced tile is whole, whatever was written of it.
+        s.force(0x100_0000, 1, Src::Other);
+        os.write(0x100_0000 + 100, &[8]);
+        let plan = s.harvest(4, &mut os, &ring, &mut mem, || false);
+        assert_eq!(plan.parts, vec![TileParts { address: 0x100_0000, mask: u16::MAX }]);
     }
 
     /// A watched region write watching cannot see (mapped memory): tiles
@@ -1833,6 +1855,8 @@ pub(crate) mod tests {
             p.runs,
             vec![PageRun { address: 0x100_0000, tiles: 1 }, PageRun { address: 0x100_0000 + 2 * TILE, tiles: 1 }]
         );
+        // A tracked tile's written pages, as a bound tile's.
+        assert_eq!(p.parts, vec![TileParts { address: 0x100_0000, mask: 1 }, TileParts { address: 0x100_0000 + 2 * TILE, mask: 1 }]);
         // Two asked, one let go: still tracked; both let go: not.
         let second = s.track(0x100_0000 + 2 * TILE, 16).unwrap();
         s.untrack(&first);

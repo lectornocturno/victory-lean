@@ -98,6 +98,43 @@ pub struct PageRun {
     pub tiles: u32,
 }
 
+/// The dirty 4 KiB parts of one dirty tile: bit `p` of `mask` says bytes
+/// `[p * 4096, (p + 1) * 4096)` of the tile at `address` may have been
+/// written since the harvest before (never 0; every bit set: the tile is
+/// taken whole, written or not: view memory, forced tiles, memory write
+/// watching cannot see).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileParts {
+    pub address: u64,
+    pub mask: u16,
+}
+
+impl TileParts {
+    /// Every tile of `runs`, whole.
+    pub fn whole(runs: &[PageRun]) -> Vec<TileParts> {
+        runs.iter().flat_map(|r| (0..u64::from(r.tiles)).map(move |k| TileParts { address: r.address + k * TILE, mask: u16::MAX })).collect()
+    }
+
+    /// The byte ranges of the tile's dirty parts, in order, joined where
+    /// they touch: `[from, to)` title addresses.
+    pub fn ranges(self) -> impl Iterator<Item = (u64, u64)> {
+        let mut p = 0;
+        std::iter::from_fn(move || {
+            while p < 16 && self.mask & (1 << p) == 0 {
+                p += 1;
+            }
+            if p >= 16 {
+                return None;
+            }
+            let first = p;
+            while p < 16 && self.mask & (1 << p) != 0 {
+                p += 1;
+            }
+            Some((self.address + first * PAGE, self.address + p * PAGE))
+        })
+    }
+}
+
 /// Which of the mirror's host buffers (opaque; 2.4 resolves it to the host
 /// resource when it records copies and views).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -158,6 +195,14 @@ pub struct Harvest {
 /// work for the runs it cares about to `into`.
 pub trait DirtySubscriber: Send + Sync {
     fn dirty(&self, epoch: HarvestEpoch, runs: &[PageRun], into: &mut CardWork);
+    /// [`dirty`](Self::dirty) with the dirty 4 KiB parts of every tile of
+    /// `runs` (`parts`: one entry a tile of the runs, in address order): for
+    /// a subscriber that looks only at what was written. What the harvest
+    /// calls; by default the parts are left out.
+    fn dirty_parts(&self, epoch: HarvestEpoch, runs: &[PageRun], parts: &[TileParts], into: &mut CardWork) {
+        let _ = parts;
+        self.dirty(epoch, runs, into);
+    }
     /// Batches up to harvest `epoch` have landed (the card work a
     /// subscriber added to them is done): its staging can come back.
     fn landed(&self, epoch: HarvestEpoch) {
@@ -488,6 +533,11 @@ fn harvest_now(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
 
 fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     let started = std::time::Instant::now();
+    // The dirty parts of the tiles of `out.runs` (the subscribers').
+    #[cfg(windows)]
+    let parts: Vec<TileParts>;
+    #[cfg(not(windows))]
+    let parts: Vec<TileParts> = Vec::new();
     #[cfg(not(windows))]
     let _ = (epoch, &taken);
     #[cfg(windows)]
@@ -551,6 +601,7 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             out.work.bytes += plan.bytes;
             stats(&plan);
             out.runs = plan.runs;
+            parts = plan.parts;
         } else {
             // No card side yet: nothing is bound, so nothing goes up; the
             // dirty state is still taken (guards, resets).
@@ -558,13 +609,14 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             let ring = Mutex::new(harvest::Ring::new(0));
             let plan = s.harvest(epoch, &mut os, &ring, &mut Vec::new(), || false);
             out.runs = plan.runs;
+            parts = plan.parts;
         }
     }
     crate::budget::add(crate::budget::Counter::Harvests, 1);
     let subscribers: Vec<&'static dyn DirtySubscriber> = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for (i, sub) in subscribers.into_iter().enumerate() {
         stage(10 + i as u64);
-        sub.dirty(out.epoch, &out.runs, &mut out.work);
+        sub.dirty_parts(out.epoch, &out.runs, &parts, &mut out.work);
     }
     let _ = started;
 }

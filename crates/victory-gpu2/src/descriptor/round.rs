@@ -460,15 +460,17 @@ impl KeyTable {
 }
 
 /// The records of a heap (`count` of them, `step` bytes each, the first at
-/// `start`) with a byte in any of the dirty `runs`: record index ranges
-/// `[first, end)`, in order, disjoint and not touching. Cut **by record
-/// index**: a record across a tile or page boundary is in exactly one range
-/// and is read from its first byte, wherever the heap starts.
-pub(crate) fn record_ranges(start: u64, step: u64, count: u32, runs: &[crate::memory::PageRun]) -> Vec<(u32, u32)> {
+/// `start`) with a byte in any dirty 4 KiB part of the dirty tiles `parts`:
+/// record index ranges `[first, end)`, in order, disjoint and not touching.
+/// Cut **by record index**: a record across a part or tile boundary is in
+/// exactly one range and is read from its first byte, wherever the heap
+/// starts (so a record with only its tail in a dirty part is compared
+/// whole, once).
+pub(crate) fn record_ranges(start: u64, step: u64, count: u32, parts: &[crate::memory::TileParts]) -> Vec<(u32, u32)> {
     let end = start + step * u64::from(count);
     let mut out: Vec<(u32, u32)> = Vec::new();
-    for r in runs {
-        let (a, b) = (r.address.max(start), (r.address.saturating_add(u64::from(r.tiles) * crate::memory::TILE)).min(end));
+    for (from, to) in parts.iter().flat_map(|p| p.ranges()) {
+        let (a, b) = (from.max(start), to.min(end));
         if a >= b {
             continue;
         }
@@ -958,8 +960,9 @@ mod tests {
 
     #[test]
     fn records_are_cut_by_index_and_a_straddler_has_one_owner() {
-        use crate::memory::PageRun;
-        let run = |address, tiles| PageRun { address, tiles };
+        use crate::memory::{PageRun, TileParts};
+        let run = |address, tiles| TileParts::whole(&[PageRun { address, tiles }]);
+        let record_ranges = |start, step, count, runs: &[Vec<TileParts>]| record_ranges(start, step, count, &runs.concat());
         // A heap that starts 8 bytes into a tile, 32-byte records: record
         // 2047 lies across the first tile boundary (bytes 65,504 + 8 ..).
         let start = 0x10_0000 + 8;
@@ -979,6 +982,52 @@ mod tests {
         assert_eq!(record_ranges(0x20_0004, 16, 8192, &[run(0x21_0000, 1)]), vec![(4095, 8192)]);
         // A run that does not touch the heap.
         assert!(record_ranges(start, 32, count, &[run(0x90_0000, 3)]).is_empty());
+    }
+
+    /// Only records with a byte in a dirty 4 KiB part are in the ranges, a
+    /// record across a part boundary once, from its first byte.
+    #[test]
+    fn records_of_dirty_parts_only_and_a_part_straddler_has_one_owner() {
+        use crate::memory::TileParts;
+        const TILE: u64 = 0x10_0000;
+        let part = |mask| [TileParts { address: TILE, mask }];
+        // Views (32 bytes) from a tile's start: 128 records a part.
+        assert_eq!(record_ranges(TILE, 32, 10_000, &part(1 << 0)), vec![(0, 128)]);
+        assert_eq!(record_ranges(TILE, 32, 10_000, &part(1 << 3 | 1 << 4 | 1 << 9)), vec![(384, 640), (1152, 1280)]);
+        assert_eq!(record_ranges(TILE, 32, 10_000, &part(u16::MAX)), vec![(0, 2048)]);
+        // A heap that starts 8 bytes into the tile: record 127 lies across
+        // the boundary of parts 0 and 1 (bytes 4,072 .. 4,104 of the tile).
+        let start = TILE + 8;
+        assert_eq!(record_ranges(start, 32, 10_000, &part(1 << 0)), vec![(0, 128)], "part 0 ends with the straddler");
+        assert_eq!(record_ranges(start, 32, 10_000, &part(1 << 1)), vec![(127, 256)], "part 1 begins with it, from its first byte");
+        assert_eq!(record_ranges(start, 32, 10_000, &part(1 << 0 | 1 << 1)), vec![(0, 256)], "both: once");
+        // Two parts with one clean part between them: the straddlers at both
+        // ends of the clean part are compared, the 126 records inside it not.
+        assert_eq!(record_ranges(start, 32, 10_000, &part(1 << 0 | 1 << 2)), vec![(0, 128), (255, 384)]);
+        // Parts of two tiles, given in any order; the last part of one tile
+        // and the first of the next share their straddler.
+        let two = [TileParts { address: TILE + 0x1_0000, mask: 1 }, TileParts { address: TILE, mask: 1 << 15 }];
+        assert_eq!(record_ranges(start, 32, 10_000, &two), vec![(1919, 2176)]);
+        // Sampler records step 16, a heap 4 bytes in: record 255 straddles.
+        assert_eq!(record_ranges(TILE + 4, 16, 2048, &part(1 << 1)), vec![(255, 512)]);
+        // Clipped to the heap: a part before its start, a part past its count.
+        assert_eq!(record_ranges(TILE + 0x1800, 32, 100, &part(1 << 0)), vec![]);
+        assert_eq!(record_ranges(TILE + 0x1800, 32, 10_000, &part(1 << 1 | 1 << 2)), vec![(0, 192)]);
+        assert_eq!(record_ranges(TILE + 0x1800, 32, 100, &part(1 << 1 | 1 << 2)), vec![(0, 100)]);
+        assert_eq!(record_ranges(TILE, 32, 100, &part(1 << 0 | 1 << 5)), vec![(0, 100)]);
+        // Every record with a byte in a dirty part is in exactly one range,
+        // and no other record: against a walk of the bytes.
+        for (start, step, mask) in [(TILE + 8, 32u64, 0b1010_0110_0000_1001u16), (TILE + 4, 16, 0b0100_0000_0000_0010), (TILE - 40, 32, 0x8001), (TILE + 0xff0, 32, 0x00f0)] {
+            let count = 3000u32;
+            let dirty = |byte: u64| (TILE..TILE + 0x1_0000).contains(&byte) && mask & 1 << ((byte - TILE) / 4096) != 0;
+            let want: Vec<u32> = (0..count).filter(|&i| (0..step).any(|b| dirty(start + u64::from(i) * step + b))).collect();
+            let got: Vec<u32> = record_ranges(start, step, count, &part(mask)).iter().flat_map(|&(a, b)| a..b).collect();
+            assert_eq!(got, want, "start {start:#x} step {step} mask {mask:#06x}");
+        }
+        // The parts of a mask, as byte ranges.
+        let ranges: Vec<(u64, u64)> = TileParts { address: TILE, mask: 0b1000_0000_0000_0111 }.ranges().collect();
+        assert_eq!(ranges, vec![(TILE, TILE + 0x3000), (TILE + 0xf000, TILE + 0x1_0000)]);
+        assert_eq!(TileParts { address: TILE, mask: 0 }.ranges().count(), 0);
     }
 
     #[test]

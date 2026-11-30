@@ -11,10 +11,12 @@
 //!    (the line asks once the batch's other gates are met), so this harvest
 //!    takes it.
 //! 2. **Records the title copies as bytes** with its own code: the heap's
-//!    dirty tiles come with the harvest (the heap is bound into the mirror,
-//!    so the spine watches it); each whole record in them whose key
-//!    (`record::key_of`) differs from the one its host slot was made from is
-//!    made again.
+//!    dirty tiles come with the harvest (the heap is bound into the mirror
+//!    or tracked, so the spine watches it), each with its dirty 4 KiB parts
+//!    (`memory::TileParts`); each whole record with a byte in a dirty part
+//!    whose key (`record::key_of`) differs from the one its host slot was
+//!    made from is made again. A record no dirty part touches was not
+//!    written since the harvest before, and is not looked at.
 //!
 //! A record copied as bytes is read **once**: the read of its dirty range,
 //! taken after the harvest's reset, serves the compare and the make
@@ -29,7 +31,7 @@ use std::time::Instant;
 
 use super::heap::{TitleHeap, visible_heaps};
 use super::pool::pool;
-use crate::memory::{PageRun, TILE};
+use crate::memory::{PageRun, TILE, TileParts};
 
 /// What a sync did (since the start; the descriptor line takes differences).
 pub(crate) static DONE: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
@@ -42,7 +44,8 @@ pub(crate) const BY_BYTES: usize = 2;
 pub(crate) const LOOKED: usize = 3;
 pub(crate) const RETRIED: usize = 4;
 pub(crate) const NANOS: usize = 5;
-/// Dirty 64 KiB ranges of heaps compared; thread nanoseconds comparing and
+/// Dirty ranges of heaps compared (runs of dirty parts, each counted as the
+/// 64 KiB tiles' worth of records it holds, 1 at least); thread nanoseconds comparing and
 /// making records copied as bytes; nanoseconds making the rest (API, retried).
 pub(crate) const RANGES: usize = 6;
 pub(crate) const COMPARE_NS: usize = 7;
@@ -116,10 +119,10 @@ fn grain() -> u32 {
 /// Jobs of the sync rounds, since the start (the descriptor line).
 pub(crate) static JOBS: AtomicU64 = AtomicU64::new(0);
 
-/// One sync, for the harvest's dirty `runs`: **one** round of the pool (one
-/// wake, or none when there is a single job) over every heap's compare
-/// grains and slot lists.
-pub(crate) fn sync(runs: &[PageRun]) {
+/// One sync, for the harvest's dirty `runs` and their dirty `parts`: **one**
+/// round of the pool (one wake, or none when there is a single job) over
+/// every heap's compare grains and slot lists.
+pub(crate) fn sync(runs: &[PageRun], parts: &[TileParts]) {
     let started = Instant::now();
     let Some(device) = super::device() else { return };
     let raw_constants = victory_shader::emit::raw_constants();
@@ -135,6 +138,8 @@ pub(crate) fn sync(runs: &[PageRun]) {
     super::host::sweep_retired();
     let mut works: Vec<Work> = Vec::new();
     let mut jobs: Vec<Job> = Vec::new();
+    // (Every dirty tile whole: made once, if a heap needs it.)
+    let mut whole: Option<Vec<TileParts>> = None;
     for heap in visible_heaps() {
         // Nothing to do for this heap: no API writes, no dirty tile of it,
         // nothing waiting (the common case: a sync runs at every harvest).
@@ -151,7 +156,6 @@ pub(crate) fn sync(runs: &[PageRun]) {
         if heap.asked.len() == 0 && !waiting && heap.host.get().is_some() && !runs.iter().any(|r| r.address < heap.end() && r.address + u64::from(r.tiles) * TILE > heap.start) {
             continue;
         }
-        let ranges = dirty_in(&heap, runs);
         // (Taken before any record of this round is read: an API write that
         // comes later is the next round's.)
         let asked = heap.asked.take();
@@ -159,6 +163,17 @@ pub(crate) fn sync(runs: &[PageRun]) {
         // sync that has work for it.
         let host = heap.host.get_or_init(|| super::host::HostHeap::new(device, heap.samplers(), heap.desc.count));
         let Some(host) = host.as_ref() else { continue };
+        // The records to compare: those with a byte in a dirty part. While
+        // slots show textures (or were nulled by eviction; texture views on)
+        // every record of a dirty tile is looked at, as before the parts
+        // were used: an unchanged record seen in a dirty tile is what tells
+        // its texture it is still wanted (`Book::seen_again`), and that
+        // stays as it was.
+        let ranges = if host.keeping.len() != 0 || host.evicted.len() != 0 {
+            dirty_in(&heap, whole.get_or_insert_with(|| TileParts::whole(runs)))
+        } else {
+            dirty_in(&heap, parts)
+        };
         let work = works.len();
         // 1. Records copied as bytes: grains of records across the dirty ranges.
         let per_tile = (TILE / u64::from(heap.step.max(1))) as u32;
@@ -221,14 +236,14 @@ pub(crate) fn sync(runs: &[PageRun]) {
     crate::budget::add(crate::budget::Counter::HeapSyncNs, nanos);
 }
 
-/// The records of `heap` with a byte in the dirty `runs`, as record index
-/// ranges cut by record index (`round::record_ranges`: a record across a
-/// tile boundary has one owner).
-fn dirty_in(heap: &TitleHeap, runs: &[PageRun]) -> Vec<(u32, u32)> {
+/// The records of `heap` with a byte in a dirty part of the dirty tiles, as
+/// record index ranges cut by record index (`round::record_ranges`: a record
+/// across a part or tile boundary has one owner).
+fn dirty_in(heap: &TitleHeap, parts: &[TileParts]) -> Vec<(u32, u32)> {
     if !heap.placed {
         return Vec::new();
     }
-    super::round::record_ranges(heap.start, u64::from(heap.step), heap.desc.count, runs)
+    super::round::record_ranges(heap.start, u64::from(heap.step), heap.desc.count, parts)
 }
 
 std::thread_local! {
