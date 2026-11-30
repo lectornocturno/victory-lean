@@ -12,7 +12,7 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 | Where | What stands in | Removed by |
 |---|---|---|
 | The family tables of `N/resource.rs`, `N/descriptor.rs`, `N/pipeline.rs` and their `fill_device` | Every unwritten vtable slot is a stub that names itself (`object::missing`) and returns `E_NOTIMPL` (the title meets `N/standin.rs` instead, see below). Queue, fence, allocator and list slots the title does not call stay named stubs too | 2.4/2.5 (heaps, resources, page pools), 2.6 (descriptor heaps, views), 2.7 (pipelines) |
-| `N/memory.rs` | All `title_memory_*` notifications and `kernel_writing`/`writing` are dropped. Only the remap/read lock is real. `locate` and `allocate_upload` answer nothing. Every harvest is empty and done at once. The readback list is empty | 2.4 (the readback list's contents from 2.2's read trap) |
+| `N/memory/mod.rs` `fill_device` | Page pool slots 74/75 are 2.3's stand-ins (`N/standin.rs` registers them); a pool becomes a mirror region at its first view | 2.11 |
 | `N/bench.rs` | `view_faults` is (0, 0) | 2.6 |
 | `N/bench.rs`, `N/texture.rs`, `N/resource.rs` | `preload_texture`, `read_texture` and `card_texture_stats` refuse. The upload trigger adds no work. `describe` knows no resource | 2.5 |
 | `N/bench.rs`, `N/pipeline.rs`, `N/shader_cache.rs` | No pipelines, so `info` knows none. No pipeline cache, no `known` (`victory warm` does nothing on the new core), and `precompile` refuses | 2.7 |
@@ -26,13 +26,22 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 | `N/standin.rs` (whole file) | Resources and heaps are title objects only, with no host copy | 2.5 |
 | `N/standin.rs` | Descriptor heaps are title memory. View creation writes nothing, and copies are byte copies of the old record size | 2.6 |
 | `N/standin.rs` | Pipelines are title objects only: nothing is made on the host | 2.7 |
-| `N/standin.rs`, `N/list/record.rs` `allocate_upload` | Page pools are registered and nothing more. `AllocateUploadX` comes from one wrapping 64 MiB arena | 2.4 |
+| `N/standin.rs` | Page pools are registered and nothing more (`AllocateUploadX` now comes from `memory::allocate_upload`; the stand-in arena is its fallback only) | 2.11 |
 | `N/list/skeleton.rs`, `N/line/order.rs` (unfold), `N/host.rs` `send` | Translation only cuts recordings at value waits and lists their bottom-of-pipe writes. There are no host lists, so lists execute nothing | 2.8 |
 | `N/texture.rs` `presentable` | No host textures, so presents show black (the copy and compose paths are written and never taken) | 2.5 |
 | `N/bench.rs` `take_presents` | The hook is kept, but presents are not read back | 2.8 |
 | `N/line.rs` `copy_page_mappings` | Page mappings are applied at the call (as in the old core), not at their place in the queue's order | 2.11 |
 | `N/list/skeleton.rs` `resolved` | Query results are plausible values written at landing (timestamps the CPU's clock, occlusion "all passed"), as in the old core; no query runs on the card | 2.12 |
 | `N/line.rs` `compares`, `N/line/order.rs` `read_value` | Value-wait comparison codes are inferred. An unknown code, or a value that cannot be read, counts as met (the old core's rules) | 2.12 |
+
+## Memory spine (session 2.4)
+
+| Where | What stands in | Removed by |
+|---|---|---|
+| `N/memory/mod.rs` header, `N/memory/card.rs` `init` | In the game the card side is not made: `card::init(device, queue, room)` waits for the line's host device and queue, so nothing is mirrored and every harvest is empty there (the harness makes it) | 2.3 (call `init` at device creation; send `Harvest.work.host` before a batch; call `memory::landed` after its host fence; `readback::land` for `Landing::Readback`) |
+| `N/memory/mod.rs` `make_resident` | Every range asked for is bound, in the order asked, up to a fixed room (`card::init`'s `room`). No priority order, no texture room | 2.11 (residency policy, lane C order) |
+| `N/memory/mod.rs` `card_writes` | Nobody tells which mirror ranges the card writes, so no tile keeps "last sent" yet (a card-written tile the title also writes would be overwritten whole by the next harvest) | 2.8 (at translation: UAVs, copy destinations, storing root views) |
+| `N/memory/readback.rs` `buffer` | No fixed readback entry is named: the city's three 128 KiB shader-result buffers (digest section 10) must be named at their creation | 2.5 |
 
 ## Carried over from the old core with the forked modules (behaviour unchanged)
 

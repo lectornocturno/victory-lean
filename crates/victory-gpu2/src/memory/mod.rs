@@ -48,6 +48,9 @@
 //! fault handler), `card` (mirror, binds, sync lists, card-side copies,
 //! readback staging), `readback` (the list), `upload` (arenas).
 //!
+//! shortcut: in the game the card side is not made yet (`card::init` waits
+//! for the line's host device and queue, 2.3), so nothing is mirrored there.
+//!
 //! Where it stands (session 2.4): everything above works in the harness
 //! (`victory selftest --only spine`). Inside the game the card side waits
 //! for its maker: [`card::init`] is called by whoever owns the host device
@@ -74,7 +77,9 @@ use directory::RegionKind;
 use harvest::Spine;
 
 /// The memory device slots: 74 `RegisterPagePoolX`, 75
-/// `UnregisterPagePoolX`. Today none: stand-ins.
+/// `UnregisterPagePoolX`. shortcut: stand-ins; a pool becomes a mirror
+/// region at its first view (`title_memory_view`), which is enough while
+/// nothing binds by pool (2.11).
 pub(crate) const fn fill_device(f: [*const (); 160]) -> [*const (); 160] {
     f
 }
@@ -407,7 +412,8 @@ pub fn make_resident(address: u64, len: u64) -> bool {
 
 /// The card writes `[address, address + len)` in a list being translated
 /// (a UAV, a copy destination, a storing root view): from the next harvest
-/// on, only the bytes the title changes go up there (2.8 tells it).
+/// on, only the bytes the title changes go up there. shortcut: nobody tells it
+/// yet (2.8, when lists write through views and copies).
 pub fn card_writes(address: u64, len: u64) {
     spine().card_writes(address, len);
 }

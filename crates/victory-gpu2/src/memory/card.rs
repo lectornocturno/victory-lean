@@ -95,6 +95,7 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
     }
     let c = Card::new(device, queue, super::spine().dir.capacity(), room)?;
     let _ = CARD.set(c);
+    super::upload::bind_arena();
     Ok(CARD.get().expect("set just now"))
 }
 
@@ -242,6 +243,11 @@ impl Card {
             ts_frequency,
             landed: AtomicU64::new(0),
         })
+    }
+
+    /// The mirror resource (the harness reads it).
+    pub fn mirror(&self) -> &ID3D12Resource {
+        &self.mirror
     }
 
     /// The card address of mirror byte `offset` (for views and root views).

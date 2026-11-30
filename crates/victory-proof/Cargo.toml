@@ -11,12 +11,15 @@ publish.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
 
 [target.'cfg(windows)'.dependencies]
+victory-gpu2.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_Memory",
     "Win32_System_Threading",
 ] }
 

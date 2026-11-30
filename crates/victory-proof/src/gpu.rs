@@ -535,6 +535,17 @@ impl Gpu {
         Ok(())
     }
 
+    /// Executes lists made elsewhere (a harvest's sync lists), without waiting. The caller keeps
+    /// them alive until the next [`Gpu::wait`].
+    pub fn execute(&self, lists: &[ID3D12GraphicsCommandList]) {
+        if lists.is_empty() {
+            return;
+        }
+        let all: Vec<Option<ID3D12CommandList>> = lists.iter().map(|l| l.cast().ok()).collect();
+        // SAFETY: closed lists on this device.
+        unsafe { self.queue.ExecuteCommandLists(&all) };
+    }
+
     /// Signals the queue and waits for it.
     pub fn wait(&self, limit: Duration) -> R<()> {
         let v = self.value.get() + 1;

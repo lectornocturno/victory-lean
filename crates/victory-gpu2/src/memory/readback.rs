@@ -57,7 +57,9 @@ fn table() -> std::sync::MutexGuard<'static, Table> {
 }
 
 /// A shader-result buffer the title's CPU reads, named when it is made: its
-/// fixed entry. None if the fixed list is full (logged).
+/// fixed entry. None if the fixed list is full (logged). shortcut: nothing
+/// names them yet; 2.5 does at creation (the city's three 128 KiB buffers:
+/// digest section 10; how to know them at creation is 2.5's to find).
 pub fn buffer(address: u64, len: u64) -> Option<ReadbackIndex> {
     let mut t = table();
     if let Some(i) = t.fixed.iter().position(|e| e.rb.address == address && e.rb.len == len) {

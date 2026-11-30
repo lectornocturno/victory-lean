@@ -402,8 +402,8 @@ extern "system" fn copy_texture_region_x(
 
 /// `AllocateUploadX(size, alignment)`: memory the title fills and the card
 /// reads when the list runs; the stream names it.
-/// shortcut: from the stand-in arena (`standin::upload`) until 2.4's
-/// upload arenas.
+/// From 2.4's upload arena (`memory::allocate_upload`); the stand-in arena
+/// only if that fails.
 pub(super) extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
     if this.is_null() || !front(this).open {
         return std::ptr::null_mut();
