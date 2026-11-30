@@ -300,6 +300,8 @@ pub(crate) extern "system" fn create_heap(_: This, desc_ptr: *const HeapDesc, ii
     });
     tracing::info!(kind = desc.kind, count = desc.count, flags = desc.flags, placed, "descriptor heap");
     if heap.visible() {
+        // shortcut: in the game the card side is not made yet (2.8), so this
+        // fails and records copied as bytes are not seen there.
         if placed && !crate::memory::make_resident(start, size) {
             tracing::debug!("descriptor heap not bound into the mirror (no card side yet): records copied as bytes are not seen");
         }

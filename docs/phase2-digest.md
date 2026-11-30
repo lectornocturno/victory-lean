@@ -856,3 +856,89 @@ New `VICTORY_CENSUS` fields (`crates/victory-gpu/src/census.rs`, diagnostics onl
 - The host refuses render target / typed UAV for B5G5R5A1 (86) and B4G4R4A4 (115): the stand-ins are used (logged once).
 - `GetWriteWatch` and harness sizes: harness allocations of whole tiles hide range-end bugs. The texture proof uses odd sizes.
 - Bench and harness texture access run on a queue of their own (`texture::run`), never the game's line.
+
+## 19. Session 2.6: descriptor heaps (2026-11-30). Exit not met in full; one design question to the PM
+
+### What was built (R; `crates/victory-gpu2/src/descriptor/`)
+- `record.rs`: the old core's records byte for byte (views 32 bytes, samplers 16, targets 128; tag + two words; constant
+  and placed views carry their address). The title copies them as bytes and the capture player decodes them, so the
+  encoding is outward. A record's 64-bit key is what a host slot was made from (0: no view).
+- `heap.rs`: title heaps (placed in title memory, recognised by size as before) and the view methods. A method writes
+  the record, binds the memory the view shows into the mirror (so the harvest that carries the slot carries the
+  memory), and marks the slot. **No host descriptor is made on the title's thread or the submit thread** (title thread
+  264-286 ns a view call, harness).
+- `sync.rs` + `pool.rs`: the diff worker, a harvest subscriber. Per harvest: records in the heap's dirty tiles whose key
+  differs from their slot's are made (compare and make in one pass of a pool of 8 threads), then the API-marked slots.
+  The harvest is the last gate, so a batch never goes before its slots. `synced()` is that point.
+- `host.rs`: one host heap per title heap shaders read, same order, every slot null at the start, view indices clamped
+  to the null slot at the end (the translator is told at device creation). **No dynamic slots.** Strides table
+  (`SLOT_STRIDES`) per slot. Objects kept per slot (texture slots hold 2.5's `Arc<HostTexture>`).
+- `plan.rs` + `make.rs` + `fast.rs`: buffer and constant views are views of the **mirror at the title's own address**
+  (no per-view copy). Structured views are made raw. Constant buffer views follow the PM's decision (`constants.rs`:
+  off-spec 16-byte CBVs where the probe passes, T2 raw views otherwise). Descriptors come through a cache keyed by the
+  final host description, and records seen before through a cache keyed by record key (one descriptor copy).
+- `texture.rs`: texture views on 2.5's host copies (`texture::at`, `texture::of_resource`).
+- Memory spine fix (found here, fixed the same way by 2.5 on main): a bound run reaching past its allocation's end
+  made `GetWriteWatch` fail, and the whole run went up at every harvest (the 32 MB heap, 489 tiles, every harvest).
+
+### Exit evidence (M)
+Harness `scripts/p2/selftest.sh <run> --only heaps` (`crates/victory-proof/src/proofs/heaps.rs`): a 1,000,000-slot heap
+in write-watched synthetic title memory, the real harvest, translated console programs reading through the host heap.
+Runs `s26-heaps1`-`9`. Correctness, every run since `s26-heaps5`, 0 kernel lines: API views (raw views off 16 read
+right with dword loads), byte-copied records found and made, a record copied over again, API write over a byte copy in
+one batch (API wins), data over a record (slot null), off-spec CBVs and T2 raw views at 16-byte offsets, strides, and
+all 14,000 slots of the last speed frame made from the record they hold.
+
+**Speed, "14 k byte-copied slots a frame synced in < 1 ms" (`s26-heaps8`, `s26-heaps9`):**
+
+| Shape (copies clustered as the title's: the old core's counter over 164 k lines of past runs, a median of 250 changed heap tiles a frame, p90 427, p99 619) | Sync ms a frame |
+|---|---|
+| 14 k in 250 tiles, 1 harvest a frame | **0.77-0.83 (met)** |
+| 14 k in 250 tiles, 20 harvests a frame | 1.24-1.45 (not met) |
+| 14 k in 620 tiles (p99), 20 harvests a frame | 1.26-1.77 (not met) |
+| worst case, 14 k spread over the whole heap, 1 / 20 harvests | 0.85-1.13 / 3.5-6.4 (not met) |
+| title-like, + 8.8 k CBVs, 17.8 k placed views, 7.5 k copies by API, 20 harvests | 9.6-12.2 |
+
+Where it goes: making a slot costs about 0.4 us of thread time (a cached descriptor copy); comparing about 2 ns per
+record looked at. All of it runs on the harvest worker and the pool, never the submit thread.
+
+**Live, headless house, 150 s each (`s26-new-house3` with 2.6, `s26-ctl-house1` = main without 2.6):** both ran to the
+end, no device loss, Xid 0, no stall, `missing_calls 0`, all invariants 0.
+
+| | with 2.6 | main |
+|---|---|---|
+| Frames, p50 frame | 3,152, 40 ms (~22 fps at the end) | 3,874, 33 ms (~30 fps) |
+| heap_sync_ms a frame (steady) | 2.5-4.6 (syncs ~245 a frame, ~500 slots by API a frame) | 0 |
+| texture_card_mb, VRAM max | 7,516 (plateau), 8,946 MB | 3,622, 5,384 MB |
+| victory-harvest CPU | 106 s | 50 s |
+
+- Slots made a frame in the house (steady): structured views ~250 (all raw, all off their stride: right), buffers ~90,
+  textures ~160, raw views off 16: **0**, constants: 0 by API after boot. Byte copies: 0, because in the game the
+  heap is not bound (no card side until 2.8), so they are not seen yet.
+- The title's view heap has **1,245,184 slots**; the host's holds 1,000,000 (NVIDIA's cap), so slots from 999,999 on
+  read null. The old core had the same cap and saw slots up to ~720,000 used.
+
+### For the PM
+1. **Texture views make every texture's host copy (design question, plan risk 3).** A texture view asks 2.5 for the
+   host copy and the slot holds it, so 2.5 cannot let it go: house textures 7.5 GB against 3.6 GB, the harvest
+   tracking all of them (its CPU doubled). This is most of the 30 → 22 fps gap. The old core avoided it by making
+   texture slots only when a draw or a pass read them (per-draw machinery the mandate forbids). Options: (a) slots of
+   textures 2.8's lists have not named stay null until a list names them, at the cost of index-picked textures; (b)
+   2.5 may let go of a texture a slot holds, and the slot goes null until the next ask; (c) keep it, and let 2.11's
+   room policy decide. Until decided, the city would fill the room with textures nothing reads.
+2. **The exit is met for one harvest a frame, not for the line's harvest rate.** The line asks ~245 harvests a frame
+   in the house (6 at boot); the sync's fixed cost per harvest and the compare across harvests put the clustered
+   shape at 1.2-1.8 ms. Next step if wanted: dirty pages at 4 KiB from the spine (it knows them; `PageRun` hands
+   64 KiB tiles), and fewer harvests a frame (a line question for 2.8).
+3. Raw views off 16 bytes (wrong for 8/16-byte loads): **0 in the house**. The translator change can wait for a count
+   in the city.
+
+### Learned
+- The old core's descriptor line holds the title's real heap shape: changed tiles and records a frame (`descriptor
+  records the title copied into its heap as bytes`, in every old run.out). Use it to shape synthetic tests: uniform
+  scatter was 16-28 times the title's tile count.
+- A thread pool woken per harvest costs ~30 us under Wine. At hundreds of harvests a frame, every per-harvest walk or
+  wake shows (a walk of a million-slot set was 10-16 us).
+- Keep the run-only "app default core-new" commit in its own worktree (`/mnt/M.2/gta6/victory-lean/s26/run-tree`), and
+  run a control on main beside every new-core run: the first two runs here stalled on a main bug (fixed by 2.5,
+  `1464694`), not on 2.6.
