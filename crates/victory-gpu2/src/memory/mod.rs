@@ -65,6 +65,7 @@ use std::sync::{Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGu
 #[cfg(windows)]
 pub mod card;
 mod directory;
+pub mod compare;
 pub(crate) mod harvest;
 pub(crate) mod held;
 pub(crate) mod instr;

@@ -227,7 +227,7 @@ fn mapped(gpu: &Gpu, heap: D3D12_HEAP_TYPE, kind: &'static str, state: D3D12_RES
 }
 
 /// Write-watched title memory, told to the spine and bound.
-fn watched(bytes: usize) -> R<usize> {
+pub(super) fn watched(bytes: usize) -> R<usize> {
     // SAFETY: a fresh allocation.
     let p = unsafe {
         VirtualAlloc(None, bytes, MEM_RESERVE | MEM_COMMIT | VIRTUAL_ALLOCATION_TYPE(WRITE_WATCH), PAGE_READWRITE)
@@ -242,12 +242,12 @@ fn watched(bytes: usize) -> R<usize> {
     Ok(p as usize)
 }
 
-fn offset(at: usize, len: usize) -> R<u64> {
+pub(super) fn offset(at: usize, len: usize) -> R<u64> {
     locate(at as u64, len as u64).map(|m| m.offset).ok_or_else(|| format!("{at:#x}+{len:#x} is not mirrored"))
 }
 
 /// One harvest, its card work run and landed (the setup's uploads).
-fn cycle(gpu: &Gpu) -> R<()> {
+pub(super) fn cycle(gpu: &Gpu) -> R<()> {
     let e = request_harvest();
     let start = Instant::now();
     while !harvested(e) {
@@ -266,7 +266,7 @@ fn cycle(gpu: &Gpu) -> R<()> {
 
 /// Moves the directory's cursor to mirror offset `target`: a bound probe tile tells where it is,
 /// then regions over reserved address space (no memory, never bound) take the bytes between.
-fn advance_to(target: u64) -> R<()> {
+pub(super) fn advance_to(target: u64) -> R<()> {
     let probe = watched(TILE)?;
     let cursor = offset(probe, TILE)? + TILE as u64;
     if cursor > target || !(target - cursor).is_multiple_of(TILE as u64) {

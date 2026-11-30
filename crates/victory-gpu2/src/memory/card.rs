@@ -200,6 +200,30 @@ fn committed(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, size: u64, state: D3D
     r.ok_or_else(|| "no resource".into())
 }
 
+/// A committed buffer of `size` bytes with `flags` (the compare pass's).
+pub(super) fn committed_with(
+    device: &ID3D12Device,
+    kind: D3D12_HEAP_TYPE,
+    size: u64,
+    flags: D3D12_RESOURCE_FLAGS,
+    state: D3D12_RESOURCE_STATES,
+) -> R<ID3D12Resource> {
+    let mut r: Option<ID3D12Resource> = None;
+    // SAFETY: valid descriptions; out pointer.
+    unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &buffer_desc(size, flags, D3D12_TEXTURE_LAYOUT_ROW_MAJOR),
+            state,
+            None,
+            &mut r,
+        )
+    }
+    .map_err(err)?;
+    r.ok_or_else(|| "no resource".into())
+}
+
 fn map(r: &ID3D12Resource) -> R<usize> {
     let mut p = std::ptr::null_mut();
     // SAFETY: a mappable buffer, subresource 0.

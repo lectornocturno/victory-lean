@@ -28,6 +28,17 @@
 //! piece; `Card::record_sync` records the copies, [`Pass::after_copies`], one
 //! [`Pass::record_to`] a window and [`Pass::after`]. The `scatter` proof
 //! (`victory-proof`) was its gate (stores through windows above 4 GiB).
+//!
+//! **The reference** (step 7, [`super::compare`]): once a compare pass is
+//! made on this pass (`Pass::with_reference`), a dispatch through a
+//! window's table view also stores each record into `R`, the compare's
+//! reference: it looks the tile's slot up in the window's slot table
+//! (`slot = table[index >> 14]`, one `u32` a tile; `0xFFFF_FFFF`: no slot,
+//! the mirror alone is stored), loads the slot's dword, merges the record's
+//! bytes by its mask and stores it. `R`'s other bytes of the dword are left
+//! as they are: where the card changed them in the mirror, the dword still
+//! differs and the compare finds it. Root-view and spare-view dispatches
+//! store the mirror only.
 
 use super::TILE;
 
@@ -156,6 +167,8 @@ pub fn as_bytes(records: &[Record]) -> &[u8] {
 
 #[cfg(windows)]
 pub use card_side::{Pass, Target};
+#[cfg(windows)]
+pub(in crate::memory) use card_side::{EXTRA_FOUND, EXTRA_TABLES, EXTRA_TWIN, Pipeline, compile};
 
 #[cfg(windows)]
 mod card_side {
@@ -199,8 +212,56 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+    /// The scatter with the reference: as [`SOURCE`], and the same masked
+    /// store into the tile's slot of `R` when its window's table names one.
+    /// Root parameter 3: the slot tables (a raw SRV) and `R` (a raw UAV), a
+    /// table. `tables`: the byte of the slot tables where this window's
+    /// begins.
+    const WITH_REFERENCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=3, b0), SRV(t0), DescriptorTable(UAV(u0)), DescriptorTable(SRV(t1), UAV(u1))"
+cbuffer Part : register(b0) { uint count; uint width; uint tables; };
+ByteAddressBuffer records : register(t0);
+ByteAddressBuffer slots : register(t1);
+RWByteAddressBuffer window : register(u0);
+RWByteAddressBuffer twin : register(u1);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint i = id.y * width + id.x;
+    if (i >= count) return;
+    uint key = records.Load(i * 8u);
+    uint data = records.Load(i * 8u + 4u);
+    uint index = key & 0x0FFFFFFFu;
+    uint at = index << 2;
+    uint m = key >> 28;
+    uint bytes = (m & 1u) * 0x000000FFu + ((m >> 1) & 1u) * 0x0000FF00u
+               + ((m >> 2) & 1u) * 0x00FF0000u + ((m >> 3) & 1u) * 0xFF000000u;
+    uint slot = slots.Load(tables + ((index >> 14) << 2));
+    uint mine = data;
+    if (m != 15u) {
+        mine = (window.Load(at) & ~bytes) | (data & bytes);
+    }
+    window.Store(at, mine);
+    if (slot != 0xFFFFFFFFu) {
+        uint r = (slot << 16) + ((index & 0x3FFFu) << 2);
+        uint theirs = data;
+        if (m != 15u) {
+            theirs = (twin.Load(r) & ~bytes) | (data & bytes);
+        }
+        twin.Store(r, theirs);
+    }
+}
+"#;
+
     /// Views beyond the windows', for the harness's variants ([`Pass::view`]).
     const SPARE: u32 = 16;
+    /// Views beyond those, the compare pass's (`memory::compare`), in this
+    /// order (the scatter's table is the first two, the compare's the last
+    /// two): the slot tables, `R`, the compare's out buffer.
+    const EXTRA: u32 = 3;
+    pub(in crate::memory) const EXTRA_TABLES: u32 = 0;
+    pub(in crate::memory) const EXTRA_TWIN: u32 = 1;
+    pub(in crate::memory) const EXTRA_FOUND: u32 = 2;
 
     /// Where a dispatch stores.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,9 +278,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         Spare(u32),
     }
 
-    struct Pipeline {
-        root: ID3D12RootSignature,
-        pso: ID3D12PipelineState,
+    pub(in crate::memory) struct Pipeline {
+        pub(in crate::memory) root: ID3D12RootSignature,
+        pub(in crate::memory) pso: ID3D12PipelineState,
     }
 
     /// The pass on one mirror. Made once; recording is free-threaded as far
@@ -233,6 +294,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         // kept until the harness gate (proof `scatter`, `above_4g`) says which
         // one the harvest uses; then the other goes.
         root: Pipeline,
+        /// The scatter with the reference, once a compare pass is made on
+        /// this pass ([`Pass::with_reference`]): what a dispatch through a
+        /// window's table view runs from then on.
+        reference: std::sync::OnceLock<Pipeline>,
         heap: ID3D12DescriptorHeap,
         step: u32,
         /// Per window: its view is made (at the window's first use; a view
@@ -251,7 +316,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 
     fn pipeline(device: &ID3D12Device, rs: &str) -> R<Pipeline> {
-        let source = format!("{rs}\n{SOURCE}");
+        compile(device, &format!("{rs}\n{SOURCE}"), "scatter")
+    }
+
+    /// Compiles `source` (HLSL, `cs_5_1`, entry `main`, its root signature
+    /// in the code) into a compute pipeline; `what` names it in an error.
+    pub(in crate::memory) fn compile(device: &ID3D12Device, source: &str, what: &str) -> R<Pipeline> {
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
         // SAFETY: the source and names live through the call; out pointers are ours.
@@ -275,13 +345,13 @@ void main(uint3 id : SV_DispatchThreadID) {
                 // SAFETY: a blob of text.
                 unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).into_owned() }
             });
-            return Err(format!("scatter shader: {e} {}", text.unwrap_or_default()));
+            return Err(format!("{what} shader: {e} {}", text.unwrap_or_default()));
         }
-        let code = code.ok_or("scatter shader: no code")?;
+        let code = code.ok_or_else(|| format!("{what} shader: no code"))?;
         // SAFETY: the blob holds the code for as long as `code` lives.
         let bytes = unsafe { std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()) };
         // SAFETY: the code embeds its root signature.
-        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes) }.map_err(err)?;
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes) }.map_err(|e| format!("{what} root signature: {e}"))?;
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             // SAFETY: borrowed for the call.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -289,7 +359,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             ..Default::default()
         };
         // SAFETY: a valid description.
-        let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&desc) }.map_err(err)?;
+        let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&desc) }.map_err(|e| format!("{what} pipeline: {e}"))?;
         Ok(Pipeline { root, pso })
     }
 
@@ -307,7 +377,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             let heap: ID3D12DescriptorHeap = unsafe {
                 device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: windows + SPARE,
+                    NumDescriptors: windows + SPARE + EXTRA,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })
@@ -321,6 +391,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                 mirror_va: card.address(0),
                 table: pipeline(device, TABLE)?,
                 root: pipeline(device, ROOT)?,
+                reference: std::sync::OnceLock::new(),
                 heap,
                 step,
                 windows: (0..windows).map(|_| AtomicBool::new(false)).collect(),
@@ -328,8 +399,70 @@ void main(uint3 id : SV_DispatchThreadID) {
             })
         }
 
-        fn window_count(&self) -> u32 {
+        pub(in crate::memory) fn window_count(&self) -> u32 {
             self.windows.len() as u32
+        }
+
+        /// The heap every dispatch of this pass (and of a compare pass made
+        /// on it) sets.
+        pub(in crate::memory) fn heap(&self) -> &ID3D12DescriptorHeap {
+            &self.heap
+        }
+
+        fn gpu(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+            // SAFETY: plain query.
+            let mut h = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart() };
+            h.ptr += u64::from(slot * self.step);
+            h
+        }
+
+        /// Where the compare pass writes its view `extra` (below 3).
+        pub(in crate::memory) fn extra_cpu(&self, extra: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+            assert!(extra < EXTRA);
+            // SAFETY: plain query.
+            let mut h = unsafe { self.heap.GetCPUDescriptorHandleForHeapStart() };
+            h.ptr += ((self.window_count() + SPARE + extra) * self.step) as usize;
+            h
+        }
+
+        /// The table that begins at the compare pass's view `extra`.
+        pub(in crate::memory) fn extra_gpu(&self, extra: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+            assert!(extra < EXTRA);
+            self.gpu(self.window_count() + SPARE + extra)
+        }
+
+        /// The table view of the window at mirror offset `base` (made at its
+        /// first use).
+        pub(in crate::memory) fn window_gpu(&self, base: u64) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+            assert!(base.is_multiple_of(WINDOW) && base / WINDOW < u64::from(self.window_count()), "not a window: {base:#x}");
+            let w = (base / WINDOW) as u32;
+            // Made before the first list that uses it is closed. The flag is
+            // set only after the view is written: a second recorder at the
+            // same moment writes it too (the same bytes) rather than go on
+            // with a slot the first has not written yet.
+            if !self.windows[w as usize].load(Ordering::Acquire) {
+                self.make(w, base, WINDOW.min(self.capacity - base));
+                self.windows[w as usize].store(true, Ordering::Release);
+            }
+            self.gpu(w)
+        }
+
+        /// A compare pass was made on this pass (its views of the slot
+        /// tables and of `R` are in the heap's extra slots, and every table
+        /// entry says "no slot" until a sync list writes it): from now on a
+        /// dispatch through a window's table view stores into `R` too.
+        pub(in crate::memory) fn with_reference(&self, device: &ID3D12Device) -> R<()> {
+            if self.reference.get().is_none() {
+                let p = compile(device, WITH_REFERENCE, "scatter (with the reference)")?;
+                let _ = self.reference.set(p);
+            }
+            Ok(())
+        }
+
+        /// Whether dispatches through the windows' table views store into
+        /// the compare's reference too.
+        pub fn stores_reference(&self) -> bool {
+            self.reference.get().is_some()
         }
 
         /// A raw view of `bytes` from mirror byte `first` at heap slot `slot`.
@@ -425,34 +558,35 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
             assert!(records_location.is_multiple_of(4), "records off a dword");
             let (x, y) = groups(count);
-            let constants = [count, x * THREADS];
-            let slot = |s: u32| {
-                // SAFETY: plain query.
-                let mut h = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart() };
-                h.ptr += u64::from(s * self.step);
-                h
-            };
             let window = |base: u64| {
                 assert!(base.is_multiple_of(WINDOW) && base / WINDOW < u64::from(self.window_count()), "not a window: {base:#x}");
                 (base / WINDOW) as u32
             };
-            let (pipeline, table, address) = match target {
-                Target::Window(base) => {
-                    let w = window(base);
-                    // Made before the first list that uses it is closed. The
-                    // flag is set only after the view is written: a second
-                    // recorder at the same moment writes it too (the same
-                    // bytes) rather than go on with a slot the first has
-                    // not written yet.
-                    if !self.windows[w as usize].load(Ordering::Acquire) {
-                        self.make(w, base, WINDOW.min(self.capacity - base));
-                        self.windows[w as usize].store(true, Ordering::Release);
-                    }
-                    (&self.table, Some(slot(w)), 0)
+            // With the reference, a window's table view goes with the slot
+            // tables and `R` (the third constant: where the window's table
+            // begins).
+            if let (Target::Window(base), Some(p)) = (target, self.reference.get()) {
+                let constants = [count, x * THREADS, window(base) * super::super::compare::TABLE_BYTES as u32];
+                let view = self.window_gpu(base);
+                // SAFETY: as below.
+                unsafe {
+                    l.SetDescriptorHeaps(&[Some(self.heap.clone())]);
+                    l.SetComputeRootSignature(&p.root);
+                    l.SetPipelineState(&p.pso);
+                    l.SetComputeRoot32BitConstants(0, 3, constants.as_ptr().cast(), 0);
+                    l.SetComputeRootShaderResourceView(1, records_location);
+                    l.SetComputeRootDescriptorTable(2, view);
+                    l.SetComputeRootDescriptorTable(3, self.extra_gpu(EXTRA_TABLES));
+                    l.Dispatch(x, y, 1);
                 }
+                return;
+            }
+            let constants = [count, x * THREADS];
+            let (pipeline, table, address) = match target {
+                Target::Window(base) => (&self.table, Some(self.window_gpu(base)), 0),
                 Target::Spare(s) => {
                     assert!(s < SPARE);
-                    (&self.table, Some(slot(self.window_count() + s)), 0)
+                    (&self.table, Some(self.gpu(self.window_count() + s)), 0)
                 }
                 Target::RootWindow(base) => (&self.root, None, self.mirror_va + u64::from(window(base)) * WINDOW),
                 Target::Address(a) => (&self.root, None, a),
