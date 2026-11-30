@@ -15,6 +15,12 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 | `N/memory/mod.rs` `fill_device` | Page pool slots 74/75 are 2.3's stand-ins (`N/standin.rs` registers them); a pool becomes a mirror region at its first view | 2.11 |
 | `N/lib.rs` | `#![allow(dead_code)]` for the scaffold's parts nothing calls yet | 2.12 |
 
+## Shortcuts of session 2.8b (instruments, lane I)
+
+| Where | What stands in | Removed by |
+|---|---|---|
+| `N/pipeline.rs` `written` | The per-program write set (`victory_shader::writes`: the table entries and root views a program stores through) is an instrument: translation counts what it would declare by it (`set_*` on the `memory instr:` line) and still declares by one bool a stage. It is traced again at each storing shader's first use (off the translation cache; cost on the "shader translated" line, `write_sets_ms`), from the program as compiled, not the form the lowering took; anything it cannot place (computed heap index, per-lane or built descriptor, store by address, a second program that stores) makes the whole stage "unknown: all" | the 2.8b step that declares by it (then it moves into `HostShader` and the cache), or 2.9 |
+
 ## Shortcuts of session 2.8 (translation lane; added overnight 2026-11-30, for the PM to confirm)
 
 | Where | What stands in | Removed by |

@@ -192,8 +192,8 @@ pub(crate) enum N {
     /// `Card::bind_many` with `VICTORY_BIND_FORCE_NEW=1`: tiles bound
     /// already that were not forced again.
     BindAgainSkipped,
-    /// Written ranges declared at translation, per prepared draw or
-    /// dispatch stage (before the per-piece union), under today's rule:
+    /// Written ranges declared at translation, per stage of each recorded
+    /// draw or dispatch (before the per-piece union), under today's rule:
     /// root unordered views, table unordered views; and card-route copies.
     DeclRoot,
     DeclRootBytes,
@@ -206,8 +206,15 @@ pub(crate) enum N {
     SetRootBytes,
     SetTable,
     SetTableBytes,
-    /// Stages prepared whose program stores; of them, those whose write set
-    /// is unknown (every view counted as written).
+    /// What each piece hands to the readback after its ranges are merged
+    /// (ranges, bytes): under today's rule, and under the write-set rule
+    /// (copies in both).
+    DeclPieceRanges,
+    DeclPieceBytes,
+    SetPieceRanges,
+    SetPieceBytes,
+    /// Stages of recorded draws and dispatches whose program stores; of
+    /// them, those whose write set is unknown (every view counted written).
     StoreStages,
     UnknownStages,
 }
@@ -254,6 +261,10 @@ const NAMES: [&str; COUNT] = [
     "set_root_bytes",
     "set_table",
     "set_table_bytes",
+    "decl_piece_ranges",
+    "decl_piece_bytes",
+    "set_piece_ranges",
+    "set_piece_bytes",
     "store_stages",
     "unknown_stages",
 ];

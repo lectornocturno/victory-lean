@@ -173,6 +173,10 @@ pub struct Translated {
     pub stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub stores_by_address: bool,
+    /// The views it can store through (2.8b, an instrument: translation
+    /// counts what it would declare by it and declares by `stores` still).
+    /// Unknown ("all") unless the stage's one program traces.
+    pub writes: victory_shader::writes::WriteSet,
 }
 
 #[cfg(windows)]
@@ -193,6 +197,11 @@ impl Shader {
                         hash = %self.hash,
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
+                        stores = t.stores,
+                        writes_unknown = t.writes.unknown,
+                        written_tables = t.writes.tables.len(),
+                        written_roots = t.writes.roots.len(),
+                        write_sets_ms = WRITE_SETS_NS.load(std::sync::atomic::Ordering::Relaxed) / 1_000_000,
                         "shader translated"
                     ),
                     Err(e) => tracing::warn!(
@@ -255,7 +264,52 @@ fn translated(host: victory_shader::emit::HostShader, programs: &[victory_shader
         .map(|p| p.used.clone())
         .unwrap_or_default();
     let tables = tables::TablePlan::new(&used, &host.root_indexed_views);
-    Translated { host, threads, used, tables, stores, stores_by_address }
+    let began = std::time::Instant::now();
+    let writes = written(programs, stores);
+    WRITE_SETS_NS.fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    Translated { host, threads, used, tables, stores, stores_by_address, writes }
+}
+
+/// Time spent finding write sets so far, every shader together (on the
+/// "shader translated" line: the instrument's own cost).
+#[cfg(windows)]
+static WRITE_SETS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The views a stage's `programs` can store through
+/// (`victory_shader::writes`). Nothing when no program stores; unknown when
+/// there is no program, when one that stores is not the stage's main program
+/// (the one whose declarations translation reads), or when its trace fails
+/// or panics. shortcut: traced again here at each storing shader's first use
+/// (the program is built, structured and tracked a second time, off the
+/// translation cache; `write_sets_ms` on the "shader translated" line is the
+/// cost), and from the program as the console compiled it, not the form the
+/// lowering took. If translation is to declare by it, it belongs in
+/// `HostShader` and the cache.
+#[cfg(windows)]
+fn written(programs: &[victory_shader::NativeProgram], stores_any: bool) -> victory_shader::writes::WriteSet {
+    use victory_shader::HwStage;
+    use victory_shader::writes::WriteSet;
+    if programs.is_empty() {
+        return WriteSet::all();
+    }
+    if !stores_any {
+        return WriteSet::default();
+    }
+    let main = programs.iter().position(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs));
+    let mut out = WriteSet::default();
+    for (i, p) in programs.iter().enumerate() {
+        if !stores(p) {
+            continue;
+        }
+        if Some(i) != main {
+            return WriteSet::all();
+        }
+        match std::panic::catch_unwind(|| victory_shader::writes::write_set(p)) {
+            Ok(w) if !w.unknown => out = w,
+            _ => return WriteSet::all(),
+        }
+    }
+    out
 }
 
 /// Whether `shaders` are a pipeline of the structure builder.
