@@ -11,6 +11,8 @@ mod replay;
 mod tplay;
 mod run;
 mod shader;
+#[cfg(windows)]
+mod selftest;
 mod tbench;
 mod tcompare;
 mod translate;
@@ -163,6 +165,9 @@ enum Command {
     /// Every capture through the player, compared with its reference and
     /// the last good run, known failures applied.
     Tbench(tbench::Tbench),
+    /// The new core's mechanism proofs on the host stack (synthetic, no title data).
+    #[cfg(windows)]
+    Selftest(selftest::Selftest),
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -232,6 +237,8 @@ fn main() -> Result<()> {
         Command::Tplay(options) => tplay::run(options),
         Command::Tcompare(options) => tcompare::run(options),
         Command::Tbench(options) => tbench::run(options),
+        #[cfg(windows)]
+        Command::Selftest(options) => selftest::run(options),
         Command::Config => show_config(),
     }
 }

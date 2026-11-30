@@ -643,6 +643,7 @@ dependencies = [
  "victory-hle",
  "victory-loader",
  "victory-pe",
+ "victory-proof",
  "victory-shader",
  "walkdir",
  "windows-sys",
@@ -761,6 +762,14 @@ dependencies = [
  "tempfile",
  "tracing",
  "victory-core",
+]
+
+[[package]]
+name = "victory-proof"
+version = "0.1.0"
+dependencies = [
+ "victory-shader",
+ "windows",
 ]
 
 [[package]]

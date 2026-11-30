@@ -1,0 +1,223 @@
+//! (d) Card-side buffer copies recorded at list position, in order with the dispatches that read
+//! them: the new core runs title buffer copies mirror to mirror, inside one mirror buffer.
+//!
+//! Per iteration `it` of a list, on one mirror buffer M (regions A, B, C, D) and an output buffer:
+//!  1. copy upload[it] → M.A          (the sync list's upload)
+//!  2. copy M.A → M.B                 (a title copy, same buffer)
+//!  3. dispatch: read M.B → out1[it]
+//!  4. dispatch: read out1[it] → M.C  (a card write into the mirror, UAV)
+//!  5. copy M.C → M.D                 (a title copy of card-written data)
+//!  6. dispatch: read M.D → out2[it]
+//!
+//! Each iteration's data differs, so a step that ran early or late shows another iteration's data.
+//!
+//! Variants: enhanced barriers (buffer barriers, the design's way), legacy transitions (cannot
+//! legally express a same-buffer copy: for the record), and a negative control without the
+//! copy→read barriers (shows whether the test can see a missing barrier at all).
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
+
+use super::{LIMIT, compare, pattern};
+use crate::Report;
+use crate::gpu::{Bind, Gpu, Program, R, TILE, transition};
+use crate::program::{GROUP, Read, copy};
+
+const REGION: u64 = 1 << 20;
+const DWORDS: u32 = (REGION / 4) as u32;
+const ITERATIONS: u32 = 16;
+const LISTS: u32 = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Way {
+    Enhanced,
+    Legacy,
+    NoCopyBarriers,
+}
+
+pub fn run(gpu: &Gpu, _o: &super::Options) -> Report {
+    let mut r = Report::new("copies");
+    if let Err(e) = body(gpu, &mut r) {
+        r.check("ran", false, e);
+    }
+    r
+}
+
+fn body(gpu: &Gpu, r: &mut Report) -> R<()> {
+    let mut o12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+    // SAFETY: plain query.
+    let _ = unsafe {
+        gpu.dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut o12).cast(), size_of_val(&o12) as u32)
+    };
+    let enhanced = o12.EnhancedBarriersSupported.as_bool();
+    r.check("enhanced barriers supported", enhanced, enhanced);
+    let prog = gpu.program(&copy(Read::Raw))?;
+    let committed = gpu.card_buffer(4 * 2 * REGION)?;
+    let heap = gpu.card_heap(4 * 2 * REGION)?;
+    let reserved = gpu.reserved(1 << 32)?;
+    let at = 20_000u32; // a high tile
+    gpu.map_tiles(&reserved, &heap, &[Bind { at, heap_tile: 0, count: (8 * REGION / TILE) as u32 }]);
+    for (name, m, base) in [("committed", &committed, 0u64), ("reserved", &reserved, u64::from(at) * TILE)] {
+        for way in [Way::Enhanced, Way::Legacy, Way::NoCopyBarriers] {
+            if way != Way::Legacy && !enhanced {
+                continue;
+            }
+            let (bad, total, what) = variant(gpu, &prog, m, base, way)?;
+            let label = format!("{name}, {way:?}: {LISTS} lists × {ITERATIONS} iterations");
+            match way {
+                Way::Enhanced => r.check(&label, bad == 0, &what),
+                _ => r.say(format!("record: {label}: {bad} of {total} reads wrong; {what}")),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn eb(
+    l: &ID3D12GraphicsCommandList,
+    res: &ID3D12Resource,
+    sync: (D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC),
+    access: (D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS),
+) -> R<()> {
+    let l7: ID3D12GraphicsCommandList7 = l.cast().map_err(crate::gpu::err)?;
+    let b = D3D12_BUFFER_BARRIER {
+        SyncBefore: sync.0,
+        SyncAfter: sync.1,
+        AccessBefore: access.0,
+        AccessAfter: access.1,
+        pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+        Offset: 0,
+        Size: u64::MAX,
+    };
+    let g = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &b },
+    };
+    // SAFETY: the barrier lives through the call.
+    unsafe { l7.Barrier(&[g]) };
+    drop(std::mem::ManuallyDrop::into_inner(b.pResource));
+    Ok(())
+}
+
+/// One variant; returns (wrong reads, reads, first mismatch).
+fn variant(gpu: &Gpu, prog: &Program, m: &ID3D12Resource, base: u64, way: Way) -> R<(usize, usize, String)> {
+    let [a, b, c, d] = [0, 2, 4, 6].map(|k| base + k * REGION);
+    let out = gpu.card_buffer(2 * u64::from(ITERATIONS) * REGION)?;
+    let rb = gpu.readback(2 * u64::from(ITERATIONS) * REGION)?;
+    let (mut bad, mut total, mut first) = (0, 0, String::new());
+    for list in 0..LISTS {
+        let tag = |it: u32| 0x10 + list * ITERATIONS + it;
+        let data: Vec<u32> =
+            (0..ITERATIONS).flat_map(|it| (0..DWORDS).map(move |i| pattern(tag(it), i))).collect();
+        let up = gpu.upload(&data)?;
+        let out1 = |it: u32| u64::from(it) * REGION;
+        let out2 = |it: u32| u64::from(ITERATIONS + it) * REGION;
+        // Views: per iteration three tables of two slots.
+        for it in 0..ITERATIONS {
+            let s = it * 8;
+            gpu.raw_srv(s, m, b, REGION);
+            gpu.raw_uav(s + 1, &out, out1(it), REGION);
+            gpu.raw_srv(s + 2, &out, out1(it), REGION);
+            gpu.raw_uav(s + 3, m, c, REGION);
+            gpu.raw_srv(s + 4, m, d, REGION);
+            gpu.raw_uav(s + 5, &out, out2(it), REGION);
+        }
+        let groups = DWORDS / GROUP;
+        use D3D12_BARRIER_ACCESS_COPY_DEST as CD;
+        use D3D12_BARRIER_ACCESS_COPY_SOURCE as CS;
+        use D3D12_BARRIER_ACCESS_SHADER_RESOURCE as SR;
+        use D3D12_BARRIER_ACCESS_UNORDERED_ACCESS as UA;
+        use D3D12_BARRIER_SYNC_COMPUTE_SHADING as COMPUTE;
+        use D3D12_BARRIER_SYNC_COPY as COPY;
+        use D3D12_RESOURCE_STATE_COPY_DEST as SCD;
+        use D3D12_RESOURCE_STATE_COPY_SOURCE as SCS;
+        use D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE as SSR;
+        use D3D12_RESOURCE_STATE_UNORDERED_ACCESS as SUA;
+        let both = |x: D3D12_BARRIER_SYNC, y: D3D12_BARRIER_SYNC| D3D12_BARRIER_SYNC(x.0 | y.0);
+        let either = |x: D3D12_BARRIER_ACCESS, y: D3D12_BARRIER_ACCESS| D3D12_BARRIER_ACCESS(x.0 | y.0);
+        gpu.run(LIMIT, |l| {
+            // SAFETY: live resources; ranges inside them.
+            unsafe {
+                if way == Way::Legacy {
+                    // M is promoted to COPY_DEST by the first copy; `out` starts as UAV.
+                    l.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_COMMON, SUA)]);
+                }
+                for it in 0..ITERATIONS {
+                    let s = it * 8;
+                    let copy_barriers = way != Way::NoCopyBarriers;
+                    // 1. upload → A
+                    l.CopyBufferRegion(m, a, &up, u64::from(it) * REGION, REGION);
+                    match way {
+                        Way::Legacy => l.ResourceBarrier(&[transition(m, SCD, SCS)]),
+                        _ if copy_barriers => eb(l, m, (COPY, COPY), (CD, CS))?,
+                        _ => {}
+                    }
+                    // 2. A → B, same buffer
+                    l.CopyBufferRegion(m, b, m, a, REGION);
+                    match way {
+                        Way::Legacy => l.ResourceBarrier(&[transition(m, SCS, SSR)]),
+                        _ if copy_barriers => eb(l, m, (COPY, COMPUTE), (CD, SR))?,
+                        _ => {}
+                    }
+                    // 3. B → out1
+                    gpu.dispatch(l, prog, s, groups);
+                    match way {
+                        Way::Legacy => l.ResourceBarrier(&[transition(&out, SUA, SSR), transition(m, SSR, SUA)]),
+                        _ => {
+                            eb(l, &out, (COMPUTE, COMPUTE), (UA, SR))?;
+                            eb(l, m, (COMPUTE, COMPUTE), (SR, UA))?;
+                        }
+                    }
+                    // 4. out1 → C (card write into the mirror)
+                    gpu.dispatch(l, prog, s + 2, groups);
+                    match way {
+                        Way::Legacy => l.ResourceBarrier(&[transition(m, SUA, SCS), transition(&out, SSR, SUA)]),
+                        _ => {
+                            eb(l, m, (COMPUTE, COPY), (UA, CS))?;
+                            eb(l, &out, (COMPUTE, COMPUTE), (SR, UA))?;
+                        }
+                    }
+                    // 5. C → D, same buffer
+                    l.CopyBufferRegion(m, d, m, c, REGION);
+                    match way {
+                        Way::Legacy => l.ResourceBarrier(&[transition(m, SCS, SSR)]),
+                        _ if copy_barriers => eb(l, m, (COPY, COMPUTE), (CD, SR))?,
+                        _ => {}
+                    }
+                    // 6. D → out2
+                    gpu.dispatch(l, prog, s + 4, groups);
+                    // Before the next iteration writes A again.
+                    match way {
+                        Way::Legacy => l.ResourceBarrier(&[transition(m, SSR, SCD)]),
+                        _ => eb(l, m, (both(COMPUTE, COPY), COPY), (either(SR, CS), CD))?,
+                    }
+                }
+                match way {
+                    Way::Legacy => l.ResourceBarrier(&[transition(&out, SUA, SCS)]),
+                    _ => eb(l, &out, (COMPUTE, COPY), (UA, CS))?,
+                }
+                l.CopyBufferRegion(&rb, 0, &out, 0, 2 * u64::from(ITERATIONS) * REGION);
+            }
+            Ok(())
+        })?;
+        let got = gpu.read(&rb, 0, (2 * ITERATIONS * DWORDS) as usize)?;
+        for it in 0..ITERATIONS {
+            let want = &data[(it * DWORDS) as usize..][..DWORDS as usize];
+            for (k, half) in [it, ITERATIONS + it].into_iter().enumerate() {
+                let (n, what) = compare(&got[(half * DWORDS) as usize..][..DWORDS as usize], want);
+                total += 1;
+                if n > 0 {
+                    bad += 1;
+                    if first.is_empty() {
+                        first = format!("list {list} iteration {it} out{}: {what}", k + 1);
+                    }
+                }
+            }
+        }
+    }
+    if first.is_empty() {
+        first = format!("all {total} reads right");
+    }
+    Ok((bad, total, first))
+}
