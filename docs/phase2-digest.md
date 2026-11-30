@@ -245,7 +245,8 @@ Diagnostics only, on the old core: `VICTORY_CENSUS=1` (a `census:` line about ev
 made no-access; the first touch is logged with its code and thread, then let through). Nothing changes with the
 variables unset. Parser: `/mnt/M.2/gta6/victory-lean/p22/census.py <run> --skip <lines>` (a line is ~5 s).
 Runs: house `p22-cen1`, `p22-cen2` (headless, 300 s, first minute skipped); city `p22-cen-city2` (PM desk drive,
-from the `in city` mark, ~7 min, 13 fps); trap `p22-trap1`, `p22-trap2` (house, build `lean-p22b`).
+from the `in city` mark, ~7 min, 13 fps); trap `p22-trap1`, `p22-trap2` (house, build `lean-p22b`), `p22-trap4` (house, `lean-p22d`, clean) and
+`p22-trap-city` (PM desk drive, `lean-p22d`, ~6 min in the city at 11 fps under the trap, no event lost).
 
 ### Numbers (M, per frame unless said)
 
@@ -281,32 +282,38 @@ Every CPU-dirty page of the buffers the card uses, once per batch:
 - Per-frame figures assume one batch per frame. Per submission the same page is often dirty again (about 1.3
   findings per distinct page a frame).
 
-### The readback list (M, house: two trap runs that agree; I where said)
+### The readback list (M: two house trap runs that agree, and one city drive; I where said)
 
 What the title's CPU touches of memory where card results landed:
 1. **Bottom-of-pipe value pages** (7 pages, the frame tokens): read and written by the title. Known, as expected.
 2. **Results of the title's own copy commands into loose memory** (no title buffer covers it; the old core runs
    these copies on the CPU): **read heavily by eight title worker threads**, ~35 regions of 64 KiB in the top 40
    alone, every 4 KiB page of each read. About 4 MB a frame of copy results land there.
-3. **Shader results** (merged pieces of card copies): the title's CPU **writes** into them (the "both" pages
-   above) but **no read was seen**. Only our own copies read them.
+3. **Shader results** (merged pieces of card copies): the title's CPU **writes** into most of them (the "both"
+   pages above) and does not read them. **Exception, city only: three 128 KiB buffers** whose shader results the
+   title's worker threads copy out whole with the C runtime's `memcpy`, ~13,000 reads each over the drive, never
+   written by the title. Short and fixed: most likely the water-map readback the digest already names (section 7).
 4. **In-place buffers (V2 check 1):** no card result lands there, so there is nothing card-written for the title to
    read. Moving those buffers to the card is safe on this count.
+5. Volume: in the city the title touches ~14 trapped 4 KiB pages a frame for reads and ~6 for writes (its own code
+   and `memcpy`, on its worker threads). Our own copies account for ~700 a frame (they go away in V2).
 
-Limits: house only (no trap city drive); **card results that land in view memory are not trapped** (one physical
+Limits: **card results that land in view memory are not trapped** (one physical
 page at several addresses): ~12 of the ~19 MB a frame that landed in the trap runs, so the list covers ~40 % of the
-card-result bytes (the private, write-watched part); the who-split is a sample (the fault ring dropped events);
-1 of 3 trap runs crashed at a trapped page (a trap race; the fault-handling fix is in `lean-p22d`).
+card-result bytes (the private, write-watched part; ~36 % in the city); the who-split is a sample (the fault ring dropped events);
+1 of 5 trap runs crashed at a trapped page (a trap race in the build before `lean-p22d`'s fault-handling fix;
+none since).
 
 ### Go / no-go: "shader writes stay on the card"
 
-**Go, with one condition (I, moderate-to-low confidence: house only, ~40 % of card-result bytes covered).** No title CPU read of
-shader-written memory was found. Copy-back is needed only for the value pages and **the destinations of title copy
-commands that land in memory no card buffer reads**. Those copies must stay CPU copies, as today, or have their
+**Go: the readback list is short and known (I, moderate confidence: house and city, ~40 % of card-result bytes
+covered).** Copy-back is needed only for (a) the 7 value pages, (b) three 128 KiB shader-result buffers (city), and
+(c) **the destinations of title copy commands that land in memory no card buffer reads**. Those copies must stay CPU copies, as today, or have their
 destinations on the readback list. They are recognisable at the copy: the destination is not inside a mirrored
 buffer. V2's "title buffer copies run card-side" applies only to copies between mirrored buffers.
 
 **Still open before the go is relied on:** card results in view memory (most of the bytes) were not trapped. A
 trap there needs every alias of the physical page closed at once (the guards' `cover`/`open` already do this for
 writes). Until that check is done, the new core keeps card results that land in view memory on the readback side,
-or a session adds the view trap. Also one trap city drive (the city lands ~30 % more card results).
+or a session adds the view trap. Identify the three 128 KiB buffers at start-up (by their creation, not by address)
+for the readback list.
