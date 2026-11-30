@@ -210,7 +210,12 @@ fn gather_cost(gpu: &Gpu, o: &Options, vsize: u64, r: &mut Report) -> R<()> {
     let index_for = |rng: &mut Rng, span_tiles: u32| -> Vec<u32> {
         (0..n).map(|_| (rng.below(u64::from(span_tiles)) * TILE + rng.below(TILE / 4) * 4) as u32).collect()
     };
-    let sets = [("2 GiB", index_for(&mut rng, tiles)), ("256 MiB", index_for(&mut rng, tiles / 8))];
+    let sets = [
+        ("2 GiB", index_for(&mut rng, tiles)),
+        ("1 GiB", index_for(&mut rng, tiles / 2)),
+        ("512 MiB", index_for(&mut rng, tiles / 4)),
+        ("256 MiB", index_for(&mut rng, tiles / 8)),
+    ];
     let idx: Vec<ID3D12Resource> = sets
         .iter()
         .map(|(_, ix)| {
@@ -244,21 +249,71 @@ fn gather_cost(gpu: &Gpu, o: &Options, vsize: u64, r: &mut Report) -> R<()> {
     for (h, heap) in heaps.iter().enumerate() {
         gpu.map_tiles(&ordered, heap, &[Bind { at: start + h as u32 * HEAP_TILES, heap_tile: 0, count: HEAP_TILES }]);
     }
+    // In order but one tile off the 2 MiB grid (mirror offset ≢ heap offset mod 2 MiB).
+    let shifted = gpu.reserved(vsize)?;
+    for (h, heap) in heaps.iter().enumerate() {
+        gpu.map_tiles(&shifted, heap, &[Bind { at: start + 1 + h as u32 * HEAP_TILES, heap_tile: 0, count: HEAP_TILES }]);
+    }
+    // Packed regions as a core would bind title regions: random 1-64 tiles each, one after another in
+    // the mirror, heap space taken from a cursor. `aligned`: the cursor first moves so that the heap
+    // offset ≡ mirror offset (mod 2 MiB, 32 tiles); otherwise regions sit wherever the cursor is.
+    // (Their own heaps: aligned packing leaves gaps.)
+    let pheaps: Vec<ID3D12Heap> = (0..48).map(|_| gpu.card_heap(64 << 20)).collect::<R<_>>()?;
+    let packed = |aligned: bool, rng: &mut Rng| -> R<ID3D12Resource> {
+        let heaps = &pheaps;
+        let m = gpu.reserved(vsize)?;
+        let (mut at, mut h, mut cur) = (0u32, 0usize, 0u32);
+        let mut calls: Vec<(usize, Bind)> = Vec::new();
+        while at < tiles {
+            let count = (1 + rng.below(64) as u32).min(tiles - at);
+            if aligned {
+                cur += ((start + at) % 32 + 32 - cur % 32) % 32;
+            }
+            if cur + count > HEAP_TILES {
+                h += 1;
+                cur = if aligned { (start + at) % 32 } else { 0 };
+            }
+            if h >= heaps.len() {
+                break;
+            }
+            calls.push((h, Bind { at: start + at, heap_tile: cur, count }));
+            cur += count;
+            at += count;
+        }
+        if at < tiles {
+            return Err(format!("packed ({aligned}): heaps ran out at tile {at}"));
+        }
+        for (k, heap) in heaps.iter().enumerate() {
+            let b: Vec<Bind> = calls.iter().filter(|c| c.0 == k).map(|c| c.1).collect();
+            for call in b.chunks(64) {
+                gpu.map_tiles(&m, heap, call);
+            }
+        }
+        Ok(m)
+    };
+    let packed_any = packed(false, &mut rng)?;
+    let packed_aligned = packed(true, &mut rng);
     let big_heap = gpu.card_heap(ws)?;
     let one_heap = gpu.reserved(vsize)?;
     gpu.map_tiles(&one_heap, &big_heap, &[Bind { at: start, heap_tile: 0, count: tiles }]);
     let placed = gpu.placed(&big_heap, 0, ws)?;
     let base = u64::from(start) * TILE;
-    let shapes: [(&str, &ID3D12Resource, u64); 5] = [
+    let mut shapes: Vec<(&str, &ID3D12Resource, u64)> = vec![
         ("committed", &committed, 0),
         ("reserved, 64 MiB heaps, shuffled tiles", &shuffled, base),
         ("reserved, 64 MiB heaps, tiles in order", &ordered, base),
+        ("reserved, in order, one tile off the 2 MiB grid", &shifted, base + TILE),
+        ("reserved, packed 1-64-tile regions, unaligned", &packed_any, base),
         ("reserved, one 2 GiB heap, in order", &one_heap, base),
         ("placed over the 2 GiB heap", &placed, 0),
     ];
+    match &packed_aligned {
+        Ok(m) => shapes.insert(5, ("reserved, packed regions, heap ≡ mirror mod 2 MiB", m, base)),
+        Err(e) => r.say(format!("record: {e}")),
+    }
     for (k, (set, index)) in sets.iter().enumerate() {
         let mut meds = Vec::new();
-        for (name, buf, b0) in shapes {
+        for &(name, buf, b0) in &shapes {
             gpu.run(LIMIT, |l| {
                 for c in 0..ws / (4 << 20) {
                     // SAFETY: in range.

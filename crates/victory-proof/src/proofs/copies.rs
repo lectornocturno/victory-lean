@@ -63,6 +63,7 @@ fn body(gpu: &Gpu, r: &mut Report) -> R<()> {
     let reserved = gpu.reserved(1 << 32)?;
     let at = 20_000u32; // a high tile
     gpu.map_tiles(&reserved, &heap, &[Bind { at, heap_tile: 0, count: (8 * most / TILE) as u32 }]);
+    raw_control(gpu, &prog, r)?;
     for (name, m, base) in [("committed", &committed, 0u64), ("reserved", &reserved, u64::from(at) * TILE)] {
         for (region, iterations) in SIZES {
         for way in [Way::Enhanced, Way::Legacy, Way::NoCopyBarriers, Way::NoBarriers, Way::Swapped] {
@@ -78,6 +79,48 @@ fn body(gpu: &Gpu, r: &mut Report) -> R<()> {
                 _ => r.say(format!("record: {label}: {bad} of {total} reads wrong; {what}")),
             }
         }
+        }
+    }
+    Ok(())
+}
+
+/// Copy → read in one direction only: a 64 MiB upload copy into a buffer, then a dispatch that reads
+/// the copy's last 1 MiB, with and without a barrier between them. Without one the read should
+/// sometimes see the old data (the control); with one, never.
+fn raw_control(gpu: &Gpu, prog: &Program, r: &mut Report) -> R<()> {
+    let big = 64u64 << 20;
+    let tail = 1u64 << 20;
+    let words = (tail / 4) as u32;
+    let m = gpu.card_buffer(big)?;
+    let out = gpu.card_buffer(tail)?;
+    for barrier in [false, true] {
+        let mut stale = 0;
+        let lists = 12u32;
+        for k in 0..lists {
+            let data: Vec<u32> = (0..(big / 4) as u32).map(|i| pattern(0x40 + k, i)).collect();
+            let up = gpu.upload(&data)?;
+            gpu.raw_srv(500, &m, big - tail, tail);
+            gpu.raw_uav(501, &out, 0, tail);
+            gpu.run(LIMIT, |l| {
+                // SAFETY: in range.
+                unsafe { l.CopyBufferRegion(&m, 0, &up, 0, big) };
+                if barrier {
+                    eb(l, &m, (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING), (D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE))?;
+                }
+                gpu.dispatch(l, prog, 500, words / GROUP);
+                Ok(())
+            })?;
+            let got = super::copy_out(gpu, &out, 0, words as usize)?;
+            let (n, _) = compare(&got, &data[((big - tail) / 4) as usize..]);
+            if n > 0 {
+                stale += 1;
+            }
+        }
+        let label = format!("copy → read, 64 MiB copy then a read of its last 1 MiB, {}", if barrier { "with a barrier" } else { "no barrier (control)" });
+        if barrier {
+            r.check(&label, stale == 0, format!("{stale} of {lists} lists read old data"));
+        } else {
+            r.say(format!("record: {label}: {stale} of {lists} lists read old data"));
         }
     }
     Ok(())
