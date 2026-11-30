@@ -143,6 +143,13 @@ model (`N/texture/state.rs`) wired into lists and the stitch; harvests taken by 
 - Rectangle-list vertices are expanded on the CPU from title memory: wrong if the card wrote them. Detect and refuse loudly.
 - Translation threads: the old core's eight-thread race is not established (digest 6). Make the count a setting; the
   bench plays use one.
+- Pipelines (2.7): take `pipeline::hold(this)` at record time, not the address afterwards (the title may release a
+  pipeline once its list is recorded). `pipeline::info` waits only on translation workers, never the submit thread.
+- Texture views (2.6, digest 19; folded in from the planned 2.6b): texture slots are null views until a policy is
+  chosen (`VICTORY_TEXTURE_VIEWS=1` turns them on). A first frame needs them. Recommended: a slot does not keep its host
+  texture alive; textures live under a card budget like the old core's room line and go when idle, and an evicted
+  texture's slot goes null until it is made again. Exit: texture card memory at or below the old core's on the same
+  house run (old core ~7.6 GB at the house, study C), right textures in the slots.
 
 **Measure at speed check 1 (do not tune before it; mandate item 5):**
 - `readback MB per frame` on the budget line, as a budget, replacing the copy-back counter (which now reads 0 by
