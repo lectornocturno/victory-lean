@@ -809,17 +809,16 @@ pub fn open_for_emulation(at: usize, len: usize) -> bool {
     }
     // A trapped view block (64 KiB, every address of its page).
     if VTRAPPED.test(at / VB) {
-        let mut any = false;
         let mut blocks = Vec::new();
         VTRAPPED.each(at / VB, at.saturating_add(len).div_ceil(VB), |b| blocks.push(b));
         for b in blocks {
             if open_view(b) == Some(true) {
                 add(N::ViewOpened, 1);
                 log_event(b * VB, 0, true, false);
-                any = true;
             }
         }
-        return any;
+        // Open now, by us or by another thread since the loader looked.
+        return true;
     }
     // Only when the first page is the trap's (not read-only for another reason).
     if !TRAPPED.test(at / KP) {
