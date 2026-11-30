@@ -31,14 +31,13 @@ pub type PresentHook = fn(u64, u32, u32, u32, usize, &[u8]);
 static PRESENT_HOOK: std::sync::OnceLock<PresentHook> = std::sync::OnceLock::new();
 
 /// The hook [`take_presents`] set, for the present path (2.3).
-#[allow(dead_code)]
 pub(crate) fn present_hook() -> Option<PresentHook> {
     PRESENT_HOOK.get().copied()
 }
 
-/// Every presented frame read back and handed to `hook`.
-/// shortcut: the hook is kept but presents are not read back yet (frames
-/// are black until 2.8; the read back comes with the first frame).
+/// Every presented frame read back and handed to `hook` (the swap chain's
+/// buffer as presented, after the present's own list ran: the present waits
+/// for the card while a hook is set; the player only).
 pub fn take_presents(hook: PresentHook) {
     let _ = PRESENT_HOOK.set(hook);
 }

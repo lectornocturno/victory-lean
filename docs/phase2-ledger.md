@@ -31,7 +31,6 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 | Where | What stands in | Removed by |
 |---|---|---|
 | `N/standin.rs` | Page pools are registered and nothing more (`AllocateUploadX` now comes from `memory::allocate_upload`; the stand-in arena is its fallback only) | 2.11 |
-| `N/bench.rs` `take_presents` | The hook is kept, but presents are not read back | 2.8 |
 | `N/line.rs` `copy_page_mappings` | Page mappings are applied at the call (as in the old core), not at their place in the queue's order | 2.11 |
 | `N/list/translate.rs` `resolved` | Query results are plausible values written at landing (timestamps the CPU's clock, occlusion "all passed"), as in the old core; no query runs on the card | 2.12 |
 | `N/line.rs` `compares`, `N/line/order.rs` `read_value` | Value-wait comparison codes are inferred. An unknown code, or a value that cannot be read, counts as met (the old core's rules) | 2.12 |

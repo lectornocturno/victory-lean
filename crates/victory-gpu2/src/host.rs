@@ -162,6 +162,27 @@ impl Card for &'static Host {
         }
         let value = self.signal();
         p.flown(value);
+        // The player's hook (`bench::take_presents`): the frame read back.
+        // A wait for the card here, the player's only (a game run sets no
+        // hook): not counted as a sync point of the line.
+        if let Some(hook) = crate::bench::present_hook()
+            && let Some((buffer, footprint)) = p.read.take()
+        {
+            while self.done() < value {
+                self.wait(value);
+            }
+            let fp = footprint.Footprint;
+            let len = fp.RowPitch as usize * fp.Height as usize;
+            let mut at = std::ptr::null_mut();
+            // SAFETY: our readback buffer; the card finished writing it.
+            if unsafe { buffer.Map(0, None, Some(&mut at)) }.is_ok() && !at.is_null() {
+                // SAFETY: mapped, `len` bytes (the footprint's).
+                let bytes = unsafe { std::slice::from_raw_parts(at.cast::<u8>(), len) };
+                hook(job.frame, fp.Width, fp.Height, fp.Format.0 as u32, fp.RowPitch as usize, bytes);
+                // SAFETY: mapped above.
+                unsafe { buffer.Unmap(0, None) };
+            }
+        }
         value
     }
 
@@ -207,6 +228,9 @@ struct Presenter {
     /// The slot of the present being made.
     current: usize,
     composer: Option<crate::compose::Composer>,
+    /// The present being made, read back for the player's hook: readback
+    /// buffer and its footprint.
+    read: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
 
 impl Presenter {
@@ -246,6 +270,7 @@ impl Presenter {
                 slots: Vec::new(),
                 current: 0,
                 composer: None,
+                read: None,
             })
         }
     }
@@ -330,6 +355,9 @@ impl Presenter {
                     list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
                 }
             }
+            if crate::bench::present_hook().is_some() {
+                self.read = read_back(host, list, &back).ok();
+            }
             list.Close()?;
             host.queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
             let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
@@ -342,6 +370,55 @@ impl Presenter {
         if let Some(s) = self.slots.get_mut(self.current) {
             s.flown = value;
         }
+    }
+}
+
+/// Records a copy of the swap chain's buffer `back` (in the present state)
+/// into a new readback buffer (the player's hook only: one a present).
+fn read_back(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+) -> windows::core::Result<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    // SAFETY: plain queries and creation; an open list; live resources.
+    unsafe {
+        let desc = back.GetDesc();
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0u64;
+        host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut total));
+        let mut buffer: Option<ID3D12Resource> = None;
+        host.device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: total,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            },
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut buffer,
+        )?;
+        let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
+        list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&buffer),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(back),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT)]);
+        Ok((buffer, footprint))
     }
 }
 
