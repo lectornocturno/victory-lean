@@ -228,6 +228,10 @@ struct Title {
 
 impl Title {
     fn set(&mut self, compute: bool, slot: u32, root: Root) {
+        // (A root signature holds 64 dwords: no more parameters than that.)
+        if slot >= 64 {
+            return;
+        }
         let roots = &mut self.roots[usize::from(compute)];
         let slot = slot as usize;
         if roots.len() <= slot {
@@ -377,7 +381,7 @@ fn target_desc(record: &TargetRecord, texture: &HostTexture, depth: bool) -> [u3
 fn target_sub(desc: &[u32; 6], depth: bool) -> u32 {
     match (depth, desc[1]) {
         (false, 4) => desc[2],
-        (true, 3) => desc[3],
+        // Depth: every subresource (a stencil plane is a subresource of its own).
         _ => ALL,
     }
 }
@@ -429,6 +433,8 @@ pub(crate) struct Recorder {
     /// The bound targets: texture, subresource, the state a draw needs.
     bound: Vec<(Arc<HostTexture>, u32, u32)>,
     written: Ranges,
+    /// Writes of the draw being prepared (told once it is recorded).
+    pending: Vec<(u64, u64)>,
     /// Readback entries of the open piece, in recording order (landings).
     piece: Vec<ReadbackIndex>,
     /// Every entry of the recording (released with it).
@@ -456,6 +462,7 @@ impl Recorder {
             textures: HashMap::new(),
             bound: Vec::new(),
             written: Ranges::default(),
+            pending: Vec::new(),
             piece: Vec::new(),
             entries: Vec::new(),
             kept: Vec::new(),
@@ -521,7 +528,7 @@ impl Recorder {
     /// open list (from its rest at first use).
     fn need(&mut self, l: &ID3D12GraphicsCommandList, texture: &HostTexture, sub: u32, state: u32) {
         let state = crate::texture::desc::legal_for(texture.host.flags, state);
-        let rest = texture.state.load(Relaxed);
+        let rest = rest_of(texture);
         let moves = self.rest.need(texture.serial, rest, sub, state);
         self.barriers(l, &moves);
     }
@@ -576,8 +583,17 @@ impl Recorder {
 
     /// The card writes `[address, address + len)` in this piece.
     fn writes(&mut self, address: u64, len: u64) {
-        crate::memory::card_writes(address, len);
-        self.written.add(address, len);
+        self.pending.push((address, len));
+    }
+
+    /// The draw or dispatch just prepared is recorded: what it writes is
+    /// told to the spine and read back at the end of the piece. (A draw left
+    /// out after its writes were found tells nothing.)
+    fn commit(&mut self) {
+        for (address, len) in std::mem::take(&mut self.pending) {
+            crate::memory::card_writes(address, len);
+            self.written.add(address, len);
+        }
     }
 
     // ------------------------------------------------------------ binding
@@ -585,6 +601,7 @@ impl Recorder {
     /// Brings the open list up to date for a draw (`compute` false) or
     /// dispatch; the host pipeline, or None if it must not run (counted).
     fn prepare(&mut self, compute: bool, mesh: bool, threads_x: Option<u32>) -> Option<(ID3D12GraphicsCommandList, Arc<PipelineInfo>)> {
+        self.pending.clear();
         let Some(p) = self.info(self.t.pipeline) else {
             count(C::NoPipeline, 1);
             once!("translate: a draw or dispatch without a host pipeline is left out (counted)");
@@ -960,7 +977,7 @@ impl Recorder {
         for (t, sub, state) in self.bound.clone() {
             // A depth view that only tests keeps a state that also lets
             // shaders read the texture (the title's barrier put it there).
-            if state == DEPTH_READ && self.rest.state(t.serial, t.state.load(Relaxed), sub) & DEPTH_READ != 0 {
+            if state == DEPTH_READ && self.rest.state(t.serial, rest_of(&t), sub) & DEPTH_READ != 0 {
                 continue;
             }
             self.need(l, &t, sub, state);
@@ -985,7 +1002,9 @@ impl Recorder {
                     let after = b[3] as u32;
                     match crate::resource::describe(crate::resource::ResourceRef(resource as usize)).map(|d| d.kind) {
                         Some(crate::resource::ResourceKind::Texture) => {
-                            if let Some(t) = self.texture(resource) {
+                            if let Some(t) = self.texture(resource)
+                                && sub_ok(&t, sub)
+                            {
                                 let state = crate::texture::desc::texture_state(after);
                                 self.need(&l, &t, if sub == u32::MAX { ALL } else { sub }, state);
                             }
@@ -1066,6 +1085,10 @@ impl Recorder {
             return;
         }
         let (Some(d), Some(s)) = (self.texture(dst), self.texture(src)) else { return };
+        if !sub_ok(&d, dst_sub) || !sub_ok(&s, src_sub) || (d.serial == s.serial && dst_sub == src_sub) {
+            once!("translate: a texture copy naming a subresource the host texture lacks, or onto itself, is left out");
+            return;
+        }
         let Some(l) = self.list() else { return };
         self.need(&l, &d, dst_sub, COPY_DEST);
         self.need(&l, &s, src_sub, COPY_SOURCE);
@@ -1144,6 +1167,9 @@ impl Recorder {
         let _ = (COPY_DEST, COPY_SOURCE);
         let word = |i: usize| w.get(i).copied().unwrap_or(0);
         let (Some(d), Some(s)) = (self.texture(word(0)), self.texture(word(2))) else { return };
+        if !sub_ok(&d, word(1) as u32) || !sub_ok(&s, word(3) as u32) {
+            return;
+        }
         let Some(l) = self.list() else { return };
         self.need(&l, &d, word(1) as u32, 0x1000);
         self.need(&l, &s, word(3) as u32, 0x2000);
@@ -1175,6 +1201,7 @@ impl Recorder {
                 l.DrawInstanced(n, word(1) as u32, first, word(3) as u32);
             }
         }
+        self.commit();
         count(C::Draws, 1);
     }
 
@@ -1243,20 +1270,30 @@ impl Recorder {
         let threads = flags & THREAD_DIMENSIONS != 0;
         let Some((l, p)) = self.prepare(true, false, threads.then_some(x)) else { return };
         let size = threads.then(|| p.stages.first().and_then(|s| s.translated().threads)).flatten();
+        if threads && size.is_none() {
+            count(C::WrongKind, 1);
+            once!(pipeline = p.name, "translate: a dispatch counted in threads of a program whose group size is unknown is left out");
+            return;
+        }
         let [x, y, z] = size.map_or([x, y, z], |s| [x.div_ceil(s[0]), y.div_ceil(s[1]), z.div_ceil(s[2])]);
-        // SAFETY: an open list with everything set.
-        unsafe { l.Dispatch(x, y, z) };
+        if x > 65_535 || y > 65_535 || z > 65_535 {
+            once!(x, y, z, "translate: a dispatch of more groups than the host takes: cut to 65,535");
+        }
+        // SAFETY: an open list with everything set (the host takes 65,535).
+        unsafe { l.Dispatch(x.min(65_535), y.min(65_535), z.min(65_535)) };
+        self.commit();
         count(C::Dispatches, 1);
     }
 
-    fn dispatch_mesh(&mut self, x: u32) {
+    fn dispatch_mesh(&mut self, x: u32, y: u32, z: u32) {
         let Some((l, p)) = self.prepare(false, true, None) else { return };
         if !self.graphics(&l, &p, false, false) {
             return;
         }
         let Ok(l6) = l.cast::<ID3D12GraphicsCommandList6>() else { return };
         // SAFETY: an open list with everything set (the host takes 65,535).
-        unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+        unsafe { l6.DispatchMesh(x.min(65_535), y.clamp(1, 65_535), z.clamp(1, 65_535)) };
+        self.commit();
         count(C::Draws, 1);
     }
 }
@@ -1277,6 +1314,26 @@ struct Keep<T>(T);
 unsafe impl<T> Send for Keep<T> {}
 // SAFETY: as above.
 unsafe impl<T> Sync for Keep<T> {}
+
+/// The state a host texture rests in when a host list of ours runs. A
+/// filled texture: shader resource (its uploads leave it there, and its first
+/// upload is card work of the harvest sent before any batch that names it;
+/// its `state` field changes at that upload, after a list may have been
+/// translated). A written texture: `HostTexture::state`, which only uploads,
+/// presents and the bench move, and put back.
+fn rest_of(t: &HostTexture) -> u32 {
+    if t.filled {
+        crate::texture::desc::legal_for(t.host.flags, crate::texture::state::host::SHADER_RESOURCE)
+    } else {
+        t.state.load(Relaxed)
+    }
+}
+
+/// Whether `sub` names a subresource of `t` (both planes of a depth texture
+/// with stencil counted).
+fn sub_ok(t: &HostTexture, sub: u32) -> bool {
+    sub == ALL || sub < t.subresources().saturating_mul(2)
+}
 
 /// Whether the shader adds a bias to the root view of `slot` (it begins on
 /// 16 bytes of the mirror then).
@@ -1333,6 +1390,10 @@ impl Sink for Recorder {
             op::COMPUTE_CONSTANT | op::GRAPHICS_CONSTANT => {
                 let compute = o == op::COMPUTE_CONSTANT;
                 let (slot, value, offset) = (word(0) as u32, word(1) as u32, word(2) as usize);
+                // (A root signature holds 64 dwords.)
+                if offset >= 64 {
+                    return;
+                }
                 let mut c = match self.t.root(compute, slot as u8) {
                     Root::Constants(c) => c.clone(),
                     _ => Vec::new(),
@@ -1346,6 +1407,9 @@ impl Sink for Recorder {
             op::COMPUTE_CONSTANTS | op::GRAPHICS_CONSTANTS => {
                 let compute = o == op::COMPUTE_CONSTANTS;
                 let (slot, offset, n) = (word(0) as u32, (word(0) >> 32) as usize, word(1) as usize);
+                if offset + n > 64 {
+                    return;
+                }
                 let values: Vec<u32> = (0..n).map(|i| (word(2 + i / 2) >> (32 * (i % 2))) as u32).collect();
                 let mut c = match self.t.root(compute, slot as u8) {
                     Root::Constants(c) => c.clone(),
@@ -1361,7 +1425,7 @@ impl Sink for Recorder {
             op::GRAPHICS_CBV | op::GRAPHICS_SRV | op::GRAPHICS_UAV => self.t.set(false, word(0) as u32, Root::View(word(1))),
             op::HEAPS => self.t.heaps = w.iter().copied().filter(|&s| s != 0).collect(),
             op::VIEWPORTS => {
-                let n = word(0) as usize;
+                let n = (word(0) as usize).min(16);
                 let f = floats(w.get(1..).unwrap_or(&[]), n * 6);
                 self.t.viewports = f
                     .chunks_exact(6)
@@ -1370,7 +1434,7 @@ impl Sink for Recorder {
                 self.set.fixed = false;
             }
             op::SCISSORS => {
-                self.t.scissors = rects(w.get(1..).unwrap_or(&[]), word(0) as usize);
+                self.t.scissors = rects(w.get(1..).unwrap_or(&[]), (word(0) as usize).min(16));
                 self.set.fixed = false;
             }
             op::BLEND_FACTOR => {
@@ -1414,13 +1478,13 @@ impl Sink for Recorder {
             op::DRAW_INDEXED => self.draw(true, w),
             op::DISPATCH => self.dispatch(word(0) as u32, word(1) as u32, word(2) as u32, 0),
             op::DISPATCH_X => self.dispatch(word(0) as u32, word(1) as u32, word(2) as u32, word(3) as u32),
-            op::DISPATCH_MESH => self.dispatch_mesh(word(0) as u32),
+            op::DISPATCH_MESH => self.dispatch_mesh(word(0) as u32, word(1) as u32, word(2) as u32),
             op::DISPATCH_MESH_X => {
                 if word(2) != 0 {
                     count(C::Indirect, 1);
                     once!("translate: an indirect mesh dispatch is left out (2.9)");
                 } else {
-                    self.dispatch_mesh(word(0) as u32);
+                    self.dispatch_mesh(word(0) as u32, 1, 1);
                 }
             }
             op::EXECUTE_INDIRECT => {
@@ -1478,11 +1542,18 @@ impl Sink for Recorder {
                 match card.record_readback(&l, index) {
                     Ok(()) => {
                         self.piece.push(index);
-                        covered.push((address, len));
+                        // What the entry itself reads back.
+                        if let Some(e) = crate::memory::readback::entry(index) {
+                            covered.push((e.address, e.len));
+                        }
                         count(C::Written, 1);
                         count(C::WrittenBytes, len);
                     }
-                    Err(e) => once!(%e, "translate: a written range is not read back"),
+                    Err(e) => {
+                        once!(%e, "translate: a written range is not read back");
+                        // Its tiles go up whole again ("last sent" would go stale).
+                        crate::memory::force(address, len);
+                    }
                 }
             }
         }
@@ -1493,8 +1564,12 @@ impl Sink for Recorder {
             Err(e) => {
                 count(C::Failed, 1);
                 once!(%e, "translate: a host list did not close (a command in it was invalid): the piece runs nothing");
-                // Its card copies never run: nothing of them may land.
+                // Its card copies never run: nothing of them may land, and
+                // what it would have written goes up whole again.
                 self.piece.clear();
+                for &(address, len) in &written {
+                    crate::memory::force(address, len);
+                }
                 None
             }
         };

@@ -49,6 +49,8 @@ pub struct Protocol {
     landed: u64,
     /// The thread that takes harvests.
     taker: Option<u64>,
+    /// Each batch in flight's entries, in the order sent.
+    order: HashMap<u64, Vec<u16>>,
 }
 
 impl Protocol {
@@ -65,6 +67,7 @@ impl Protocol {
             result = Err(Violation::TakeAndSendThreads);
         }
         self.sent = self.sent.max(batch);
+        self.order.insert(batch, entries.to_vec());
         for e in entries {
             let n = self.in_flight.entry(*e).or_insert(0);
             if *n > 0 && result.is_ok() {
@@ -76,13 +79,14 @@ impl Protocol {
     }
 
     /// Batch `batch` lands, its entries in the order given.
-    pub fn landed(&mut self, batch: u64, entries: &[u16], recorded: &[u16]) -> Result<(), Violation> {
+    pub fn landed(&mut self, batch: u64, entries: &[u16]) -> Result<(), Violation> {
         let mut result = Ok(());
         if batch < self.landed {
             result = Err(Violation::LandingOutOfOrder);
         }
         self.landed = self.landed.max(batch);
-        if entries != recorded && result.is_ok() {
+        let sent = self.order.remove(&batch).unwrap_or_default();
+        if entries != sent.as_slice() && result.is_ok() {
             result = Err(Violation::LandingOutOfOrder);
         }
         for e in entries {
@@ -166,13 +170,13 @@ pub fn sent(batch: u64, entries: &[u16]) {
     report(with(|p| p.sent(batch, t, entries)));
 }
 
-/// Batch `batch` landed its `entries` in that order (`recorded`: the order
-/// they were sent in).
-pub fn landed(batch: u64, entries: &[u16], recorded: &[u16]) {
+/// Batch `batch` landed its `entries` in that order (checked against the
+/// order [`sent`] gave).
+pub fn landed(batch: u64, entries: &[u16]) {
     if entries.is_empty() {
         return;
     }
-    report(with(|p| p.landed(batch, entries, recorded)));
+    report(with(|p| p.landed(batch, entries)));
 }
 
 /// Entry `entry` is released.
@@ -190,8 +194,8 @@ mod tests {
         assert_eq!(p.took(1), Ok(()));
         assert_eq!(p.sent(5, 1, &[300, 301]), Ok(()));
         assert_eq!(p.sent(6, 1, &[302]), Ok(()));
-        assert_eq!(p.landed(5, &[300, 301], &[300, 301]), Ok(()));
-        assert_eq!(p.landed(6, &[302], &[302]), Ok(()));
+        assert_eq!(p.landed(5, &[300, 301]), Ok(()));
+        assert_eq!(p.landed(6, &[302]), Ok(()));
         assert_eq!(p.released(300), Ok(()));
         assert_eq!(p.released(302), Ok(()));
     }
@@ -208,12 +212,12 @@ mod tests {
         let mut p = Protocol::default();
         p.sent(5, 1, &[300]).unwrap();
         p.sent(6, 1, &[301]).unwrap();
-        p.landed(6, &[301], &[301]).unwrap();
-        assert_eq!(p.landed(5, &[300], &[300]), Err(Violation::LandingOutOfOrder));
+        p.landed(6, &[301]).unwrap();
+        assert_eq!(p.landed(5, &[300]), Err(Violation::LandingOutOfOrder));
         // Within a batch: not in recording order.
         let mut p = Protocol::default();
         p.sent(7, 1, &[300, 301]).unwrap();
-        assert_eq!(p.landed(7, &[301, 300], &[300, 301]), Err(Violation::LandingOutOfOrder));
+        assert_eq!(p.landed(7, &[301, 300]), Err(Violation::LandingOutOfOrder));
     }
 
     #[test]
@@ -235,8 +239,8 @@ mod tests {
         let mut p = Protocol::default();
         p.sent(5, 1, &[300]).unwrap();
         assert_eq!(p.sent(6, 1, &[300]), Err(Violation::SharedStaging));
-        p.landed(5, &[300], &[300]).unwrap();
-        p.landed(6, &[300], &[300]).unwrap();
+        p.landed(5, &[300]).unwrap();
+        p.landed(6, &[300]).unwrap();
         assert_eq!(p.sent(7, 1, &[300]), Ok(()), "one in flight again");
     }
 }

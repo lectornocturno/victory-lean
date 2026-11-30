@@ -87,16 +87,16 @@ fn serve() {
             }
         };
         let done = super::now_ns();
-        // The readback protocol's checks: the entries as sent, and as landed.
-        let sent: Vec<u16> = what.iter().filter_map(|l| if let Landing::Readback(i, _) = l { Some(i.0) } else { None }).collect();
-        let mut landed = Vec::with_capacity(sent.len());
+        // The readback protocol's checks: the entries as landed (against the
+        // order they were sent in).
+        let mut landed = Vec::new();
         for l in what {
             if let Landing::Readback(i, _) = l {
                 landed.push(i.0);
             }
             land(l, done);
         }
-        crate::list::translate::checks::landed(key.0, &landed, &sent);
+        crate::list::translate::checks::landed(key.0, &landed);
         drop(keep);
         // Everything below the next item's value has landed.
         let next = items().by_value.keys().next().map(|k| k.0);
