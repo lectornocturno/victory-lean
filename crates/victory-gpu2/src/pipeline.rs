@@ -47,7 +47,7 @@ pub mod tables;
 use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex};
-#[cfg(windows)]
+#[cfg(any(windows, feature = "diagnostics"))]
 use std::sync::OnceLock;
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PAGEABLE_IIDS, PIPELINE as K_PIPELINE, Table, This, guid};
@@ -147,6 +147,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
+            #[cfg(feature = "diagnostics")]
+            dump(stage, &full.to_hex()[..16], bytes);
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
@@ -158,6 +160,22 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             })
         })
         .clone()
+}
+
+/// 2.8e (diagnostics builds): `VICTORY_DUMP_COMPUTE=<folder>` writes each
+/// compute container the title passes to `<folder>/<hash>.bin` (to read a
+/// program offline; the folder is local run output, never committed).
+#[cfg(feature = "diagnostics")]
+fn dump(stage: &str, hash: &str, bytes: &[u8]) {
+    static TO: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    if stage != "compute" {
+        return;
+    }
+    let Some(dir) = TO.get_or_init(|| std::env::var_os("VICTORY_DUMP_COMPUTE").map(Into::into)) else { return };
+    let _ = std::fs::create_dir_all(dir);
+    if let Err(e) = std::fs::write(dir.join(format!("{hash}.bin")), bytes) {
+        tracing::warn!(%e, "dump: a compute container was not written");
+    }
 }
 
 /// A translated shader and the console resources its code reads.
