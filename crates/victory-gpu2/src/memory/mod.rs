@@ -65,6 +65,7 @@ pub mod narrow;
 mod physical;
 #[cfg(windows)]
 pub mod readback;
+pub mod scatter;
 #[cfg(windows)]
 mod safe;
 #[cfg(windows)]

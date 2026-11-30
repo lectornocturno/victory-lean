@@ -145,7 +145,7 @@ fn map(r: &ID3D12Resource) -> R<usize> {
 }
 
 /// An enhanced barrier on the whole of `res`.
-fn barrier(
+pub(super) fn barrier(
     l: &ID3D12GraphicsCommandList,
     res: &ID3D12Resource,
     sync: (D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC),
@@ -172,16 +172,16 @@ fn barrier(
     Ok(())
 }
 
-const COPY_ACCESS: D3D12_BARRIER_ACCESS =
+pub(super) const COPY_ACCESS: D3D12_BARRIER_ACCESS =
     D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0);
 
 /// Before a card-side copy into the mirror: all earlier work, then the copy.
-fn before_copy(l: &ID3D12GraphicsCommandList, mirror: &ID3D12Resource) -> R<()> {
+pub(super) fn before_copy(l: &ID3D12GraphicsCommandList, mirror: &ID3D12Resource) -> R<()> {
     barrier(l, mirror, (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY), (D3D12_BARRIER_ACCESS_COMMON, COPY_ACCESS))
 }
 
 /// After it: the copy, then all later work.
-fn after_copy(l: &ID3D12GraphicsCommandList, mirror: &ID3D12Resource) -> R<()> {
+pub(super) fn after_copy(l: &ID3D12GraphicsCommandList, mirror: &ID3D12Resource) -> R<()> {
     barrier(l, mirror, (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL), (COPY_ACCESS, D3D12_BARRIER_ACCESS_COMMON))
 }
 
@@ -262,6 +262,14 @@ impl Card {
     /// The card address of mirror byte `offset` (for views and root views).
     pub fn address(&self, offset: u64) -> u64 {
         self.mirror_va + offset
+    }
+
+    /// The card address of upload ring byte `at` (the scatter pass reads its
+    /// records there: `scatter::Pass::record`).
+    pub fn ring_address(&self, at: u64) -> u64 {
+        // SAFETY: a buffer.
+        let base = unsafe { self.ring_res.GetGPUVirtualAddress() };
+        base + at
     }
 
     /// Card bytes bound so far.
