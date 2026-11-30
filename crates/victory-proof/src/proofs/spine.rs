@@ -9,9 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use victory_gpu2::budget::{Counter, total};
+use victory_gpu2::memory::HarvestEpoch;
 use victory_gpu2::memory::card::{self, Card, CopyRoute};
 use victory_gpu2::memory::{
-    card_writes, harvested, landed, locate, make_resident, request_harvest, take_harvest, title_memory_allocated,
+    card_writes, harvested, landed, locate, make_resident, must_read_back, readback, request_harvest, take_harvest,
+    title_memory_allocated,
     title_memory_remapped, title_memory_remapping, title_memory_unmapping, title_memory_view,
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -150,8 +152,14 @@ fn verify(r: &mut Report, what: &str, got: &[u32], want: &[u32]) {
 // ---- One batch ----
 
 /// One "batch": harvest (waited for), its sync lists first on the queue, then the test's list, wait,
-/// then the landing.
-fn cycle(gpu: &Gpu, f: impl FnOnce(&ID3D12GraphicsCommandList) -> R<()>) -> R<()> {
+/// then the landing. Returns the take's `through`, for the batch's readback landings.
+fn cycle(gpu: &Gpu, f: impl FnOnce(&ID3D12GraphicsCommandList) -> R<()>) -> R<HarvestEpoch> {
+    cycle_landing(gpu, f, || {})
+}
+
+/// [`cycle`], with `before` run at this batch's landing before its own `landed` (an earlier batch's
+/// readback landings, in send order).
+fn cycle_landing(gpu: &Gpu, f: impl FnOnce(&ID3D12GraphicsCommandList) -> R<()>, before: impl FnOnce()) -> R<HarvestEpoch> {
     let e = request_harvest();
     let start = Instant::now();
     while !harvested(e) {
@@ -164,9 +172,11 @@ fn cycle(gpu: &Gpu, f: impl FnOnce(&ID3D12GraphicsCommandList) -> R<()>) -> R<()
     let h = take_harvest(e).ok_or("harvest not handed over")?;
     gpu.execute(&h.work.host);
     gpu.run(LIMIT, f)?;
+    before();
     landed(e);
+    let through = h.through;
     drop(h);
-    Ok(())
+    Ok(through)
 }
 
 /// A read of the mirror recorded in a list: `n` dwords from `offset` through the view table
@@ -328,8 +338,12 @@ fn mixed_page(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()> {
 
 /// A card-written tile the title resets each "frame" to the bytes it held before the card wrote them
 /// (a counter back to its old value, a memset): the next list must read the title's store, not the
-/// card's. A diff against the bytes last sent cannot see such a store (2.4's open risk). Known to
-/// FAIL on the spine as it is (digest section 17): a FAIL here alone is not a regression.
+/// card's. A diff against the bytes last sent alone cannot see such a store (2.4's open risk); the
+/// card's results are read back (a written entry) and the landing stores what the card changed into
+/// title memory and "last sent" (digest section 17). Each round the title also stores a new value,
+/// while the batch "runs" (before the landing), to a dword the card did not change: the landing must
+/// keep it. In odd rounds another harvest (an empty batch) sends that store before the landing: the
+/// landing must still keep it, and the card's results must reach title memory.
 fn same_value_rewrite(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()> {
     const DW: u32 = (TILE / 4) as u32;
     const ROUNDS: u32 = 8;
@@ -337,8 +351,11 @@ fn same_value_rewrite(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) ->
     put(at, 0xA4, 0, DW);
     cycle(gpu, |_| Ok(()))?;
     card_writes(at as u64, TILE as u64);
+    r.check("same_value_rewrite: card-written private memory is read back", must_read_back(at as u64, TILE as u64), "");
+    let entry = readback::written(at as u64, TILE as u64);
     cycle(gpu, |_| Ok(()))?;
     let (mut bad, mut first) = (0, String::new());
+    let mut expect = want(0xA4, 0, DW);
     for round in 0..ROUNDS {
         // The card writes a "counter" (dword 0) and a run (bytes 1024..2048, page 0) and one dword of
         // page 3, in the mirror only.
@@ -347,15 +364,40 @@ fn same_value_rewrite(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) ->
         let lone = [0xDEAD_0000 | round];
         let (up0, up1, up2) = (gpu.upload(&counter)?, gpu.upload(&run)?, gpu.upload(&lone)?);
         let o = offset(at, TILE)?;
-        cycle(gpu, |l| {
+        let through = cycle(gpu, |l| {
             // SAFETY: live resources, in range (from common-state buffers: promoted).
             unsafe {
                 l.CopyBufferRegion(card.mirror(), o, &up0, 0, 4);
                 l.CopyBufferRegion(card.mirror(), o + 1024, &up1, 0, 1024);
                 l.CopyBufferRegion(card.mirror(), o + 3 * 4096 + 64, &up2, 0, 4);
             }
-            Ok(())
+            // The card's results to staging at the end of the list (its written entry).
+            card.record_readback(l, entry)
         })?;
+        // The title stores to a dword the card did not change, before the landing.
+        put(at, 0xE4 + round, 2 * 1024, 1);
+        expect[2 * 1024] = pattern(0xE4 + round, 2 * 1024);
+        if round % 2 == 1 {
+            // The next batch's harvest goes before this batch lands; this landing comes first at the
+            // next batch's landing (send order).
+            cycle_landing(gpu, |_| Ok(()), || readback::land(entry, through))?;
+        } else {
+            readback::land(entry, through);
+        }
+        // SAFETY: inside the watched allocation.
+        let (c0, c3, e2) = unsafe {
+            (
+                (at as *const u32).read_volatile(),
+                ((at + 3 * 4096 + 64) as *const u32).read_volatile(),
+                ((at + 8192) as *const u32).read_volatile(),
+            )
+        };
+        if (c0, c3, e2) != (round + 1, lone[0], pattern(0xE4 + round, 2 * 1024)) {
+            bad += 1;
+            if first.is_empty() {
+                first = format!("round {round}: title memory after the landing {c0:#x} {c3:#x} {e2:#x}");
+            }
+        }
         // The title stores back exactly what it held: the counter's reset value, the run, the dword.
         put(at, 0xA4, 0, 1);
         put(at, 0xA4, 256, 256);
@@ -368,7 +410,7 @@ fn same_value_rewrite(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) ->
             Ok(())
         })?;
         let got = rd.get(gpu)?;
-        let (n, detail) = compare(&got, &want(0xA4, 0, DW));
+        let (n, detail) = compare(&got, &expect);
         if n != 0 {
             bad += 1;
             if first.is_empty() {
@@ -379,8 +421,9 @@ fn same_value_rewrite(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) ->
     r.check(
         "same_value_rewrite: the title's same-value stores win over the card's",
         bad == 0,
-        if bad == 0 { format!("{ROUNDS} rounds ok") } else { format!("{bad} of {ROUNDS} rounds read the card's bytes (known open, digest 17); {first}") },
+        if bad == 0 { format!("{ROUNDS} rounds ok") } else { format!("{bad} of {ROUNDS} rounds wrong; {first}") },
     );
+    readback::release(entry);
     Ok(())
 }
 
@@ -398,14 +441,20 @@ fn copy_order(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()> {
         put(at, ta, 0, DW);
         put(at + 2 * MIB, tc, 0, DW);
         let mut routes = Vec::new();
-        cycle(gpu, |l| {
+        let through = cycle(gpu, |l| {
             routes.push(card.record_copy(l, b, a, MIB as u64)?);
             r1.record(gpu, prog, l);
             routes.push(card.record_copy(l, b, c, MIB as u64)?);
             r2.record(gpu, prog, l);
             Ok(())
         })?;
-        wrong_route += routes.iter().filter(|&&x| x != CopyRoute::Card).count();
+        wrong_route += routes.iter().filter(|x| !matches!(x, CopyRoute::Card(_))).count();
+        for route in &routes {
+            if let CopyRoute::Card(i) = *route {
+                readback::land(i, through);
+                readback::release(i);
+            }
+        }
         for (name, got, w) in [("A->B read", r1.get(gpu)?, ta), ("C->B read", r2.get(gpu)?, tc)] {
             let (n, d) = compare(&got, &want(w, 0, DW));
             if n != 0 {

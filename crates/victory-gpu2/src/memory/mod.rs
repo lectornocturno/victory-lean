@@ -139,6 +139,11 @@ pub struct CardWork {
 #[derive(Debug, Default)]
 pub struct Harvest {
     pub epoch: HarvestEpoch,
+    /// Every harvest up to this epoch has been handed to the line, this one
+    /// included: the batch sent after this take gives it to its readback
+    /// landings ([`readback::land`]). Sync lists of later harvests run after
+    /// the batch, so what they sent is newer than its card results.
+    pub through: HarvestEpoch,
     pub runs: Vec<PageRun>,
     pub work: CardWork,
 }
@@ -174,6 +179,9 @@ pub enum ReadbackKind {
     Buffer,
     /// The destination of a title copy in memory no mirrored buffer covers.
     CopyDest,
+    /// A range the card writes (`readback::written`): every one is read
+    /// back, so that "last sent" follows the card (digest section 17).
+    Written,
 }
 
 /// An entry of the readback list.
@@ -186,7 +194,7 @@ pub struct Readback {
 
 /// An entry's place in the readback list: the landing names entries by it
 /// (`line::Landing::Readback`), so nothing outside the list can be copied
-/// back. Fixed entries below 256, copy entries above.
+/// back. Fixed entries below 256, copy and written entries above.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ReadbackIndex(pub u16);
 
@@ -220,9 +228,13 @@ struct Harvests {
     /// it began (by epoch range: first, last).
     ready: BTreeMap<u64, (u64, Option<Harvest>)>,
     started: bool,
+    /// The highest epoch taken: every harvest up to it has been handed to
+    /// the line ([`sent_through`]).
+    taken: u64,
 }
 
-static HARVESTS: (Mutex<Harvests>, Condvar) = (Mutex::new(Harvests { asked: 0, done: 0, ready: BTreeMap::new(), started: false }), Condvar::new());
+static HARVESTS: (Mutex<Harvests>, Condvar) =
+    (Mutex::new(Harvests { asked: 0, done: 0, ready: BTreeMap::new(), started: false, taken: 0 }), Condvar::new());
 
 fn harvests() -> std::sync::MutexGuard<'static, Harvests> {
     HARVESTS.0.lock().unwrap_or_else(|e| e.into_inner())
@@ -259,12 +271,14 @@ pub fn take_harvest(epoch: HarvestEpoch) -> Option<Harvest> {
     harvests().take(epoch)
 }
 
+
 impl Harvests {
     fn take(&mut self, epoch: HarvestEpoch) -> Option<Harvest> {
         if self.done < epoch.0 {
             return None;
         }
-        let mut out = Harvest { epoch, ..Harvest::default() };
+        self.taken = self.taken.max(epoch.0);
+        let mut out = Harvest { epoch, through: HarvestEpoch(self.taken), ..Harvest::default() };
         let firsts: Vec<u64> = self.ready.range(..=epoch.0).map(|(&f, _)| f).collect();
         for f in firsts {
             let Some((_, slot)) = self.ready.remove(&f) else { continue };
@@ -436,8 +450,11 @@ fn stats(plan: &harvest::Plan) {
 }
 
 /// Batches up to harvest `epoch` have landed (the line, after their host
-/// fence): the ring's space and the sync lists come back.
+/// fence): the ring's space and the sync lists come back. Call it before the
+/// batch's readback landings: a harvest waiting for ring room holds the
+/// spine's card-tile lock that the landings take.
 pub fn landed(epoch: HarvestEpoch) {
+    spine().landed(epoch.0);
     #[cfg(windows)]
     if let Some(c) = card::card() {
         c.landed(epoch.0);
@@ -569,27 +586,32 @@ pub fn force(address: u64, len: u64) {
 
 /// The card writes `[address, address + len)` in a list being translated
 /// (a UAV, a copy destination, a storing root view): from the next harvest
-/// on, only the bytes the title changes go up there. shortcut: nobody tells it
-/// yet (2.8, when lists write through views and copies).
+/// on, only the bytes the title changes go up there. Its results must be read
+/// back ([`must_read_back`], [`readback::written`]) or "last sent" goes
+/// stale. shortcut: nobody tells it yet (2.8, when lists write through views
+/// and copies).
 pub fn card_writes(address: u64, len: u64) {
     spine().card_writes(address, len);
 }
 
 /// Whether card results written to `[address, address + len)` must be read
 /// back into title memory after the batch (2.8 asks it for each range a
-/// list writes, with [`card_writes`], and records a readback for it).
+/// list writes, with [`card_writes`], and records a [`readback::written`]
+/// entry for it).
 ///
-/// shortcut: true for all view memory (page pools). Session 2.2's read trap
-/// covered only private memory (~40 % of the card-result bytes) and 2.4's
-/// view trap could not be made safe in its timebox (digest section 15), so
-/// what the title's CPU reads of card results in views is unknown, and they
-/// stay on the readback side, as in the old core. Private memory: false
-/// (the title's CPU does not read card results there, beyond the fixed
-/// entries, [`readback::buffer`]).
+/// True for every range of title memory the spine knows (private memory and
+/// page pools alike; PM decision after digest section 17). Without the
+/// card's results in title memory, "last sent" cannot follow the card, and a
+/// title store of the value a tile held before the card changed it (a
+/// counter reset, a memset) would not reach the mirror. For view memory it
+/// is also the old core's rule (2.4's view trap could not say what the
+/// title's CPU reads there). Cost (I, digest section 10): ~19 MB a frame of
+/// card results at the house, ~12 of it in views, read back; the landing
+/// stores only what changed.
 pub fn must_read_back(address: u64, len: u64) -> bool {
     let s = spine();
     let end = address.saturating_add(len);
-    s.dir.live_in(address, end).iter().any(|r| r.kind == RegionKind::Pool)
+    !s.dir.live_in(address, end).is_empty()
 }
 
 /// `AllocateUploadX` memory: `bytes` at `align`, outside title reservations

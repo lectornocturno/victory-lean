@@ -711,6 +711,72 @@ New `VICTORY_CENSUS` fields (`crates/victory-gpu/src/census.rs`, diagnostics onl
 - (c) Leave it open and add a tight census first (above) if the size matters to the choice.
 - The memory module's outward functions are unchanged by this session (2.5, 2.6).
 
+### PM decision (2026-11-29): (a), built (R; `crates/victory-gpu2/src/memory/`)
+- **Every range the card writes is read back after its batch**, private memory and page pools alike:
+  `must_read_back` is true for any range of title memory the spine knows. These are readback-list entries, so the mandate
+  counter "copy-back outside the readback list" stays 0. The view-memory row of the ledger is gone: reading views back is
+  now the design, not a stand-in.
+- **New readback kind `Written`:** `readback::written(address, len) -> ReadbackIndex`, per range (within one region) at
+  translation, beside `card_writes`. Its staging is made at the first `Card::record_readback` (now for fixed and written
+  entries) and lives with the entry. Readback staging 32 → 256 MiB; a full staging is logged as an error. Card-side copies
+  do this themselves: `CopyRoute::Card(index)`, read back right after the copy.
+- **The landing stores exactly the bytes the card changed** (`Spine::land`, replaces `landed_bytes`). Each card tile
+  keeps an undo log of what harvests changed in "last sent", stamped with the harvest epoch. A landing gets
+  `Harvest::through` of its batch's own take (every harvest up to it ran before the batch), rebuilds "last sent" as it was
+  then, and stores only bytes where the card's result differs from it. "Last sent" takes them under the same lock.
+  - Bytes a later harvest sent (a title store during the batch, harvested for the next batch before this landing) are
+    left alone everywhere. If the card wrote the same byte, that is a race and the title's store wins in title memory,
+    "last sent" and the mirror alike.
+  - A title store during the batch to bytes the card did not change is kept.
+  - A later title store of the old value differs and goes up. That is the fix.
+  - Entries go once a later landing or `memory::landed` passes their epoch, or when the tile's "last sent" is dropped
+    (remap, free).
+  - A sync list that could not be recorded (`put_back`) undoes its own changes to "last sent" from the log, so the next
+    harvest resends exactly those bytes, not the tile whole.
+  - Landings into memory the spine no longer knows (freed) store nothing.
+  - Limit (ledger): a tile with no "last sent", or one a later harvest sent whole (a remap), lands whole. "Last sent" is
+    left as it is, so the next harvest brings the card's bytes back to the mirror, but a title store made during the
+    batch to other bytes of that chunk is lost. A remap during an in-flight batch still lands at the address (as before).
+- **Harvest runs are exact bytes now** (no joining of gaps under 64 bytes, no 4-byte steps). A sent byte the title had not
+  changed could overwrite a card result in the mirror that had not landed yet. There are more, shorter sync copies;
+  watch `copies` on the `memory:` line.
+- **For 2.8 (protocol; the module cannot enforce it):**
+  - For each range a list writes: `card_writes`; if `must_read_back`, `readback::written` (split per region), then
+    `card.record_readback(list, idx)` at the end of the list. `CopyRoute::Card(idx)` comes with its entry already
+    recorded (right after the copy).
+  - Takes and sends on one thread, in the same order. Keep the take's `through` with the batch.
+  - At the landing, after the host fence, in send order: `memory::landed(take epoch)` first (the ring), then
+    `readback::land(idx, through)` for each of the batch's entries **in the order they were recorded** (a copy
+    destination's entry captures the mirror mid-list, a written entry at the list's end).
+  - `readback::release(idx)` **only after the last batch that used the entry has landed**, not when the title resets
+    the list (titles reset right after `ExecuteCommandLists`). Otherwise another entry reuses the staging under the card's
+    copy. Count submissions per entry.
+- **Cost to watch:** exact byte runs mean more, smaller sync copies (a tile of counters each changing one byte is
+  thousands of copies). If the `memory:` line's `copies` shows it, join gaps again for tiles with no batch in flight (a
+  per-tile epoch of the last batch that wrote it).
+- **Cost (I, to measure when 2.8 wires it):** ~19 MB a frame of card results at the house (section 10), ~7 MB of it new
+  (private memory). Readback copies whole written ranges, so a large UAV that a shader writes sparsely costs its full
+  size. `ReadbackBytes` counts what is copied back. If the speed check shows it, narrow the ranges (2.8), not the rule.
+- Outward changes:
+  - `ReadbackKind::Written`, `readback::written`.
+  - `readback::land(index, after)`, `Harvest::through`.
+  - `CopyRoute::Card(ReadbackIndex)`.
+  - `must_read_back`'s answer (true for all known memory).
+  - Everything else is unchanged.
+- **Reviewed twice by fresh agents.**
+  - First version: the landing-after-a-later-harvest loss (also found here), copy destinations without entries, and 4-byte
+    steps. All fixed.
+  - Second: nothing blocking under the stated assumptions. It found the whole/no-"last sent" mirror disagreement and
+    `put_back`'s whole resend (fixed as above), landings into freed memory (skipped now), the staging check after a
+    recorded copy (staging is taken first now), and the protocol points listed for 2.8.
+- **Evidence:**
+  - Native tests pass: same-value rewrite (no longer ignored), title store kept across a landing, landing after a later
+    harvest, a byte both wrote, undo entries let go, whole-resend limit, exact byte runs.
+  - Harness `same_value_rewrite` goes through a written entry and the landing. In odd rounds a harvest runs between the
+    batch and its landing. It checks the card's results in title memory and the title's stores kept.
+  - `s29-spine2` (first version), `s29-spine3` (undo log) and `s29-spine4` (final): all PASS, 0 driver lines; page copies unchanged (37.65 MB,
+    1.30-1.34 ms over ~250 harvests).
+
 ## 18. Session 2.5: resources and textures (2026-11-29)
 
 ### Exit evidence (M)

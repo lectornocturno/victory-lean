@@ -29,7 +29,9 @@ use super::TILE;
 const HEAP_TILES: u64 = 4096;
 /// Upload ring and readback staging sizes.
 const RING_BYTES: u64 = 256 << 20;
-const READBACK_BYTES: u64 = 32 << 20;
+/// Readback staging holds every live written entry (each range the card
+/// writes, per translation: digest section 17), not only the few fixed ones.
+const READBACK_BYTES: u64 = 256 << 20;
 /// Sync lists kept for reuse (each with its two timestamps).
 const LISTS: usize = 256;
 
@@ -186,8 +188,10 @@ fn after_copy(l: &ID3D12GraphicsCommandList, mirror: &ID3D12Resource) -> R<()> {
 /// How a title copy goes ([`Card::record_copy`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyRoute {
-    /// Mirror to mirror on the card, at list position.
-    Card,
+    /// Mirror to mirror on the card, at list position; the destination is
+    /// card-written, so it is read back right after the copy (its written
+    /// entry: land it with the batch, release it with the translation).
+    Card(super::ReadbackIndex),
     /// The destination is not mirrored: the source went to readback staging
     /// at list position; the landing stores it (readback list entry).
     Readback(super::ReadbackIndex),
@@ -464,8 +468,9 @@ impl Card {
 
     /// A title buffer copy of `len` bytes, `src` → `dst` (title addresses),
     /// recorded at its place in `list`. Mirror to mirror when both are
-    /// mirrored (the destination's tiles count as card-written from now on);
-    /// else a readback list entry the landing finishes.
+    /// mirrored (the destination's tiles count as card-written from now on,
+    /// and the destination is read back: digest section 17); else a readback
+    /// list entry the landing finishes.
     pub fn record_copy(&self, list: &ID3D12GraphicsCommandList, dst: u64, src: u64, len: u64) -> R<CopyRoute> {
         let spine = super::spine();
         let d = spine.dir.locate(dst, len);
@@ -477,12 +482,21 @@ impl Card {
         }
         match (d, s) {
             (Some((dm, _)), Some((sm, _))) => {
+                // The destination's readback staging first: nothing is
+                // recorded if there is none.
+                let index = super::readback::written(dst, len);
+                if super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(len)).is_none() {
+                    super::readback::release(index);
+                    tracing::error!(len, "readback staging full: a card-side copy is refused");
+                    return Err("readback staging full".into());
+                }
                 spine.card_writes(dst, len);
                 before_copy(list, &self.mirror)?;
                 // SAFETY: ranges inside the mirror (located).
                 unsafe { list.CopyBufferRegion(&self.mirror, dm, &self.mirror, sm, len) };
                 after_copy(list, &self.mirror)?;
-                Ok(CopyRoute::Card)
+                self.record_readback(list, index)?;
+                Ok(CopyRoute::Card(index))
             }
             (None, Some((sm, _))) => {
                 // Staging of its own for as long as the translation lives (a
@@ -498,13 +512,18 @@ impl Card {
         }
     }
 
-    /// Records the card-side part of a fixed readback entry (a shader-result
-    /// buffer): mirror → staging at the end of the batch that writes it.
+    /// Records the card-side part of a fixed or written readback entry (a
+    /// shader-result buffer, a range the card writes): mirror → staging at
+    /// the end of the list that writes it.
     pub fn record_readback(&self, list: &ID3D12GraphicsCommandList, index: super::ReadbackIndex) -> R<()> {
         let e = super::readback::entry(index).ok_or("no such readback entry")?;
         let (m, _) = super::spine().dir.locate(e.address, e.len).ok_or("readback buffer not mirrored")?;
-        let at = super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(e.len))
-            .ok_or("readback staging full")?;
+        let Some(at) = super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(e.len))
+        else {
+            // Loud: without this readback, "last sent" of the range goes stale.
+            tracing::error!(len = e.len, "readback staging full: card results of a written range will not land");
+            return Err("readback staging full".into());
+        };
         before_copy(list, &self.mirror)?;
         // SAFETY: ranges inside both buffers.
         unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, m, e.len) };

@@ -1,5 +1,11 @@
 //! The readback list: the only card results copied into title memory.
 //!
+//! **Every range the card writes is on it** ([`written`], PM decision after
+//! digest section 17): without its card results in title memory, "last
+//! sent" cannot see a title store of the value a tile held before the card
+//! changed it. The landing stores only the dwords the card changed
+//! (`Spine::land`).
+//!
 //! Session 2.2's read trap (and 2.4's view trap) say what the title's CPU
 //! reads of the card's writes:
 //! - bottom-of-pipe values (frame tokens): the landing stores them with the
@@ -13,7 +19,12 @@
 //!   (`Card::record_copy`) and finished by the landing (from staging, or a CPU
 //!   copy when the source is not mirrored either, as the old core did).
 //!
-//! Every byte stored here counts `ReadbackBytes`; nothing else in the core
+//! - every other range the card writes (UAVs, copy destinations, storing root
+//!   views): **written entries**, made per range at translation by whoever
+//!   tells [`super::card_writes`] (2.8), copied mirror → staging at the end of
+//!   the list (`Card::record_readback`) and stored by the landing.
+//!
+//! Every byte read back here counts `ReadbackBytes`; nothing else in the core
 //! copies card results back (`budget::Counter::CopybackBytes` stays 0).
 
 use std::sync::Mutex;
@@ -75,10 +86,29 @@ pub(crate) fn fixed() -> Vec<Readback> {
     table().fixed.iter().map(|e| e.rb).collect()
 }
 
-/// A fixed entry's staging, made at its first card copy (`alloc`) and kept.
+/// A range the card writes in a list being translated (said with
+/// [`super::card_writes`], for which [`super::must_read_back`] is true): its
+/// written entry. The range must lie in one region (split it where
+/// [`super::locate`] would). Record its card part at the end of the list
+/// (`Card::record_readback`), land it after the batch's host fence ([`land`],
+/// with the batch's [`super::Harvest::through`]),
+/// and [`release`] it with the translation. Its staging is made at the first
+/// record and lives with the entry (a list submitted again copies to the
+/// same place).
+pub fn written(address: u64, len: u64) -> ReadbackIndex {
+    let mut t = table();
+    put_copy(&mut t, Entry { rb: Readback { address, len, kind: ReadbackKind::Written }, from: None })
+}
+
+/// An entry's staging (fixed or written), made at its first card copy
+/// (`alloc`) and kept.
 pub(crate) fn staging_of(index: ReadbackIndex, alloc: impl FnOnce() -> Option<u64>) -> Option<u64> {
     let mut t = table();
-    let e = t.fixed.get_mut(index.0 as usize)?;
+    let e = if index.0 < FIXED {
+        t.fixed.get_mut(index.0 as usize)?
+    } else {
+        t.copies.get_mut((index.0 - FIXED) as usize)?.as_mut()?
+    };
     if let Some(From::Staging(at)) = e.from {
         return Some(at);
     }
@@ -92,6 +122,11 @@ pub(crate) fn staging_of(index: ReadbackIndex, alloc: impl FnOnce() -> Option<u6
 /// again lands it again, from the same staging.
 pub(crate) fn copy_entry(dst: u64, len: u64, from: From) -> ReadbackIndex {
     let mut t = table();
+    put_copy(&mut t, Entry { rb: Readback { address: dst, len, kind: ReadbackKind::CopyDest }, from: Some(from) })
+}
+
+/// A free slot above the fixed entries for `e`.
+fn put_copy(t: &mut Table, e: Entry) -> ReadbackIndex {
     let slots = (u16::MAX - FIXED) as usize;
     if t.copies.len() < slots {
         t.copies.resize(slots, None);
@@ -106,13 +141,13 @@ pub(crate) fn copy_entry(dst: u64, len: u64, from: From) -> ReadbackIndex {
     if t.copies[i].is_some() {
         tracing::error!("readback list: copy entries used up (translations not released)");
     }
-    t.copies[i] = Some(Entry { rb: Readback { address: dst, len, kind: ReadbackKind::CopyDest }, from: Some(from) });
+    t.copies[i] = Some(e);
     t.next = (i + 1) % slots;
     ReadbackIndex(FIXED + i as u16)
 }
 
-/// The translation that made copy entry `index` is gone (its list was reset
-/// or freed: 2.8 calls it): the entry and its staging go.
+/// The translation that made copy or written entry `index` is gone (its
+/// list was reset or freed: 2.8 calls it): the entry and its staging go.
 pub fn release(index: ReadbackIndex) {
     if index.0 < FIXED {
         return;
@@ -135,14 +170,16 @@ pub(crate) fn entry(index: ReadbackIndex) -> Option<Readback> {
     }
 }
 
-/// The landing of entry `index` (after its batch's host fence): its bytes
-/// are stored into title memory.
+/// The landing of entry `index` (after its batch's host fence, in the order
+/// of the batches, after [`super::landed`]): what the card changed is stored
+/// into title memory. `after` is the [`super::Harvest::through`] of the
+/// batch's own take.
 ///
 /// Limit: one staging place per entry, so two submissions of the same list
 /// in flight at once share it; the host queue runs them in order, but the
 /// first one's landing may read after the second one's copy (2.8 decides
 /// whether that can happen for the resubmitted list).
-pub fn land(index: ReadbackIndex) {
+pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
     let e = {
         let t = table();
         if index.0 < FIXED {
@@ -157,10 +194,9 @@ pub fn land(index: ReadbackIndex) {
         Some(From::Staging(at)) => {
             let Some(c) = super::card::card() else { return };
             let bytes = c.staging(at, len);
-            super::write_title(dst, bytes);
-            // The mirror already holds these bytes: "last sent" takes them,
-            // so the harvest that sees the store sends nothing for it.
-            super::spine().landed_bytes(dst, bytes);
+            // Only what the card changed against "last sent" is stored, and
+            // "last sent" takes it (the mirror already holds these bytes).
+            super::spine().land(dst, bytes, after.0, super::write_title);
         }
         Some(From::Title(src)) => {
             let mut buf = vec![0u8; len as usize];
