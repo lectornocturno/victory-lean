@@ -382,6 +382,11 @@ fn worker() {
                 // whole, and its entries go.
                 tracing::error!(epoch = first, "harvest worker panicked: this harvest is empty, title writes may be missing from the mirror");
                 abandon(&out.readbacks, &taken);
+                // Its lists are never sent: their stamps are not read.
+                #[cfg(windows)]
+                if let Some(c) = card::card() {
+                    c.unsent(first);
+                }
                 Harvest { epoch: HarvestEpoch(first), ..Harvest::default() }
             }
         };
@@ -395,6 +400,10 @@ fn worker() {
             // Its readbacks never land: their ranges go up whole.
             if let Some((_, Some(x))) = h.ready.remove(&f) {
                 abandon(&x.readbacks, &Taken::default());
+                #[cfg(windows)]
+                if let Some(c) = card::card() {
+                    c.unsent(f);
+                }
             }
         }
         HARVESTS.1.notify_all();
@@ -439,8 +448,17 @@ pub(crate) fn watch() {
     }
     // The instruments' line (2.8b), on this thread once a second.
     // (Never makes the spine: a line with no spine shows no gauges.)
+    // The "both" set's gauges and the windows walk every card tile under the
+    // card lock, then the physical lock (the harvest, the landings and
+    // translation wait on those): only with `VICTORY_INSTR=1`.
     instr::line(
-        || SPINE.get().map_or_else(instr::Gauges::default, |s| instr::Gauges { cursor: s.dir.cursor(), card_tiles: s.card_tiles(), both: s.both() }),
+        || {
+            SPINE.get().map_or_else(instr::Gauges::default, |s| instr::Gauges {
+                cursor: s.dir.cursor(),
+                card_tiles: s.card_tiles(),
+                both: instr::on().then(|| s.both()),
+            })
+        },
         || SPINE.get().map_or_else(Vec::new, |s| s.card_windows()),
     );
 }
@@ -460,12 +478,21 @@ struct Taken {
 fn abandon(readbacks: &[(ReadbackIndex, HarvestEpoch)], taken: &Taken) {
     let s = spine();
     for &(a, len) in &taken.ranges {
+        // resend: the readback step died with these ranges in hand (they are
+        // in no entry and not carried: `narrow::read_back` empties the list
+        // when it is over). What it did with them is not known.
         s.resend(a, len, Src::Abandon);
     }
     #[cfg(windows)]
     {
         for &(i, _) in readbacks {
             if let Some(e) = readback::entry(i) {
+                // resend: this harvest's lists are never sent. Its own diff
+                // may have moved "last sent" of these tiles for copies that
+                // die with it, so what the mirror holds against "last sent"
+                // is unknowable there, card results included: whole, from
+                // title memory. (A carry would land the card's bytes against
+                // a "last sent" the mirror never got.)
                 s.resend(e.address, e.len, Src::Abandon);
             }
             readback_done(i);
@@ -521,34 +548,48 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             PLAN_BYTES.store(plan.bytes, std::sync::atomic::Ordering::Relaxed);
             stage(3);
             if plan.copies.len() > instr::BIG_PLAN {
-                // Said before the recording starts: a stall there shows its size.
-                tracing::warn!(
-                    target: "memory",
-                    "memory: big plan epoch {epoch} copies {} scatter_records {} bytes {} tiles {} diffed {} | {}",
-                    plan.copies.len(),
-                    plan.records(),
-                    plan.bytes,
-                    plan.tiles,
-                    plan.diffed,
-                    plan.counts.shown()
-                );
+                // Said before the recording starts (a stall there shows its
+                // size; `watch` has it too), at most once a second: these
+                // come up to ~30 a frame at the loads they describe, and the
+                // line is on the worker every batch waits for (`big_plans`
+                // on the instruments' line counts every one).
+                static T: card::Rare = card::Rare::new();
+                if let Some(n) = T.now() {
+                    tracing::warn!(
+                        target: "memory",
+                        "memory: big plan epoch {epoch} copies {} scatter_records {} bytes {} tiles {} diffed {} | {} | big plans since the last line {n}",
+                        plan.copies.len(),
+                        plan.records(),
+                        plan.bytes,
+                        plan.tiles,
+                        plan.diffed,
+                        plan.counts.shown()
+                    );
+                }
             }
+            // (Counted only for a list that goes: a plan put back comes
+            // again at the next harvest and is counted there.)
+            let sent = |out: &mut Harvest| {
+                crate::budget::add(crate::budget::Counter::PageCopyBytes, plan.bytes);
+                crate::budget::add(crate::budget::Counter::SyncCopies, plan.copies.len() as u64);
+                crate::budget::add(crate::budget::Counter::ScatterRecords, plan.records());
+                crate::budget::add(crate::budget::Counter::ScatterWindows, plan.scatter.len() as u64);
+                out.work.bytes += plan.bytes;
+            };
             match c.record_sync(epoch, &plan.copies, &plan.scatter) {
-                Ok(Some(list)) => out.work.host.push(list),
+                Ok(Some(list)) => {
+                    out.work.host.push(list);
+                    sent(out);
+                }
                 Ok(None) => {}
                 Err(e) => {
-                    // The pages were reset: their tiles go up whole next time
-                    // (and "last sent" is taken again from what goes up).
+                    // "Last sent" is put back as it was and the tiles forced:
+                    // exactly these bytes come again at the next harvest.
                     tracing::error!(error = e, "harvest: sync list not recorded; its tiles go up at the next harvest");
                     s.put_back(&plan);
                 }
             }
             crate::budget::add_since(crate::budget::Counter::HarvestNs, spine_started);
-            crate::budget::add(crate::budget::Counter::PageCopyBytes, plan.bytes);
-            crate::budget::add(crate::budget::Counter::SyncCopies, plan.copies.len() as u64);
-            crate::budget::add(crate::budget::Counter::ScatterRecords, plan.records());
-            crate::budget::add(crate::budget::Counter::ScatterWindows, plan.scatter.len() as u64);
-            out.work.bytes += plan.bytes;
             stats(&plan);
             out.runs = plan.runs;
         } else {
@@ -571,8 +612,10 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
 
 /// The readback list of harvest `epoch` (the first card work it carries):
 /// one written entry per range the batches sent since the last harvest
-/// wrote (unioned), copied mirror → staging. Ranges that get no copy go up
-/// whole at the next harvest ("last sent" would go stale).
+/// wrote (unioned, with what earlier harvests carried), copied mirror →
+/// staging ([`narrow::read_back`]). A range that finds no staging room, no
+/// entry, or whose list is not recorded is carried to the next harvest:
+/// nothing is forced for it.
 #[cfg(windows)]
 fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     let ranges = narrow::union(&narrow::take_handed());
@@ -580,67 +623,91 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
         return;
     }
     instr::add(instr::N::RbRanges, ranges.len() as u64);
-    taken.ranges.clone_from(&ranges);
     let s = spine();
-    // (Instruments, the "both" set: what the ranges cover. Counts only.)
-    instr::readback(&s.readback_counts(&ranges));
-    let mut entries = Vec::new();
-    let mut of = Vec::new();
-    for &(a, len) in &ranges {
-        if !must_read_back(a, len) {
-            instr::add(instr::N::RbUnknown, 1);
-            continue;
-        }
-        match readback::written(a, len) {
-            Some(i) => {
-                taken.entries.push(i);
-                entries.push(i);
-                of.push((a, len));
-                instr::add(instr::N::RbEntries, 1);
-                instr::add(instr::N::RbEntryBytes, len);
-            }
-            None => {
-                // (Counted: a written range with no readback.)
-                instr::add(instr::N::RbNoEntry, 1);
-                instr::add(instr::N::RbNoEntryBytes, len);
-                s.resend(a, len, Src::NoEntry);
-            }
+    // (Instruments, the "both" set: what the ranges cover. Counts only; a
+    // walk of every range under two locks, so behind the switch.)
+    if instr::on() {
+        instr::readback(&s.readback_counts(&ranges));
+    }
+    let mut stage = CardStage { card: c, list: None };
+    let before = out.readbacks.len();
+    let narrow::Step { carried, lost } = narrow::read_back(s, epoch, &ranges, &mut stage, &mut out.readbacks, taken);
+    if !carried.is_empty() {
+        static T: card::Rare = card::Rare::new();
+        if let Some(n) = T.now() {
+            tracing::warn!(
+                target: "memory",
+                ranges = carried.len(),
+                bytes = carried.iter().map(|r| r.1).sum::<u64>(),
+                staging_free = c.readback.lock().unwrap_or_else(|e| e.into_inner()).free_bytes(),
+                times = n,
+                "harvest: written ranges found no readback room now; carried to the next harvest (nothing forced)"
+            );
         }
     }
-    let (list, ok) = match c.record_readbacks(epoch, &entries) {
-        Ok(x) => x,
-        Err(e) => {
-            tracing::error!(error = e, "harvest: readback list not recorded; its ranges go up whole");
-            (None, vec![false; entries.len()])
-        }
-    };
-    let mut covered = Vec::new();
-    for ((i, (a, len)), ok) in entries.into_iter().zip(of).zip(ok) {
-        if ok && list.is_some() {
-            s.in_flight(a, len, true);
-            out.readbacks.push((i, narrow::through_of(epoch)));
-            covered.push((a, len));
-        } else {
-            taken.entries.retain(|&t| t != i);
-            readback::release(i);
-            instr::add(instr::N::RbNotOk, 1);
-            instr::add(instr::N::RbNotOkBytes, len);
-            s.resend(a, len, Src::NotOk);
-            covered.push((a, len));
+    // Every byte the card wrote is read now, carried, or given up and
+    // counted: the pieces of the three, joined where they touch, must cover
+    // each range.
+    let mut pieces: Vec<(u64, u64)> =
+        out.readbacks[before..].iter().filter_map(|&(i, _)| readback::entry(i)).map(|e| (e.address, e.len)).collect();
+    pieces.extend(carried.iter().chain(&lost).copied());
+    pieces.sort_unstable();
+    let mut joined: Vec<(u64, u64)> = Vec::with_capacity(pieces.len());
+    for (a, len) in pieces {
+        match joined.last_mut() {
+            Some(last) if last.0 + last.1 >= a => last.1 = last.1.max(a + len - last.0),
+            _ => joined.push((a, len)),
         }
     }
-    crate::list::translate::checks::report(crate::list::translate::checks::covered(
-        &ranges.iter().copied().filter(|&(a, l)| must_read_back(a, l)).collect::<Vec<_>>(),
-        &covered,
-    ));
-    if let Some(list) = list {
+    let must: Vec<(u64, u64)> = ranges.iter().copied().filter(|&(a, l)| must_read_back(a, l)).collect();
+    crate::list::translate::checks::report(crate::list::translate::checks::covered(&must, &joined));
+    // Back into the hand-over before this harvest's own diff runs: their
+    // tiles stay in flight (`narrow::pending_tiles`).
+    narrow::carry(carried);
+    if let Some(list) = stage.list {
+        debug_assert!(out.readbacks.len() > before);
         instr::add(instr::N::RbLists, 1);
         out.work.host.insert(0, list);
     }
 }
 
+/// The card side of the readback step ([`narrow::Stage`]).
+#[cfg(windows)]
+struct CardStage<'a> {
+    card: &'a card::Card,
+    /// The readback list, once recorded.
+    list: Option<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList>,
+}
+
+#[cfg(windows)]
+impl narrow::Stage for CardStage<'_> {
+    fn piece(&self) -> u64 {
+        self.card.readback_piece()
+    }
+
+    fn known(&self, at: u64, len: u64) -> bool {
+        must_read_back(at, len)
+    }
+
+    fn entry(&mut self, at: u64, len: u64) -> Option<ReadbackIndex> {
+        readback::written(at, len)
+    }
+
+    fn release(&mut self, index: ReadbackIndex) {
+        readback::release(index);
+    }
+
+    fn record(&mut self, epoch: u64, entries: &[ReadbackIndex]) -> Result<Vec<narrow::Copied>, String> {
+        let (list, got) = self.card.record_readbacks(epoch, entries)?;
+        self.list = list;
+        Ok(got)
+    }
+}
+
 /// Card results over `[at, at + len)` will not be read back: the tiles go
-/// up whole from title memory at the next harvest (`Spine::resend`).
+/// up whole from title memory at the next harvest (`Spine::resend`). Only
+/// for results that are gone or unknowable: a readback that merely finds no
+/// room is carried ([`narrow::read_back`]), never resent.
 pub fn resend(at: u64, len: u64) {
     spine().resend(at, len, Src::Resend);
 }
@@ -1069,6 +1136,8 @@ pub fn title_memory_freed(at: usize, len: usize) {
             _ => return,
         }
     };
+    // forget_sent: the memory is gone; whatever comes at these addresses next
+    // is other memory, and "last sent" of the old one says nothing about it.
     s.forget_sent(at as u64, len, Src::Freed);
     if !s.dir.remove(at as u64, len).is_empty() {
         // And after the region left: a mirror place looked up between the
@@ -1087,6 +1156,9 @@ pub fn title_memory_freeing(at: usize, len: usize) {
 /// them whole at the next harvest.
 pub fn title_memory_remapped(at: usize, len: usize) {
     let s = spine();
+    // forget_sent + force: the addresses show other physical pages now. The
+    // mirror tile holds the old pages' bytes (card results included), which
+    // are not this memory's: whole, from what the title shows there now.
     s.forget_sent(at as u64, len as u64, Src::Remapped);
     force_clipped(at, len, Src::Remapped);
 }
@@ -1094,6 +1166,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// Title memory is about to be unmapped: it shows nothing from now on.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     let s = spine();
+    // forget_sent: the addresses show nothing from now on; a later view there
+    // is other memory ("last sent" taken again when it goes up whole).
     s.forget_sent(at as u64, len as u64, Src::Unmapping);
     s.physical().unmapping(at, len);
 }

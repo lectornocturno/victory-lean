@@ -28,11 +28,19 @@ use super::TILE;
 
 /// Tiles of a card heap (256 MiB), unless a bound range needs more.
 const HEAP_TILES: u64 = 4096;
-/// Upload ring and readback staging sizes.
+/// The upload ring's size.
 const RING_BYTES: u64 = 256 << 20;
-/// Readback staging holds every live written entry (each range the card
-/// writes, per translation: digest section 17), not only the few fixed ones.
-const READBACK_BYTES: u64 = 256 << 20;
+
+/// Readback staging's size: 1 GiB, or `VICTORY_READBACK_MB` (64 to 16384).
+/// It holds every written entry from its harvest to its landing (each range
+/// the card writes: digest section 17) and is PC memory (a `READBACK` heap),
+/// not card memory. At 256 MiB the house's ranges of 100 MB and more did not
+/// fit (run s28b-r4-scatter). A range that finds no room is carried to the
+/// next harvest, never given up (`narrow::read_back`).
+fn readback_bytes() -> u64 {
+    let mb = std::env::var("VICTORY_READBACK_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024).clamp(64, 16384);
+    mb << 20
+}
 /// Sync and readback lists kept for reuse (each with its four timestamps:
 /// before its opening barrier, after it, after the barrier behind its copies
 /// (where a sync list's scatter pass begins), at its end).
@@ -71,12 +79,16 @@ pub struct Card {
     pub(crate) mirror: ID3D12Resource,
     mirror_va: u64,
     heaps: Mutex<Heaps>,
+    /// `Heaps::bound_bytes`, readable with no lock (the log lines: one of
+    /// them holds the physical lock, which a bind takes under the heaps').
+    bound: AtomicU64,
     room: u64,
     ring_res: ID3D12Resource,
     ring_ptr: usize,
     pub(crate) ring: Mutex<Ring>,
     rb_res: ID3D12Resource,
     rb_ptr: usize,
+    rb_bytes: u64,
     pub(crate) readback: Mutex<Staging>,
     slots: Mutex<Vec<Slot>>,
     ts_heap: ID3D12QueryHeap,
@@ -266,6 +278,18 @@ impl Card {
         // those ran at ~3.4 GB/s in the house (20 MB a frame = 6 ms of card
         // time; harness `scatter`: 63 GB/s from `GPU_UPLOAD` either way). If
         // the card refuses it, the ordinary upload heap serves, said loudly.
+        //
+        // For the PM to confirm (ledger): this is the default since 2.8b
+        // with the scatter pass on or off, it takes 256 MiB of card memory,
+        // and it has a **device-wide side effect** in vkd3d-proton: the
+        // first `GPU_UPLOAD` allocation makes every ordinary `UPLOAD` heap
+        // made after it PC memory (no promotion to card memory), for the
+        // life of the device. Game runs set `no_upload_hvv`, which does the
+        // same, so nothing changes there; a harness process does not, so
+        // from `card::init` on its other upload buffers (texture uploads,
+        // the proofs' own) sit in PC memory and their timings are not those
+        // of before 2.8b. `VICTORY_RING=upload` is the way back (and the
+        // only mode in which a harness process measures promoted uploads).
         let want_card = !std::env::var("VICTORY_RING").is_ok_and(|v| v == "upload");
         let in_card = want_card.then(|| committed(device, D3D12_HEAP_TYPE_GPU_UPLOAD, RING_BYTES, D3D12_RESOURCE_STATE_COMMON));
         let ring_res = match in_card {
@@ -283,8 +307,10 @@ impl Card {
             }
         };
         let ring_ptr = map(&ring_res)?;
-        let rb_res = committed(device, D3D12_HEAP_TYPE_READBACK, READBACK_BYTES, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let rb_bytes = readback_bytes();
+        let rb_res = committed(device, D3D12_HEAP_TYPE_READBACK, rb_bytes, D3D12_RESOURCE_STATE_COPY_DEST)?;
         let rb_ptr = map(&rb_res)?;
+        tracing::info!(mib = rb_bytes >> 20, "mirror: readback staging (PC memory; VICTORY_READBACK_MB)");
         let mut ts_heap: Option<ID3D12QueryHeap> = None;
         // SAFETY: valid description; out pointer.
         unsafe {
@@ -304,13 +330,15 @@ impl Card {
             mirror,
             mirror_va,
             heaps: Mutex::new(Heaps { list: Vec::new(), next: 0, bound_bytes: 0 }),
+            bound: AtomicU64::new(0),
             room,
             ring_res,
             ring_ptr,
             ring: Mutex::new(Ring::new(RING_BYTES)),
             rb_res,
             rb_ptr,
-            readback: Mutex::new(Staging::new(READBACK_BYTES)),
+            rb_bytes,
+            readback: Mutex::new(Staging::new(rb_bytes)),
             slots: Mutex::new(Vec::new()),
             ts_heap: ts_heap.ok_or("no query heap")?,
             ts_res,
@@ -349,15 +377,39 @@ impl Card {
         }
     }
 
-    /// Whether `VICTORY_SCATTER` asked for the scatter pass (the harness
-    /// checks that it then runs).
+    /// Whether `VICTORY_SCATTER` asked for the scatter pass **in any
+    /// spelling**: set to anything but empty or `0` (the harness fails when
+    /// it then does not run: a value this core does not know, as `ROOT` or
+    /// `1 ` with a space, leaves the pass off with an error line, and a proof
+    /// that passed in copies mode would be read as the pass's).
     pub fn scatter_asked() -> bool {
-        scatter_asked().is_some()
+        !matches!(std::env::var("VICTORY_SCATTER").as_deref(), Err(_) | Ok("" | "0"))
     }
 
-    /// Card bytes bound so far.
+    /// Card bytes bound so far (no lock).
     pub fn bound_bytes(&self) -> u64 {
-        self.heaps.lock().unwrap_or_else(|e| e.into_inner()).bound_bytes
+        self.bound.load(Ordering::Relaxed)
+    }
+
+    /// The most bytes one readback entry copies: a quarter of the staging,
+    /// in whole tiles. A longer written range is split into entries of at
+    /// most this (`narrow::read_back`), so any range fits the staging
+    /// whatever its size, and one piece does not need all of it free at once.
+    pub(crate) fn readback_piece(&self) -> u64 {
+        (self.rb_bytes / 4 / TILE * TILE).max(TILE)
+    }
+
+    /// The lists of harvest `epoch` are never sent (it panicked, or nobody
+    /// took it): their slots are free at once, and their timestamps, which
+    /// still hold an earlier use's values, are not read at a landing.
+    pub(crate) fn unsent(&self, epoch: u64) {
+        for s in self.slots.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+            if s.epoch == epoch {
+                s.epoch = 0;
+                s.timed = false;
+                s.readback = false;
+            }
+        }
     }
 
     /// Binds the mirror tiles of title range `[at, at + len)` that are not
@@ -481,11 +533,19 @@ impl Card {
             }
         }
         BIND_CALLS.fetch_add(calls.len() as u64, Ordering::Relaxed);
-        drop(h);
+        self.bound.store(h.bound_bytes, Ordering::Relaxed);
         // What the title holds there goes up at the next harvest: every tile
         // of the ranges, bound before or not (today), or only the tiles bound
         // in this call (`VICTORY_BIND_FORCE_NEW=1`; 2.8b, off by default).
+        // Still under the heaps' lock: with the switch, a second binder of a
+        // tile forces nothing for it, so it must not be able to see the tile
+        // bound and return before the first binder's force is in (a harvest
+        // between the two would gate the second one's batch with the tile
+        // not sent). Lock order: heaps, then the forced set or the physical
+        // pages; nothing takes the heaps' lock under either (`bound_bytes`
+        // takes none).
         spine.bound_now(&done, &new, force_new_only());
+        drop(h);
         bound
     }
 
@@ -531,17 +591,8 @@ impl Card {
             // (The harvest makes records only once the pass is set.)
             (false, None) => return Err("scatter records with no scatter pass".into()),
         };
-        let i = self.slot(epoch)?;
-        let (alloc, list) = {
-            let s = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            (s[i].alloc.clone(), s[i].list.clone())
-        };
-        // SAFETY: the slot's last use has landed (or it is new).
-        unsafe {
-            alloc.Reset().map_err(err)?;
-            list.Reset(&alloc, None).map_err(err)?;
-            list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32);
-        }
+        let mut rec = self.open(epoch)?;
+        let (i, list) = (rec.i, rec.list.clone());
         before_copy(&list, &self.mirror)?;
         // SAFETY: an open list; the heap holds the slot's stamps.
         unsafe { list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 1) };
@@ -573,41 +624,62 @@ impl Card {
             list.Close().map_err(err)?;
         }
         self.slots.lock().unwrap_or_else(|e| e.into_inner())[i].timed = true;
+        rec.done = true;
         Ok(Some(list))
+    }
+
+    /// Takes a list slot for harvest `epoch` and opens its list, with the
+    /// first timestamp recorded. Until the caller sets `done`, a drop (an
+    /// error return or a panic while recording) closes the list and frees
+    /// the slot ([`Recording`]).
+    fn open(&self, epoch: u64) -> R<Recording<'_>> {
+        let i = self.slot(epoch)?;
+        let (alloc, list) = {
+            let s = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            (s[i].alloc.clone(), s[i].list.clone())
+        };
+        let rec = Recording { card: self, i, list, done: false };
+        // SAFETY: the slot's last use has landed, was never sent, or it is new.
+        unsafe {
+            alloc.Reset().map_err(err)?;
+            rec.list.Reset(&alloc, None).map_err(err)?;
+            rec.list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32);
+        }
+        Ok(rec)
     }
 
     /// Records the readback copies (mirror → staging) of written entries
     /// `entries` as one host list for harvest `epoch` (2.8's narrow readback:
-    /// the first card work of the harvest). Which entries got a copy (an entry
-    /// whose range is not mirrored, or with no staging left, gets none).
-    pub(crate) fn record_readbacks(&self, epoch: u64, entries: &[super::ReadbackIndex]) -> R<(Option<ID3D12GraphicsCommandList>, Vec<bool>)> {
+    /// the first card work of the harvest). How each entry's copy went: one
+    /// with no staging room now gets none and is carried by the caller
+    /// (`NoRoom`); one whose range is not one wholly bound piece of the
+    /// mirror cannot be read back at all (`Lost`). `Err`: no list (the
+    /// caller releases the entries, and their staging with them).
+    pub(crate) fn record_readbacks(
+        &self,
+        epoch: u64,
+        entries: &[super::ReadbackIndex],
+    ) -> R<(Option<ID3D12GraphicsCommandList>, Vec<super::narrow::Copied>)> {
+        use super::narrow::Copied;
         let mut plan = Vec::new();
-        let mut ok = vec![false; entries.len()];
+        let mut got = vec![Copied::Lost; entries.len()];
         for (k, &index) in entries.iter().enumerate() {
             let Some(e) = super::readback::entry(index) else { continue };
             let Some((m, _)) = super::spine().dir.locate(e.address, e.len) else { continue };
             let Some(at) =
                 super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(e.len))
             else {
+                got[k] = Copied::NoRoom;
                 continue;
             };
             plan.push((at, m, e.len));
-            ok[k] = true;
+            got[k] = Copied::Yes;
         }
         if plan.is_empty() {
-            return Ok((None, ok));
+            return Ok((None, got));
         }
-        let i = self.slot(epoch)?;
-        let (alloc, list) = {
-            let s = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            (s[i].alloc.clone(), s[i].list.clone())
-        };
-        // SAFETY: the slot's last use has landed (or it is new).
-        unsafe {
-            alloc.Reset().map_err(err)?;
-            list.Reset(&alloc, None).map_err(err)?;
-            list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32);
-        }
+        let mut rec = self.open(epoch)?;
+        let (i, list) = (rec.i, rec.list.clone());
         before_copy(&list, &self.mirror)?;
         // SAFETY: an open list; the heap holds the slot's stamps.
         unsafe { list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 1) };
@@ -629,7 +701,8 @@ impl Card {
             s[i].timed = true;
             s[i].readback = true;
         }
-        Ok((Some(list), ok))
+        rec.done = true;
+        Ok((Some(list), got))
     }
 
     /// The last timestamp of list slot `i` and the resolve of its four.
@@ -663,20 +736,19 @@ impl Card {
         self.landed.fetch_max(epoch, Ordering::AcqRel);
         self.ring.lock().unwrap_or_else(|e| e.into_inner()).landed(epoch);
         // (sync copies, sync drain, readback, readback drain, scatter) in ticks.
+        // Only lists that were sent are read: a slot is timed once its list
+        // is recorded, and un-timed when its harvest is abandoned (`unsent`)
+        // or its recording fails (`Recording`). With no list landed, every
+        // sum is 0.
         let mut ticks = [0u64; 5];
         for (i, s) in self.slots.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().enumerate() {
-            if s.timed && s.epoch <= epoch {
+            if s.timed && s.epoch != 0 && s.epoch <= epoch {
                 let at = self.ts_ptr + 8 * STAMPS * i;
                 // SAFETY: mapped readback memory of 32 bytes a slot, written by the card before the fence.
-                let (a, b, c, d) =
-                    unsafe { (*(at as *const u64), *((at + 8) as *const u64), *((at + 16) as *const u64), *((at + 24) as *const u64)) };
-                if s.readback {
-                    ticks[2] += d.saturating_sub(b);
-                    ticks[3] += b.saturating_sub(a);
-                } else {
-                    ticks[0] += c.saturating_sub(b);
-                    ticks[1] += b.saturating_sub(a);
-                    ticks[4] += d.saturating_sub(c);
+                let stamps =
+                    unsafe { [*(at as *const u64), *((at + 8) as *const u64), *((at + 16) as *const u64), *((at + 24) as *const u64)] };
+                for (sum, t) in ticks.iter_mut().zip(super::instr::list_ticks(stamps, s.readback)) {
+                    *sum += t;
                 }
                 s.timed = false;
                 s.readback = false;
@@ -688,7 +760,8 @@ impl Card {
         add(Counter::ReadbackCardNs, ns[2]);
         add(Counter::ReadbackDrainNs, ns[3]);
         add(Counter::ScatterNs, ns[4]);
-        add(Counter::CardNs, ns[0] + ns[2] + ns[4]);
+        // `card_ms`: all of our own passes, and nothing else.
+        add(Counter::CardNs, super::instr::own_card(&ns));
     }
 
     /// A title buffer copy of `len` bytes, `src` → `dst` (title addresses),
@@ -733,6 +806,13 @@ impl Card {
                     // the entry goes, and the destination is not left marked
                     // card-written with no readback ("last sent" taken again).
                     super::readback::release(index);
+                    // forget_sent: the caller's list may hold the copy into
+                    // these tiles (the failure can come after it) with no
+                    // readback behind it, and still run. Its results would
+                    // never reach "last sent": unknowable, so the tiles go
+                    // up whole from title memory at their next harvest (a
+                    // card tile with no "last sent" does) and it is taken
+                    // again.
                     spine.forget_sent(dst, len, super::instr::Src::CopyFailed);
                     return Err(e);
                 }
@@ -800,6 +880,33 @@ impl Card {
 
     pub(crate) fn device(&self) -> &ID3D12Device {
         &self.device
+    }
+}
+
+/// A sync or readback list being recorded in slot `i`. Dropped before
+/// `done` (an error return or a panic while recording): the list is closed
+/// and the slot freed. A list left open would make every later use of its
+/// slot fail (an allocator cannot be reset under a recording list), and the
+/// slot would be handed out again and again.
+struct Recording<'a> {
+    card: &'a Card,
+    i: usize,
+    list: ID3D12GraphicsCommandList,
+    done: bool,
+}
+
+impl Drop for Recording<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        // SAFETY: the slot's own list, never sent. (Closing a list that was
+        // not opened, or holds a bad command, fails: it is closed either way.)
+        let _ = unsafe { self.list.Close() };
+        let mut s = self.card.slots.lock().unwrap_or_else(|e| e.into_inner());
+        s[self.i].epoch = 0;
+        s[self.i].timed = false;
+        s[self.i].readback = false;
     }
 }
 
