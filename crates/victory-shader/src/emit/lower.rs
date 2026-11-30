@@ -1122,10 +1122,17 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// wave, the view heap's limit, where the raw twins of its views start, what
+/// it writes for the console's own hardware, and whether constant buffers are
+/// raw views (`shader::RAW_CONSTANTS`).
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        u32::from(super::shader::raw_constants()),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -6138,7 +6145,7 @@ impl<'a> Lower<'a> {
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
-            let h = self.handle(site, src, false, (13, 0x1_0000))?;
+            let h = self.constant_handle(site, src)?;
             let mut both = Vec::new();
             for (k, &r) in raw.iter().enumerate() {
                 let b = self.cur;
@@ -6194,7 +6201,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        let h = self.handle(site, src, false, (13, 0x1_0000))?;
+        let h = self.constant_handle(site, src)?;
         let constant = match addr {
             V::Const(_)
                 if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
@@ -6211,15 +6218,7 @@ impl<'a> Lower<'a> {
                     let row = match rows.get(&(byte >> 4)) {
                         Some(&r) => r,
                         None => {
-                            let ri = self.s.m.i32(byte >> 4);
-                            let r = self.s.op(
-                                c,
-                                "cbufferLoadLegacy.i32",
-                                Attr::ReadOnly,
-                                self.s.t.cbuf_ret,
-                                59,
-                                &[h, ri],
-                            );
+                            let r = self.constant_row(h, byte >> 4);
                             rows.insert(byte >> 4, r);
                             r
                         }
@@ -6654,9 +6653,74 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The dword at a computed byte address of a constant buffer.
+    /// The handle a constant buffer is read through ([`Lower::constant_row`],
+    /// [`Lower::cbuffer_dword`]): a raw view under `shader::RAW_CONSTANTS`
+    /// (a root SRV for a root constant buffer), a constant buffer view
+    /// otherwise.
+    fn constant_handle(&mut self, site: Site, src: &Source) -> Result<V, Why> {
+        if super::shader::raw_constants() {
+            // The host's raw twin of a constant buffer's slot is a constant
+            // buffer view (`raw_twin`): raw constants read the title's slot.
+            if super::shader::raw_views() != 0 {
+                return Err("raw constants with the host's raw twins");
+            }
+            self.handle(site, src, false, (11, 0))
+        } else {
+            self.handle(site, src, false, (13, 0x1_0000))
+        }
+    }
+
+    /// The 16-byte row `row` of constant buffer `h` ([`Lower::constant_handle`]):
+    /// a value whose elements 0-3 are its dwords. Raw: one 16-byte load at
+    /// byte 16 × `row` of the view, which begins on 16 (`shader::RAW_CONSTANTS`).
+    fn constant_row(&mut self, h: V, row: u32) -> V {
+        let c = self.cur;
+        if super::shader::raw_constants() {
+            let i32t = self.s.t.i32;
+            let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+            let a = self.s.m.i32(row << 4);
+            let (u, mask, al) = (self.s.m.undef(i32t), self.s.m.i8(0xF), self.s.m.i32(16));
+            return self.s.op(
+                c,
+                super::shader::RAW_CONSTANT_LOAD,
+                Attr::ReadOnly,
+                ret,
+                139,
+                &[h, a, u, mask, al],
+            );
+        }
+        let ri = self.s.m.i32(row);
+        self.s.op(
+            c,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            self.s.t.cbuf_ret,
+            59,
+            &[h, ri],
+        )
+    }
+
+    /// The dword at a computed byte address of a constant buffer. Raw: one
+    /// dword load at the address's dword (its low two bits are dropped, as
+    /// the row and element of a constant buffer read drop them).
     fn cbuffer_dword(&mut self, h: V, a: V) -> V {
         let c = self.cur;
+        if super::shader::raw_constants() {
+            let i32t = self.s.t.i32;
+            let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+            let low = self.s.m.i32(!3);
+            let a = self.s.m.bin(c, Bin::And, a, low);
+            let (u, mask, al) = (self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
+            let r = self.s.op(
+                c,
+                super::shader::RAW_CONSTANT_LOAD,
+                Attr::ReadOnly,
+                ret,
+                139,
+                &[h, a, u, mask, al],
+            );
+            return self.s.m.extract(c, r, 0);
+        }
         let four = self.s.m.i32(4);
         let ri = self.s.m.bin(c, Bin::LShr, a, four);
         let r = self.s.op(
@@ -7133,6 +7197,13 @@ impl<'a> Lower<'a> {
                 match (rp.root, kind, props.0) {
                     (RootType::Descriptor, Some(ResourceType::Cbv) | None, 13) => {
                         Ok(self.s.root_cbv_handle(rp.slot))
+                    }
+                    // A root constant buffer read as raw bytes
+                    // (`shader::RAW_CONSTANTS`): a root SRV.
+                    (RootType::Descriptor, Some(ResourceType::Cbv) | None, 11)
+                        if super::shader::raw_constants() =>
+                    {
+                        Ok(self.s.root_srv_handle(rp.slot))
                     }
                     (RootType::Descriptor, Some(ResourceType::Srv), 11) => {
                         Ok(self.s.root_srv_handle(rp.slot))
@@ -11604,7 +11675,7 @@ impl<'a> Lower<'a> {
             // A constant buffer read per lane (a dynamically indexed array).
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
-            let h = self.handle(site, src, false, (13, 0x1_0000))?;
+            let h = self.constant_handle(site, src)?;
             let byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);

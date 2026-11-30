@@ -97,6 +97,8 @@ mod sampler;
 mod shader;
 mod split;
 #[cfg(test)]
+mod raw_constants_tests;
+#[cfg(test)]
 mod split_tests;
 mod threading;
 #[cfg(windows)]
@@ -124,7 +126,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    raw_constants, raw_views, set_raw_constants, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The iteration count after which a translated loop is left, per lane and

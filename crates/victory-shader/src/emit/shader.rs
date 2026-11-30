@@ -198,6 +198,54 @@ pub fn raw_views() -> u32 {
     RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Constant buffers as raw views (T2, the new core): shaders translated while this is set read a
+/// constant buffer the title picks from its heap or a table through a raw view (`ByteAddressBuffer`)
+/// at the title's own slot, and a root constant buffer through a root SRV (`t<slot>` in
+/// [`ROOT_CBV_SPACE`], listed in `HostShader::root_srvs`), never a CBV. The host makes raw views
+/// where the title makes constant buffer views, at the title's byte address.
+///
+/// What the reads rely on: the view (and a root SRV's address) begins on 16 bytes and its size is a
+/// multiple of 16. Constants at offsets the code fixes are read 16 bytes at a time on 16 (a row,
+/// as `cbufferLoadLegacy` reads); offsets it computes, a dword at a time on 4. A view off 16
+/// bytes would read the wrong bytes for the rows (the 2.1 proofs: a wide load through a view off
+/// its width reads from the boundary below). Console constant buffers sit on 16.
+///
+/// Not with the host's raw twins ([`raw_views`]): a translation with both set stops.
+static RAW_CONSTANTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone.
+    pub(crate) static RAW_CONSTANTS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The `dx.op` calls of the shader this thread finished last, after the clean-up
+    /// (`Module::calls`).
+    pub(crate) static LAST_CALLS: std::cell::RefCell<Vec<(String, Vec<Option<u64>>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// See [`RAW_CONSTANTS`].
+pub fn set_raw_constants(on: bool) {
+    RAW_CONSTANTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`RAW_CONSTANTS`]: whether shaders translated now read constant buffers as raw views.
+pub fn raw_constants() -> bool {
+    #[cfg(test)]
+    if let Some(on) = RAW_CONSTANTS_HERE.get() {
+        return on;
+    }
+    RAW_CONSTANTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The name of a raw load of constants ([`RAW_CONSTANTS`]). Only those use the `i32` overload
+/// (every other raw load is `.f32`), which tells the clean-up passes that it reads memory no
+/// shader writes, as `cbufferLoadLegacy` does (`bitcode::opt::effect`).
+pub const RAW_CONSTANT_LOAD: &str = "rawBufferLoad.i32";
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -552,6 +600,8 @@ impl Shader {
         // validator compares the flags with what the code uses).
         {
             self.m.optimise(super::bitcode::opt::MODULE);
+            #[cfg(test)]
+            LAST_CALLS.set(self.m.calls());
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),

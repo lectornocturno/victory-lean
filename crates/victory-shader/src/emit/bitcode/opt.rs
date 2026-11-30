@@ -199,9 +199,13 @@ pub(super) fn effect(f: &Func) -> Effect {
     let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
     match f.attr {
         Some(Attr::ReadNone) => Effect::Pure,
-        // A shader cannot write a constant buffer or resize a resource.
+        // A shader cannot write a constant buffer or resize a resource. Raw
+        // loads of constants (`shader::RAW_CONSTANT_LOAD`) read constant
+        // buffers too.
         Some(Attr::ReadOnly)
-            if name.starts_with("cbufferLoadLegacy") || name.starts_with("getDimensions") =>
+            if name.starts_with("cbufferLoadLegacy")
+                || name.starts_with("getDimensions")
+                || name == crate::emit::shader::RAW_CONSTANT_LOAD =>
         {
             Effect::Pure
         }
@@ -1042,6 +1046,39 @@ impl Module {
     }
 
     /// See [`Usage`]: over the blocks reached from the entry.
+    /// The `dx.op` calls the reached code makes, in block order: each one's
+    /// name (without `dx.op.`) and its arguments' integer values (None: not
+    /// a constant; an annotated handle gives its annotation's two fields as
+    /// `first << 32 | second`). For tests.
+    #[cfg(test)]
+    pub(crate) fn calls(&self) -> Vec<(String, Vec<Option<u64>>)> {
+        let reached = self.reached();
+        let annotation = |h: V| -> Option<u64> {
+            let V::Inst(a) = h else { return None };
+            let Op::Call(f, args) = &self.insts[a as usize].op else { return None };
+            if self.funcs[*f as usize].name != "dx.op.annotateHandle" {
+                return None;
+            }
+            let V::Const(props) = *args.get(2)? else { return None };
+            let Const::Aggregate(fields) = &self.consts[props as usize].1 else { return None };
+            match (&self.consts[fields[0] as usize].1, &self.consts[fields[1] as usize].1) {
+                (Const::Int(a), Const::Int(b)) => Some((*a as u64) << 32 | (*b as u64 & 0xFFFF_FFFF)),
+                _ => None,
+            }
+        };
+        let mut out = Vec::new();
+        for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+                let name = &self.funcs[*f as usize].name;
+                let Some(name) = name.strip_prefix("dx.op.") else { continue };
+                let args = args.iter().map(|&a| self.int_k(a).map(|k| k.1).or_else(|| annotation(a))).collect();
+                out.push((name.to_owned(), args));
+            }
+        }
+        out
+    }
+
     pub(crate) fn usage(&self) -> Usage {
         let mut u = Usage::default();
         let reached = self.reached();
