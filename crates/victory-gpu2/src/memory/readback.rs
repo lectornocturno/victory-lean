@@ -257,7 +257,10 @@ pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
         use crate::budget::{Counter, add};
         add(Counter::ReadbackBytes, len);
         add(Counter::ReadbackStoredBytes, l.stored);
-        add(Counter::CompareBlocksFound, l.found);
+        // (Taken blocks only: one left for a later compare is counted when
+        // that one takes it, and until then as overflowed, every time.)
+        add(Counter::CompareBlocksFound, l.taken);
+        add(Counter::CompareBlocksOverflowed, l.left);
         add(Counter::CompareOverflows, u64::from(l.overflow));
         return;
     }

@@ -37,6 +37,18 @@
 //! 6. **Slots are never given back.** A card tile is never un-told
 //!    (`Spine::card_writes`), so its slot stays with it; a tile that finds
 //!    `R` full has none and keeps the whole-range readback.
+//! 7. **The cap runs from 64 to 131,072 blocks** (the spec: 256 to 16,384),
+//!    and **after an overflow the next cap is at least the count the card
+//!    reported** ([`Caps`]). At the house one harvest in nearly every frame
+//!    found more than 16,384 blocks (runs s28b-c2-on1/on2), which no cap
+//!    could take in one go; a burst now fits, and what an overflow leaves is
+//!    taken whole by the next compare. `VICTORY_COMPARE_CAP_BLOCKS` sets the
+//!    ceiling (the out buffer's size).
+//! 8. **The dispatch order turns from set to set** ([`Set::rotated`]): the
+//!    dispatches share the out buffer's places, so with a fixed order the
+//!    low windows would take the cap at every overflow and a higher
+//!    window's block could be found every time and taken never (review of
+//!    step 2).
 //!
 //! **The scheme.** `R` is one card buffer cut into 64 KiB slots. A card tile
 //! takes a slot at its first whole send ([`TileRef::whole_send`]); from then
@@ -74,9 +86,19 @@ pub const NO_SLOT: u32 = u32::MAX;
 pub const HEADER: u64 = 16;
 /// Bytes of one found block's id (entry, block).
 pub const ID_BYTES: u64 = 8;
-/// The cap's bounds (the spec's rule: [`Caps`]).
-pub const CAP_MIN: u32 = 256;
-pub const CAP_MAX: u32 = 16_384;
+/// The cap's floor ([`Caps`]): a quiet harvest's compare copies at most
+/// [`out_bytes`] of this to staging (16.9 KB). The spec's 256 made every
+/// compare of 256 blocks or more copy 67.6 KB.
+pub const CAP_MIN: u32 = 64;
+/// The cap's ceiling unless `VICTORY_COMPARE_CAP_BLOCKS` says otherwise: the
+/// found blocks the out buffer holds (131,072 blocks: 32 MiB of blocks, an
+/// out buffer of 34.6 MB of card memory). The spec's 16,384 (4.2 MB) was
+/// passed by one harvest in nearly every frame at the house (runs
+/// s28b-c2-on1/on2: 36-41k blocks found a frame), and a burst over the
+/// ceiling can only be taken a ceiling at a time.
+pub const CAP_MAX: u32 = 131_072;
+/// The most `VICTORY_COMPARE_CAP_BLOCKS` may ask for (an out buffer of 277 MB).
+pub const CAP_LIMIT: u32 = 1 << 20;
 /// Harvests the cap rule looks back over.
 pub const HISTORY: usize = 64;
 /// Tiles of a window, and the bytes of its slot table (one `u32` a tile).
@@ -210,7 +232,9 @@ pub struct Dispatch {
 /// One harvest's compare.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Set {
-    /// In dispatch order (by mirror offset); an entry's `id` is its index.
+    /// In dispatch order (a window's entries together; which window comes
+    /// first, and which entry of a window, turns from set to set:
+    /// [`Set::rotated`]); an entry's `id` is its index.
     pub entries: Vec<Entry>,
     /// By entry: its tile's title address.
     pub tiles: Vec<u64>,
@@ -227,22 +251,41 @@ pub struct Set {
 impl Set {
     /// The set for `pieces` (any order). Pieces of one tile whose blocks
     /// (rounded out) overlap or touch become one entry, so no block is in
-    /// two. `cap`: the cap for so many blocks ([`Caps::cap`]).
+    /// two. `cap`: the cap for so many blocks ([`Caps::cap`]). Windows and
+    /// entries by rising mirror offset ([`rotated`](Self::rotated), turn 0).
     pub fn new(pieces: &[Piece], ranges: Vec<(u64, u64)>, cap: impl FnOnce(u64) -> u32) -> Set {
+        Set::rotated(pieces, ranges, 0, cap)
+    }
+
+    /// [`new`](Self::new), with the order turned by `turn` (a count of the
+    /// sets made: `Spine::compare_set`). The dispatches of a set run one
+    /// after another and share the out buffer's places, so when more blocks
+    /// differ than the cap, the windows dispatched first take them all. With
+    /// the order fixed, the same low windows would win at every harvest for
+    /// as long as they kept the cap full, and a block of a later window
+    /// would be found every time and taken never. So the window dispatched
+    /// first goes round with `turn` (window `turn % windows`, then the
+    /// others in rising order, wrapping), and each window's entries begin at
+    /// a place that moves with it (the golden-ratio sequence: spread evenly
+    /// over the entries, whatever their number). Within a dispatch the
+    /// card's threads still race; the turn makes sure that no window, and no
+    /// stretch of a window's entries, is last every time.
+    pub fn rotated(pieces: &[Piece], ranges: Vec<(u64, u64)>, turn: u64, cap: impl FnOnce(u64) -> u32) -> Set {
         let mut p: Vec<Piece> = pieces.iter().copied().filter(|p| p.from < p.to).collect();
         p.sort_unstable_by_key(|p| (p.mirror, p.from));
         let mut set = Set { ranges, ..Set::default() };
+        // By window, rising: its entries (ids not given yet) and their tiles.
+        type Windows = Vec<(u64, Vec<(Entry, u64)>)>;
+        let mut windows: Windows = Vec::new();
         // The open entry: (piece it began with, blocks from, to).
         let mut open: Option<(Piece, u32, u32)> = None;
-        let close = |set: &mut Set, (p, from, to): (Piece, u32, u32)| {
+        let close = |set: &mut Set, windows: &mut Windows, (p, from, to): (Piece, u32, u32)| {
             let (window, base) = window_of(p.mirror);
-            let id = set.entries.len() as u32;
-            set.entries.push(Entry { base, slot: p.slot, span: from | to << 16, id });
-            set.tiles.push(p.tile);
             set.blocks += u64::from(to - from);
-            match set.dispatches.last_mut() {
-                Some(d) if d.window == window => d.count += 1,
-                _ => set.dispatches.push(Dispatch { window, first: id, count: 1 }),
+            let entry = (Entry { base, slot: p.slot, span: from | to << 16, id: 0 }, p.tile);
+            match windows.last_mut() {
+                Some((w, entries)) if *w == window => entries.push(entry),
+                _ => windows.push((window, vec![entry])),
             }
         };
         for piece in p {
@@ -256,14 +299,31 @@ impl Set {
                 }
                 _ => {
                     if let Some(o) = open.take() {
-                        close(&mut set, o);
+                        close(&mut set, &mut windows, o);
                     }
                     open = Some((piece, from, to));
                 }
             }
         }
         if let Some(o) = open {
-            close(&mut set, o);
+            close(&mut set, &mut windows, o);
+        }
+        // The turn: which window first, and where each window's entries begin.
+        let n = windows.len();
+        let first_window = if n == 0 { 0 } else { (turn % n as u64) as usize };
+        let spread = turn.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+        for k in 0..n {
+            let (window, entries) = &windows[(first_window + k) % n];
+            let count = entries.len();
+            let start = ((spread * count as u64) >> 32) as usize;
+            let first = set.entries.len() as u32;
+            for j in 0..count {
+                let (mut e, tile) = entries[(start + j) % count];
+                e.id = set.entries.len() as u32;
+                set.entries.push(e);
+                set.tiles.push(tile);
+            }
+            set.dispatches.push(Dispatch { window: *window, first, count: count as u32 });
         }
         set.cap = cap(set.blocks);
         set
@@ -303,23 +363,34 @@ pub fn out_bytes(cap: u32) -> u64 {
 }
 
 /// The cap rule: `min(blocks compared, clamp(2 x the largest count found in
-/// the last 64 harvests, 256, max))`: the fixed copy to staging is about
-/// twice what is expected.
+/// the last 64 harvests, 64, max))`: the fixed copy to staging is about
+/// twice what is expected, and a quiet harvest's is small ([`CAP_MIN`]).
+///
+/// **After an overflow** ([`owes`](Self::owes)) the next cap is at least the
+/// count the card reported for the compare that overflowed (within `max`):
+/// the blocks it left are all still different in `R`, their ranges are
+/// carried into the next set, and that set's compare takes everything left
+/// in one go, not a cap at a time.
 #[derive(Debug)]
 pub struct Caps {
     recent: VecDeque<u32>,
     max: u32,
+    /// The count of a compare that overflowed, until the next cap is given.
+    owed: u32,
 }
 
 impl Caps {
     /// `max`: the most the out buffer holds (at least [`CAP_MIN`]).
     pub fn new(max: u32) -> Caps {
-        Caps { recent: VecDeque::with_capacity(HISTORY), max: max.max(CAP_MIN) }
+        Caps { recent: VecDeque::with_capacity(HISTORY), max: max.max(CAP_MIN), owed: 0 }
     }
 
-    pub fn cap(&self, blocks: u64) -> u32 {
+    /// The cap of the next compare, of `blocks` blocks (what an overflow
+    /// owes is given once, to this one).
+    pub fn cap(&mut self, blocks: u64) -> u32 {
         let largest = self.recent.iter().copied().max().unwrap_or(0);
-        let want = largest.saturating_mul(2).clamp(CAP_MIN, self.max);
+        let owed = std::mem::take(&mut self.owed);
+        let want = largest.saturating_mul(2).max(owed).clamp(CAP_MIN, self.max);
         blocks.min(u64::from(want)) as u32
     }
 
@@ -329,6 +400,12 @@ impl Caps {
             self.recent.pop_front();
         }
         self.recent.push_back(count);
+    }
+
+    /// A compare that found `count` blocks overflowed and its ranges are
+    /// carried: the next cap is at least `count`.
+    pub fn owes(&mut self, count: u32) {
+        self.owed = self.owed.max(count);
     }
 }
 
@@ -349,6 +426,12 @@ impl Decoded {
     /// `R`; the set's ranges must be compared again.
     pub fn overflow(&self) -> bool {
         self.count > self.taken + self.bad
+    }
+
+    /// Blocks found and not taken (left different in `R`: a later compare
+    /// finds them again).
+    pub fn left(&self) -> u32 {
+        self.count.saturating_sub(self.taken + self.bad)
     }
 }
 
@@ -379,20 +462,28 @@ pub fn decode<'a>(set: &Set, out: &'a [u8], mut found: impl FnMut(u64, &'a [u8])
 }
 
 /// What the compare shader does, on the CPU: the native tests' card. `mirror`
-/// and `twin` are the mirror and `R` from their first byte. Entries in order,
-/// blocks rising (the card's order is any).
+/// and `twin` are the mirror and `R` from their first byte. Dispatches in the
+/// set's order, each one's entries in order, blocks rising: the order least
+/// kind to whoever comes last (the card's own order within a dispatch is any).
 #[cfg(test)]
 pub(crate) fn model(set: &Set, mirror: &[u8], twin: &mut [u8]) -> Vec<u8> {
+    model_on(set, |m| &mirror[m as usize..(m + BLOCK) as usize], twin)
+}
+
+/// [`model`] on a mirror given block by block (`mirror(offset)`: the 256
+/// bytes at that mirror offset), for mirrors of several windows.
+#[cfg(test)]
+pub(crate) fn model_on<'a>(set: &Set, mirror: impl Fn(u64) -> &'a [u8], twin: &mut [u8]) -> Vec<u8> {
     let mut out = vec![0u8; out_bytes(set.cap) as usize];
     let data = data_at(set.cap);
     let mut n = 0u32;
     for d in &set.dispatches {
         for e in &set.entries[d.first as usize..(d.first + d.count) as usize] {
             for block in e.blocks() {
-                let m = (d.window + u64::from(e.base) * 4 + u64::from(block) * BLOCK) as usize;
+                let m = mirror(d.window + u64::from(e.base) * 4 + u64::from(block) * BLOCK);
                 let r = (u64::from(e.slot) * TILE + u64::from(block) * BLOCK) as usize;
                 let b = BLOCK as usize;
-                if mirror[m..m + b] == twin[r..r + b] {
+                if m == &twin[r..r + b] {
                     continue;
                 }
                 let k = u64::from(n);
@@ -404,8 +495,8 @@ pub(crate) fn model(set: &Set, mirror: &[u8], twin: &mut [u8]) -> Vec<u8> {
                 out[id..id + 4].copy_from_slice(&e.id.to_le_bytes());
                 out[id + 4..id + 8].copy_from_slice(&block.to_le_bytes());
                 let at = (data + k * BLOCK) as usize;
-                out[at..at + b].copy_from_slice(&mirror[m..m + b]);
-                twin[r..r + b].copy_from_slice(&mirror[m..m + b]);
+                out[at..at + b].copy_from_slice(m);
+                twin[r..r + b].copy_from_slice(m);
             }
         }
     }
@@ -1024,14 +1115,20 @@ mod tests {
 
     #[test]
     fn the_cap_is_twice_the_largest_recent_find_within_its_bounds() {
+        assert_eq!((CAP_MIN, CAP_MAX), (64, 131_072));
         let mut c = Caps::new(CAP_MAX);
-        assert_eq!(c.cap(1_000_000), 256, "nothing seen: the least");
-        assert_eq!(c.cap(100), 100, "never more than the blocks compared");
+        assert_eq!(c.cap(1_000_000), 64, "nothing seen: the least, so a quiet harvest copies little");
+        assert_eq!(c.cap(50), 50, "never more than the blocks compared");
         assert_eq!(c.cap(0), 0);
+        c.saw(20);
+        assert_eq!(c.cap(1_000_000), 64, "twice a small find is still under the floor");
         c.saw(500);
         c.saw(90);
         assert_eq!(c.cap(1_000_000), 1000);
         assert_eq!(c.cap(700), 700);
+        // A burst of the size the house showed fits (the spec's ceiling of 16,384 did not hold it).
+        c.saw(41_000);
+        assert_eq!(c.cap(1_000_000), 82_000);
         c.saw(100_000);
         assert_eq!(c.cap(1_000_000), CAP_MAX, "never more than the out buffer holds");
         // The largest leaves the window after 64 more harvests.
@@ -1040,11 +1137,173 @@ mod tests {
         }
         assert_eq!(c.cap(1_000_000), CAP_MAX);
         c.saw(10);
-        assert_eq!(c.cap(1_000_000), 256);
+        assert_eq!(c.cap(1_000_000), 64);
         // A pass with a larger out buffer (the harness's).
         let mut big = Caps::new(300_000);
         big.saw(120_000);
         assert_eq!(big.cap(10_000_000), 240_000);
+        // A ceiling under the floor is the floor.
+        assert_eq!(Caps::new(1).cap(1_000_000), 64);
+    }
+
+    /// After an overflow the next cap is at least the count the card
+    /// reported (once: for the set that carries the overflowed ranges),
+    /// within the out buffer.
+    #[test]
+    fn the_cap_after_an_overflow_is_at_least_what_the_card_reported() {
+        let mut c = Caps::new(CAP_MAX);
+        // (The count alone, with nothing in the history to give it.)
+        c.owes(5000);
+        assert_eq!(c.cap(1_000_000), 5000);
+        assert_eq!(c.cap(1_000_000), 64, "given once");
+        // With the history: whichever is larger.
+        c.saw(300);
+        c.owes(300);
+        assert_eq!(c.cap(1_000_000), 600);
+        c.owes(900);
+        c.owes(700);
+        assert_eq!(c.cap(1_000_000), 900, "the largest owed");
+        c.owes(900);
+        assert_eq!(c.cap(400), 400, "never more than the blocks compared");
+        c.owes(10_000_000);
+        assert_eq!(c.cap(100_000_000), CAP_MAX, "never more than the out buffer holds");
+    }
+
+    /// A mirror of several windows for [`model_on`]: the tiles that hold
+    /// something, by mirror offset; every other block is zeros.
+    struct Sparse(std::collections::HashMap<u64, Vec<u8>>);
+
+    impl Sparse {
+        fn block(&self, m: u64) -> &[u8] {
+            static ZEROS: [u8; BLOCK as usize] = [0; BLOCK as usize];
+            match self.0.get(&(m / TILE * TILE)) {
+                Some(t) => &t[(m % TILE) as usize..(m % TILE + BLOCK) as usize],
+                None => &ZEROS,
+            }
+        }
+    }
+
+    /// The order of a set turns: the same entries (blocks, slots, tiles)
+    /// whatever the turn, each with its index as id, a window's entries
+    /// together; the window dispatched first goes round, and so does the
+    /// entry a window begins with.
+    #[test]
+    fn the_dispatch_order_turns_from_set_to_set() {
+        let t = 0x7000_0000u64;
+        // Three windows: 5 tiles in window 0, 1 in window 2, 3 in window 7.
+        let mut pieces = Vec::new();
+        for (window, tiles) in [(0u64, 5u64), (2, 1), (7, 3)] {
+            for k in 0..tiles {
+                let slot = pieces.len() as u32;
+                pieces.push(piece(t + u64::from(slot) * TILE, window * WINDOW + k * TILE, slot, 0, 512));
+            }
+        }
+        let plain = Set::new(&pieces, Vec::new(), |b| b as u32);
+        assert_eq!(plain, Set::rotated(&pieces, Vec::new(), 0, |b| b as u32), "turn 0 is the plain order");
+        let key = |s: &Set| {
+            let mut k: Vec<(u64, Entry)> = s.entries.iter().map(|e| (s.tiles[e.id as usize], Entry { id: 0, ..*e })).collect();
+            k.sort_by_key(|x| x.0);
+            k
+        };
+        let mut first_windows = Vec::new();
+        let mut first_of_window_0 = std::collections::BTreeSet::new();
+        for turn in 0..12u64 {
+            let set = Set::rotated(&pieces, Vec::new(), turn, |b| b as u32);
+            assert_eq!(key(&set), key(&plain), "turn {turn}: the same entries");
+            assert_eq!((set.blocks, set.cap), (plain.blocks, plain.cap));
+            assert!(set.entries.iter().enumerate().all(|(i, e)| e.id == i as u32), "an entry's id is its index");
+            let mut next = 0;
+            for d in &set.dispatches {
+                assert_eq!(d.first, next, "turn {turn}: dispatches follow one another");
+                next += d.count;
+                // Every entry of the dispatch lies in its window (by its slot: the tiles were numbered window by window).
+                let slots: Vec<u32> = set.entries[d.first as usize..(d.first + d.count) as usize].iter().map(|e| e.slot).collect();
+                let want: std::ops::Range<u32> = match d.window / WINDOW {
+                    0 => 0..5,
+                    2 => 5..6,
+                    _ => 6..9,
+                };
+                assert!(slots.iter().all(|s| want.contains(s)) && slots.len() == want.len(), "turn {turn}: {slots:?}");
+                if d.window == 0 {
+                    first_of_window_0.insert(slots[0]);
+                    // (Turned, not shuffled: the entries follow in rising order, wrapping.)
+                    assert!(slots.windows(2).all(|w| w[1] == (w[0] + 1) % 5), "turn {turn}: {slots:?}");
+                }
+            }
+            assert_eq!(next as usize, set.entries.len());
+            first_windows.push(set.dispatches[0].window / WINDOW);
+        }
+        assert_eq!(first_windows, [0, 2, 7, 0, 2, 7, 0, 2, 7, 0, 2, 7], "each window is first in its turn");
+        assert_eq!(first_of_window_0.len(), 5, "every entry of a window begins it within a few turns: {first_of_window_0:?}");
+    }
+
+    /// The review's case: the card rewrites more blocks than the cap in a
+    /// low window before **every** compare, and one block in a higher
+    /// window. With the order fixed the low window takes the cap every time
+    /// and the higher block is found at each compare and taken at none. With
+    /// the turn it is taken as soon as its window is dispatched first.
+    #[test]
+    fn a_window_kept_over_the_cap_does_not_starve_the_others() {
+        let t = 0x7000_0000u64;
+        let cap = 256u32;
+        // Window 0: two tiles (512 blocks, twice the cap). Window 3: one tile. `R`: three slots.
+        let pieces = [piece(t, 0, 0, 0, TILE as u32), piece(t + TILE, TILE, 1, 0, TILE as u32), piece(t + 2 * TILE, 3 * WINDOW + 9 * TILE, 2, 0, TILE as u32)];
+        let high = 3 * WINDOW + 9 * TILE;
+        let run = |turned: bool| -> Option<u64> {
+            let mut mirror = Sparse(std::collections::HashMap::new());
+            for m in [0, TILE, high] {
+                mirror.0.insert(m, vec![0u8; TILE as usize]);
+            }
+            let mut twin = vec![0u8; 3 * TILE as usize];
+            // The higher window's one card result.
+            mirror.0.get_mut(&high).unwrap()[777] = 0xEE;
+            for round in 0..6u64 {
+                // The card rewrites every block of window 0's two tiles.
+                for m in [0, TILE] {
+                    for b in mirror.0.get_mut(&m).unwrap().chunks_mut(BLOCK as usize) {
+                        b[3] = b[3].wrapping_add(1 + round as u8);
+                    }
+                }
+                let set = Set::rotated(&pieces, Vec::new(), if turned { round } else { 0 }, |_| cap);
+                let out = model_on(&set, |m| mirror.block(m), &mut twin);
+                let (d, got) = found_of(&set, &out);
+                assert!(d.overflow() && d.taken == cap, "round {round}: the cap is full every time");
+                if got.iter().any(|g| g.0 == t + 2 * TILE + 768 && g.1[9] == 0xEE) {
+                    return Some(round);
+                }
+            }
+            None
+        };
+        assert_eq!(run(false), None, "the fixed order starves the higher window (what the turn is for)");
+        assert_eq!(run(true), Some(1), "taken at the first set that dispatches its window first");
+    }
+
+    /// Within one window: three tiles the card rewrites whole before every
+    /// compare (three times the cap) and one block in a fourth tile, the
+    /// last by mirror offset. The entry a window begins with moves with the
+    /// turn, so the fourth tile's block is taken within a few sets.
+    #[test]
+    fn a_windows_last_entry_is_not_last_every_time() {
+        let t = 0x7000_0000u64;
+        let cap = 256u32;
+        let pieces: Vec<Piece> = (0..4u64).map(|k| piece(t + k * TILE, k * TILE, k as u32, 0, TILE as u32)).collect();
+        let mut mirror = vec![0u8; 4 * TILE as usize];
+        let mut twin = vec![0u8; 4 * TILE as usize];
+        mirror[3 * TILE as usize + 5] = 0xEE;
+        let mut taken_at = None;
+        for round in 0..8u64 {
+            for b in mirror[..3 * TILE as usize].chunks_mut(BLOCK as usize) {
+                b[3] = b[3].wrapping_add(1 + round as u8);
+            }
+            let set = Set::rotated(&pieces, Vec::new(), round, |_| cap);
+            let (d, got) = found_of(&set, &model(&set, &mirror, &mut twin));
+            assert!(d.overflow());
+            if got.iter().any(|g| g.0 == t + 3 * TILE) {
+                taken_at = Some(round);
+                break;
+            }
+        }
+        assert_eq!(taken_at, Some(3), "the set that begins the window at its fourth entry");
     }
 
     #[test]
@@ -1052,10 +1311,14 @@ mod tests {
         assert_eq!((data_at(0), out_bytes(0)), (16, 16));
         assert_eq!((data_at(1), out_bytes(1)), (32, 32 + 256));
         assert_eq!((data_at(256), out_bytes(256)), (16 + 2048, 16 + 2048 + 65536));
-        for cap in [1u32, 2, 3, 255, 256, 257, CAP_MAX] {
+        for cap in [1u32, 2, 3, 63, 64, 255, 256, 257, 16_384, CAP_MAX, CAP_LIMIT] {
             assert!(data_at(cap).is_multiple_of(16) && data_at(cap) >= HEADER + u64::from(cap) * ID_BYTES);
         }
-        assert_eq!(out_bytes(CAP_MAX), 16 + 131_072 + 4_194_304);
+        assert_eq!(out_bytes(16_384), 16 + 131_072 + 4_194_304);
+        assert_eq!(out_bytes(CAP_MIN), 16 + 512 + 16_384);
+        assert_eq!(out_bytes(CAP_MAX), 16 + 1_048_576 + 33_554_432);
+        // (The shader places a block's data with 32-bit arithmetic.)
+        assert!(out_bytes(CAP_LIMIT) < 1 << 32);
     }
 
     #[test]

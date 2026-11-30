@@ -119,6 +119,18 @@ fn ref_bytes() -> u64 {
     mb << 20
 }
 
+/// The most found blocks a compare's out buffer holds (the cap's ceiling,
+/// `compare::Caps`): `VICTORY_COMPARE_CAP_BLOCKS` (64 to 1,048,576; default
+/// 131,072: an out buffer of 34.6 MB of card memory, so a burst of 32 MiB
+/// of changed blocks in one harvest fits).
+fn cap_blocks() -> u32 {
+    std::env::var("VICTORY_COMPARE_CAP_BLOCKS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(compare::CAP_MAX)
+        .clamp(compare::CAP_MIN, compare::CAP_LIMIT)
+}
+
 /// What `VICTORY_SCATTER` asks for: `None` copies only (empty or `0`; unset is the pass, table windows),
 /// `Some(false)` the scatter pass through the windows' table views (`1`),
 /// `Some(true)` through root views (`root`).
@@ -186,8 +198,8 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
     if Card::compare_asked() {
         let made = match c.scatter.get() {
             Some((_, true)) => Err("VICTORY_SCATTER=root: the compare needs the windows' table views".to_string()),
-            Some((pass, false)) => compare::Pass::new(c, pass, ref_bytes(), compare::CAP_MAX),
-            None => scatter::Pass::new(c).and_then(|p| compare::Pass::new(c, c.views.get_or_init(|| p), ref_bytes(), compare::CAP_MAX)),
+            Some((pass, false)) => compare::Pass::new(c, pass, ref_bytes(), cap_blocks()),
+            None => scatter::Pass::new(c).and_then(|p| compare::Pass::new(c, c.views.get_or_init(|| p), ref_bytes(), cap_blocks())),
         };
         match made {
             Ok(pass) => {

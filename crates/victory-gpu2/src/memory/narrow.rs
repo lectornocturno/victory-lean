@@ -166,12 +166,24 @@ pub(crate) fn land_set(s: &Spine, set: &compare::Set, out: &[u8], after: u64, st
         Ok(c) => {
             let overflow = c.decoded.overflow();
             if overflow {
+                // The carry first, then what the cap rule owes it: the set
+                // that takes the carried ranges is the one that gets a cap
+                // of at least this count, and takes everything left in one go.
                 carry(set.ranges.clone());
+                s.compare_owes(c.decoded.count);
             }
             if c.decoded.bad != 0 {
                 tracing::error!(bad = c.decoded.bad, found = c.decoded.count, "readback: a compare's out buffer names blocks outside its set; they are skipped");
             }
-            SetLanded { stored: c.landing.stored, no_sent: c.landing.no_sent, whole_undo: c.landing.whole_undo, found: u64::from(c.decoded.count), overflow }
+            SetLanded {
+                stored: c.landing.stored,
+                no_sent: c.landing.no_sent,
+                whole_undo: c.landing.whole_undo,
+                found: u64::from(c.decoded.count),
+                taken: u64::from(c.decoded.taken),
+                left: u64::from(c.decoded.left()),
+                overflow,
+            }
         }
         Err(e) => {
             tracing::error!(error = e, "readback: a compare's out buffer cannot be read; its ranges are compared again");
@@ -189,8 +201,14 @@ pub(crate) struct SetLanded {
     pub stored: u64,
     pub no_sent: u64,
     pub whole_undo: u64,
-    /// Blocks the card found different.
+    /// Blocks the card found different (taken or not: a block not taken is
+    /// found again by a later compare and counted here again).
     pub found: u64,
+    /// Of them, the blocks whose bytes came back (`compare_blocks_found`),
+    /// and those left different in the reference for a later compare
+    /// (`compare_blocks_overflowed`).
+    pub taken: u64,
+    pub left: u64,
     /// The ranges were carried (compared again by the next harvest).
     pub overflow: bool,
 }
@@ -269,7 +287,7 @@ pub(super) fn read_back(
     // the set, however many ranges touch it: `compare::Set::new`).
     let mut counted = None;
     if !pieces.is_empty() {
-        let set = compare::Set::new(&pieces, compared.clone(), |blocks| s.compare_cap(blocks));
+        let set = s.compare_set(&pieces, compared.clone());
         let (bytes, out) = (set.bytes(), compare::out_bytes(set.cap));
         let tiles = s.compared_tiles(epoch, &set);
         match stage.set_entry(set) {
@@ -614,7 +632,10 @@ mod tests {
         let mode = Mode { scatter: true, compare: true };
         let (s, mut os, ring, mut mem, mut card) = card_tiles_in(mode, 2);
         // An out buffer of 256 blocks; the card changes one byte in each of 300.
+        // (The cap rule has seen a find already, so the cap is the buffer's
+        // 256, not the floor of a quiet spine: that case is the next test.)
         s.set_compare(64 * TILE, 256);
+        s.compare_saw(200);
         let places: Vec<usize> = (0..300).map(|k| k * 256 + 7).collect();
         for &at in &places {
             card.mirror[at] = 0xC0 | (at % 13) as u8;
@@ -630,6 +651,7 @@ mod tests {
         card.apply(&mem, &p);
         let l = land_set(&s, set, out, 1, |a, b, _| os.write(a, b));
         assert_eq!((l.found, l.stored, l.overflow), (300, 256, true), "256 blocks' bytes landed, the rest wait");
+        assert_eq!((l.taken, l.left), (256, 44), "counted apart: taken, and left for a later compare");
         let handed = take_handed();
         assert!(union(&handed).contains(&range), "the set's ranges are carried");
         handed_back(handed, range);
@@ -640,6 +662,7 @@ mod tests {
         card.apply(&mem, &p);
         let l = land_set(&s, set, out, 2, |a, b, _| os.write(a, b));
         assert_eq!((l.found, l.stored, l.overflow), (44, 44, false), "none lost, none twice");
+        assert_eq!((l.taken, l.left), (44, 0));
         for &at in &places {
             let title = os.mem[&(BASE + at as u64 / TILE * TILE)][at % TILE as usize];
             assert_eq!(title, 0xC0 | (at % 13) as u8, "the card's byte at {at:#x} is in title memory");
@@ -656,6 +679,53 @@ mod tests {
         let l = land_set(&s, set, &out[..8], 3, |_, _, _| panic!("stored from a broken buffer"));
         assert!(l.overflow && l.stored == 0);
         handed_back(take_handed(), range);
+    }
+
+    /// The cap after an overflow: the carried set's compare takes everything
+    /// left in one go. A quiet spine (the cap at its floor of 64 blocks)
+    /// meets a burst of 300 changed blocks: 64 land, the card reported 300,
+    /// the ranges are carried. The next set's cap is at least 300, so its
+    /// compare takes the 236 left, and a block the card changed since, with
+    /// no second overflow and nothing carried.
+    #[test]
+    fn a_carried_overflow_is_taken_whole_by_the_next_compare() {
+        let _alone = HAND_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let mode = Mode { scatter: true, compare: true };
+        let (s, mut os, ring, mut mem, mut card) = card_tiles_in(mode, 2);
+        let places: Vec<usize> = (0..300).map(|k| k * 256 + 7).collect();
+        for &at in &places {
+            card.mirror[at] = 0xC0 | (at % 13) as u8;
+        }
+        let range = (BASE, 2 * TILE);
+        let back = card.read_back(&s, 2, range.0, range.1);
+        let (set, out) = back.set.as_ref().expect("compared");
+        assert_eq!((set.cap, set.blocks), (compare::CAP_MIN, 512), "a quiet spine: the floor");
+        assert_eq!(out.len() as u64, compare::out_bytes(64), "and a small copy to staging");
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        card.apply(&mem, &p);
+        let l = land_set(&s, set, out, 1, |a, b, _| os.write(a, b));
+        assert_eq!((l.found, l.taken, l.left, l.stored, l.overflow), (300, 64, 236, 64, true));
+        let handed = take_handed();
+        assert!(union(&handed).contains(&range), "the set's ranges are carried");
+        handed_back(handed, range);
+        // The card changes one more block meanwhile.
+        card.mirror[400 * 256 + 9] = 0x77;
+        let back = card.read_back(&s, 3, range.0, range.1);
+        let (set, out) = back.set.as_ref().expect("compared");
+        assert!(set.cap >= 300, "at least the count the card reported: {}", set.cap);
+        let p = s.harvest(3, &mut os, &ring, &mut mem, || false);
+        card.apply(&mem, &p);
+        let l = land_set(&s, set, out, 2, |a, b, _| os.write(a, b));
+        assert_eq!((l.found, l.taken, l.left, l.stored, l.overflow), (237, 237, 0, 237, false), "everything left, in one go");
+        let handed = take_handed();
+        assert!(!union(&handed).contains(&range), "nothing carried again");
+        handed_back(handed, range);
+        for &at in places.iter().chain(&[400 * 256 + 9]) {
+            assert_eq!(os.mem[&(BASE + at as u64 / TILE * TILE)][at % TILE as usize], card.mirror[at], "the card's byte at {at:#x} is in title memory");
+        }
+        for k in 0..2u64 {
+            assert!(card.settled(&s, BASE + k * TILE));
+        }
     }
 
     /// Gives back to the hand-over what a test took that is not its own.

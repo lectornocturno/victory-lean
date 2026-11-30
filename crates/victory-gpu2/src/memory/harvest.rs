@@ -395,6 +395,8 @@ pub(crate) struct Spine {
     refs: Mutex<Option<compare::Slots>>,
     /// The compare's cap rule (what the last compares found).
     caps: Mutex<compare::Caps>,
+    /// Compare sets made so far: the turn of the next one's dispatch order.
+    compare_turn: std::sync::atomic::AtomicU64,
     /// The tiles the last harvest that compared looked at, and that
     /// harvest's epoch (count only: [`compared_tiles`](Self::compared_tiles)).
     compared: Mutex<(u64, std::collections::HashSet<u64>)>,
@@ -440,6 +442,7 @@ impl Spine {
             scatter: std::sync::atomic::AtomicBool::new(false),
             refs: Mutex::new(None),
             caps: Mutex::new(compare::Caps::new(compare::CAP_MAX)),
+            compare_turn: std::sync::atomic::AtomicU64::new(0),
             compared: Mutex::new((0, std::collections::HashSet::new())),
             scatter_bufs: Mutex::new(ScatterBufs::default()),
             landed_after: std::sync::atomic::AtomicU64::new(0),
@@ -493,6 +496,29 @@ impl Spine {
     /// The cap of a compare of `blocks` blocks ([`compare::Caps`]).
     pub fn compare_cap(&self, blocks: u64) -> u32 {
         self.caps.lock().unwrap_or_else(|e| e.into_inner()).cap(blocks)
+    }
+
+    /// A harvest's compare set for `pieces` (standing for `ranges`), with
+    /// the cap rule's cap and the order turned once more than the set
+    /// before it ([`compare::Set::rotated`]: no window is dispatched last
+    /// every time).
+    pub fn compare_set(&self, pieces: &[compare::Piece], ranges: Vec<(u64, u64)>) -> compare::Set {
+        let turn = self.compare_turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        compare::Set::rotated(pieces, ranges, turn, |blocks| self.compare_cap(blocks))
+    }
+
+    /// A compare that found `count` blocks overflowed and its ranges are
+    /// carried (`narrow::land_set`, after the carry): the next set's cap is
+    /// at least `count` ([`compare::Caps::owes`]).
+    pub fn compare_owes(&self, count: u32) {
+        self.caps.lock().unwrap_or_else(|e| e.into_inner()).owes(count);
+    }
+
+    /// Tells the cap rule of a compare that found `count` blocks (tests
+    /// that want a cap above the floor from the start).
+    #[cfg(test)]
+    pub(crate) fn compare_saw(&self, count: u32) {
+        self.caps.lock().unwrap_or_else(|e| e.into_inner()).saw(count);
     }
 
     /// The sync list of harvest `epoch` is never sent (its harvest panicked
@@ -2306,7 +2332,7 @@ pub(crate) mod tests {
                 })
                 .collect();
             let set = (!pieces.is_empty()).then(|| {
-                let set = compare::Set::new(&pieces, compared, |b| s.compare_cap(b));
+                let set = s.compare_set(&pieces, compared);
                 let out = compare::model(&set, &self.mirror, &mut self.twin);
                 (set, out)
             });

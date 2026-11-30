@@ -31,7 +31,7 @@
 //! | `ReadbackStoredBytes` | budget | bytes the readback landings really stored into title memory (2.8b) |
 //! | `ReadbackCardNs` | budget | timestamps around the readback lists' copies (2.8b) |
 //! | `ScatterNs`, `ScatterRecords`, `ScatterWindows` | budget | the scatter pass in the sync lists: card time from after the barrier behind the copies to the end of its closing barrier, records applied, dispatches (one a 1 GiB mirror window with records) (2.8b, `VICTORY_SCATTER`) |
-//! | `CompareNs`, `CompareBytes`, `CompareBlocksFound`, `CompareOverflows`, `CompareTiles`, `CompareTilesAgain` | budget | the card-side compare in the readback lists: card time of its dispatches (in `CardNs`), bytes of mirror compared, blocks found different, compares whose out buffer was too small (their ranges are compared again), tiles compared (once a harvest each) and those of them the harvest before compared too (2.8b step 7, `VICTORY_COMPARE`) |
+//! | `CompareNs`, `CompareBytes`, `CompareBlocksFound`, `CompareBlocksOverflowed`, `CompareOverflows`, `CompareTiles`, `CompareTilesAgain` | budget | the card-side compare in the readback lists: card time of its dispatches (in `CardNs`), bytes of mirror compared, blocks found different and taken (read back; each block once), blocks found and left for a later compare because the out buffer was full (counted each time one is left), compares whose out buffer was too small (their ranges are compared again), tiles compared (once a harvest each) and those of them the harvest before compared too (2.8b step 7, `VICTORY_COMPARE`) |
 //! | `CompareFallbacks` | total | the compare was asked for and could not be made: whole ranges are read back (2.8b) |
 //! | `HarvestNs` | info | the harvest worker's time in the spine's harvest and the recording of its sync list (2.8b) |
 //! | `ScatterFallbacks` | total | the scatter pass was asked for and could not be made: copies are used (2.8b) |
@@ -101,11 +101,17 @@ pub enum Counter {
     ScatterRecords,
     ScatterWindows,
     /// The card-side compare in the readback lists: card time of its
-    /// dispatches, bytes of mirror compared, blocks found different, and
-    /// compares that found more than their out buffer took.
+    /// dispatches, bytes of mirror compared, blocks found different **and
+    /// taken** (their bytes read back: a block is counted once, by the
+    /// compare that takes it), and compares that found more than their out
+    /// buffer took.
     CompareNs,
     CompareBytes,
     CompareBlocksFound,
+    /// Blocks a compare found different and did not take (its out buffer
+    /// was full): left different in the reference, found again by a later
+    /// compare and counted here again each time it is left.
+    CompareBlocksOverflowed,
     CompareOverflows,
     /// Tiles the compares looked at (a tile once a harvest), and of them
     /// those the harvest before had compared too (count only: what a rule
@@ -195,6 +201,7 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::CompareNs, "compare_ms", Kind::Budget, Unit::Ns),
     (Counter::CompareBytes, "compare_mb", Kind::Budget, Unit::Mb),
     (Counter::CompareBlocksFound, "compare_blocks_found", Kind::Budget, Unit::N),
+    (Counter::CompareBlocksOverflowed, "compare_blocks_overflowed", Kind::Budget, Unit::N),
     (Counter::CompareOverflows, "compare_overflows", Kind::Budget, Unit::N),
     (Counter::CompareTiles, "compare_tiles", Kind::Budget, Unit::N),
     (Counter::CompareTilesAgain, "compare_tiles_again", Kind::Budget, Unit::N),
