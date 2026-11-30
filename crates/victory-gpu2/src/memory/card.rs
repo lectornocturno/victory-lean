@@ -314,7 +314,10 @@ impl Card {
             }
             let need: u64 = runs.iter().map(|r| r.1 * TILE).sum();
             if h.bound_bytes + need > self.room {
-                tracing::warn!(need, bound = h.bound_bytes, room = self.room, "mirror: room used up, range not bound");
+                static T: Rare = Rare::new();
+                if let Some(n) = T.now() {
+                    tracing::warn!(need, bound = h.bound_bytes, room = self.room, times = n, "mirror: room used up, range not bound");
+                }
                 break 'ranges;
             }
             for (first, count) in runs {
@@ -489,7 +492,10 @@ impl Card {
                 };
                 if super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(len)).is_none() {
                     super::readback::release(index);
-                    tracing::error!(len, "readback staging full: a card-side copy is refused");
+                    static T: Rare = Rare::new();
+                    if let Some(n) = T.now() {
+                        tracing::error!(len, times = n, "readback staging full: a card-side copy is refused");
+                    }
                     return Err("readback staging full".into());
                 }
                 spine.card_writes(dst, len);
@@ -542,7 +548,10 @@ impl Card {
         let Some(at) = super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(e.len))
         else {
             // Loud: without this readback, "last sent" of the range goes stale.
-            tracing::error!(len = e.len, "readback staging full: card results of a written range will not land");
+            static T: Rare = Rare::new();
+            if let Some(n) = T.now() {
+                tracing::error!(len = e.len, times = n, "readback staging full: card results of a written range will not land");
+            }
             return Err("readback staging full".into());
         };
         before_copy(list, &self.mirror)?;
@@ -582,5 +591,29 @@ impl RingMemory for CardRing {
         // SAFETY: inside the mapped ring; the piece was handed out by the
         // ring's allocator to this harvest alone.
         unsafe { std::slice::from_raw_parts_mut((self.ptr + at as usize) as *mut u8, len as usize) }
+    }
+}
+
+/// A log line at most once a second: `now` gives the times it was asked
+/// since the last line it let through (that one included).
+pub(crate) struct Rare {
+    last_ms: AtomicU64,
+    asked: AtomicU64,
+}
+
+impl Rare {
+    pub(crate) const fn new() -> Rare {
+        Rare { last_ms: AtomicU64::new(0), asked: AtomicU64::new(0) }
+    }
+
+    pub(crate) fn now(&self) -> Option<u64> {
+        let n = self.asked.fetch_add(1, Ordering::Relaxed) + 1;
+        let t = crate::line::now_ns() / 1_000_000 + 1000;
+        let last = self.last_ms.load(Ordering::Relaxed);
+        if t >= last + 1000 && self.last_ms.compare_exchange(last, t, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            self.asked.store(0, Ordering::Relaxed);
+            return Some(n);
+        }
+        None
     }
 }

@@ -366,15 +366,47 @@ fn worker() {
     }
 }
 
+/// Where the harvest worker is (diagnostics, [`watch`]): 0 idle, 1 waiting
+/// for remaps to end, 2 the spine's harvest, 3 the sync list, 10 + i
+/// subscriber i; and since when (ms since the start of the process's clock).
+static STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STAGE_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn stage(n: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    STAGE_SINCE.store(crate::line::now_ns() / 1_000_000, Relaxed);
+    STAGE.store(n, Relaxed);
+}
+
+/// Reports a harvest stage that has lasted over 2 s (once a stage); called
+/// every second with the line's watch.
+pub(crate) fn watch() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static TOLD: AtomicU64 = AtomicU64::new(u64::MAX);
+    let (n, since) = (STAGE.load(Relaxed), STAGE_SINCE.load(Relaxed));
+    if n != 0 && crate::line::now_ns() / 1_000_000 - since > 2000 && TOLD.swap(since, Relaxed) != since {
+        crate::budget::add(crate::budget::Counter::StuckWaits, 1);
+        tracing::warn!(stage = n, "memory: a harvest has stood at one stage for over 2 s (1 remap lock, 2 spine, 3 sync list, 10+ subscriber)");
+    }
+}
+
 /// One harvest, numbered by the first epoch it serves.
 fn harvest_now(epoch: u64) -> Harvest {
+    let out = harvest_staged(epoch);
+    stage(0);
+    out
+}
+
+fn harvest_staged(epoch: u64) -> Harvest {
     let started = std::time::Instant::now();
     let mut out = Harvest { epoch: HarvestEpoch(epoch), ..Harvest::default() };
     #[cfg(windows)]
     {
         let s = spine();
         // No remap while title memory is read.
+        stage(1);
         let _reading = title_memory_reading();
+        stage(2);
         let mut os = win::Win::new();
         if let Some(c) = card::card() {
             let mut memory = c.ring_memory();
@@ -388,6 +420,7 @@ fn harvest_now(epoch: u64) -> Harvest {
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 started.elapsed().as_millis() < 50
             });
+            stage(3);
             match c.record_sync(epoch, &plan.copies) {
                 Ok(Some(list)) => out.work.host.push(list),
                 Ok(None) => {}
@@ -413,7 +446,8 @@ fn harvest_now(epoch: u64) -> Harvest {
     }
     crate::budget::add(crate::budget::Counter::Harvests, 1);
     let subscribers: Vec<&'static dyn DirtySubscriber> = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for sub in subscribers {
+    for (i, sub) in subscribers.into_iter().enumerate() {
+        stage(10 + i as u64);
         sub.dirty(out.epoch, &out.runs, &mut out.work);
     }
     let _ = started;

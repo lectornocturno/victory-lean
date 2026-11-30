@@ -507,6 +507,7 @@ pub(crate) fn now_ns() -> u64 {
 pub(crate) fn watch() {
     fence::watch();
     order::watch();
+    crate::memory::watch();
     // Entries blocked on a fence are looked at again only when something
     // moves; a look a second lets their stuck check run.
     order::wake();
