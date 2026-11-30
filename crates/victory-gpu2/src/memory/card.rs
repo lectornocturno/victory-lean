@@ -108,6 +108,9 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
     }
     let c = Card::new(device, queue, super::spine().dir.capacity(), room)?;
     let _ = CARD.set(c);
+    // Views of the mirror can be made from now on (`card()` answers): what
+    // was refused for want of a card side may be located (after the set).
+    super::spine().dir.locatable_moved();
     super::upload::bind_arena();
     Ok(CARD.get().expect("set just now"))
 }

@@ -5,11 +5,13 @@
 //! data.
 //!
 //! Tests: `api_views`, `byte_copies`, `constants`, `strides`, `speed` (the exit: 14 k byte-copied
-//! slots a frame synced in < 1 ms, off the submit thread).
+//! slots a frame synced in < 1 ms, off the submit thread); and, from session 2.8b, `shown` (a null
+//! is never left where a view belongs, and a null a slot already shows is not written again) and
+//! `house` (a frame shaped like the title's house scene, against the 1 ms line: it may fail).
 
 use std::time::{Duration, Instant};
 
-use victory_gpu2::descriptor::{harness, record};
+use victory_gpu2::descriptor::{harness, record, view_faults};
 use victory_gpu2::memory::card::{self, Card};
 use victory_gpu2::memory::{harvested, landed, locate, make_resident, request_harvest, take_harvest, title_memory_allocated};
 use victory_shader::native::ResourceType;
@@ -50,8 +52,17 @@ pub fn run(gpu: &Gpu, o: &Options) -> Report {
             return r;
         }
     };
-    let tests: [(&str, fn(&Gpu, &Bed, &Options, &mut Report) -> R<()>); 6] =
-        [("watch", watch), ("api_views", api_views), ("byte_copies", byte_copies), ("constants", constants_test), ("strides", strides), ("speed", speed)];
+    // (The two cases of session 2.8b come last: nothing they do can stand in front of the others.)
+    let tests: [(&str, fn(&Gpu, &Bed, &Options, &mut Report) -> R<()>); 8] = [
+        ("watch", watch),
+        ("api_views", api_views),
+        ("byte_copies", byte_copies),
+        ("constants", constants_test),
+        ("strides", strides),
+        ("speed", speed),
+        ("shown", shown),
+        ("house", house),
+    ];
     for (name, f) in tests {
         if let Err(e) = f(gpu, &bed, o, &mut r) {
             r.check(name, false, e);
@@ -480,5 +491,375 @@ fn speed(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
     });
     let wrong = wrong.count();
     r.check("speed: every slot of the last frame was made from the record it holds", wrong == 0, format!("{wrong} of {}", last.len()));
+    Ok(())
+}
+
+// ---- Session 2.8b: the shown-state of slots, and a frame shaped like the house ----
+
+/// Plain memory the spine does not know (a staging heap's records; memory no view can be made of).
+fn plain(bytes: usize) -> R<usize> {
+    // SAFETY: a fresh allocation.
+    let p = unsafe { VirtualAlloc(None, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    if p.is_null() {
+        return Err("VirtualAlloc failed".into());
+    }
+    Ok(p as usize)
+}
+
+/// A staging heap of `slots` records (not read by shaders, so never synced): its first record.
+fn staging(slots: u32) -> R<u64> {
+    let memory = plain(slots as usize * STEP as usize)?;
+    harness::staging_heap(slots, memory as u64).ok_or_else(|| "staging heap not made".into())
+}
+
+/// The title's own byte copy of one record: staging slot `from` (an address) over slot `to` of the heap.
+fn copy_record(bed: &Bed, from: u64, to: u32) {
+    // SAFETY: a record of the staging heap and a slot of the heap, both the test's memory.
+    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, slot(bed, to) as *mut u8, STEP as usize) };
+}
+
+/// What a slot shows after a null: a view copied over a null of any kind is written again, a null
+/// over a view is written, and a null the slot already shows is left alone (the judges' case: a
+/// cached view, then an unmirrored record, then the same cached view again).
+fn shown(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
+    let stage = staging(64)?;
+    let st = |i: u64| stage + i * STEP;
+    const AT: u64 = 5 * 1024;
+    // Record 0: a view of the data. Record 1: a view of memory the spine does not know (its slots
+    // are left null: unmirrored). Record 2: a 2D texture view (texture views off: the null view).
+    harness::placed_buffer(st(0), false, bed.data as u64, DATA as u64, raw_srv(AT / 4, N));
+    let stray = plain(65536)?;
+    harness::placed_buffer(st(1), false, stray as u64, 65536, raw_srv(0, N));
+    harness::placed_texture(st(2), false, 0x10_0000, 4);
+    // Two slots nothing else uses, each followed by the output view its table writes.
+    let (s, t) = (60_000u32, 60_010u32);
+    out_view(bed, s + 1, 0);
+    out_view(bed, t + 1, 0);
+    let want = data_at(AT, N);
+    let read = |r: &mut Report, table: u32, what: &str, want: &[u32]| -> R<()> {
+        let got = read_tables(gpu, bed, &[table])?;
+        let (bad, detail) = compare(&got[0], want);
+        r.check(&format!("shown: {what}"), bad == 0, detail);
+        Ok(())
+    };
+    let key = |index: u32| {
+        // SAFETY: a slot of the heap.
+        record::key_of(unsafe { (slot(bed, index) as *const [u32; 3]).read_unaligned() })
+    };
+    // (Null slots are not read through: the null view is a texture view, and these tables read
+    // buffers. What a null slot is, is told by the key it was made from and the sync's sets.)
+    let made = |r: &mut Report, index: u32, what: &str| {
+        let got = harness::made(bed.heap, index);
+        r.check(&format!("shown: {what}"), got == Some(key(index)), format!("made from {got:?}, record key {:#x}", key(index)));
+    };
+    // First sight of the view (made once, in the key cache), then from the cache.
+    copy_record(bed, st(0), s);
+    read(r, s, "a view copied as bytes reads its data", &want)?;
+    copy_record(bed, st(0), t);
+    read(r, t, "the same record again (from the key cache) reads its data", &want)?;
+    // An unmirrored record over the cached view: null. Then the same cached view again.
+    let unmirrored = view_faults().0;
+    copy_record(bed, st(1), s);
+    cycle(gpu, None, |_| Ok(()))?;
+    made(r, s, "an unmirrored record over a cached view: the slot is made from it");
+    r.check("shown: and is counted unmirrored", view_faults().0 == unmirrored + 1, format!("{} unmirrored slots, {unmirrored} before", view_faults().0));
+    copy_record(bed, st(0), s);
+    read(r, s, "the same cached view over the unmirrored null is written again", &want)?;
+    r.check("shown: and the slot is unmirrored no more", view_faults().0 == unmirrored, format!("{} unmirrored slots, {unmirrored} before", view_faults().0));
+    // The unmirrored record a second time (its key is known unmirrored now), then the view.
+    copy_record(bed, st(1), s);
+    cycle(gpu, None, |_| Ok(()))?;
+    made(r, s, "the unmirrored record again (known by its key): made from it");
+    copy_record(bed, st(0), s);
+    read(r, s, "and the view after it reads its data", &want)?;
+    // Data over the view: null. Other data over it (still no view: nothing to make). The view again.
+    // SAFETY: a slot of the heap.
+    unsafe { std::ptr::write_bytes(slot(bed, s) as *mut u8, 0x5a, STEP as usize) };
+    cycle(gpu, None, |_| Ok(()))?;
+    made(r, s, "data over a view: the slot is null");
+    // SAFETY: as above.
+    unsafe { std::ptr::write_bytes(slot(bed, s) as *mut u8, 0x33, STEP as usize) };
+    cycle(gpu, None, |_| Ok(()))?;
+    copy_record(bed, st(0), s);
+    read(r, s, "a view over a slot nulled twice is written", &want)?;
+    if harness::texture_views() {
+        r.say("shown: texture views are on: the texture-null cases are left out");
+        return Ok(());
+    }
+    // A texture record (views off) over a view: the null view of its dimension. Data over that: the
+    // slot shows that very null already, so nothing is written (counted). Then the view over it.
+    copy_record(bed, st(2), t);
+    cycle(gpu, None, |_| Ok(()))?;
+    made(r, t, "a texture record (views off) over a view: made from it (a null view)");
+    // SAFETY: as above.
+    unsafe { std::ptr::write_bytes(slot(bed, t) as *mut u8, 0x5a, STEP as usize) };
+    let before = harness::nulls_not_written();
+    cycle(gpu, None, |_| Ok(()))?;
+    let skipped = harness::nulls_not_written() - before;
+    r.check(
+        "shown: data over a slot that shows the null view already: made, with no host write",
+        skipped >= 1 && harness::made(bed.heap, t) == Some(0),
+        format!("{skipped} null writes left out, made {:?}", harness::made(bed.heap, t)),
+    );
+    copy_record(bed, st(0), t);
+    read(r, t, "a view over a null that was not written again reads its data", &want)?;
+    Ok(())
+}
+
+/// A frame shaped like the house (session 2.8's descriptor lines, translation off): 75-100 k
+/// byte-copied slots a frame over 250-300 dirty heap tiles in 25-31 harvests, in the title's mix,
+/// with a writer thread copying records into the heap while the syncs run. Honest: the speed
+/// check is against the exit's 1 ms a frame of what the batches pay, and may fail.
+fn house(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    const PER_TILE: u64 = 65536 / STEP;
+    // Table scratch: the frame's tiles come from this pool, so slots are used again frame after frame.
+    const FIRST_TILE: u64 = 60;
+    const POOL_TILES: u64 = 400;
+    // The writer thread's own tiles.
+    const WRITER_TILE: u64 = 470;
+    const WRITER_TILES: u64 = 8;
+    // Records the title has made before: buffer views and constants (the key cache's hits).
+    const SOURCES: u32 = 40_000;
+    const TEXTURES: u32 = 2_000;
+    // (per frame) copies of records seen before, records with no view, texture records, buffer views
+    // and constants seen for the first time, API writes; dirty tiles and harvests a frame.
+    const SEEN: u32 = 43_000;
+    const NONE: u32 = 20_000;
+    const TEXTURE: u32 = 9_500;
+    const BUFFERS: u32 = 6_500;
+    const CONSTANTS: u32 = 1_300;
+    const API: u32 = 500;
+    const TILES: u32 = 280;
+    const HARVESTS: u32 = 28;
+    const WARM: u32 = 4;
+    const FRAMES: u32 = 10;
+    let fresh = BUFFERS + CONSTANTS;
+    let stage = staging(SOURCES + TEXTURES + fresh)?;
+    let st = |i: u32| stage + u64::from(i) * STEP;
+    let mut rng = Rng::new(0x28b0_0d);
+    let any_offset = |rng: &mut Rng| rng.below((DATA as u64 - u64::from(N) * 4) / 16) * 16;
+    let any_constant = |rng: &mut Rng| bed.data as u64 + rng.below(4 * MIB as u64 / 256) * 256 + 16 * rng.below(16);
+    // The sources: three buffer views to one constant.
+    for k in 0..SOURCES {
+        if k % 4 == 3 {
+            harness::cbv(st(k), any_constant(&mut rng), 256);
+        } else {
+            harness::placed_buffer(st(k), false, bed.data as u64, DATA as u64, raw_srv(any_offset(&mut rng) / 4, N));
+        }
+    }
+    let textures = !harness::texture_views();
+    for k in 0..TEXTURES {
+        if textures {
+            harness::placed_texture(st(SOURCES + k), k % 16 == 0, 0x10_0000 + 0x1000 * u64::from(k), [4, 4, 4, 5, 8, 9][k as usize % 6]);
+        } else {
+            // (Texture views are on in this run: no fake textures; buffer views stand in.)
+            harness::placed_buffer(st(SOURCES + k), false, bed.data as u64, DATA as u64, raw_srv(any_offset(&mut rng) / 4, N));
+        }
+    }
+    // Slots of each pool tile that hold a view (so "no view" lands on a slot that showed one).
+    let mut live: Vec<Vec<u32>> = vec![Vec::new(); POOL_TILES as usize];
+    let stop = AtomicBool::new(false);
+    let writes = AtomicU64::new(0);
+    let (heap, stage_at) = (bed.heap, stage);
+    let mut gate_ms = Vec::new();
+    let mut sync_ms = Vec::new();
+    let mut wall_ms = Vec::new();
+    let mut sums = [0u64; 9];
+    let mut writer_writes = 0u64;
+    let (mut skipped, mut wakes) = (0u64, 0u64);
+    let mut cache = [0u64; 5];
+    let done: R<()> = std::thread::scope(|scope| {
+        // The writer: a title thread that keeps copying records into its tiles while harvests run
+        // (a few thousand a frame; its slots are checked with the rest at the end).
+        scope.spawn(|| {
+            let mut rng = Rng::new(0x77_1234);
+            while !stop.load(Ordering::Relaxed) {
+                for _ in 0..4 {
+                    let to = WRITER_TILE * PER_TILE + rng.below(WRITER_TILES * PER_TILE);
+                    let from = stage_at + rng.below(u64::from(SOURCES)) * STEP;
+                    // SAFETY: a staging record and a slot of the heap; this thread alone writes these tiles.
+                    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, (heap + to * STEP) as *mut u8, STEP as usize) };
+                }
+                writes.fetch_add(4, Ordering::Relaxed);
+                let pause = Instant::now();
+                while pause.elapsed() < Duration::from_micros(20) {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        // (Stopped whatever happens to the frames: the scope waits for the writer.)
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let _stop = Stop(&stop);
+        let run = (|| -> R<()> {
+            for frame in 0..WARM + FRAMES {
+                let before = harness::done();
+                let (sync0, skipped0, wakes0, cache0, writes0) =
+                    (harness::sync_ns(), harness::nulls_not_written(), harness::pool_wakes(), harness::key_cache(), writes.load(Ordering::Relaxed));
+                let mut wall = Duration::ZERO;
+                // This frame's first sights: made by API in the staging heap, copied as bytes below.
+                for k in 0..fresh {
+                    let at = st(SOURCES + TEXTURES + k);
+                    if k < BUFFERS {
+                        harness::placed_buffer(at, false, bed.data as u64, DATA as u64, raw_srv(any_offset(&mut rng) / 4, N));
+                    } else {
+                        harness::cbv(at, any_constant(&mut rng), 256);
+                    }
+                }
+                let frame_tiles: Vec<u64> = (0..TILES).map(|_| rng.below(POOL_TILES)).collect();
+                let mut next_fresh = 0;
+                for h in 0..HARVESTS {
+                    let share = |n: u32| n / HARVESTS + u32::from(h < n % HARVESTS);
+                    let mine: Vec<u64> = frame_tiles.iter().copied().skip(h as usize).step_by(HARVESTS as usize).collect();
+                    let place = |rng: &mut Rng| {
+                        let tile = mine[rng.below(mine.len() as u64) as usize];
+                        (tile, ((FIRST_TILE + tile) * PER_TILE + rng.below(PER_TILE)) as u32)
+                    };
+                    let view = |live: &mut Vec<Vec<u32>>, rng: &mut Rng, from: u64| {
+                        let (tile, d) = place(rng);
+                        copy_record(bed, from, d);
+                        let l = &mut live[tile as usize];
+                        if l.len() >= 4096 {
+                            l.drain(..2048);
+                        }
+                        l.push(d);
+                    };
+                    for _ in 0..share(SEEN) {
+                        let from = st(rng.below(u64::from(SOURCES)) as u32);
+                        view(&mut live, &mut rng, from);
+                    }
+                    for _ in 0..share(TEXTURE) {
+                        let from = st(SOURCES + rng.below(u64::from(TEXTURES)) as u32);
+                        view(&mut live, &mut rng, from);
+                    }
+                    for _ in 0..share(fresh) {
+                        view(&mut live, &mut rng, st(SOURCES + TEXTURES + next_fresh));
+                        next_fresh += 1;
+                    }
+                    // No view: data over a slot that showed a view (table scratch cleared or reused for data).
+                    for _ in 0..share(NONE) {
+                        let (tile, anywhere) = place(&mut rng);
+                        let l = &mut live[tile as usize];
+                        let d = if l.is_empty() { anywhere } else { l.swap_remove(rng.below(l.len() as u64) as usize) };
+                        // SAFETY: a slot of the heap.
+                        unsafe { std::ptr::write_bytes(slot(bed, d) as *mut u8, 0x5a, STEP as usize) };
+                    }
+                    for k in 0..share(API) {
+                        let (_, d) = place(&mut rng);
+                        match k % 3 {
+                            0 => harness::cbv(slot(bed, d), any_constant(&mut rng), 256),
+                            1 => data_view(bed, d, any_offset(&mut rng)),
+                            _ => harness::copy(slot(bed, d), st(rng.below(u64::from(SOURCES)) as u32), 1),
+                        }
+                    }
+                    wall += cycle(gpu, None, |_| Ok(()))?;
+                }
+                if frame < WARM {
+                    continue;
+                }
+                let after = harness::done();
+                gate_ms.push((after[5] - before[5]) as f64 / 1e6);
+                sync_ms.push((harness::sync_ns() - sync0) as f64 / 1e6);
+                wall_ms.push(wall.as_secs_f64() * 1e3);
+                for i in 0..9 {
+                    sums[i] += after[i] - before[i];
+                }
+                skipped += harness::nulls_not_written() - skipped0;
+                wakes += harness::pool_wakes() - wakes0;
+                writer_writes += writes.load(Ordering::Relaxed) - writes0;
+                let c = harness::key_cache();
+                for i in 0..5 {
+                    cache[i] += c[i] - cache0[i];
+                }
+            }
+            Ok(())
+        })();
+        run
+    });
+    done?;
+    // The writer has stopped: what it and the last frame wrote is brought in by one more harvest
+    // (two: an API write of the last harvest's own window is the next one's).
+    cycle(gpu, None, |_| Ok(()))?;
+    cycle(gpu, None, |_| Ok(()))?;
+    let f = f64::from(FRAMES);
+    let copies = SEEN + NONE + TEXTURE + fresh;
+    let made = sums[2] as f64 / f;
+    let (gate, sync, wall) = (median(&mut gate_ms), median(&mut sync_ms), median(&mut wall_ms));
+    r.say(format!(
+        "house: {copies} byte-copied records a frame ({SEEN} seen before, {NONE} no view, {TEXTURE} textures{}, {BUFFERS} + {CONSTANTS} first sights) + {API} by API, \
+         {TILES} tiles, {HARVESTS} harvests a frame, a writer thread beside ({:.0} records a frame): what the batches pay (gate) {gate:.3} ms a frame \
+         (median of {FRAMES}; max {:.3}), the syncs' own wall {sync:.3} ms, harvests' wall {wall:.2} ms",
+        if textures { " (views off)" } else { " (texture views ON: buffer views stand in)" },
+        writer_writes as f64 / f,
+        gate_ms.iter().copied().fold(0.0, f64::max),
+    ));
+    r.say(format!(
+        "house:   per frame: syncs {:.0}, slots made from bytes {made:.0} (of {:.0} looked at) and {:.0} by API, null writes left out {:.0}, dirty heap ranges {:.0}, \
+         pool wakes {:.1}; thread time: comparing {:.3} ms, making {:.3} ms; key cache: view hits {:.0}, views put {:.0}, null hits {:.0}, texture-null hits {:.0}, nulls put {:.0}",
+        sums[0] as f64 / f,
+        sums[3] as f64 / f,
+        sums[1] as f64 / f,
+        skipped as f64 / f,
+        sums[6] as f64 / f,
+        wakes as f64 / f,
+        sums[7] as f64 / 1e6 / f,
+        sums[8] as f64 / 1e6 / f,
+        cache[0] as f64 / f,
+        cache[1] as f64 / f,
+        cache[2] as f64 / f,
+        cache[3] as f64 / f,
+        cache[4] as f64 / f,
+    ));
+    // (The load must have been there: a frame that made far fewer slots proves nothing. Writes that
+    // land on one slot twice in a harvest, and data over data, make one slot or none.)
+    r.check(
+        "house: exit, a house-shaped frame: the batches pay < 1 ms a frame for the descriptor sync",
+        gate < 1.0 && made > 0.75 * f64::from(copies),
+        format!("gate {gate:.3} ms, syncs' own wall {sync:.3} ms, {made:.0} slots made from bytes a frame (of {copies} records written)"),
+    );
+    // Every slot of every tile the case wrote (the main thread's pool and the writer's tiles) was
+    // made from the record it holds now.
+    let mut wrong = 0u64;
+    let mut checked = 0u64;
+    let mut first = None;
+    for index in (FIRST_TILE * PER_TILE..(FIRST_TILE + POOL_TILES) * PER_TILE).chain(WRITER_TILE * PER_TILE..(WRITER_TILE + WRITER_TILES) * PER_TILE) {
+        let index = index as u32;
+        // SAFETY: a slot of the heap.
+        let w = unsafe { (slot(bed, index) as *const [u32; 3]).read_unaligned() };
+        checked += 1;
+        if harness::made(bed.heap, index) != Some(record::key_of(w)) {
+            wrong += 1;
+            first.get_or_insert(index);
+        }
+    }
+    r.check("house: every slot of the tiles written (the writer thread's too) was made from the record it holds", wrong == 0, format!("{wrong} of {checked} (first {first:?})"));
+    // And what the slots show: sources copied as bytes (from the key cache by now) read their data.
+    const PROBES: u32 = 32;
+    let mut tables = Vec::new();
+    let mut wants = Vec::new();
+    for k in 0..PROBES {
+        let t = 50_000 + 2 * k;
+        let off = any_offset(&mut rng);
+        // A record of its own in the staging heap (so its offset is known), copied twice: once
+        // elsewhere (its first sight), once to the probed slot.
+        let at = st(SOURCES + TEXTURES + k);
+        harness::placed_buffer(at, false, bed.data as u64, DATA as u64, raw_srv(off / 4, N));
+        copy_record(bed, at, 50_000 + 2 * PROBES + k);
+        out_view(bed, t + 1, k);
+        tables.push((t, at));
+        wants.push(data_at(off, N));
+    }
+    cycle(gpu, None, |_| Ok(()))?;
+    for &(t, at) in &tables {
+        copy_record(bed, at, t);
+    }
+    let got = read_tables(gpu, bed, &tables.iter().map(|&(t, _)| t).collect::<Vec<_>>())?;
+    let bad = (0..PROBES as usize).filter(|&k| compare(&got[k], &wants[k]).0 != 0).count();
+    r.check("house: records copied from the key cache read their source's data", bad == 0, format!("{bad} of {PROBES} wrong"));
     Ok(())
 }

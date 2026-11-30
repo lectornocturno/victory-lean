@@ -775,6 +775,24 @@ pub fn region_rest(address: u64) -> Option<u64> {
     Some(r.end() - address)
 }
 
+/// Moves whenever title memory that [`locate`] refused may now be located:
+/// after a bind is marked, after a freed region is taken back with its bound
+/// tiles, and when the card side is made (`directory::Directory::locatable`).
+/// The descriptor sync retries its unmirrored slots only when it moved.
+pub(crate) fn locatable_epoch() -> u64 {
+    spine().dir.locatable()
+}
+
+/// What the region holding `address` is, in words (the descriptor line: how
+/// the dirtiness of a descriptor heap's memory is found).
+pub(crate) fn region_kind_name(address: u64) -> &'static str {
+    match spine().dir.lookup(address).map(|(_, r)| r.kind) {
+        Some(RegionKind::Watched) => "private write-watched",
+        Some(RegionKind::Pool) => "view memory",
+        None => "no region",
+    }
+}
+
 /// Binds the mirror tiles of `[address, address + len)` (once, never
 /// rebound) so that it can be [`locate`]d after the next harvest brings its
 /// contents up. False if it is not title memory the directory knows, there
@@ -856,6 +874,13 @@ pub fn track(address: u64, len: u64) -> Option<Tracked> {
 #[derive(Debug)]
 pub struct Tracked(Vec<u64>);
 
+impl Tracked {
+    /// How many tiles it counted.
+    pub fn tiles(&self) -> usize {
+        self.0.len()
+    }
+}
+
 /// Undoes one [`track`].
 pub fn untrack(t: Tracked) {
     spine().untrack(&t.0);
@@ -864,6 +889,12 @@ pub fn untrack(t: Tracked) {
 /// Mirror tiles tracked now (any number of asks each).
 pub fn tracked_tiles() -> usize {
     spine().tracked_tiles()
+}
+
+/// Whether the tile of title address `address` is tracked ([`track`]).
+pub(crate) fn is_tracked(address: u64) -> bool {
+    let s = spine();
+    s.dir.mirror_of(address / TILE * TILE).is_some_and(|m| s.dir.is_tracked(m / TILE))
 }
 
 /// Forces the tiles of `[address, address + len)` dirty at the next harvest
@@ -1032,7 +1063,12 @@ pub fn title_memory_freed(at: usize, len: usize) {
         }
     };
     s.forget_sent(at as u64, len, Src::Freed);
-    s.dir.remove(at as u64, len);
+    if !s.dir.remove(at as u64, len).is_empty() {
+        // And after the region left: a mirror place looked up between the
+        // bump above and the removal was stamped with the epoch of the
+        // bump, and must not be taken for one of after the removal.
+        REGIONS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// The title is about to free memory (nothing may read it from now on).

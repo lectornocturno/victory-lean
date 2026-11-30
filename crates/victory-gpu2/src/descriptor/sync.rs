@@ -16,11 +16,13 @@
 //!    (`record::key_of`) differs from the one its host slot was made from is
 //!    made again.
 //!
-//! A slot is always made from the record as it is when its lock is held
-//! (`HostHeap::make` reads it again), so a stale read here at worst makes a
-//! slot once too often. API-asked slots are made after the byte compare:
-//! a record the title wrote by API while the compare read the page is made
-//! from its new bytes last.
+//! A record copied as bytes is read **once**: the read of its dirty range,
+//! taken after the harvest's reset, serves the compare and the make
+//! (`HostHeap::make_key`), so a write after it dirtied the page again and is
+//! the next harvest's. Ranges are cut by record index, so each record has
+//! one owner. API-asked and retried slots are read under their slot's lock
+//! (`HostHeap::make`), after the byte compare: a record the title wrote by
+//! API while the compare read the page is made from its new bytes last.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -46,10 +48,16 @@ pub(crate) const RANGES: usize = 6;
 pub(crate) const COMPARE_NS: usize = 7;
 pub(crate) const MAKE_NS: usize = 8;
 
-/// Slots made per job of the pool.
+/// The walls of the last second's syncs (the descriptor line's p50 and p90).
+static WALLS: std::sync::Mutex<super::round::Walls> = std::sync::Mutex::new(super::round::Walls::new());
+
+/// (p50, p90, how many) of the walls of the syncs of the last second, nanoseconds.
+pub(crate) fn walls() -> (u64, u64, usize) {
+    WALLS.lock().unwrap_or_else(|e| e.into_inner()).percentiles(crate::line::now_ns())
+}
+
+/// Slots made per slot job of the pool.
 const PER_JOB: usize = 512;
-/// Bytes of dirty heap compared per job.
-const COMPARE_BYTES: u64 = TILE;
 
 /// Asks for every texture slot to be made again at the next sync (2.5, when
 /// host textures come or change).
@@ -76,7 +84,41 @@ pub(crate) fn retexture() {
     RETEXTURE.store(true, Ordering::Release);
 }
 
-/// One sync, for the harvest's dirty `runs`.
+/// One heap's part of a sync.
+struct Work {
+    heap: std::sync::Arc<TitleHeap>,
+    /// Slots written by API, in order (the byte compare leaves them to the
+    /// slot jobs, which read them last).
+    asked: Vec<u32>,
+}
+
+/// One job of a sync's round. Any thread of the pool takes any job: no two
+/// jobs make one slot from different reads of one kind (records are cut by
+/// index, so each has one compare job; slots asked by API are left out of
+/// the compare), and a slot job reads its record under the slot's lock.
+enum Job {
+    /// Compare the records of these index ranges of `work`'s heap with the
+    /// keys their host slots were made from, and make those that differ.
+    Compare { work: usize, pieces: Vec<(u32, u32)> },
+    /// Make these slots of `work`'s heap, each read under its lock
+    /// (`force`: whatever its key).
+    Slots { work: usize, slots: Vec<u32>, force: bool, api: bool },
+}
+
+/// Records a compare job looks at: grains of this many records across all
+/// the dirty ranges of a heap (`VICTORY_HEAP_GRAIN`), not one job per dirty
+/// 64 KiB tile.
+fn grain() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_HEAP_GRAIN").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(2048).clamp(64, 1 << 20))
+}
+
+/// Jobs of the sync rounds, since the start (the descriptor line).
+pub(crate) static JOBS: AtomicU64 = AtomicU64::new(0);
+
+/// One sync, for the harvest's dirty `runs`: **one** round of the pool (one
+/// wake, or none when there is a single job) over every heap's compare
+/// grains and slot lists.
 pub(crate) fn sync(runs: &[PageRun]) {
     let started = Instant::now();
     let Some(device) = super::device() else { return };
@@ -84,66 +126,106 @@ pub(crate) fn sync(runs: &[PageRun]) {
     let retexture = RETEXTURE.swap(false, Ordering::AcqRel);
     let ready = take_ready();
     let retry_mirror = crate::memory::card::card().is_some();
+    // Read before this sync makes anything: slots found unmirrored are
+    // retried only when something became locatable since their last retry
+    // (not at every sync: with the mirror room full that was every
+    // unmirrored slot, every sync).
+    let locatable = crate::memory::locatable_epoch();
     super::heap::sweep_retired();
     super::host::sweep_retired();
+    let mut works: Vec<Work> = Vec::new();
+    let mut jobs: Vec<Job> = Vec::new();
     for heap in visible_heaps() {
         // Nothing to do for this heap: no API writes, no dirty tile of it,
         // nothing waiting (the common case: a sync runs at every harvest).
         let ready_slots = if ready.is_empty() { Vec::new() } else { heap.host.get().and_then(|h| h.as_ref()).map_or_else(Vec::new, |h| h.take_waiting(&ready)) };
+        // The unmirrored slots to retry: those of before this sync (what it
+        // finds unmirrored itself was looked up after the epoch was read).
+        let unmirrored = match heap.host.get().and_then(|h| h.as_ref()) {
+            Some(h) if retry_mirror && h.unmirrored.len() > 0 && h.retry_unmirrored(locatable) => h.unmirrored.all(),
+            _ => Vec::new(),
+        };
         let waiting = !ready_slots.is_empty()
-            || heap.host.get().and_then(|h| h.as_ref()).is_some_and(|h| (retry_mirror && h.unmirrored.len() > 0) || (retexture && h.textures.len() > 0));
+            || !unmirrored.is_empty()
+            || heap.host.get().and_then(|h| h.as_ref()).is_some_and(|h| retexture && h.textures.len() > 0);
         if heap.asked.len() == 0 && !waiting && heap.host.get().is_some() && !runs.iter().any(|r| r.address < heap.end() && r.address + u64::from(r.tiles) * TILE > heap.start) {
             continue;
         }
-        let byte_ranges = dirty_in(&heap, runs);
+        let ranges = dirty_in(&heap, runs);
+        // (Taken before any record of this round is read: an API write that
+        // comes later is the next round's.)
         let asked = heap.asked.take();
+        // The host heap is made here, on the harvest worker, at the first
+        // sync that has work for it.
         let host = heap.host.get_or_init(|| super::host::HostHeap::new(device, heap.samplers(), heap.desc.count));
         let Some(host) = host.as_ref() else { continue };
-        // 1. Records copied as bytes: compare keys in the dirty tiles and make
-        // what changed, in one pass of the pool (slots asked by API are left
-        // to step 2, which reads them last).
-        DONE[RANGES].fetch_add(byte_ranges.len() as u64, Ordering::Relaxed);
-        let made_bytes = compare_and_make(device, &heap, host, &byte_ranges, &asked, raw_constants);
-        let t = Instant::now();
-        // 2. Slots written by API, after (see the module header).
-        let made_api = make_all(device, &heap, host, &asked, false, raw_constants);
+        let work = works.len();
+        // 1. Records copied as bytes: grains of records across the dirty ranges.
+        let per_tile = (TILE / u64::from(heap.step.max(1))) as u32;
+        DONE[RANGES].fetch_add(ranges.iter().map(|&(a, b)| u64::from((b - a).div_ceil(per_tile))).sum(), Ordering::Relaxed);
+        jobs.extend(super::round::grains(&ranges, grain()).into_iter().map(|pieces| Job::Compare { work, pieces }));
+        // 2. Slots written by API (read last, under their locks).
+        jobs.extend(asked.chunks(PER_JOB).map(|c| Job::Slots { work, slots: c.to_vec(), force: false, api: true }));
         // 3. Slots that could not be made before and now may be.
         let mut again = ready_slots;
-        if retry_mirror && host.unmirrored.len() > 0 {
-            again.extend(host.unmirrored.all());
-        }
+        again.extend(unmirrored);
         if retexture && host.textures.len() > 0 {
             again.extend(host.textures.all());
         }
-        let retried = make_all(device, &heap, host, &again, true, raw_constants);
-        DONE[MAKE_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        DONE[BY_BYTES].fetch_add(made_bytes, Ordering::Relaxed);
-        DONE[BY_API].fetch_add(made_api, Ordering::Relaxed);
-        DONE[RETRIED].fetch_add(retried, Ordering::Relaxed);
-        crate::budget::add(crate::budget::Counter::HeapSyncSlots, made_bytes + made_api + retried);
+        jobs.extend(again.chunks(PER_JOB).map(|c| Job::Slots { work, slots: c.to_vec(), force: true, api: false }));
+        works.push(Work { heap, asked });
     }
+    let (looked, made_bytes, made_api, retried) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    JOBS.fetch_add(jobs.len() as u64, Ordering::Relaxed);
+    pool().run(jobs.len(), &|n| {
+        let t = Instant::now();
+        match &jobs[n] {
+            Job::Compare { work, pieces } => {
+                let w = &works[*work];
+                let Some(host) = w.heap.host.get().and_then(|h| h.as_ref()) else { return };
+                let (seen, made, compare_ns) = compare_and_make(device, &w.heap, host, pieces, &w.asked, raw_constants);
+                looked.fetch_add(seen, Ordering::Relaxed);
+                made_bytes.fetch_add(made, Ordering::Relaxed);
+                DONE[COMPARE_NS].fetch_add(compare_ns, Ordering::Relaxed);
+                DONE[MAKE_NS].fetch_add((t.elapsed().as_nanos() as u64).saturating_sub(compare_ns), Ordering::Relaxed);
+            }
+            Job::Slots { work, slots, force, api } => {
+                let w = &works[*work];
+                let Some(host) = w.heap.host.get().and_then(|h| h.as_ref()) else { return };
+                let mut k = 0;
+                for &index in slots {
+                    k += u64::from(host.make(device, index, w.heap.handle(index), *force, raw_constants));
+                }
+                if *api { &made_api } else { &retried }.fetch_add(k, Ordering::Relaxed);
+                DONE[MAKE_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
+        // The makes' stores into the host heap are streaming stores: out of
+        // this core's buffers before the job is counted done, so before the
+        // pool lets its caller (the harvest) go on.
+        flush_stores();
+    });
+    let (looked, made_bytes, made_api, retried) = (looked.into_inner(), made_bytes.into_inner(), made_api.into_inner(), retried.into_inner());
+    DONE[LOOKED].fetch_add(looked, Ordering::Relaxed);
+    DONE[BY_BYTES].fetch_add(made_bytes, Ordering::Relaxed);
+    DONE[BY_API].fetch_add(made_api, Ordering::Relaxed);
+    DONE[RETRIED].fetch_add(retried, Ordering::Relaxed);
+    crate::budget::add(crate::budget::Counter::HeapSyncSlots, made_bytes + made_api + retried);
     let nanos = started.elapsed().as_nanos() as u64;
+    WALLS.lock().unwrap_or_else(|e| e.into_inner()).push(crate::line::now_ns(), nanos);
     DONE[SYNCS].fetch_add(1, Ordering::Relaxed);
     DONE[NANOS].fetch_add(nanos, Ordering::Relaxed);
     crate::budget::add(crate::budget::Counter::HeapSyncNs, nanos);
 }
 
-/// The parts of `runs` inside `heap`'s records, as title byte ranges.
-fn dirty_in(heap: &TitleHeap, runs: &[PageRun]) -> Vec<(u64, u64)> {
+/// The records of `heap` with a byte in the dirty `runs`, as record index
+/// ranges cut by record index (`round::record_ranges`: a record across a
+/// tile boundary has one owner).
+fn dirty_in(heap: &TitleHeap, runs: &[PageRun]) -> Vec<(u32, u32)> {
     if !heap.placed {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    for r in runs {
-        let (a, b) = (r.address.max(heap.start), (r.address + u64::from(r.tiles) * TILE).min(heap.end()));
-        let mut at = a;
-        while at < b {
-            let to = (at + COMPARE_BYTES).min(b);
-            out.push((at, to));
-            at = to;
-        }
-    }
-    out
+    super::round::record_ranges(heap.start, u64::from(heap.step), heap.desc.count, runs)
 }
 
 std::thread_local! {
@@ -151,33 +233,31 @@ std::thread_local! {
     static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Compares the records in `ranges` with the keys their host slots were made
-/// from and makes those that differ (but slots in `asked`, sorted). How many
-/// were made. Thread time of the comparing and making goes to [`DONE`].
+/// Compares the records of `pieces` (record index ranges, each read once)
+/// with the keys their host slots were made from and makes those that differ
+/// (but slots in `asked`, sorted). (Records looked at, slots made, thread
+/// nanoseconds of the reads and compares.)
 fn compare_and_make(
     device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
     heap: &TitleHeap,
     host: &super::host::HostHeap,
-    ranges: &[(u64, u64)],
+    pieces: &[(u32, u32)],
     asked: &[u32],
     raw_constants: bool,
-) -> u64 {
-    if ranges.is_empty() {
-        return 0;
-    }
+) -> (u64, u64, u64) {
     let step = u64::from(heap.step);
-    let (looked, made) = (AtomicU64::new(0), AtomicU64::new(0));
-    pool().run(ranges.len(), &|n| {
+    let (mut looked, mut made, mut compare_ns) = (0, 0, 0);
+    // (Slot, the key read from its record.)
+    let mut changed: Vec<(u32, u64)> = Vec::new();
+    for &(a, b) in pieces {
         let t = Instant::now();
-        let (from, to) = ranges[n];
-        // Every record with a byte in the range (a record across two ranges is
-        // made once: the second finds its key made).
-        let first = (from - heap.start) / step;
-        let end = (to - heap.start).div_ceil(step).min(u64::from(host.count));
+        // Whole records, each in one piece only (title slots past the host
+        // heap's cap have no host slot).
+        let (first, end) = (u64::from(a), u64::from(b.min(host.count)));
         if first >= end {
-            return;
+            continue;
         }
-        let mut changed = Vec::new();
+        changed.clear();
         SCRATCH.with(|scratch| {
             let mut bytes = scratch.borrow_mut();
             let len = ((end - first) * step) as usize;
@@ -193,42 +273,37 @@ fn compare_and_make(
                 }
                 // A record whose key is unchanged is seen again: its texture
                 // is still wanted, and a slot nulled by eviction is remade.
-                if super::record::key_of([w(0), w(1), w(2)]) != host.made_key(index) || host.seen_again(index) {
-                    changed.push(index);
+                let key = super::record::key_of([w(0), w(1), w(2)]);
+                if key != host.made_key(index) || host.seen_again(index) {
+                    changed.push((index, key));
                 }
             }
         });
-        let compared = Instant::now();
-        let mut k = 0;
-        for index in changed {
-            k += u64::from(host.make(device, index, heap.handle(index), false, raw_constants));
+        compare_ns += t.elapsed().as_nanos() as u64;
+        // Made from the key just read: this one read of the piece (taken
+        // after the harvest's reset) serves the compare and the make.
+        for &(index, key) in &changed {
+            made += u64::from(host.make_key(device, index, key, raw_constants));
         }
-        looked.fetch_add(end - first, Ordering::Relaxed);
-        made.fetch_add(k, Ordering::Relaxed);
-        DONE[COMPARE_NS].fetch_add((compared - t).as_nanos() as u64, Ordering::Relaxed);
-        DONE[MAKE_NS].fetch_add(compared.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    });
-    DONE[LOOKED].fetch_add(looked.into_inner(), Ordering::Relaxed);
-    made.into_inner()
+        looked += end - first;
+    }
+    (looked, made, compare_ns)
 }
 
-/// Makes `slots` (each read again under its lock); how many were made.
-fn make_all(
-    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
-    heap: &TitleHeap,
-    host: &super::host::HostHeap,
-    slots: &[u32],
-    force: bool,
-    raw_constants: bool,
-) -> u64 {
-    let made = AtomicU64::new(0);
-    pool().run(slots.len().div_ceil(PER_JOB), &|n| {
-        let mut k = 0;
-        for &index in &slots[n * PER_JOB..((n + 1) * PER_JOB).min(slots.len())] {
-            k += u64::from(host.make(device, index, heap.handle(index), force, raw_constants));
-        }
-        made.fetch_add(k, Ordering::Relaxed);
-    });
-    made.into_inner()
+/// Ends a job's streaming stores: vkd3d-proton copies a descriptor into a
+/// shader-visible heap with non-temporal stores and no barrier after them
+/// (`vkd3d_private.h` `d3d12_desc_copy_embedded_resource_single_32`, the
+/// `heap_32_32_planar` path: two `_mm_stream_si128`; it fences only when a
+/// list is closed or executed), so the last stores of a job could still sit
+/// in its core's write-combining buffers when the harvest is called done.
+/// Each thread that made slots fences before its job returns, so before the
+/// pool's caller is released. (The locked operations that followed every
+/// make before did this by accident.)
+#[inline]
+pub(crate) fn flush_stores() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a store fence; no memory is touched (SSE is always there on x86-64).
+    unsafe {
+        core::arch::x86_64::_mm_sfence()
+    };
 }
-

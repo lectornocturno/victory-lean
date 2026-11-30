@@ -1,43 +1,50 @@
-//! Host descriptors by record key, for records seen before (byte copies of a
-//! view above all): one descriptor copy, without the record table's lock, the
-//! plan, the mirror look-up or the description's hash.
+//! Host results by record key, for records seen before (byte copies of a
+//! view above all): one look-up and one descriptor copy, without the record
+//! table's lock, the plan, the mirror look-up or the description's hash.
 //!
-//! Only for records whose host descriptor cannot change while their key
-//! holds: constant buffer and buffer views made on the mirror (a title
-//! address keeps its mirror place while its region lives: the cache is
-//! emptied when a region leaves, `memory::REGIONS_EPOCH`) and samplers.
-//! Textures and slots left null are never put here.
+//! Three kinds of entry (`round::Cached`, where the table itself lives and
+//! is tested):
+//! - views whose host descriptor cannot change while their key holds:
+//!   constant buffer and buffer views made on the mirror (a title address
+//!   keeps its mirror place while its region lives: these go when a region
+//!   leaves, `memory::REGIONS_EPOCH`) and samplers. The descriptor is made
+//!   **once**, in a slot of this cache's own CPU-side heap, and copied from
+//!   there under the shard's lock, the first time too;
+//! - records that make no view (a view that is gone, one of the other heap
+//!   kind, a refused one): the null of their kind, written from the heap's
+//!   typed null block;
+//! - texture views while texture views are off: the null of their dimension.
+//!
+//! Texture views that are made, and slots left null for want of mirror
+//! memory, are never put here (the latter are `round::UnmirroredKeys`').
 
-use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-const SHARDS: usize = 64;
-
-struct Shard {
-    /// Record key -> (slot of our heap, strides word).
-    map: HashMap<u64, (u32, u32)>,
-    free: Vec<u32>,
-    all: std::ops::Range<u32>,
-    epoch: u64,
-}
+use super::round::{Cached, KeyTable};
 
 pub(crate) struct Fast {
     _heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: usize,
     kind: D3D12_DESCRIPTOR_HEAP_TYPE,
-    shards: Vec<Mutex<Shard>>,
+    sampler: bool,
+    table: KeyTable,
 }
 
 // SAFETY: used through free-threaded device calls only.
 unsafe impl Send for Fast {}
 unsafe impl Sync for Fast {}
 
-/// Hits and misses (puts) since the start.
-pub(crate) static STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the start: view hits (one copy), views put (made once into the
+/// cache), null hits, texture-null hits, nulls put.
+pub(crate) static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+pub(crate) const VIEW_HITS: usize = 0;
+pub(crate) const VIEW_PUTS: usize = 1;
+pub(crate) const NULL_HITS: usize = 2;
+pub(crate) const TEXTURE_HITS: usize = 3;
+pub(crate) const NULL_PUTS: usize = 4;
 
 impl Fast {
     pub fn new(device: &ID3D12Device, sampler: bool) -> Option<Fast> {
@@ -50,54 +57,65 @@ impl Fast {
         .ok()?;
         // SAFETY: a live heap.
         let (cpu, step) = unsafe { (heap.GetCPUDescriptorHandleForHeapStart().ptr, device.GetDescriptorHandleIncrementSize(kind) as usize) };
-        let per = count / SHARDS as u32;
-        let shards = (0..SHARDS as u32)
-            .map(|s| Mutex::new(Shard { map: HashMap::new(), free: (s * per..(s + 1) * per).rev().collect(), all: s * per..(s + 1) * per, epoch: 0 }))
-            .collect();
-        Some(Fast { _heap: heap, cpu, step, kind, shards })
-    }
-
-    fn shard(&self, key: u64) -> std::sync::MutexGuard<'_, Shard> {
-        let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let mut s = self.shards[(h >> 58) as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
-        let epoch = crate::memory::REGIONS_EPOCH.load(Ordering::Acquire);
-        if s.epoch != epoch {
-            s.epoch = epoch;
-            s.map.clear();
-            s.free = s.all.clone().rev().collect();
-        }
-        s
+        Some(Fast { _heap: heap, cpu, step, kind, sampler, table: KeyTable::new(count) })
     }
 
     fn at(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + slot as usize * self.step }
     }
 
-    /// Copies the descriptor of `key` to `to`: its strides word, if the key is here.
-    pub fn copy(&self, device: &ID3D12Device, key: u64, to: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<u32> {
-        let s = self.shard(key);
-        let &(slot, stride) = s.map.get(&key)?;
-        // SAFETY: a slot of our CPU-side heap to the caller's slot, under the shard's lock.
-        unsafe { device.CopyDescriptorsSimple(1, to, self.at(slot), self.kind) };
-        STATS[0].fetch_add(1, Ordering::Relaxed);
-        Some(stride)
+    /// What is cached for `key`, with its strides word. A view is copied to
+    /// `to` here, under the shard's lock; a null is the caller's to write.
+    pub fn find(&self, device: &ID3D12Device, key: u64, to: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Cached, u32)> {
+        let regions = crate::memory::REGIONS_EPOCH.load(Ordering::Acquire);
+        let found = self.table.find(key, self.sampler, regions, |cached, stride| {
+            if let Cached::View(slot) = cached {
+                // SAFETY: a slot of our CPU-side heap to the caller's slot, under the shard's lock.
+                unsafe { device.CopyDescriptorsSimple(1, to, self.at(slot), self.kind) };
+            }
+            (cached, stride)
+        })?;
+        let i = match found.0 {
+            Cached::View(_) => VIEW_HITS,
+            Cached::Null(_) => NULL_HITS,
+            Cached::Texture(_) => TEXTURE_HITS,
+        };
+        STATS[i].fetch_add(1, Ordering::Relaxed);
+        Some(found)
     }
 
-    /// Keeps the descriptor at `from` (just made, in a host heap) for `key`:
-    /// it is made again by `make` into our slot (a shader-visible heap is no
-    /// copy source).
-    pub fn put(&self, key: u64, stride: u32, make: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE)) {
-        let mut s = self.shard(key);
-        if s.map.contains_key(&key) {
-            return;
-        }
-        if s.free.is_empty() {
-            s.map.clear();
-            s.free = s.all.clone().rev().collect();
-        }
-        let Some(slot) = s.free.pop() else { return };
-        make(self.at(slot));
-        s.map.insert(key, (slot, stride));
-        STATS[1].fetch_add(1, Ordering::Relaxed);
+    /// Makes the view of `key` once: `make` makes it in a slot of ours and
+    /// says whether it is a view to keep; if so it is copied to `to` (under
+    /// the shard's lock) and kept for the key. `regions`: the regions epoch
+    /// read before the mirror was looked up. What `make` gave (and whether
+    /// `to` was written: only when it said to keep), or `None` when there
+    /// was no slot (the caller makes the view in place).
+    pub fn put<R>(&self, device: &ID3D12Device, key: u64, regions: u64, stride: u32, to: D3D12_CPU_DESCRIPTOR_HANDLE, make: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> (bool, R)) -> Option<(bool, Option<R>)> {
+        self.table.put_view(key, self.sampler, regions, stride, |slot, fresh| {
+            let (keep, r) = if fresh {
+                let (keep, r) = make(self.at(slot));
+                (keep, Some(r))
+            } else {
+                // Put meanwhile by another slot of the same key.
+                (true, None)
+            };
+            if keep {
+                // SAFETY: as in `find`.
+                unsafe { device.CopyDescriptorsSimple(1, to, self.at(slot), self.kind) };
+                if fresh {
+                    STATS[VIEW_PUTS].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    STATS[VIEW_HITS].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            (keep, (keep, r))
+        })
+    }
+
+    /// `key` makes no view here, whatever the mirror holds: `cached` (a
+    /// null, or a texture null while texture views are off).
+    pub fn put_null(&self, key: u64, cached: Cached, stride: u32) {
+        self.table.put_null(key, self.sampler, crate::memory::REGIONS_EPOCH.load(Ordering::Acquire), cached, stride);
+        STATS[NULL_PUTS].fetch_add(1, Ordering::Relaxed);
     }
 }

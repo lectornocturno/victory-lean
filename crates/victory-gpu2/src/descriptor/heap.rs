@@ -91,6 +91,8 @@ impl Slots {
 
     pub fn remove(&self, slot: u32) {
         if let Some(bits) = self.bits.get(slot as usize / 64)
+            // (Mostly not in: a load, not a locked operation, per slot made.)
+            && bits.load(Ordering::Acquire) & 1 << (slot % 64) != 0
             && bits.fetch_and(!(1 << (slot % 64)), Ordering::AcqRel) & 1 << (slot % 64) != 0
         {
             self.count.fetch_sub(1, Ordering::AcqRel);
@@ -154,6 +156,12 @@ pub(crate) struct TitleHeap {
     /// Whether the title placed it in its own memory (then the mirror binds
     /// it, so the harvest sees records the title copies as bytes).
     pub placed: bool,
+    /// What the spine held the heap's memory as when it was made (the
+    /// descriptor line: private write-watched memory has 4 KiB dirty pages,
+    /// view memory whole 64 KiB tiles; its start modulo 64 KiB is `start`'s).
+    pub region: &'static str,
+    /// How the harvest sees the records the title copies as bytes ([`Watch`]).
+    pub watch: Watch,
     /// Slots written by a view method or a descriptor copy since the diff
     /// worker last took them.
     pub asked: Slots,
@@ -190,6 +198,95 @@ impl TitleHeap {
     }
 }
 
+/// How the memory of a placed heap that shaders read reaches the diff
+/// worker. Its dirty tiles must come with the harvest either way; nothing on
+/// the card is known to read the heap's own bytes (shaders read the **host**
+/// heap), so binding it into the mirror only costs page copies and mirror
+/// room.
+#[derive(Debug)]
+pub(crate) enum Watch {
+    /// Not watched: memory of ours, a heap shaders do not read, or memory
+    /// the spine does not know.
+    None,
+    /// Bound into the mirror (the default: today's behaviour). Its dirty
+    /// tiles are copied to the card at every harvest.
+    Bound,
+    /// Tracked by the spine and **not** bound (`VICTORY_HEAP_TRACKED=1`):
+    /// its dirty tiles reach the subscribers and nothing is copied.
+    /// Whatever does need some of its bytes on the card (a view over heap
+    /// memory, a root view, a copy) binds exactly those tiles when it is
+    /// made, as for any other title memory (`descriptor::bind_for`,
+    /// translation's `mirror`).
+    Tracked(crate::memory::Tracked),
+}
+
+impl Watch {
+    /// Watches `[start, start + size)`: tracked only, or bound.
+    pub(crate) fn of(start: u64, size: u64, tracked: bool) -> Watch {
+        if tracked {
+            match crate::memory::track(start, size) {
+                Some(t) => Watch::Tracked(t),
+                None => Watch::None,
+            }
+        } else if crate::memory::make_resident(start, size) {
+            Watch::Bound
+        } else {
+            Watch::None
+        }
+    }
+
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Watch::None => "unwatched",
+            Watch::Bound => "bound",
+            Watch::Tracked(_) => "tracked",
+        }
+    }
+}
+
+impl Drop for TitleHeap {
+    fn drop(&mut self) {
+        if let Watch::Tracked(t) = std::mem::replace(&mut self.watch, Watch::None) {
+            crate::memory::untrack(t);
+        }
+    }
+}
+
+/// Whether placed heaps are tracked and not bound (`VICTORY_HEAP_TRACKED=1`;
+/// off by default: bound, as before. For the PM to confirm after an A/B run).
+fn heap_tracked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_HEAP_TRACKED").is_ok_and(|v| v == "1"))
+}
+
+/// The memory of the placed heaps shaders read, for [`over_heap`] (a few
+/// loads on the title's thread; ranges of released heaps stay).
+static HEAP_RANGES: [(AtomicU64, AtomicU64); 8] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 8];
+
+fn note_heap_range(start: u64, end: u64) {
+    static ADD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _add = ADD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((s, e)) = HEAP_RANGES.iter().find(|(_, e)| e.load(Ordering::Acquire) == 0) {
+        // (The end last: a reader takes a range only once both are there.)
+        s.store(start, Ordering::Release);
+        e.store(end, Ordering::Release);
+    }
+}
+
+/// Views made over the memory of a placed heap shaders read, since the
+/// start: readers of the heap's own bytes on the card (none is known; with
+/// the heap tracked each binds the tiles it views).
+pub(crate) static VIEWS_OVER_HEAP: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `[address, address + bytes)` touches the memory of a placed heap
+/// shaders read.
+pub(crate) fn over_heap(address: u64, bytes: u64) -> bool {
+    HEAP_RANGES.iter().any(|(s, e)| {
+        let end = e.load(Ordering::Acquire);
+        end != 0 && address < end && address.saturating_add(bytes) > s.load(Ordering::Acquire)
+    })
+}
+
 /// Heap memory of ours (freed with the heap; only its address is shared).
 struct Owned(#[allow(dead_code)] Option<Memory>);
 // SAFETY: the memory is only freed on drop; the records in it are read and
@@ -208,6 +305,9 @@ static RETIRED: std::sync::Mutex<Vec<(u64, Arc<TitleHeap>)>> = std::sync::Mutex:
 /// Slot writes by API since the start (view methods and copies into heaps
 /// shaders read): [`super::synced`] compares against it.
 pub(crate) static WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// View methods called (any heap, any thread), since the start.
+pub(crate) static VIEW_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// The shader-visible heaps now.
 pub(crate) fn visible_heaps() -> Vec<Arc<TitleHeap>> {
@@ -286,6 +386,18 @@ pub(crate) extern "system" fn create_heap(_: This, desc_ptr: *const HeapDesc, ii
         }
     };
     super::subscribe();
+    let region = if placed { crate::memory::region_kind_name(start) } else { "ours" };
+    let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    // Watched from creation, so records the title copies as bytes reach the
+    // diff worker through the harvest: bound into the mirror, or (behind the
+    // switch) tracked only.
+    let watch = if visible && placed { Watch::of(start, size, heap_tracked()) } else { Watch::None };
+    if visible && placed {
+        if matches!(watch, Watch::None) {
+            tracing::warn!("descriptor heap neither bound into the mirror nor tracked: records copied as bytes are not seen");
+        }
+        note_heap_range(start, start + size);
+    }
     let heap = Arc::new(TitleHeap {
         desc,
         start,
@@ -293,17 +405,23 @@ pub(crate) extern "system" fn create_heap(_: This, desc_ptr: *const HeapDesc, ii
         step,
         _memory: Owned(memory),
         placed,
+        region,
+        watch,
         asked: Slots::new(desc.count as usize),
         #[cfg(windows)]
         host: std::sync::OnceLock::new(),
     });
-    tracing::info!(kind = desc.kind, count = desc.count, flags = desc.flags, placed, "descriptor heap");
+    tracing::info!(
+        kind = desc.kind,
+        count = desc.count,
+        flags = desc.flags,
+        placed,
+        region,
+        start_mod_64k = start % crate::memory::TILE,
+        watch = heap.watch.name(),
+        "descriptor heap"
+    );
     if heap.visible() {
-        // Bound into the mirror at creation, so records the title copies as
-        // bytes reach the diff worker through the harvest.
-        if placed && !crate::memory::make_resident(start, size) {
-            tracing::warn!("descriptor heap not bound into the mirror: records copied as bytes are not seen");
-        }
         HEAPS.write().unwrap_or_else(|e| e.into_inner()).push(heap.clone());
     }
     let boxed = Box::new(DescriptorHeap { object: Object::new(&super::DESCRIPTOR_HEAP), heap });
@@ -346,6 +464,7 @@ fn put(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    VIEW_CALLS.fetch_add(1, Ordering::Relaxed);
     super::bind_for(&view);
     record::write(handle, view);
     asked(handle);
@@ -503,6 +622,57 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    /// Behind the switch a placed heap is tracked by the spine, not bound:
+    /// its tiles are watched (their dirty runs reach the subscribers) and
+    /// none of it is in the mirror; letting the heap go lets the tiles go.
+    #[test]
+    fn a_tracked_heap_is_watched_and_not_bound() {
+        use crate::memory::TILE;
+        // Title memory of the test's own, on tiles.
+        let memory = vec![0u8; 6 * TILE as usize];
+        let start = (memory.as_ptr() as u64).next_multiple_of(TILE);
+        let size = 4 * TILE;
+        crate::memory::title_memory_allocated(start as usize, size as usize);
+        // A heap 8 bytes into the region (heaps start where the title puts them).
+        let watch = Watch::of(start + 8, size - 8, true);
+        let Watch::Tracked(t) = &watch else { panic!("{watch:?}") };
+        assert_eq!(t.tiles(), 4, "every tile with a byte of the heap");
+        assert_eq!(watch.name(), "tracked");
+        assert!(crate::memory::locate(start + 8, 64).is_none(), "not in the mirror");
+        // Its memory is known for the count of views over it.
+        note_heap_range(start + 8, start + size);
+        assert!(over_heap(start + 100, 16));
+        assert!(over_heap(start, 16), "a view that reaches into it");
+        assert!(!over_heap(start, 8));
+        assert!(!over_heap(start + size, 64));
+        // The heap goes: its tiles are given back (the token is taken by the drop).
+        let heap = TitleHeap {
+            desc: HeapDesc { kind: VIEWS_KIND, count: 1, flags: SHADER_VISIBLE, nodes: 0 },
+            start: start + 8,
+            size: size - 8,
+            step: 32,
+            _memory: Owned(None),
+            placed: true,
+            region: "private write-watched",
+            watch,
+            asked: Slots::new(1),
+            #[cfg(windows)]
+            host: std::sync::OnceLock::new(),
+        };
+        // (Tracked twice, as two heaps over one memory would: one drop leaves it tracked.)
+        let again = crate::memory::track(start + 8, size - 8).expect("tracked");
+        let tracked = || [0, 3].map(|tile| crate::memory::is_tracked(start + tile * TILE));
+        assert_eq!(tracked(), [true, true]);
+        drop(heap);
+        assert_eq!(tracked(), [true, true], "still asked for once");
+        crate::memory::untrack(again);
+        assert_eq!(tracked(), [false, false], "the last ask gone: its tiles are tracked no more");
+        // Memory the spine does not know cannot be tracked (the heap warns).
+        assert!(matches!(Watch::of(0x7000_0000_0000, TILE, true), Watch::None));
+        crate::memory::title_memory_freed(start as usize, size as usize);
+        drop(memory);
     }
 
     #[test]

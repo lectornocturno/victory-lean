@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! new core budget: t 12 s, frames 30 (+30) | per frame: submit_ms 0.00 title_wait_ms 0.00 card_ms 0.00
-//!   page_copy_mb 0.0 page_copy_ms 0.00 heap_sync_slots 0 heap_sync_ms 0.00 texture_upload_mb 0.0 | invariants
+//!   page_copy_mb 0.0 page_copy_ms 0.00 heap_sync_slots 0 heap_sync_ms 0.00 heap_gate_ms 0.00 texture_upload_mb 0.0 | invariants
 //!   (since start): per_draw_objects 0 deferred_steps 0 submit_other_ms 0.00 find_passes 0 copyback_bytes 0
 //!   sync_points 0 | missing_calls 0 pace_wait_ms 0.00 stuck_waits 0 texture_card_mb 0.0
 //! ```
@@ -32,6 +32,7 @@
 //! | `ReadbackCardNs` | budget | timestamps around the readback lists' copies (2.8b) |
 //! | `SyncDrainNs`, `ReadbackDrainNs` | info | card time from a sync / readback list's start to the end of its opening barrier: the earlier work draining, not ours (2.8b) |
 //! | `HeapSyncSlots`, `HeapSyncNs` | budget | the descriptor diff worker (2.6) |
+//! | `HeapGateNs` | budget | the harvest worker, from the start of the descriptor sync to its end: what a batch pays for it (2.8b) |
 //! | `TextureUploadBytes` | budget | texture uploads by dirty page (2.5) |
 //! | `TextureCardBytes` | gauge (total) | card bytes of host textures now (2.5) |
 //! | `PerDrawObjects` | invariant | any host object or descriptor made while translating a draw (2.5-2.8) |
@@ -61,6 +62,12 @@ pub enum Counter {
     PageCopyNs,
     HeapSyncSlots,
     HeapSyncNs,
+    /// What a batch pays for the descriptor sync: wall time on the harvest
+    /// worker's clock from the point the sync starts to its end (2.8b).
+    /// Today the sync runs inside the harvest from start to end, so this is
+    /// `HeapSyncNs` plus the little around it; it is the number that stays
+    /// the batch's when the sync's round runs beside other harvest stages.
+    HeapGateNs,
     /// Texture bytes detiled and uploaded by the harvest's trigger (2.5).
     TextureUploadBytes,
     /// Harvests done (2.8: about one a submission; the plan's "one per
@@ -129,6 +136,7 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::PageCopyNs, "page_copy_ms", Kind::Budget, Unit::Ns),
     (Counter::HeapSyncSlots, "heap_sync_slots", Kind::Budget, Unit::N),
     (Counter::HeapSyncNs, "heap_sync_ms", Kind::Budget, Unit::Ns),
+    (Counter::HeapGateNs, "heap_gate_ms", Kind::Budget, Unit::Ns),
     (Counter::TextureUploadBytes, "texture_upload_mb", Kind::Budget, Unit::Mb),
     (Counter::Harvests, "harvests", Kind::Budget, Unit::N),
     (Counter::SyncCopies, "sync_copies", Kind::Budget, Unit::N),

@@ -29,7 +29,9 @@
 //! slots of [`fill_device`].
 //!
 //! Budget line: `HeapSyncSlots`, `HeapSyncNs` (exit: 14 k byte-copied slots
-//! a frame synced in < 1 ms, off the submit thread). The descriptor line
+//! a frame synced in < 1 ms, off the submit thread), and `HeapGateNs`: what
+//! a batch pays for the sync, on the harvest worker's clock from the sync's
+//! start to its end ([`Gate`]). The descriptor line
 //! (target `descriptor`, every 10 s) says what the syncs made.
 //!
 //! [`Gate::HeapSynced`]: crate::line::Gate::HeapSynced
@@ -44,6 +46,7 @@ mod make;
 pub mod plan;
 mod pool;
 pub mod record;
+pub(crate) mod round;
 #[cfg(windows)]
 mod sync;
 #[cfg(windows)]
@@ -218,6 +221,9 @@ impl crate::memory::DirtySubscriber for DiffWorker {
     fn dirty(&self, epoch: crate::memory::HarvestEpoch, runs: &[crate::memory::PageRun], into: &mut crate::memory::CardWork) {
         // Descriptor writes are CPU stores into the host heaps: no card work.
         let _ = (epoch, into);
+        // What the batch pays: from here, on the harvest worker's clock, to
+        // the end of everything the sync does (the guard's drop).
+        let _gate = Gate::start();
         #[cfg(windows)]
         {
             let synced = heap::WRITTEN.load(std::sync::atomic::Ordering::Acquire);
@@ -229,6 +235,33 @@ impl crate::memory::DirtySubscriber for DiffWorker {
         }
         #[cfg(not(windows))]
         let _ = runs;
+    }
+}
+
+/// Nanoseconds the harvest worker spent between the start of a descriptor
+/// sync and its end, since the start: what batches paid for the descriptor
+/// sync (`budget::Counter::HeapGateNs`, `heap_gate_ms` on the budget line).
+/// Measured on the worker that the harvest's `done` waits for, so it holds
+/// whatever runs where: if the sync's round is ever started beside other
+/// harvest stages, the guard is taken where the round starts and dropped
+/// where the worker has joined it and finished its tail.
+pub(crate) static GATE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`GATE_NS`]: from [`Gate::start`] to the drop, on the caller's clock
+/// (a drop guard, so a panic in between still counts and ends it).
+pub(crate) struct Gate(std::time::Instant);
+
+impl Gate {
+    pub(crate) fn start() -> Gate {
+        Gate(std::time::Instant::now())
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let ns = self.0.elapsed().as_nanos() as u64;
+        GATE_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+        crate::budget::add(crate::budget::Counter::HeapGateNs, ns);
     }
 }
 
@@ -278,6 +311,11 @@ fn bind_for(view: &View) {
         plan::Plan::Buffer { address, bytes, .. } => (address, bytes),
         _ => return,
     };
+    // A view over a descriptor heap's own memory: a reader of the heap's
+    // bytes on the card (counted; none is known).
+    if heap::over_heap(address, bytes) {
+        heap::VIEWS_OVER_HEAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if crate::memory::locate_clipped(address, bytes).is_none() {
         crate::memory::make_resident(address, bytes);
     }
@@ -304,33 +342,78 @@ pub fn view_faults() -> (u64, u64) {
 fn line() {
     use std::sync::Mutex;
     use std::sync::atomic::Ordering::Relaxed;
-    static LAST: Mutex<Option<(std::time::Instant, [u64; 9], [u64; 10], [u64; 4], u64)>> = Mutex::new(None);
+    /// The counters a line takes differences of (since the start).
+    #[derive(Clone, Copy)]
+    struct More {
+        fast: [u64; 5],
+        none: [u64; 4],
+        make_ns: [u64; 11],
+        view_calls: u64,
+        api_slot_writes: u64,
+        pool_wakes: u64,
+        jobs: u64,
+        regions_epoch: u64,
+        unmirrored_hits: u64,
+        locatable_epoch: u64,
+        gate_ns: u64,
+    }
+    static LAST: Mutex<Option<(std::time::Instant, [u64; 9], [u64; 10], [u64; 4], u64, More)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
+    if last.as_ref().is_some_and(|l| now.duration_since(l.0).as_secs() < 10) {
+        return;
+    }
     let done = sync::DONE.each_ref().map(|c| c.load(Relaxed));
     let kinds = host::KINDS.each_ref().map(|c| c.load(Relaxed));
     let cache = make::STATS.each_ref().map(|c| c.load(Relaxed));
+    let more = More {
+        fast: fast::STATS.each_ref().map(|c| c.load(Relaxed)),
+        none: host::NONE.each_ref().map(|c| c.load(Relaxed)),
+        make_ns: host::MAKE_NS.each_ref().map(|c| c.load(Relaxed)),
+        view_calls: heap::VIEW_CALLS.load(Relaxed),
+        api_slot_writes: heap::WRITTEN.load(Relaxed),
+        pool_wakes: pool::wakes(),
+        jobs: sync::JOBS.load(Relaxed),
+        regions_epoch: crate::memory::REGIONS_EPOCH.load(Relaxed),
+        unmirrored_hits: host::UNMIRRORED_HITS.load(Relaxed),
+        locatable_epoch: crate::memory::locatable_epoch(),
+        gate_ns: GATE_NS.load(Relaxed),
+    };
     let frame = crate::frame::current();
-    let Some((at, d0, k0, c0, f0)) = *last else {
-        *last = Some((now, done, kinds, cache, frame));
+    let Some((_, d0, k0, c0, f0, m0)) = last.replace((now, done, kinds, cache, frame, more)) else {
         return;
     };
-    if now.duration_since(at).as_secs() < 10 {
-        return;
-    }
-    *last = Some((now, done, kinds, cache, frame));
     drop(last);
     let frames = (frame - f0).max(1) as f64;
     let d = |i: usize| (done[i] - d0[i]) as f64 / frames;
     let k = |i: usize| (kinds[i] - k0[i]) as f64 / frames;
     let c = |i: usize| (cache[i] - c0[i]) as f64 / frames;
     let syncs = (done[sync::SYNCS] - d0[sync::SYNCS]).max(1) as f64;
+    // Thread nanoseconds a make, by class: the plan kinds of `host::KINDS`
+    // (their slots summed), and the record-key cache's hits.
+    let per_make = |ns: &[usize], n: f64| ns.iter().map(|&i| more.make_ns[i] - m0.make_ns[i]).sum::<u64>() as f64 / n.max(1.0);
+    let kind_ns = |slots: &[usize]| per_make(slots, slots.iter().map(|&i| kinds[i] - k0[i]).sum::<u64>() as f64);
+    let fast_hits = (more.fast[fast::VIEW_HITS] - m0.fast[fast::VIEW_HITS]) as f64;
+    // (Nulls known by the record's key: the key cache's, and keys known unmirrored.)
+    let null_hits = [fast::NULL_HITS, fast::TEXTURE_HITS].iter().map(|&i| more.fast[i] - m0.fast[i]).sum::<u64>() as f64
+        + (more.unmirrored_hits - m0.unmirrored_hits) as f64;
+    let looked = (done[sync::LOOKED] - d0[sync::LOOKED]).max(1) as f64;
+    let (wall_p50, wall_p90, wall_n) = sync::walls();
+    let heaps: Vec<String> = heap::visible_heaps()
+        .iter()
+        .map(|h| format!("{} slots {} {} start_mod_64k {:#x} {}", if h.samplers() { "samplers" } else { "views" }, h.desc.count, h.region, h.start % crate::memory::TILE, h.watch.name()))
+        .collect();
     tracing::info!(
         target: "descriptor",
         "descriptor: per frame (over {frames:.0}) syncs {:.1}, slots made by API {:.0}, by byte copies {:.0} (of {:.0} looked at), retried {:.0}; \
          sync {:.3} ms a frame, {:.1} us a sync | made: none {:.0} constants {:.0} constants off 256 {:.0} buffers {:.0} raw off 16 {:.0} \
          structured off stride {:.0} textures {:.0} samplers {:.0} refused {:.0} | typed off element {} | cache calls {:.0} copies {:.0} \
-         uncached {:.0} clears {:.1} | unmirrored now {}",
+         uncached {:.0} clears {:.1} | unmirrored now {} | fast_hits {:.0} fast_puts {:.0} fast_null_hits {:.0} fast_texture_hits {:.0} \
+         fast_null_puts {:.0} | none_key0 {:.0} none_stale {:.0} \
+         none_wrong_kind {:.0} null_already {:.0} | thread ms a frame: compare_ms {:.3} make_ms {:.3}; compare_ns_a_record {:.1}; ns a make: \
+         hit_ns {:.0} null_hit_ns {:.0} none_ns {:.0} constants_ns {:.0} buffers_ns {:.0} textures_ns {:.0} samplers_ns {:.0} refused_ns {:.0} | \
+         view_calls {:.0} api_slot_writes {:.0} | pool_wakes_a_sync {:.2} jobs_a_sync {:.2} | sync_wall_p50_us {:.1} sync_wall_p90_us {:.1} (last second, {} syncs) | \
+         regions_epoch_moves {} ({:.2} a frame) locatable_epoch_moves {} unmirrored_hits {:.0} | gate_ms {:.3} | views_over_heap {} | heaps: {}",
         d(sync::SYNCS),
         d(sync::BY_API),
         d(sync::BY_BYTES),
@@ -353,6 +436,40 @@ fn line() {
         c(2),
         c(3),
         view_faults().0,
+        fast_hits / frames,
+        (more.fast[fast::VIEW_PUTS] - m0.fast[fast::VIEW_PUTS]) as f64 / frames,
+        (more.fast[fast::NULL_HITS] - m0.fast[fast::NULL_HITS]) as f64 / frames,
+        (more.fast[fast::TEXTURE_HITS] - m0.fast[fast::TEXTURE_HITS]) as f64 / frames,
+        (more.fast[fast::NULL_PUTS] - m0.fast[fast::NULL_PUTS]) as f64 / frames,
+        (more.none[host::NONE_KEY0] - m0.none[host::NONE_KEY0]) as f64 / frames,
+        (more.none[host::NONE_STALE] - m0.none[host::NONE_STALE]) as f64 / frames,
+        (more.none[host::NONE_WRONG_KIND] - m0.none[host::NONE_WRONG_KIND]) as f64 / frames,
+        (more.none[host::NULL_ALREADY] - m0.none[host::NULL_ALREADY]) as f64 / frames,
+        d(sync::COMPARE_NS) / 1e6,
+        d(sync::MAKE_NS) / 1e6,
+        (done[sync::COMPARE_NS] - d0[sync::COMPARE_NS]) as f64 / looked,
+        per_make(&[host::HIT], fast_hits),
+        per_make(&[host::NULL_HIT], null_hits),
+        kind_ns(&[0]),
+        kind_ns(&[1, 2]),
+        kind_ns(&[3, 4, 5]),
+        kind_ns(&[6]),
+        kind_ns(&[7]),
+        kind_ns(&[8]),
+        (more.view_calls - m0.view_calls) as f64 / frames,
+        (more.api_slot_writes - m0.api_slot_writes) as f64 / frames,
+        (more.pool_wakes - m0.pool_wakes) as f64 / syncs,
+        (more.jobs - m0.jobs) as f64 / syncs,
+        wall_p50 as f64 / 1e3,
+        wall_p90 as f64 / 1e3,
+        wall_n,
+        more.regions_epoch - m0.regions_epoch,
+        (more.regions_epoch - m0.regions_epoch) as f64 / frames,
+        more.locatable_epoch - m0.locatable_epoch,
+        (more.unmirrored_hits - m0.unmirrored_hits) as f64 / frames,
+        (more.gate_ns - m0.gate_ns) as f64 / 1e6 / frames,
+        heap::VIEWS_OVER_HEAP.load(Relaxed),
+        heaps.join("; "),
     );
 }
 
@@ -373,6 +490,47 @@ pub mod harness {
         let mut out: crate::object::This = std::ptr::null();
         let hr = heap::create_heap(std::ptr::null(), &e.0, &heap::HEAP_IIDS[0], &mut out);
         (hr == crate::object::S_OK).then_some(at)
+    }
+
+    /// A view heap shaders do **not** read, of `count` slots placed at
+    /// memory `at` (the title's staging heaps: views are made there by API
+    /// and copied into the heap shaders read as bytes, so a record's first
+    /// sight by the sync is a byte copy). Its first record. Kept for the run.
+    pub fn staging_heap(count: u32, at: u64) -> Option<u64> {
+        #[repr(C)]
+        struct Extended(heap::HeapDesc, u64, u64);
+        let e = Extended(heap::HeapDesc { kind: heap::VIEWS_KIND, count, flags: 0, nodes: 1 }, at, 32 * u64::from(count));
+        let mut out: crate::object::This = std::ptr::null();
+        let hr = heap::create_heap(std::ptr::null(), &e.0, &heap::HEAP_IIDS[0], &mut out);
+        (hr == crate::object::S_OK).then_some(at)
+    }
+
+    /// `CreatePlacedShaderResourceViewX` / `...UnorderedAccessViewX` of a
+    /// 2D texture placed at `address`, with view dimension `dimension` (the
+    /// host's numbers). With texture views off (the default) its slots are
+    /// null views of that dimension and no texture is asked for.
+    pub fn placed_texture(handle: u64, unordered: bool, address: u64, dimension: u32) {
+        let mut resource = [0u32; 14];
+        resource[0] = 3;
+        let mut desc = [0u32; 16];
+        desc[1] = dimension;
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        if unordered {
+            heap::create_placed_uav(std::ptr::null(), &resource, &desc, handle);
+        } else {
+            heap::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
+        }
+    }
+
+    /// Whether texture views are made (`VICTORY_TEXTURE_VIEWS=1`).
+    pub fn texture_views() -> bool {
+        super::texture::views_on()
+    }
+
+    /// The key cache's counters since the start: view hits, views put, null
+    /// hits, texture-null hits, nulls put (`fast::STATS`).
+    pub fn key_cache() -> [u64; 5] {
+        super::fast::STATS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// `CreatePlacedShaderResourceViewX` / `...UnorderedAccessViewX` of a
@@ -421,12 +579,65 @@ pub mod harness {
     /// The syncs' counters since the start: syncs, slots made by API, by
     /// byte copies, slots looked at, retried, nanoseconds, dirty ranges,
     /// nanoseconds comparing, nanoseconds making.
+    ///
+    /// The nanoseconds are **what the batches paid**: the harvest worker's
+    /// wall from the start of each sync to its end ([`super::GATE_NS`],
+    /// `heap_gate_ms` on the budget line), which the proof's speed checks
+    /// read. It is never less than the sync's own wall ([`sync_ns`]).
     pub fn done() -> [u64; 9] {
-        super::sync::DONE.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        let mut d = super::sync::DONE.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        d[super::sync::NANOS] = super::GATE_NS.load(std::sync::atomic::Ordering::Relaxed);
+        d
+    }
+
+    /// The syncs' own wall since the start, nanoseconds (`heap_sync_ms` on
+    /// the budget line).
+    pub fn sync_ns() -> u64 {
+        super::sync::DONE[super::sync::NANOS].load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Host writes left out since the start: null makes whose slot already
+    /// showed exactly that null and strides word.
+    pub fn nulls_not_written() -> u64 {
+        super::host::NONE[super::host::NULL_ALREADY].load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Times the sync pool's helpers were woken, since the start.
+    pub fn pool_wakes() -> u64 {
+        super::pool::wakes()
     }
 
     /// Slots made per kind since the start (`host::KINDS`).
     pub fn kinds() -> [u64; 10] {
         super::host::KINDS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The gate metric is the wall between the start of the sync and its
+    /// end on the worker's clock, counted even when the sync panics, and it
+    /// is on the budget line.
+    #[test]
+    fn the_gate_counts_the_workers_wall_from_start_to_end() {
+        use crate::budget::{Counter, total};
+        let read = || (GATE_NS.load(std::sync::atomic::Ordering::Relaxed), total(Counter::HeapGateNs));
+        let before = read();
+        {
+            let _gate = Gate::start();
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        let after = read();
+        assert!(after.0 - before.0 >= 3_000_000, "{}", after.0 - before.0);
+        assert!(after.1 - before.1 >= 3_000_000, "the budget line's counter takes the same wall");
+        let r = std::panic::catch_unwind(|| {
+            let _gate = Gate::start();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            panic!("a sync that panics");
+        });
+        assert!(r.is_err());
+        assert!(read().0 - after.0 >= 2_000_000);
     }
 }
