@@ -343,8 +343,11 @@ pub(crate) enum N {
     /// Of `sealed`: view pages shown at other addresses too (no mirror tile
     /// there), sealed at all of them.
     SealedAliased,
+    /// Sealed tiles a non-faulting write (a DMA) overwrote: opened with no
+    /// fetch, sent up whole; card results there not yet fetched are lost.
+    SealedOverwritten,
 }
-const COUNT: usize = N::SealedAliased as usize + 1;
+const COUNT: usize = N::SealedOverwritten as usize + 1;
 
 const NAMES: [&str; COUNT] = [
     "asks",
@@ -438,6 +441,7 @@ const NAMES: [&str; COUNT] = [
     "fetch_failed",
     "sealed_ours",
     "sealed_aliased",
+    "sealed_overwritten",
 ];
 
 /// Adds what a harvest's readback ranges cover to the line's counters.

@@ -33,8 +33,11 @@
 //! fetch brought its results already, and storing it could undo newer card
 //! results. Such landings skip the tile.
 //!
-//! Aliases: a view page shown at two or more addresses stays shared (card
-//! results must travel through title memory to the other mirror tiles).
+//! Aliases: a view page shown at two or more **mirror tiles** stays shared
+//! (card results must travel through title memory to the other mirror
+//! tiles). One shown at other addresses that are no mirror tile is sealed
+//! at all of them; whatever finds it through such an address (the fault
+//! handler, `sealed_in`, a bind's force) is led to its card tile.
 
 use super::*;
 
@@ -236,11 +239,77 @@ impl Spine {
         if len == 0 || SEALED.load(std::sync::atomic::Ordering::Relaxed) == 0 {
             return Vec::new();
         }
+        let tiles: Vec<u64> = (at / TILE..at.saturating_add(len).div_ceil(TILE)).map(|t| t * TILE).collect();
         let c = self.card.lock(At::Fetch);
-        (at / TILE..at.saturating_add(len).div_ceil(TILE))
-            .map(|t| t * TILE)
-            .filter(|t| c.get(t).is_some_and(|ct| ct.label == Label::Sealed))
-            .collect()
+        let mut out: Vec<u64> = tiles.iter().copied().filter(|t| c.get(t).is_some_and(|ct| ct.label == Label::Sealed)).collect();
+        drop(c);
+        // An address that only shows a page sealed for another tile (no
+        // mirror tile of its own, or not one yet): that card tile (2.8d
+        // review: binds, tracks, kernel writes and our reads through it).
+        let p = self.physical_at(At::Fetch);
+        for &t in &tiles {
+            if let Some(a) = p.sealed_tile_at(t as usize).map(|a| a as u64)
+                && a != t
+                && !out.contains(&a)
+            {
+                out.push(a);
+            }
+        }
+        out
+    }
+
+    /// Card tiles of sealed pages that forced tiles (a bind, a track, a
+    /// remap) show at another address: the harvest fetches them before it
+    /// reads those tiles (2.8d review: a page sealed for tile A and bound at
+    /// B would else go up to B's mirror tile from no-access memory).
+    pub(crate) fn sealed_behind_forced(&self) -> Vec<u64> {
+        if SEALED.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        let forced: Vec<u64> = self.forced.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+        let p = self.physical_at(At::Fetch);
+        let mut out: Vec<u64> = forced
+            .iter()
+            .filter_map(|&t| p.sealed_tile_at(t as usize).map(|a| a as u64).filter(|&a| a != t))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Something wrote the tile's title memory that the mirror does not
+    /// have (a DMA that does not fault): the title's bytes win. A sealed
+    /// tile is opened with no fetch and goes up whole at the next harvest
+    /// (card results there not yet in title memory are lost: counted).
+    pub(crate) fn unseal_overwritten(&self, tile: u64, os: &mut impl Os) {
+        let mut c = self.card.lock(At::Fetch);
+        let Some(ct) = c.get_mut(&tile) else { return };
+        if ct.label != Label::Sealed {
+            return;
+        }
+        let mut p = self.physical_at(At::Fetch);
+        let opened = match p.page_at(tile as usize) {
+            Some(page) => {
+                let ok = p.unseal_open(page, os).is_some();
+                if ok {
+                    p.fetched(page);
+                }
+                ok
+            }
+            None => os.unseal_private(tile as usize, TILE as usize),
+        };
+        if !opened {
+            instr::add(instr::N::FetchFailed, 1);
+            return;
+        }
+        drop(p);
+        Self::unseal_gone(ct);
+        ct.sent = None;
+        ct.undo.clear();
+        ct.place.forget();
+        drop(c);
+        instr::add(instr::N::SealedOverwritten, 1);
+        self.force(tile, TILE, Src::Written);
     }
 
     /// A fetch's second half: `bytes` is the mirror tile of sealed title
@@ -434,5 +503,28 @@ mod tests {
         // The middle tile has a store waiting: only it stays.
         os.write(T + TILE + 4, &[1]);
         assert_eq!(s.label(&[(T + 16, 3 * TILE - 32)], &mut os, &|_| false), vec![(T + TILE, TILE)]);
+    }
+
+    #[test]
+    fn a_page_sealed_for_one_tile_and_bound_at_another_address_is_not_read_there() {
+        let (s, mut os, ring, mut mem) = setup_mode(Mode { scatter: true, compare: false });
+        s.dir.add(T, 2 * TILE, RegionKind::Pool).unwrap();
+        s.dir.bind_mark(0, 1);
+        // One physical page shown at T (a mirror tile) and at T + TILE (not bound yet).
+        s.physical().view(T as usize, TILE as usize, 1, 0);
+        s.physical().view((T + TILE) as usize, TILE as usize, 1, 0);
+        s.card_writes(T, TILE);
+        s.harvest(1, &mut os, &ring, &mut mem, || false);
+        s.landed(1);
+        assert!(s.label(&[(T, TILE)], &mut os, &|_| false).is_empty(), "sealed: the other address is no mirror tile");
+        assert!(os.noaccess.contains(&T) && os.noaccess.contains(&(T + TILE)), "no-access at both addresses");
+        assert_eq!(s.sealed_in(T + TILE, 16), vec![T], "found through the other address");
+        // A bind at the other address: forced there, the worker fetches T first.
+        s.dir.bind_mark(1, 1);
+        s.force(T + TILE, TILE, Src::BindNew);
+        assert_eq!(s.sealed_behind_forced(), vec![T]);
+        // A harvest before that fetch puts the tile back (a read would panic).
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert!(nothing(&p) && s.is_forced(T + TILE));
     }
 }

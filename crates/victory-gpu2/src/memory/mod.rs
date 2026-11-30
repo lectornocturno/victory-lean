@@ -1499,6 +1499,12 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             stage(2);
             let mut memory = c.ring_memory();
             let spine_started = std::time::Instant::now();
+            // A tile forced at an address that shows a page sealed for
+            // another tile (a bind there): that tile is fetched first, so
+            // the read below sees the card's bytes (2.8d review).
+            for t in s.sealed_behind_forced() {
+                fetch(t, FetchWhy::Track);
+            }
             let plan = s.harvest(epoch, &mut os, &c.ring, &mut memory, || {
                 // The ring is full: wait for landings (on this worker, never
                 // the submit thread) if any are out, briefly; else the rest
@@ -2379,7 +2385,12 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// see (`pages`: a DMA into physical pages).
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     let _ = pages;
-    fetch_range(at as u64, len as u64, FetchWhy::Kernel);
+    // Written already (a DMA that does not fault): the title's bytes win
+    // over a sealed tile's card results (2.8d review), no fetch.
+    #[cfg(windows)]
+    for t in spine().sealed_in(at as u64, len as u64) {
+        spine().unseal_overwritten(t, &mut win::Win::new());
+    }
     #[cfg(windows)]
     spine().physical().written(at, len, &mut protect());
     force_clipped(at, len, Src::Written);

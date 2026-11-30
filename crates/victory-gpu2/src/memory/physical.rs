@@ -40,8 +40,8 @@ pub(crate) trait Protect {
 /// Why a view page could not be sealed ([`Physical::seal`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NoSeal {
-    /// Shown at two or more addresses (card results must travel through
-    /// title memory to the other tiles).
+    /// Shown at two or more mirror tiles (card results must travel through
+    /// title memory to the other tiles), or at more than [`MANY`] places.
     Alias,
     /// Not clean: dirty, not guarded, or the kernel's now.
     Busy,
@@ -61,8 +61,9 @@ pub(crate) struct Physical {
     dirty: HashSet<Page>,
     /// Ranges the kernel writes now (title addresses).
     kernel: Vec<(usize, usize)>,
-    /// Pages sealed (2.8d): a card-only tile's page, no-access at its one
-    /// address. Never guarded or dirty at the same time.
+    /// Pages sealed (2.8d) → their card tile: a card-only tile's page,
+    /// no-access at every address that shows it. Never guarded or dirty at
+    /// the same time.
     sealed: HashMap<Page, usize>,
     /// Sealed pages that lost their address without a fetch (must stay 0).
     pub sealed_lost: u64,
@@ -128,15 +129,19 @@ impl Physical {
                     continue;
                 }
                 let page = (section, offset + k as u64);
+                if self.sealed.get(&page) == Some(&addr) {
+                    // Its card tile's address goes (the unmapping hook
+                    // fetched it first, unless that failed): what stays
+                    // shows no-access bytes with nothing to fetch them from.
+                    self.sealed.remove(&page);
+                    self.sealed_lost += 1;
+                }
                 if let Some(v) = self.shown.get_mut(&page) {
                     v.retain(|&a| a != addr);
                     if v.is_empty() {
                         self.shown.remove(&page);
                         self.guarded.remove(&page);
                         self.dirty.remove(&page);
-                        if self.sealed.remove(&page).is_some() {
-                            self.sealed_lost += 1;
-                        }
                     }
                 }
             }
@@ -332,11 +337,19 @@ impl Physical {
     /// sealed.
     pub fn unseal_open(&mut self, page: Page, os: &mut impl Protect) -> Option<usize> {
         let tile = *self.sealed.get(&page)?;
-        let mut all = true;
-        for &a in self.aliases(page) {
-            all &= os.protect(a, TILE as usize, false);
+        let addrs: Vec<usize> = self.aliases(page).to_vec();
+        let mut opened = Vec::new();
+        for &a in &addrs {
+            if !os.protect(a, TILE as usize, false) {
+                // (Closed again: the page stays sealed everywhere.)
+                for &o in &opened {
+                    os.noaccess(o, TILE as usize);
+                }
+                return None;
+            }
+            opened.push(a);
         }
-        all.then_some(tile)
+        Some(tile)
     }
 
     /// The fetch stored a sealed page's bytes: it stays open and is dirty,

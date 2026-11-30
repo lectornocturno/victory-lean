@@ -1519,6 +1519,16 @@ impl Spine {
             let mut card = self.card.lock(At::HarvestTile);
             if !card.contains_key(&tile) {
                 drop(card);
+                // A page sealed for another tile, shown here (a bind or a
+                // force since the worker's look before this harvest): its
+                // bytes are not in title memory. Put back: the next harvest
+                // fetches that tile first (`sealed_behind_forced`).
+                if SEALED.load(std::sync::atomic::Ordering::Relaxed) != 0
+                    && self.physical_at(At::HarvestTile).sealed_tile_at(tile as usize).is_some_and(|a| a as u64 != tile)
+                {
+                    put_back.push((tile, mask));
+                    continue;
+                }
                 if !self.copy_parts(tile, mirror, mask, checked.contains(&tile), os, memory, &mut plan, &mut alloc, &mut room) {
                     put_back.push((tile, mask));
                 }
