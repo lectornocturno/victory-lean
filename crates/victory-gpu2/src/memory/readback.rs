@@ -206,4 +206,5 @@ pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
         None => return,
     }
     BYTES.fetch_add(len, Ordering::Relaxed);
+    crate::budget::add(crate::budget::Counter::ReadbackBytes, len);
 }

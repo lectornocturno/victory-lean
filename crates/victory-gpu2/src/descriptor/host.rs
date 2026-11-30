@@ -98,15 +98,14 @@ pub(crate) struct HostHeap {
 unsafe impl Send for HostHeap {}
 unsafe impl Sync for HostHeap {}
 
-/// shortcut: held by frame count, not until the batches that could read the
-/// slot have landed (2.8 has the landing epochs).
-/// Objects let go by slots, held a few frames (the card may still read the
-/// slot in a list in flight): frame, object.
+/// Objects let go by slots, held until every batch sent before they were
+/// let go has landed (the card may still read the slot in a list in
+/// flight): the host value that lands them (`line::order::sent` + 1), object.
 static RETIRED: Mutex<Vec<(u64, super::texture::Kept)>> = Mutex::new(Vec::new());
 
 pub(crate) fn sweep_retired() {
-    let now = crate::frame::current();
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(at, _)| now < at + 4);
+    let landed = crate::line::landing::landed();
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(at, _)| landed < *at);
 }
 
 impl HostHeap {
@@ -314,7 +313,7 @@ impl HostHeap {
         };
         drop(shard);
         if let Some(old) = old {
-            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::frame::current(), old));
+            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::line::order::sent() + 1, old));
         }
     }
 

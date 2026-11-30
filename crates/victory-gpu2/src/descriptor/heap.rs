@@ -201,9 +201,8 @@ unsafe impl Sync for Owned {}
 /// worker uses one. Read on every view write; written when heaps come and go.
 static HEAPS: RwLock<Vec<Arc<TitleHeap>>> = RwLock::new(Vec::new());
 
-/// shortcut: by frame count, not landing (2.8), as `host::RETIRED`.
-/// Heaps the title released, kept until the frames that might read their
-/// host heaps are done (frame number, heap).
+/// Heaps the title released, kept until every batch sent before the release
+/// has landed (as `host::RETIRED`): the host value that lands them, heap.
 static RETIRED: std::sync::Mutex<Vec<(u64, Arc<TitleHeap>)>> = std::sync::Mutex::new(Vec::new());
 
 /// Slot writes by API since the start (view methods and copies into heaps
@@ -223,8 +222,8 @@ pub(crate) fn find(handle: u64) -> Option<(Arc<TitleHeap>, u32)> {
 
 /// Lets go of retired heaps older than a few frames.
 pub(crate) fn sweep_retired() {
-    let now = crate::frame::current();
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(at, _)| now < at + 4);
+    let landed = crate::line::landing::landed();
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(at, _)| landed < *at);
 }
 
 /// The slot at `handle` was written by API: the diff worker makes it.
@@ -248,7 +247,7 @@ impl Drop for DescriptorHeap {
         let before = heaps.len();
         heaps.retain(|h| !Arc::ptr_eq(h, &self.heap));
         if heaps.len() != before {
-            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::frame::current(), self.heap.clone()));
+            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::line::order::sent() + 1, self.heap.clone()));
         }
     }
 }

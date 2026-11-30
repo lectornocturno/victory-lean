@@ -127,10 +127,29 @@ pub const TITLE_QUEUES: usize = 5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FenceRef(pub usize);
 
-/// A host command list ready to send (2.8 defines what it holds and how it
-/// is recycled; none exist in 2.3).
-#[derive(Debug, PartialEq, Eq)]
-pub struct HostList(pub u32);
+/// A host command list ready to send, recorded and closed off the submit
+/// thread (translation workers, the harvest and its subscribers). Shared
+/// (`Arc`) by every submission of the recording it came from: a list
+/// submitted again without a reset sends the same host list again. Its
+/// allocator lives with it; the landing holds what was sent until the host
+/// fence passes it.
+pub struct HostList {
+    #[cfg(windows)]
+    pub list: windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    #[cfg(windows)]
+    pub allocator: Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator>,
+}
+
+// SAFETY: D3D12 lists and allocators are free-threaded objects; a closed
+// list is only sent, never recorded into again.
+unsafe impl Send for HostList {}
+unsafe impl Sync for HostList {}
+
+impl std::fmt::Debug for HostList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostList")
+    }
+}
 
 /// What an entry waits for before it is sent, in [`Gate::rank`] order. The
 /// submit thread only checks gates; others meet them.
@@ -184,9 +203,15 @@ pub(crate) fn compares(value: u64, comparison: u32, reference: u64, wide: bool) 
 /// What landing does after a piece's host fence, in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Landing {
+    /// The batch's harvest (the take's epoch) has run on the card: its ring
+    /// space comes back (`memory::landed`). First in a batch's landing,
+    /// before its readback entries (digest section 17, protocol item 3).
+    Harvested(crate::memory::HarvestEpoch),
     /// Copy readback list entry into title memory (the card copy was sent
-    /// before the host fence).
-    Readback(crate::memory::ReadbackIndex),
+    /// before the host fence), with the `through` of the batch's harvest
+    /// take (`readback::land`). Translation writes `HarvestEpoch(0)`; the
+    /// line fills it in when it takes the harvest for the batch.
+    Readback(crate::memory::ReadbackIndex, crate::memory::HarvestEpoch),
     /// A bottom-of-pipe value, stored by the CPU (`WriteValueBottomOfPipe32X/64X`).
     Value { address: u64, value: u64, wide: bool },
     /// A bottom-of-pipe timestamp (64 bits): the card's clock, or with

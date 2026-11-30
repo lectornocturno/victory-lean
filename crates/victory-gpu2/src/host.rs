@@ -85,6 +85,15 @@ fn create() -> windows::core::Result<Host> {
         // waves, then how constants are read (the probe is translated).
         crate::pipeline::host::tell_translator(&device);
         crate::constants::decide(&device, &queue);
+        // The memory spine's card side: the mirror, the upload ring, sync
+        // lists and readback staging, on the line's one queue (2.4's stand-in
+        // waited for this). `VICTORY_MIRROR_ROOM_MB` (default 4096): card
+        // bytes the mirror may bind (2.11's residency policy sets it later).
+        let room_mb = std::env::var("VICTORY_MIRROR_ROOM_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(4096);
+        match crate::memory::card::init(&device, &queue, room_mb << 20) {
+            Ok(_) => tracing::info!(room_mb, "mirror ready (new core)"),
+            Err(e) => tracing::error!(error = %e, "no mirror: title buffers are not on the card"),
+        }
         let reached = CreateEventW(None, false, false, None)?;
         let woken = CreateEventW(None, false, false, None)?;
         tracing::info!("host D3D12 device ready (new core)");
@@ -121,8 +130,11 @@ impl Host {
 
 impl Card for &'static Host {
     fn send(&self, lists: &[&crate::line::HostList]) -> u64 {
-        // shortcut: no host lists until 2.8 translates lists onto them.
-        debug_assert!(lists.is_empty(), "host lists come with 2.8");
+        if !lists.is_empty() {
+            let lists: Vec<Option<ID3D12CommandList>> = lists.iter().map(|l| l.list.cast::<ID3D12CommandList>().ok()).collect();
+            // SAFETY: closed lists recorded on our device, sent on our queue.
+            unsafe { self.queue.ExecuteCommandLists(&lists) };
+        }
         self.signal()
     }
 

@@ -150,6 +150,25 @@ pub struct Translated {
     pub pieces: Vec<Piece>,
     pub entry: Vec<(crate::texture::Subresource, crate::texture::TextureState)>,
     pub exit: Vec<(crate::texture::Subresource, crate::texture::TextureState)>,
+    /// Readback entries this translation made (`readback::written`, copy
+    /// entries): released when the translation goes. The line and the
+    /// landing hold the recording (`Arc<Recorded>`) until the last batch
+    /// that sent it has landed, so a release never comes before that
+    /// (digest section 17, protocol item 4).
+    pub readbacks: Readbacks,
+}
+
+/// Readback entries released when dropped.
+#[derive(Debug, Default)]
+pub struct Readbacks(pub Vec<crate::memory::ReadbackIndex>);
+
+impl Drop for Readbacks {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        for &i in &self.0 {
+            crate::memory::readback::release(i);
+        }
+    }
 }
 
 /// One piece of a list: what it waits for before it may run, its host list,
@@ -157,8 +176,8 @@ pub struct Translated {
 #[derive(Debug, Default)]
 pub struct Piece {
     pub gates: Vec<crate::line::Gate>,
-    /// None while lists execute nothing (2.3).
-    pub host: Option<crate::line::HostList>,
+    /// The piece's host list (None: nothing for the card, landing only).
+    pub host: Option<Arc<crate::line::HostList>>,
     pub landing: Vec<crate::line::Landing>,
 }
 

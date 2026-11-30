@@ -60,6 +60,14 @@ pub enum Counter {
     HeapSyncNs,
     /// Texture bytes detiled and uploaded by the harvest's trigger (2.5).
     TextureUploadBytes,
+    /// Harvests done (2.8: about one a submission; the plan's "one per
+    /// batch", one write-watch reset each).
+    Harvests,
+    /// Sync copies recorded by the harvests (exact byte runs: digest 17).
+    SyncCopies,
+    /// Bytes the readback list copied back into title memory (2.8: the
+    /// budget that replaces the copy-back counter).
+    ReadbackBytes,
     // Invariants (since the start; must read 0).
     PerDrawObjects,
     DeferredSteps,
@@ -109,6 +117,9 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::HeapSyncSlots, "heap_sync_slots", Kind::Budget, Unit::N),
     (Counter::HeapSyncNs, "heap_sync_ms", Kind::Budget, Unit::Ns),
     (Counter::TextureUploadBytes, "texture_upload_mb", Kind::Budget, Unit::Mb),
+    (Counter::Harvests, "harvests", Kind::Budget, Unit::N),
+    (Counter::SyncCopies, "sync_copies", Kind::Budget, Unit::N),
+    (Counter::ReadbackBytes, "readback_mb", Kind::Budget, Unit::Mb),
     (Counter::PerDrawObjects, "per_draw_objects", Kind::Invariant, Unit::N),
     (Counter::DeferredSteps, "deferred_steps", Kind::Invariant, Unit::N),
     (Counter::SubmitOtherNs, "submit_other_ms", Kind::Invariant, Unit::Ns),

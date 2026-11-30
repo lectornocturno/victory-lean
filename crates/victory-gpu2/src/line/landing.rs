@@ -14,8 +14,12 @@ use std::time::{Duration, Instant};
 
 use super::Landing;
 
+/// What is held until the host fence passes a batch (its recordings, with
+/// their host lists and readback entries; the harvest's host lists).
+pub(crate) type Keep = Vec<Box<dyn std::any::Any + Send + Sync>>;
+
 struct Items {
-    by_value: BTreeMap<(u64, u64), Vec<Landing>>,
+    by_value: BTreeMap<(u64, u64), (Vec<Landing>, Keep)>,
     next: u64,
 }
 
@@ -30,11 +34,16 @@ fn items() -> std::sync::MutexGuard<'static, Items> {
 
 /// Lands `what` once the host fence reaches `value`.
 pub(crate) fn put(value: u64, what: Vec<Landing>) {
+    put_keeping(value, what, Vec::new());
+}
+
+/// [`put`], holding `keep` until it has landed.
+pub(crate) fn put_keeping(value: u64, what: Vec<Landing>, keep: Keep) {
     let mut i = items();
     let first = i.by_value.keys().next().copied();
     let key = (value, i.next);
     i.next += 1;
-    i.by_value.insert(key, what);
+    i.by_value.insert(key, (what, keep));
     drop(i);
     READY.notify_one();
     // The thread may be waiting on the card for something later.
@@ -61,7 +70,7 @@ pub(crate) fn start() {
 fn serve() {
     let card = super::order::card();
     loop {
-        let (key, what) = {
+        let (key, (what, keep)) = {
             let mut i = items();
             loop {
                 if let Some((&key, _)) = i.by_value.iter().next() {
@@ -81,6 +90,7 @@ fn serve() {
         for l in what {
             land(l, done);
         }
+        drop(keep);
         // Everything below the next item's value has landed.
         let next = items().by_value.keys().next().map(|k| k.0);
         let upto = match next {
@@ -95,8 +105,11 @@ fn serve() {
 /// Does one landing item; `done` is when the card was seen to finish.
 fn land(l: Landing, done: u64) {
     match l {
-        // The readback list is empty until 2.4 (`memory::readback_list`).
-        Landing::Readback(_) => {}
+        Landing::Harvested(epoch) => crate::memory::landed(epoch),
+        #[cfg(windows)]
+        Landing::Readback(index, through) => crate::memory::readback::land(index, through),
+        #[cfg(not(windows))]
+        Landing::Readback(..) => {}
         Landing::Value { address, value, wide } => store(address, value, wide, done),
         Landing::Timestamp { address, system } => {
             let value = if system { system_timestamp() } else { card_timestamp() };

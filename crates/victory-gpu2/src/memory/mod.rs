@@ -399,6 +399,7 @@ fn harvest_now(epoch: u64) -> Harvest {
                 }
             }
             crate::budget::add(crate::budget::Counter::PageCopyBytes, plan.bytes);
+            crate::budget::add(crate::budget::Counter::SyncCopies, plan.copies.len() as u64);
             out.work.bytes += plan.bytes;
             stats(&plan);
             out.runs = plan.runs;
@@ -410,6 +411,7 @@ fn harvest_now(epoch: u64) -> Harvest {
             out.runs = plan.runs;
         }
     }
+    crate::budget::add(crate::budget::Counter::Harvests, 1);
     let subscribers: Vec<&'static dyn DirtySubscriber> = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for sub in subscribers {
         sub.dirty(out.epoch, &out.runs, &mut out.work);

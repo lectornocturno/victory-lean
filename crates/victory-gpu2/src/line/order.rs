@@ -91,8 +91,9 @@ pub(crate) fn card() -> &'static dyn Card {
 enum What {
     /// The lists of one submission (unfolded into pieces once translated).
     Submit(Vec<Arc<Recorded>>),
-    /// One piece of a list: its host list (none in 2.3) and its landing.
-    Piece { host: Option<super::HostList>, landing: Vec<Landing> },
+    /// One piece of a list: its host list and its landing. `keep` holds the
+    /// recording (its host lists and readback entries) until the batch lands.
+    Piece { host: Option<Arc<super::HostList>>, landing: Vec<Landing>, keep: Arc<Recorded> },
     /// A queue's signal: landing only, behind the queue's earlier work.
     Signal(Landing),
     /// A frame to show.
@@ -107,6 +108,13 @@ struct Entry {
     what: What,
     /// The harvest was asked for (its gate is in `gates`).
     harvest_asked: bool,
+    /// The harvest the piece goes with ([`Gate::Harvest`]).
+    harvest: Option<crate::memory::HarvestEpoch>,
+    /// The harvest asked for when its submission unfolded, and whether every
+    /// gate of the piece was met before that asking (then that harvest began
+    /// after anything the title may have written in response).
+    submission_harvest: Option<crate::memory::HarvestEpoch>,
+    pre_met: bool,
     /// When it was first found blocked, and whether that was reported.
     blocked: Option<Instant>,
     told: bool,
@@ -114,7 +122,17 @@ struct Entry {
 
 impl Entry {
     fn new(seq: u64, gates: Vec<Gate>, what: What) -> Self {
-        Entry { seq, gates, what, harvest_asked: false, blocked: None, told: false }
+        Entry {
+            seq,
+            gates,
+            what,
+            harvest_asked: false,
+            harvest: None,
+            submission_harvest: None,
+            pre_met: false,
+            blocked: None,
+            told: false,
+        }
     }
 }
 
@@ -226,6 +244,16 @@ pub(crate) fn present(queue: TitleQueue, job: PresentJob) {
             tracing::warn!(frame = job.frame, line = %s.summary(), "the title has waited in PresentX for over 2 s");
         }
     }
+}
+
+/// The highest host value signalled so far (sends and presents).
+static SENT: AtomicU64 = AtomicU64::new(0);
+
+/// The highest host value signalled so far: anything the card may still
+/// read through an object let go now has landed once
+/// `landing::landed() >= sent()` (descriptor slots' objects, released heaps).
+pub(crate) fn sent() -> u64 {
+    SENT.load(Relaxed)
 }
 
 /// What the submit thread is doing: 0 looking or idle, 1 sending, 2
@@ -343,15 +371,34 @@ fn read_value(address: u64, wide: bool) -> Option<u64> {
     }
 }
 
+/// How a gate is met.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Met {
+    No,
+    /// By what the title can see now (a fence's value, memory): the title
+    /// may have written memory in response, so a harvest that began before
+    /// this was seen does not cover it.
+    Seen,
+    /// By order only (a store or signal sent and not landed), or not a
+    /// title-visible gate: nothing the title did in response can exist yet.
+    Order,
+}
+
 impl State {
     /// Whether `gate` is met now, or by order (see the module's text).
     fn met(&self, gate: &Gate) -> bool {
+        self.met_how(gate) != Met::No
+    }
+
+    /// How `gate` is met.
+    fn met_how(&self, gate: &Gate) -> Met {
+        let by = |seen: bool, order: bool| if seen { Met::Seen } else if order { Met::Order } else { Met::No };
         match *gate {
-            Gate::Translated { .. } => true, // checked by the submission
-            Gate::Fence { fence, value } => {
-                super::fence::completed(fence.0 as *const _) >= value
-                    || self.pending_fences.get(&fence.0).is_some_and(|p| p.value >= value)
-            }
+            Gate::Translated { .. } => Met::Order, // checked by the submission
+            Gate::Fence { fence, value } => by(
+                super::fence::completed(fence.0 as *const _) >= value,
+                self.pending_fences.get(&fence.0).is_some_and(|p| p.value >= value),
+            ),
             Gate::Value { address, comparison, reference, wide } => {
                 let now = match read_value(address, wide) {
                     Some(v) => v,
@@ -360,14 +407,16 @@ impl State {
                         ONCE.call_once(|| {
                             tracing::warn!(address = format_args!("{address:#x}"), "a value waited for cannot be read: the wait counts as met");
                         });
-                        return true;
+                        return Met::Seen;
                     }
                 };
-                super::compares(now, comparison, reference, wide)
-                    || self.pending_values.get(&address).is_some_and(|p| super::compares(p.value, comparison, reference, wide))
+                by(
+                    super::compares(now, comparison, reference, wide),
+                    self.pending_values.get(&address).is_some_and(|p| super::compares(p.value, comparison, reference, wide)),
+                )
             }
-            Gate::HeapSynced(epoch) => crate::descriptor::synced() >= epoch,
-            Gate::Harvest(epoch) => crate::memory::harvested(epoch),
+            Gate::HeapSynced(epoch) => by(false, crate::descriptor::synced() >= epoch),
+            Gate::Harvest(epoch) => by(false, crate::memory::harvested(epoch)),
         }
     }
 
@@ -400,7 +449,7 @@ impl State {
                 Landing::Value { address, value, .. } => {
                     self.pending_values.insert(address, Pending { value, card });
                 }
-                Landing::Timestamp { .. } | Landing::Readback(_) => {}
+                Landing::Timestamp { .. } | Landing::Readback(..) | Landing::Harvested(_) => {}
             }
         }
     }
@@ -430,8 +479,9 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
         s.landed(super::landing::landed());
         // Pieces taken but not yet signalled: their host lists and landing,
         // and the queues they belong to.
-        let mut lists: Vec<super::HostList> = Vec::new();
+        let mut lists: Vec<Arc<super::HostList>> = Vec::new();
         let mut landing: Vec<Landing> = Vec::new();
+        let mut keep: super::landing::Keep = Vec::new();
         let mut queues: Vec<usize> = Vec::new();
         let mut polling = false;
         loop {
@@ -448,10 +498,26 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
                         s.sent += 1;
                         went = true;
                     }
-                    Step::Piece(host, l) => {
+                    Step::Piece { host, landing: mut l, keep: recording, harvest } => {
+                        // The batch's harvest: its card work goes first, and
+                        // its landing comes before the batch's readbacks.
+                        if let Some(h) = harvest.and_then(crate::memory::take_harvest) {
+                            #[cfg(windows)]
+                            for list in h.work.host {
+                                lists.push(Arc::new(super::HostList { list, allocator: None }));
+                            }
+                            lists.extend(h.work.lists.into_iter().map(Arc::new));
+                            for x in l.iter_mut() {
+                                if let Landing::Readback(_, through) = x {
+                                    *through = h.through;
+                                }
+                            }
+                            l.insert(0, Landing::Harvested(h.epoch));
+                        }
                         s.pending(&l, u64::MAX);
                         lists.extend(host);
                         landing.extend(l);
+                        keep.push(Box::new(recording));
                         queues.push(q);
                         s.sent += 1;
                         went = true;
@@ -460,7 +526,7 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
                         // Behind this queue's own earlier work only; if that
                         // was taken in this look, signal it first.
                         if queues.contains(&q) {
-                            s.flush(card, &mut lists, &mut landing, &mut queues);
+                            s.flush(card, &mut lists, &mut landing, &mut keep, &mut queues);
                         }
                         let at = s.queues[q].last_card;
                         s.pending(std::slice::from_ref(&l), at);
@@ -469,7 +535,7 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
                         went = true;
                     }
                     Step::Present(job) => {
-                        s.flush(card, &mut lists, &mut landing, &mut queues);
+                        s.flush(card, &mut lists, &mut landing, &mut keep, &mut queues);
                         s.sent += 1;
                         s.presents -= 1;
                         // The swap chain may block: not under the lock.
@@ -477,6 +543,7 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
                         doing(2);
                         let at = card.present(&job);
                         doing(0);
+                        SENT.fetch_max(at, Relaxed);
                         s = lock();
                         s.queues[q].last_card = at;
                         LINE.moved.notify_all();
@@ -491,7 +558,7 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
                 break;
             }
         }
-        s.flush(card, &mut lists, &mut landing, &mut queues);
+        s.flush(card, &mut lists, &mut landing, &mut keep, &mut queues);
         LINE.moved.notify_all();
         (s, polling)
     }
@@ -502,22 +569,26 @@ impl State {
     fn flush(
         &mut self,
         card: &dyn Card,
-        lists: &mut Vec<super::HostList>,
+        lists: &mut Vec<Arc<super::HostList>>,
         landing: &mut Vec<Landing>,
+        keep: &mut super::landing::Keep,
         queues: &mut Vec<usize>,
     ) {
         if queues.is_empty() {
             return;
         }
-        let refs: Vec<&super::HostList> = lists.iter().collect();
+        let refs: Vec<&super::HostList> = lists.iter().map(|l| l.as_ref()).collect();
         doing(1);
         let at = card.send(&refs);
         doing(0);
+        SENT.fetch_max(at, Relaxed);
         self.signalled(at);
         for &q in queues.iter() {
             self.queues[q].last_card = at;
         }
-        super::landing::put(at, std::mem::take(landing));
+        // The host lists sent are held with the recordings until landing.
+        keep.push(Box::new(std::mem::take(lists)));
+        super::landing::put_keeping(at, std::mem::take(landing), std::mem::take(keep));
         lists.clear();
         queues.clear();
     }
@@ -546,16 +617,36 @@ impl State {
                 let Some(Entry { seq, what: What::Submit(lists), .. }) = self.queues[q].entries.pop_front() else {
                     unreachable!()
                 };
+                // One harvest for the submission, asked for now (after the
+                // title's call, and after the queue's earlier entries, such
+                // as a fence wait, went). Pieces whose gates are all met
+                // before the asking, or later met by order only, go with it;
+                // a piece whose gate the title could see met later asks again
+                // (`step`). That is about one harvest a submission, not one a
+                // piece (2.6 measured ~245 a frame at the house).
                 let mut pieces = Vec::new();
                 for r in &lists {
                     for p in &r.translated().expect("checked").pieces {
-                        // shortcut: no host lists until 2.8, so a piece is
-                        // its gates and landing.
-                        pieces.push(Entry::new(seq, p.gates.clone(), What::Piece { host: None, landing: p.landing.clone() }));
+                        let mut e = Entry::new(
+                            seq,
+                            p.gates.clone(),
+                            What::Piece { host: p.host.clone(), landing: p.landing.clone(), keep: r.clone() },
+                        );
+                        e.pre_met = e.gates.iter().all(|g| self.met(g));
+                        pieces.push(e);
                     }
                 }
                 if pieces.is_empty() {
-                    pieces.push(Entry::new(seq, Vec::new(), What::Piece { host: None, landing: Vec::new() }));
+                    let keep = lists.first().cloned();
+                    if let Some(keep) = keep {
+                        let mut e = Entry::new(seq, Vec::new(), What::Piece { host: None, landing: Vec::new(), keep });
+                        e.pre_met = true;
+                        pieces.push(e);
+                    }
+                }
+                let asked = crate::memory::request_harvest();
+                for e in &mut pieces {
+                    e.submission_harvest = Some(asked);
                 }
                 let entries = &mut self.queues[q].entries;
                 for p in pieces.into_iter().rev() {
@@ -565,11 +656,23 @@ impl State {
             }
         }
         // Gates in rank order, the harvest last.
-        let first_unmet = {
+        let (first_unmet, seen) = {
             let e = self.queues[q].entries.front().expect("looked at");
             let mut gates = e.gates.clone();
             gates.sort_by_key(Gate::rank);
-            gates.into_iter().find(|g| !self.met(g))
+            let mut seen = false;
+            let mut unmet = None;
+            for g in gates {
+                match self.met_how(&g) {
+                    Met::No => {
+                        unmet = Some(g);
+                        break;
+                    }
+                    Met::Seen => seen |= matches!(g, Gate::Fence { .. } | Gate::Value { .. }),
+                    Met::Order => {}
+                }
+            }
+            (unmet, seen)
         };
         let e = self.queues[q].entries.front_mut().expect("looked at");
         if let Some(gate) = first_unmet {
@@ -577,7 +680,15 @@ impl State {
         }
         if !e.harvest_asked && matches!(e.what, What::Piece { .. }) {
             e.harvest_asked = true;
-            let epoch = crate::memory::request_harvest();
+            // The submission's harvest serves unless a gate the title can
+            // see was met after it was asked for: then the title may have
+            // written memory in response, and only a harvest begun now
+            // brings it (the harvest is the last gate).
+            let epoch = match e.submission_harvest {
+                Some(asked) if e.pre_met || !seen => asked,
+                _ => crate::memory::request_harvest(),
+            };
+            e.harvest = Some(epoch);
             e.gates.push(Gate::Harvest(epoch));
             if !crate::memory::harvested(epoch) {
                 return blocked(e, Some(&Gate::Harvest(epoch)));
@@ -585,7 +696,7 @@ impl State {
         }
         let e = self.queues[q].entries.pop_front().expect("looked at");
         match e.what {
-            What::Piece { host, landing } => Step::Piece(host, landing),
+            What::Piece { host, landing, keep } => Step::Piece { host, landing, keep, harvest: e.harvest },
             What::Signal(l) => Step::Signal(l),
             What::Present(job) => Step::Present(job),
             What::Wait => Step::Dropped,
@@ -598,7 +709,12 @@ enum Step {
     Blocked { value: bool },
     Unfolded,
     Dropped,
-    Piece(Option<super::HostList>, Vec<Landing>),
+    Piece {
+        host: Option<Arc<super::HostList>>,
+        landing: Vec<Landing>,
+        keep: Arc<Recorded>,
+        harvest: Option<crate::memory::HarvestEpoch>,
+    },
     Signal(Landing),
     Present(PresentJob),
 }
