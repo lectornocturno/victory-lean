@@ -33,6 +33,11 @@ enum Way {
     Enhanced,
     Legacy,
     NoCopyBarriers,
+    /// No barrier inside the iterations at all.
+    NoBarriers,
+    /// Step 3 recorded before step 2 (with barriers): out1 must hold the previous iteration's data,
+    /// out2 the right data. Shows the check tells list positions apart.
+    Swapped,
 }
 
 pub fn run(gpu: &Gpu, _o: &super::Options) -> Report {
@@ -60,7 +65,7 @@ fn body(gpu: &Gpu, r: &mut Report) -> R<()> {
     gpu.map_tiles(&reserved, &heap, &[Bind { at, heap_tile: 0, count: (8 * most / TILE) as u32 }]);
     for (name, m, base) in [("committed", &committed, 0u64), ("reserved", &reserved, u64::from(at) * TILE)] {
         for (region, iterations) in SIZES {
-        for way in [Way::Enhanced, Way::Legacy, Way::NoCopyBarriers] {
+        for way in [Way::Enhanced, Way::Legacy, Way::NoCopyBarriers, Way::NoBarriers, Way::Swapped] {
             if way != Way::Legacy && !enhanced {
                 continue;
             }
@@ -68,6 +73,8 @@ fn body(gpu: &Gpu, r: &mut Report) -> R<()> {
             let label = format!("{name}, {way:?}: {} MiB regions, {LISTS} lists × {iterations} iterations", region >> 20);
             match way {
                 Way::Enhanced => r.check(&label, bad == 0, &what),
+                // Every out1 wrong, every out2 right.
+                Way::Swapped => r.check(&format!("{label} (control: out1 must be stale)"), bad == total / 2, &what),
                 _ => r.say(format!("record: {label}: {bad} of {total} reads wrong; {what}")),
             }
         }
@@ -158,13 +165,19 @@ fn variant(
                 }
                 for it in 0..ITERATIONS {
                     let s = it * 8;
-                    let copy_barriers = way != Way::NoCopyBarriers;
+                    let copy_barriers = !matches!(way, Way::NoCopyBarriers | Way::NoBarriers);
+                    let all_barriers = way != Way::NoBarriers;
                     // 1. upload → A
                     l.CopyBufferRegion(m, a, &up, u64::from(it) * REGION, REGION);
                     match way {
                         Way::Legacy => l.ResourceBarrier(&[transition(m, SCD, SCS)]),
                         _ if copy_barriers => eb(l, m, (COPY, COPY), (CD, CS))?,
                         _ => {}
+                    }
+                    if way == Way::Swapped {
+                        // 3 before 2.
+                        gpu.dispatch(l, prog, s, groups);
+                        eb(l, m, (both(COMPUTE, COPY), COPY), (either(SR, CS), CD))?;
                     }
                     // 2. A → B, same buffer
                     l.CopyBufferRegion(m, b, m, a, REGION);
@@ -174,9 +187,12 @@ fn variant(
                         _ => {}
                     }
                     // 3. B → out1
-                    gpu.dispatch(l, prog, s, groups);
+                    if way != Way::Swapped {
+                        gpu.dispatch(l, prog, s, groups);
+                    }
                     match way {
                         Way::Legacy => l.ResourceBarrier(&[transition(&out, SUA, SSR), transition(m, SSR, SUA)]),
+                        Way::NoBarriers => {}
                         _ => {
                             eb(l, &out, (COMPUTE, COMPUTE), (UA, SR))?;
                             eb(l, m, (COMPUTE, COMPUTE), (SR, UA))?;
@@ -186,6 +202,7 @@ fn variant(
                     gpu.dispatch(l, prog, s + 2, groups);
                     match way {
                         Way::Legacy => l.ResourceBarrier(&[transition(m, SUA, SCS), transition(&out, SSR, SUA)]),
+                        Way::NoBarriers => {}
                         _ => {
                             eb(l, m, (COMPUTE, COPY), (UA, CS))?;
                             eb(l, &out, (COMPUTE, COMPUTE), (SR, UA))?;
@@ -203,7 +220,8 @@ fn variant(
                     // Before the next iteration writes A again.
                     match way {
                         Way::Legacy => l.ResourceBarrier(&[transition(m, SSR, SCD)]),
-                        _ => eb(l, m, (both(COMPUTE, COPY), COPY), (either(SR, CS), CD))?,
+                        _ if all_barriers => eb(l, m, (both(COMPUTE, COPY), COPY), (either(SR, CS), CD))?,
+                        _ => {}
                     }
                 }
                 match way {
