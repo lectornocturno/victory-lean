@@ -261,8 +261,10 @@ struct Targets {
     by_key: HashMap<(u32, bool, [u32; 6]), u32>,
     in_slot: [Vec<Option<(u32, bool, [u32; 6])>>; 2],
     next: [u32; 2],
+    null_made: bool,
 }
 
+/// Slots of each ring (the render target heap has one more: the null view).
 const RING: u32 = 4096;
 
 // SAFETY: descriptor heaps are free-threaded; the maps are under the lock.
@@ -276,7 +278,7 @@ fn targets() -> Option<&'static Mutex<Targets>> {
             // SAFETY: plain creation.
             unsafe {
                 device
-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: RING, ..Default::default() })
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: RING + 1, ..Default::default() })
                     .ok()
             }
         };
@@ -296,12 +298,31 @@ fn targets() -> Option<&'static Mutex<Targets>> {
             by_key: HashMap::new(),
             in_slot: [vec![None; RING as usize], vec![None; RING as usize]],
             next: [0; 2],
+            null_made: false,
         }))
     })
     .as_ref()
 }
 
 impl Targets {
+    /// The null render target view (the last slot, made once).
+    fn null(&mut self) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        // SAFETY: a plain query.
+        let mut at = unsafe { self.rtv.GetCPUDescriptorHandleForHeapStart() };
+        at.ptr += RING as usize * self.rtv_step;
+        if !self.null_made {
+            self.null_made = true;
+            let d = D3D12_RENDER_TARGET_VIEW_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            // SAFETY: our slot; a null view with a description.
+            unsafe { crate::host::host().device.CreateRenderTargetView(None, Some(&d), at) };
+        }
+        at
+    }
+
     /// The view of `texture` described by `desc` (`depth`: a depth view).
     fn view(&mut self, texture: &HostTexture, depth: bool, desc: [u32; 6]) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         let key = (texture.serial, depth, desc);
@@ -580,20 +601,24 @@ impl Recorder {
         let mut view_heap = None;
         let mut sampler_heap = None;
         let mut strides = None;
+        let mut missing = false;
         for &start in &self.t.heaps {
             let Some((_, _, sampler)) = crate::descriptor::heap_of(start) else { continue };
-            if let Some((heap, s)) = crate::descriptor::host_heap(start as usize) {
-                if sampler {
-                    sampler_heap = Some(heap);
-                } else {
+            match crate::descriptor::host_heap(start as usize) {
+                Some((heap, _)) if sampler => sampler_heap = Some(heap),
+                Some((heap, s)) => {
                     view_heap = Some(heap);
                     strides = s;
                 }
+                // Not made yet (2.6 makes it at its first sync): shaders
+                // would index a heap of one slot.
+                None => missing = true,
             }
         }
+        // A one-slot heap only where the title set none of that kind.
         let view_heap = view_heap.or_else(|| fallback(false));
         let sampler_heap = sampler_heap.or_else(|| fallback(true));
-        let (Some(view_heap), Some(sampler_heap)) = (view_heap, sampler_heap) else {
+        let (false, Some(view_heap), Some(sampler_heap)) = (missing, view_heap, sampler_heap) else {
             count(C::NoHeap, 1);
             once!("translate: no host heap to bind: the draw is left out");
             return None;
@@ -721,9 +746,13 @@ impl Recorder {
                     let table = *table;
                     for u in group.entries.iter().filter(|u| u.kind == victory_shader::ResourceType::Uav) {
                         let handle = table + u64::from(u.table_offset_dwords) * 4;
-                        if let Some((address, bytes, true)) = crate::descriptor::buffer_view(handle) {
+                        // (A view of memory the mirror does not hold is null:
+                        // nothing is written there.)
+                        if let Some((address, bytes, true)) = crate::descriptor::buffer_view(handle)
+                            && let Some(r) = crate::memory::locate_clipped(address, bytes)
+                        {
                             count(C::TableUavs, 1);
-                            self.writes(address, bytes);
+                            self.writes(address, r.len);
                         }
                     }
                 }
@@ -874,12 +903,18 @@ impl Recorder {
         };
         let records = self.t.targets.clone();
         let depth = self.t.depth;
-        let mut found: Vec<(Arc<HostTexture>, [u32; 6])> = Vec::new();
+        // A target slot without a texture keeps its place with a null
+        // view (left out, the next target would move into it).
+        let mut found: Vec<Option<(Arc<HostTexture>, [u32; 6])>> = Vec::new();
         for r in &records {
-            if let Some(t) = (r.resource != 0).then(|| self.texture(r.resource)).flatten() {
+            let t = (r.resource != 0).then(|| self.texture(r.resource)).flatten();
+            found.push(t.map(|t| {
                 let d = target_desc(r, &t, false);
-                found.push((t, d));
-            }
+                (t, d)
+            }));
+        }
+        while matches!(found.last(), Some(None)) {
+            found.pop();
         }
         let depth = depth.and_then(|r| {
             let t = (r.resource != 0).then(|| self.texture(r.resource)).flatten()?;
@@ -887,7 +922,7 @@ impl Recorder {
             Some((t, d))
         });
         use crate::texture::state::host::{DEPTH_READ, DEPTH_WRITE, RENDER_TARGET};
-        self.bound = found.iter().map(|(t, d)| (t.clone(), target_sub(d, false), RENDER_TARGET)).collect();
+        self.bound = found.iter().flatten().map(|(t, d)| (t.clone(), target_sub(d, false), RENDER_TARGET)).collect();
         if let Some((t, d)) = &depth {
             // A view that writes neither plane only tests.
             let state = if d[2] & 3 == 3 { DEPTH_READ } else { DEPTH_WRITE };
@@ -895,7 +930,11 @@ impl Recorder {
         }
         self.target_states(l);
         let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
-        let rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = found.iter().map(|(t, d)| c.view(t, false, *d)).collect();
+        let rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> =
+            found.iter().map(|f| match f {
+                Some((t, d)) => c.view(t, false, *d),
+                None => c.null(),
+            }).collect();
         let dsv = depth.as_ref().map(|(t, d)| c.view(t, true, *d));
         // SAFETY: an open list; the views were made under the lock, which is
         // held while the list copies them.
@@ -913,7 +952,13 @@ impl Recorder {
 
     /// The bound targets into target and depth states.
     fn target_states(&mut self, l: &ID3D12GraphicsCommandList) {
+        use crate::texture::state::host::DEPTH_READ;
         for (t, sub, state) in self.bound.clone() {
+            // A depth view that only tests keeps a state that also lets
+            // shaders read the texture (the title's barrier put it there).
+            if state == DEPTH_READ && self.rest.state(t.serial, t.state.load(Relaxed), sub) & DEPTH_READ != 0 {
+                continue;
+            }
             self.need(l, &t, sub, state);
         }
     }
@@ -1364,6 +1409,8 @@ impl Sink for Recorder {
             Err(e) => {
                 count(C::Failed, 1);
                 once!(%e, "translate: a host list did not close (a command in it was invalid): the piece runs nothing");
+                // Its card copies never run: nothing of them may land.
+                self.piece.clear();
                 None
             }
         };
