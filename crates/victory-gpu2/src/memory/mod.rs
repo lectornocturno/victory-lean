@@ -67,6 +67,7 @@ mod physical;
 #[cfg(windows)]
 pub mod readback;
 pub mod scatter;
+pub mod trace;
 #[cfg(windows)]
 mod safe;
 #[cfg(windows)]
@@ -457,6 +458,7 @@ pub(crate) fn watch() {
                 cursor: s.dir.cursor(),
                 card_tiles: s.card_tiles(),
                 both: instr::on().then(|| s.both()),
+                ..instr::Gauges::default()
             })
         },
         || SPINE.get().map_or_else(Vec::new, |s| s.card_windows()),

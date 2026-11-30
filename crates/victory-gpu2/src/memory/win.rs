@@ -179,6 +179,23 @@ pub(crate) fn install() {
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         let ours = super::safe::failing_exit(r.ExceptionAddress as usize);
+        // Diagnostics (2.8b): an access violation that is not ours goes on
+        // to whoever handles it; the first two a process show the last
+        // stores of landings (`trace`), marked where one holds the fault's
+        // address or a register's value.
+        let pass = || {
+            static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS && SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+                // SAFETY: the context the system passes.
+                let c = unsafe { &*(*info).ContextRecord };
+                let fault = if r.NumberParameters >= 2 { r.ExceptionInformation[1] as u64 } else { 0 };
+                let near = [
+                    fault, c.Rip, c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rsp, c.Rbp, c.Rsi, c.Rdi, c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15,
+                ];
+                tracing::error!(target: "memory", "memory: access violation at {:#x} touching {fault:#x} (not ours; passed on)\n{}", r.ExceptionAddress as usize, super::trace::dump(&near));
+            }
+            EXCEPTION_CONTINUE_SEARCH
+        };
         let fail = |exit: usize| {
             // SAFETY: the context the system passes, to go on from.
             unsafe { (*(*info).ContextRecord).Rip = exit as u64 };
@@ -191,7 +208,7 @@ pub(crate) fn install() {
             // A read of ours that met memory not there: the copy fails.
             return match ours {
                 Some(exit) => fail(exit),
-                None => EXCEPTION_CONTINUE_SEARCH,
+                None => pass(),
             };
         }
         let at = r.ExceptionInformation[1];
@@ -209,7 +226,7 @@ pub(crate) fn install() {
         drop(p);
         match ours {
             Some(exit) => fail(exit),
-            None => EXCEPTION_CONTINUE_SEARCH,
+            None => pass(),
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();

@@ -313,6 +313,16 @@ impl Card {
         let rb_res = committed(device, D3D12_HEAP_TYPE_READBACK, rb_bytes, D3D12_RESOURCE_STATE_COPY_DEST)?;
         let rb_ptr = map(&rb_res)?;
         tracing::info!(mib = rb_bytes >> 20, "mirror: readback staging (PC memory; VICTORY_READBACK_MB)");
+        // One line of every card address range of ours (diagnostics: a
+        // fault address, or a root address in a breadcrumb, is checked
+        // against it).
+        // SAFETY: buffers.
+        let (ring_va, rb_va) = unsafe { (ring_res.GetGPUVirtualAddress(), rb_res.GetGPUVirtualAddress()) };
+        tracing::info!(
+            target: "memory",
+            "memory: card addresses: mirror_va {mirror_va:#x} capacity {capacity:#x} (to {:#x}) | ring_va {ring_va:#x} size {RING_BYTES:#x} cpu {ring_ptr:#x} | staging_va {rb_va:#x} size {rb_bytes:#x} cpu {rb_ptr:#x}",
+            mirror_va.saturating_add(capacity)
+        );
         let mut ts_heap: Option<ID3D12QueryHeap> = None;
         // SAFETY: valid description; out pointer.
         unsafe {

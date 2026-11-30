@@ -213,7 +213,12 @@ pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
                 ReadbackKind::CopyDest => super::harvest::Landed::CopyDest,
                 _ => super::harvest::Landed::Written,
             };
-            let l = super::spine().land_as(kind, dst, bytes, after.0, super::write_title);
+            let traced = if kind == super::harvest::Landed::CopyDest { super::trace::Kind::CopyDest } else { super::trace::Kind::Written };
+            let l = super::spine().land_traced(kind, dst, bytes, after.0, |a, b, whole| {
+                // (Diagnostics: the last stores of landings, `trace`.)
+                super::trace::note(a, b.len() as u64, traced, whole, after.0);
+                super::write_title(a, b);
+            });
             if l.no_sent + l.whole_undo != 0 {
                 use super::instr::{N, add};
                 add(N::RbWholeSkippedBytes, l.no_sent + l.whole_undo);
@@ -225,11 +230,13 @@ pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
         Some(From::Title(src)) => {
             let mut buf = vec![0u8; len as usize];
             super::read_title(src, &mut buf);
+            super::trace::note(dst, len, super::trace::Kind::CopyCpu, true, after.0);
             super::write_title(dst, &buf);
             len
         }
         None => return,
     };
+    super::instr::landed_entry(len, stored);
     BYTES.fetch_add(len, Ordering::Relaxed);
     STORED.fetch_add(stored, Ordering::Relaxed);
     super::instr::add(super::instr::N::RbStoredBytes, stored);

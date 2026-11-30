@@ -9,6 +9,10 @@
 //! sizes `both_*_mb` and the card tiles in view memory `card_view_*`). A
 //! second with nothing counted has no line.
 //!
+//! After the per-source groups: `rb_max_entry_bytes` and
+//! `rb_max_entry_stored_bytes`, the largest single readback entry landed
+//! since the last line and the most one entry stored (gauges).
+//!
 //! **The costly ones are behind `VICTORY_INSTR=1`** ([`on`], off by default):
 //! the gauges that walk every card tile (`both_*`, `card_view_*`,
 //! `card_windows`: left off the line without it), the per-harvest walk of
@@ -365,6 +369,22 @@ pub(crate) struct Gauges {
     pub cursor: u64,
     pub card_tiles: usize,
     pub both: Option<super::harvest::BothGauges>,
+    /// The largest single readback entry landed since the last line, and
+    /// the most one entry stored into title memory (bytes).
+    pub max_entry: u64,
+    pub max_entry_stored: u64,
+}
+
+static MAX_ENTRY: AtomicU64 = AtomicU64::new(0);
+static MAX_ENTRY_STORED: AtomicU64 = AtomicU64::new(0);
+
+/// A readback entry of `len` bytes landed and stored `stored` of them (for
+/// `rb_max_entry_bytes` and `rb_max_entry_stored_bytes`: the largest of each
+/// since the last line. A written entry stores only what differs from "last
+/// sent": one that stores most of a large range is worth a look).
+pub(crate) fn landed_entry(len: u64, stored: u64) {
+    MAX_ENTRY.fetch_max(len, Relaxed);
+    MAX_ENTRY_STORED.fetch_max(stored, Relaxed);
 }
 
 /// Whether the costly instruments run (`VICTORY_INSTR=1`; off by default,
@@ -548,6 +568,7 @@ fn shown(now: &Snapshot, before: &Snapshot, new_frames: u64, gauges: &Gauges, wi
             let _ = write!(s, " {} {}", SRC_NAMES[k], now.1[g][k].saturating_sub(before.1[g][k]));
         }
     }
+    let _ = write!(s, " | rb_max_entry_bytes {} rb_max_entry_stored_bytes {}", gauges.max_entry, gauges.max_entry_stored);
     if let Some(b) = &gauges.both {
         let _ = write!(
             s,
@@ -594,7 +615,8 @@ pub(crate) fn line(gauges: impl FnOnce() -> Gauges, card_windows: impl FnOnce() 
     let (before, frames_before, ticks) = last.take().unwrap_or((([0; COUNT], [[0; SOURCES]; GROUPS]), frames, 0));
     let moved = now != before;
     // (The gauges walk the card tiles: only for a line that will be shown.)
-    let g = if moved { gauges() } else { Gauges::default() };
+    let mut g = if moved { gauges() } else { Gauges::default() };
+    (g.max_entry, g.max_entry_stored) = (MAX_ENTRY.swap(0, Relaxed), MAX_ENTRY_STORED.swap(0, Relaxed));
     let w = (ticks % 5 == 4 && on()).then(card_windows);
     if let Some(l) = shown(&now, &before, frames.saturating_sub(frames_before), &g, w.as_deref()) {
         tracing::info!(target: "memory", "{l}");
@@ -676,6 +698,10 @@ mod tests {
         let l = shown(&now, &zero, 30, &g, None).unwrap();
         assert!(!l.contains("both_dirty_ever_mb") && !l.contains("card_windows"), "{l}");
         assert!(l.contains(" rb_carried 0 rb_carried_bytes 0 "), "{l}");
+        g.max_entry = 4096;
+        g.max_entry_stored = 12;
+        let l = shown(&now, &zero, 30, &g, None).unwrap();
+        assert!(l.ends_with("| rb_max_entry_bytes 4096 rb_max_entry_stored_bytes 12"), "{l}");
         let mut both = super::super::harvest::BothGauges { sets: [8_000_000, 4_000_000, 2_000_000, 1_000_000], ..Default::default() };
         (both.view_tiles, both.view_alias_tiles, both.view_alias_card_tiles) = (9, 5, 2);
         g.both = Some(both);

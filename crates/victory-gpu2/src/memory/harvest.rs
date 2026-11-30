@@ -644,6 +644,12 @@ impl Spine {
     /// in these bytes) is stored whole in those cases, as before: its range
     /// is the copy's own destination, which the copy overwrites anyway.
     pub fn land_as(&self, kind: Landed, at: u64, bytes: &[u8], after: u64, mut store: impl FnMut(u64, &[u8])) -> Landing {
+        self.land_traced(kind, at, bytes, after, |a, b, _| store(a, b))
+    }
+
+    /// [`land_as`](Self::land_as); `store` is also told whether the chunk is
+    /// stored whole (else: only what differed from "last sent").
+    pub fn land_traced(&self, kind: Landed, at: u64, bytes: &[u8], after: u64, mut store: impl FnMut(u64, &[u8], bool)) -> Landing {
         let mut out = Landing::default();
         self.landed_after.fetch_max(after, std::sync::atomic::Ordering::AcqRel);
         let mut c = self.card.lock().unwrap_or_else(|e| e.into_inner());
@@ -666,7 +672,7 @@ impl Spine {
                         match kind {
                             Landed::Written => out.whole_undo += len as u64,
                             Landed::CopyDest => {
-                                store(a, now);
+                                store(a, now, true);
                                 out.stored += len as u64;
                             }
                         }
@@ -695,7 +701,7 @@ impl Spine {
                                 continue;
                             }
                             let j = (i..y).find(|&k| later[k]).unwrap_or(y);
-                            store(a + i as u64, &now[i..j]);
+                            store(a + i as u64, &now[i..j], false);
                             sent[i..j].copy_from_slice(&now[i..j]);
                             out.stored += (j - i) as u64;
                             i = j;
@@ -705,7 +711,7 @@ impl Spine {
                 _ => match kind {
                     Landed::Written => out.no_sent += len as u64,
                     Landed::CopyDest => {
-                        store(a, now);
+                        store(a, now, true);
                         out.stored += len as u64;
                     }
                 },
