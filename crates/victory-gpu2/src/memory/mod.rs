@@ -440,7 +440,7 @@ pub(crate) fn watch() {
     // The instruments' line (2.8b), on this thread once a second.
     // (Never makes the spine: a line with no spine shows no gauges.)
     instr::line(
-        || SPINE.get().map_or((0, 0), |s| (s.dir.cursor(), s.card_tiles())),
+        || SPINE.get().map_or_else(instr::Gauges::default, |s| instr::Gauges { cursor: s.dir.cursor(), card_tiles: s.card_tiles(), both: s.both() }),
         || SPINE.get().map_or_else(Vec::new, |s| s.card_windows()),
     );
 }
@@ -577,6 +577,8 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     instr::add(instr::N::RbRanges, ranges.len() as u64);
     taken.ranges.clone_from(&ranges);
     let s = spine();
+    // (Instruments, the "both" set: what the ranges cover. Counts only.)
+    instr::readback(&s.readback_counts(&ranges));
     let mut entries = Vec::new();
     let mut of = Vec::new();
     for &(a, len) in &ranges {

@@ -230,6 +230,8 @@ pub(crate) struct Spine {
     /// Every landing to come belongs to a batch sent after this harvest
     /// epoch (landings come in send order): undo entries up to it are let go.
     landed_after: std::sync::atomic::AtomicU64,
+    /// Harvests done by this spine (the stamps of [`Both`]).
+    seq: std::sync::atomic::AtomicU64,
     /// Mirror tiles tracked ([`Spine::track`]) → how many ask (each carries
     /// the directory's tracked bit while any does).
     tracked: Mutex<HashMap<u64, u32>>,
@@ -259,6 +261,7 @@ impl Spine {
             in_flight: Mutex::new(super::narrow::InFlight::default()),
             join_gaps: std::env::var("VICTORY_SYNC_JOIN").is_ok_and(|v| v == "1"),
             landed_after: std::sync::atomic::AtomicU64::new(0),
+            seq: std::sync::atomic::AtomicU64::new(0),
             freeing: RwLock::new(()),
         }
     }
@@ -504,7 +507,7 @@ impl Spine {
                 continue;
             }
             match c.get_mut(&tile) {
-                Some(CardTile { sent: Some(sent), undo }) => {
+                Some(CardTile { sent: Some(sent), undo, .. }) => {
                     undo.retain(|u| u.epoch > after);
                     let sent = &mut sent[off..off + len];
                     if undo.iter().any(|u| u.whole) {
@@ -590,6 +593,96 @@ impl Spine {
         instr::windows(tiles.into_iter().filter_map(|t| self.dir.mirror_of(t)))
     }
 
+    /// Whether card tile `tile` shows a physical page, whether that page is
+    /// shown at two or more bound tiles, and whether two or more of those
+    /// are card tiles (`is_card`).
+    fn view_kind(&self, p: &Physical, tile: u64, is_card: impl Fn(u64) -> bool) -> (bool, bool, bool) {
+        let Some(page) = p.page_at(tile as usize) else { return (false, false, false) };
+        let (mut bound, mut cards) = (0, 0);
+        for &a in p.aliases(page) {
+            if self.bound_mirror(a as u64).is_some() {
+                bound += 1;
+                cards += u32::from(is_card(a as u64));
+            }
+        }
+        (true, bound >= 2, bound >= 2 && cards >= 2)
+    }
+
+    /// The "both" set's sizes and the card tiles in view memory (instruments;
+    /// once a second).
+    pub fn both(&self) -> BothGauges {
+        let now = self.seq.load(std::sync::atomic::Ordering::Relaxed) as u32;
+        let mut g = BothGauges::default();
+        let tiles: std::collections::HashSet<u64> = {
+            let c = self.card.lock().unwrap_or_else(|e| e.into_inner());
+            for ct in c.values() {
+                for k in 0..PARTS as usize {
+                    let (d, ch) = (ct.both.dirty[k], ct.both.changed[k]);
+                    for (i, hit) in [d != 0, ch != 0, within(d, now, RECENT), within(ch, now, RECENT)].into_iter().enumerate() {
+                        g.sets[i] += u64::from(hit) * PAGE;
+                    }
+                }
+            }
+            c.keys().copied().collect()
+        };
+        // (The card lock is let go first: a harvest takes the two in turn, never together.)
+        let p = self.physical();
+        for &t in &tiles {
+            let (view, alias, alias_card) = self.view_kind(&p, t, |a| tiles.contains(&a));
+            g.view_tiles += u64::from(view);
+            g.view_alias_tiles += u64::from(alias);
+            g.view_alias_card_tiles += u64::from(alias_card);
+        }
+        g
+    }
+
+    /// What the readback ranges `(address, bytes)` of a harvest cover of the
+    /// "both" set and of view memory (instruments; changes nothing).
+    pub fn readback_counts(&self, ranges: &[(u64, u64)]) -> ReadbackCounts {
+        let now = self.seq.load(std::sync::atomic::Ordering::Relaxed) as u32;
+        let mut n = ReadbackCounts::default();
+        // Card tiles the ranges touch, with the ranges' bytes on each.
+        let mut on: Vec<(u64, u64)> = Vec::new();
+        {
+            let c = self.card.lock().unwrap_or_else(|e| e.into_inner());
+            for &(at, len) in ranges {
+                n.decl += len;
+                let end = at.saturating_add(len);
+                let mut a = at;
+                while a < end {
+                    let tile = a / TILE * TILE;
+                    let to = (tile + TILE).min(end);
+                    if let Some(ct) = c.get(&tile) {
+                        on.push((tile, to - a));
+                        let mut x = a;
+                        while x < to {
+                            let k = ((x - tile) / PAGE) as usize;
+                            let y = (tile + (k as u64 + 1) * PAGE).min(to);
+                            let (d, ch) = (ct.both.dirty[k], ct.both.changed[k]);
+                            n.dirty_ever += u64::from(d != 0) * (y - x);
+                            n.changed_ever += u64::from(ch != 0) * (y - x);
+                            n.changed_recent += u64::from(within(ch, now, RECENT)) * (y - x);
+                            for (i, w) in DIRTY_WINDOWS.into_iter().enumerate() {
+                                n.dirty_within[i] += u64::from(within(d, now, w)) * (y - x);
+                            }
+                            x = y;
+                        }
+                    }
+                    a = to;
+                }
+            }
+        }
+        if !on.is_empty() {
+            let p = self.physical();
+            for (tile, bytes) in on {
+                let (view, alias, _) = self.view_kind(&p, tile, |_| false);
+                n.view += u64::from(view) * bytes;
+                n.view_alias += u64::from(alias) * bytes;
+            }
+        }
+        n
+    }
+
     /// The mirror place of title tile `tile` if it is bound.
     fn bound_mirror(&self, tile: u64) -> Option<u64> {
         let m = self.dir.mirror_of(tile)?;
@@ -613,6 +706,8 @@ impl Spine {
         mut room: impl FnMut() -> bool,
     ) -> Plan {
         let _reads = self.freeing.read().unwrap_or_else(|e| e.into_inner());
+        // (Instruments: this harvest's stamp for the "both" set.)
+        let seq = (self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1) as u32;
         // Once `room` says no, the ring stays full for this harvest: every
         // later tile that does not fit is put back at once. (Before, each one
         // asked again, and the caller slept a millisecond per ask: with tens
@@ -696,10 +791,14 @@ impl Spine {
         let mut whole_forced = 0u64;
         let mut counts = instr::PlanCounts::default();
         let mut forced_by: HashMap<u64, u32> = HashMap::new();
+        // (Instruments: the parts the title dirtied of tiles that are forced too.)
+        let mut title_parts: HashMap<u64, u16> = HashMap::new();
         for (t, why) in std::mem::take(&mut *self.forced.lock().unwrap_or_else(|e| e.into_inner())) {
             if self.watched(t) {
                 whole_forced += 1;
-                tiles.insert(t, WHOLE);
+                if let Some(m) = tiles.insert(t, WHOLE) {
+                    title_parts.insert(t, m);
+                }
                 checked.insert(t);
                 forced_by.insert(t, why);
                 for (k, n) in counts.forced_taken.iter_mut().enumerate() {
@@ -765,7 +864,7 @@ impl Spine {
                 continue;
             }
             match card.get_mut(&tile) {
-                Some(CardTile { sent: Some(sent), undo }) => {
+                Some(CardTile { sent: Some(sent), undo, both }) => {
                     plan.diffed += 1;
                     // (Instruments: how the tile came here.)
                     let origin = match forced_by.get(&tile) {
@@ -787,6 +886,19 @@ impl Spine {
                         os.read(tile as usize + from, &mut scratch[from..to], checked.contains(&tile));
                     }
                     let mut runs = changed(&scratch, sent, mask);
+                    // (Instruments, the "both" set: parts the title dirtied,
+                    // parts with a changed byte.)
+                    let by_title = if forced_by.contains_key(&tile) { title_parts.get(&tile).copied().unwrap_or(0) } else { mask };
+                    for (k, d) in both.dirty.iter_mut().enumerate() {
+                        if by_title & (1 << k) != 0 {
+                            *d = seq;
+                        }
+                    }
+                    for &(a, b) in &runs {
+                        for at in &mut both.changed[a / PAGE as usize..=(b - 1) / PAGE as usize] {
+                            *at = seq;
+                        }
+                    }
                     if self.join_gaps && !busy.contains(&tile) {
                         runs = join(&runs, mask);
                     }
@@ -964,7 +1076,66 @@ pub(crate) fn join(runs: &[(usize, usize)], mask: u16) -> Vec<(usize, usize)> {
 struct CardTile {
     sent: Option<Box<[u8]>>,
     undo: Vec<Undo>,
+    /// Instruments (2.8b, the "both" set): what the title did to its parts.
+    both: Both,
 }
+
+/// Per 4 KiB part of a card tile, the harvest (the spine's count of them,
+/// from 1; 0: never) that last found it **dirty** by the title's hand (write
+/// watching, or a view guard, which reports all 16 parts; a forced tile's
+/// parts do not count unless the title dirtied them too) and that last found
+/// a **changed** byte in it (the diff against "last sent", however the tile
+/// came to the harvest). Kept from the tile's first diff on, through a
+/// dropped "last sent". Counted only (`Spine::both`, `Spine::readback_counts`).
+#[derive(Default)]
+struct Both {
+    dirty: [u32; PARTS as usize],
+    changed: [u32; PARTS as usize],
+}
+
+/// Harvests a part stays "recent" after it was last dirty or changed.
+pub(crate) const RECENT: u32 = 300;
+
+/// Whether stamp `at` (a harvest count, 0: never) is within `window`
+/// harvests of `now`.
+fn within(at: u32, now: u32, window: u32) -> bool {
+    at != 0 && now.wrapping_sub(at) < window
+}
+
+/// Gauges of the "both" set and of card tiles in view memory (instruments).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BothGauges {
+    /// Bytes of the 4 KiB parts of card tiles that were ever dirty by the
+    /// title, ever changed, dirty within [`RECENT`] harvests, changed within.
+    pub sets: [u64; 4],
+    /// Card tiles that show a physical page (view memory); of them, those
+    /// whose page is shown at two or more **bound** tiles; of those, where
+    /// two or more of the bound tiles are card tiles.
+    pub view_tiles: u64,
+    pub view_alias_tiles: u64,
+    pub view_alias_card_tiles: u64,
+}
+
+/// What a harvest's readback ranges cover (instruments), in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReadbackCounts {
+    /// The ranges' bytes.
+    pub decl: u64,
+    /// Of them, bytes in parts of card tiles the title ever dirtied, ever
+    /// changed, changed within [`RECENT`] harvests.
+    pub dirty_ever: u64,
+    pub changed_ever: u64,
+    pub changed_recent: u64,
+    /// In parts dirty within the last 60, 300 ([`RECENT`]) and 1500 harvests.
+    pub dirty_within: [u64; 3],
+    /// On card tiles in view memory; on those whose page is shown at two or
+    /// more bound tiles.
+    pub view: u64,
+    pub view_alias: u64,
+}
+
+/// The windows of [`ReadbackCounts::dirty_within`], in harvests.
+pub(crate) const DIRTY_WINDOWS: [u32; 3] = [60, RECENT, 1500];
 
 /// A harvest (`epoch`) changed "last sent" at `at`: the bytes before. `whole`:
 /// the tile went up whole with no "last sent" before.
@@ -1153,6 +1324,84 @@ pub(crate) mod tests {
         assert_eq!((p.counts.scatter_dwords, p.counts.scatter_bytes), (1 + 5 + 1, 24));
         assert_eq!(p.counts.forced_diffed[Src::Other as usize], 1);
         assert_eq!(p.counts.ring_full, 0);
+    }
+
+    /// 2.8b, the "both" set: parts the title dirtied and parts the diff
+    /// found changed, ever and lately, and what readback ranges cover of them.
+    #[test]
+    fn the_both_set_keeps_what_the_title_dirtied_and_changed() {
+        let (s, mut os, ring, mut mem) = setup();
+        let at = 0x100_0000u64;
+        s.dir.add(at, 2 * TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 2);
+        s.card_writes(at, 2 * TILE);
+        s.harvest(1, &mut os, &ring, &mut mem, || false);
+        assert_eq!(s.both().sets, [0; 4], "the first whole send counts nothing");
+        // Part 1 written with a new value; part 3 with the value it held.
+        os.write(at + 5000, &[1]);
+        os.write(at + 3 * PAGE + 7, &[0]);
+        s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert_eq!(s.both().sets, [2 * PAGE, PAGE, 2 * PAGE, PAGE]);
+        // A forced tile whose bytes changed with no write seen: changed, not dirty.
+        os.mem.entry(at + TILE).or_insert_with(|| vec![0; TILE as usize])[9] = 4;
+        s.force(at + TILE, 1, Src::Other);
+        s.harvest(3, &mut os, &ring, &mut mem, || false);
+        assert_eq!(s.both().sets, [2 * PAGE, 2 * PAGE, 2 * PAGE, 2 * PAGE]);
+        // A forced tile the title also wrote: the parts it wrote are dirty.
+        os.write(at + TILE + 2 * PAGE, &[0]);
+        s.force(at + TILE, 1, Src::Other);
+        s.harvest(4, &mut os, &ring, &mut mem, || false);
+        assert_eq!(s.both().sets[0], 3 * PAGE);
+        // Ranges: 100 bytes at the end of part 0 (never dirty) and 100 of part 1; all of part 3;
+        // 50 bytes of the other tile's part 0 (changed only); memory that is no card tile.
+        let n = s.readback_counts(&[(at + PAGE - 100, 200), (at + 3 * PAGE, PAGE), (at + TILE, 50), (0x900_0000, 64)]);
+        assert_eq!(n.decl, 200 + PAGE + 50 + 64);
+        assert_eq!((n.dirty_ever, n.changed_ever, n.changed_recent), (100 + PAGE, 100 + 50, 100 + 50));
+        assert_eq!(n.dirty_within, [100 + PAGE; 3]);
+        assert_eq!((n.view, n.view_alias), (0, 0));
+        // 70 harvests on: outside the 60 window; 300 on: recent no more, ever still.
+        for e in 5..75 {
+            s.harvest(e, &mut os, &ring, &mut mem, || false);
+        }
+        assert_eq!(s.readback_counts(&[(at + PAGE, PAGE)]).dirty_within, [0, PAGE, PAGE]);
+        for e in 75..305 {
+            s.harvest(e, &mut os, &ring, &mut mem, || false);
+        }
+        assert_eq!(s.both().sets, [3 * PAGE, 2 * PAGE, 0, 0]);
+        let n = s.readback_counts(&[(at + PAGE, PAGE)]);
+        assert_eq!((n.dirty_within, n.changed_recent, n.changed_ever), ([0, 0, PAGE], 0, PAGE));
+    }
+
+    /// 2.8b: card tiles in view memory, those with bound aliases, and a view
+    /// guard's fault as all 16 parts dirty.
+    #[test]
+    fn the_both_set_knows_view_tiles_and_their_bound_aliases() {
+        let (s, mut os, ring, mut mem) = setup();
+        let base = 0x200_0000u64;
+        s.dir.add(base, 4 * TILE, RegionKind::Pool).unwrap();
+        // Tiles 0, 1 and 2 bound; tiles 0, 2 and 3 show one page, tile 1 another alone.
+        s.dir.bind_mark(0, 3);
+        {
+            let mut p = s.physical();
+            p.view(base as usize, TILE as usize, 5, 0);
+            p.view((base + TILE) as usize, TILE as usize, 5, TILE);
+            p.view((base + 2 * TILE) as usize, 2 * TILE as usize, 5, 0);
+        }
+        s.card_writes(base, 2 * TILE);
+        let g = s.both();
+        assert_eq!((g.view_tiles, g.view_alias_tiles, g.view_alias_card_tiles), (2, 1, 0), "tile 0 has one bound alias, no card tile");
+        s.card_writes(base + 2 * TILE, TILE);
+        let g = s.both();
+        assert_eq!((g.view_tiles, g.view_alias_tiles, g.view_alias_card_tiles), (3, 2, 2));
+        let n = s.readback_counts(&[(base + 10, 20), (base + TILE, 30)]);
+        assert_eq!((n.decl, n.view, n.view_alias), (50, 50, 20));
+        // The views' first harvest (whole sends), then a write fault on tile 0's page.
+        s.harvest(1, &mut os, &ring, &mut mem, || false);
+        os.write(base, &[1]);
+        os.write(base + 2 * TILE, &[1]);
+        assert!(s.physical().write_fault(base as usize, &mut os));
+        s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert_eq!(s.both().sets, [2 * TILE, 2 * PAGE, 2 * TILE, 2 * PAGE], "both aliases: 16 parts dirty, one changed");
     }
 
     #[test]
