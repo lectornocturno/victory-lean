@@ -53,51 +53,70 @@ pub fn increment(kind: u32) -> Option<u32> {
 }
 
 /// A set of a heap's slots, a bit each, without a lock (forked from the old
-/// core's `descriptor/host.rs` `Slots`).
-pub(crate) struct Slots(Box<[AtomicU64]>, AtomicU64);
+/// core's `descriptor/host.rs` `Slots`), with a summary bit per word and a
+/// count, so taking a few slots of a million walks some hundred words.
+pub(crate) struct Slots {
+    bits: Box<[AtomicU64]>,
+    /// Bit `w` of word `w / 64`: word `w` of `bits` may be non-zero.
+    summary: Box<[AtomicU64]>,
+    count: AtomicU64,
+}
 
 impl Slots {
     pub fn new(count: usize) -> Self {
-        Slots((0..count.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(), AtomicU64::new(0))
+        let words = count.div_ceil(64);
+        Slots {
+            bits: (0..words).map(|_| AtomicU64::new(0)).collect(),
+            summary: (0..words.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            count: AtomicU64::new(0),
+        }
     }
 
     pub fn put(&self, slot: u32) {
-        if let Some(bits) = self.0.get(slot as usize / 64) {
+        let w = slot as usize / 64;
+        if let Some(bits) = self.bits.get(w) {
             if bits.fetch_or(1 << (slot % 64), Ordering::AcqRel) & 1 << (slot % 64) == 0 {
-                self.1.fetch_add(1, Ordering::AcqRel);
+                self.count.fetch_add(1, Ordering::AcqRel);
             }
+            // After the bit: a taker that clears the summary bit first finds
+            // the word's bit on its walk, or sees this summary bit next time.
+            self.summary[w / 64].fetch_or(1 << (w % 64), Ordering::AcqRel);
         }
     }
 
     /// How many are in (without a walk).
     pub fn len(&self) -> u64 {
-        self.1.load(Ordering::Acquire)
+        self.count.load(Ordering::Acquire)
     }
 
     pub fn remove(&self, slot: u32) {
-        if let Some(bits) = self.0.get(slot as usize / 64) {
-            if bits.fetch_and(!(1 << (slot % 64)), Ordering::AcqRel) & 1 << (slot % 64) != 0 {
-                self.1.fetch_sub(1, Ordering::AcqRel);
-            }
+        if let Some(bits) = self.bits.get(slot as usize / 64)
+            && bits.fetch_and(!(1 << (slot % 64)), Ordering::AcqRel) & 1 << (slot % 64) != 0
+        {
+            self.count.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
     pub fn contains(&self, slot: u32) -> bool {
-        self.0.get(slot as usize / 64).is_some_and(|b| b.load(Ordering::Acquire) & 1 << (slot % 64) != 0)
+        self.bits.get(slot as usize / 64).is_some_and(|b| b.load(Ordering::Acquire) & 1 << (slot % 64) != 0)
     }
 
     /// All of them, in order, and none is left.
     pub fn take(&self) -> Vec<u32> {
         let mut out = Vec::new();
-        // (No walk of a million slots when none are in: a sync runs at every
-        // harvest, a few hundred a frame in the house.)
         if self.len() == 0 {
             return out;
         }
-        for (n, bits) in self.0.iter().enumerate() {
-            if bits.load(Ordering::Acquire) != 0 {
-                let mut b = bits.swap(0, Ordering::AcqRel);
-                self.1.fetch_sub(u64::from(b.count_ones()), Ordering::AcqRel);
+        for (s, summary) in self.summary.iter().enumerate() {
+            if summary.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let mut words = summary.swap(0, Ordering::AcqRel);
+            while words != 0 {
+                let n = s * 64 + words.trailing_zeros() as usize;
+                words &= words - 1;
+                let mut b = self.bits[n].swap(0, Ordering::AcqRel);
+                self.count.fetch_sub(u64::from(b.count_ones()), Ordering::AcqRel);
                 while b != 0 {
                     out.push(n as u32 * 64 + b.trailing_zeros());
                     b &= b - 1;
@@ -110,7 +129,7 @@ impl Slots {
     /// All of them, in order (left in).
     pub fn all(&self) -> Vec<u32> {
         let mut out = Vec::new();
-        for (n, bits) in self.0.iter().enumerate() {
+        for (n, bits) in self.bits.iter().enumerate() {
             let mut b = bits.load(Ordering::Acquire);
             while b != 0 {
                 out.push(n as u32 * 64 + b.trailing_zeros());
@@ -493,6 +512,8 @@ mod tests {
         }
         s.remove(64);
         s.remove(64);
+        s.put(130);
+        s.remove(130);
         assert_eq!(s.len(), 2);
         assert_eq!(s.all(), vec![3, 199]);
         assert_eq!(s.take(), vec![3, 199]);
