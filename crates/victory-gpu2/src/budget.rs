@@ -1,0 +1,248 @@
+//! The budget line: one log line per second from the new core with the
+//! design invariants and the budgets of `docs/PHASE2-PLAN.md` section 1
+//! (mandate items 1 and 2). Every counter is on every line, 0 or not, so a
+//! counter that never moves is seen to read 0 rather than be missing.
+//!
+//! The line (target `budget`, level info):
+//!
+//! ```text
+//! new core budget: t 12 s, frames 30 (+30) | per frame: submit_ms 0.00 title_wait_ms 0.00 card_ms 0.00
+//!   page_copy_mb 0.0 page_copy_ms 0.00 heap_sync_slots 0 heap_sync_ms 0.00 | invariants (since start):
+//!   per_draw_objects 0 deferred_steps 0 submit_other_ms 0.00 find_passes 0 copyback_bytes 0 sync_points 0
+//!   | missing_calls 0 pace_wait_ms 0.00
+//! ```
+//!
+//! (one line in the log; wrapped here). Budgets are per frame over the last
+//! second (the interval's total divided by the frames presented in it, or
+//! the total itself when none was); invariants are totals since the start
+//! and must read 0 at every session's exit.
+//!
+//! Who counts what (the session that owns the code adds to its counters;
+//! a counter nobody feeds yet reads 0, which is what the invariants want
+//! and says nothing about the budgets):
+//!
+//! | Counter | Kind | Fed by |
+//! |---|---|---|
+//! | `SubmitNs` | budget | the submit thread, around order, gates, stitch, send (2.3) |
+//! | `TitleWaitNs` | budget | title waits on fences and memory values *beyond card completion* (2.3) |
+//! | `CardNs` | budget | timestamps around our own card work: copies, stitch, passes (2.3/2.4) |
+//! | `PageCopyBytes`, `PageCopyNs` | budget | the dirty harvest and sync list (2.4) |
+//! | `HeapSyncSlots`, `HeapSyncNs` | budget | the descriptor diff worker (2.6) |
+//! | `PerDrawObjects` | invariant | any host object or descriptor made while translating a draw (2.5-2.8) |
+//! | `DeferredSteps` | invariant | a CPU step moved from a draw to submission (2.8) |
+//! | `SubmitOtherNs` | invariant | submit-thread time that is not order, gates, stitch or send (2.3) |
+//! | `FindPasses` | invariant | card passes that only find changes, hash or compare (none may exist) |
+//! | `CopybackBytes` | invariant | shader writes copied back outside the readback list (2.4) |
+//! | `SyncPoints` | invariant | waits on the card inside a frame that we added (2.3) |
+//!
+//! Plus two for reading the line: calls of methods not written yet
+//! (`object::MISSING_CALLS`) and the frame pacing's sleeps (`PaceWaitNs`, not
+//! a wait on us).
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+/// Every counter of the line, in its order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Counter {
+    // Budgets (per frame).
+    SubmitNs,
+    TitleWaitNs,
+    CardNs,
+    PageCopyBytes,
+    PageCopyNs,
+    HeapSyncSlots,
+    HeapSyncNs,
+    // Invariants (since the start; must read 0).
+    PerDrawObjects,
+    DeferredSteps,
+    SubmitOtherNs,
+    FindPasses,
+    CopybackBytes,
+    SyncPoints,
+    // For reading the line.
+    PaceWaitNs,
+}
+
+const COUNT: usize = Counter::PaceWaitNs as usize + 1;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Budget,
+    Invariant,
+    Info,
+}
+
+/// How a counter is shown: its name on the line, its kind and its unit.
+#[derive(Clone, Copy)]
+enum Unit {
+    /// Nanoseconds, shown as milliseconds (`_ms`).
+    Ns,
+    /// Bytes, shown as megabytes (`_mb`) or as bytes.
+    Mb,
+    Bytes,
+    /// A plain count.
+    N,
+}
+
+const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
+    (Counter::SubmitNs, "submit_ms", Kind::Budget, Unit::Ns),
+    (Counter::TitleWaitNs, "title_wait_ms", Kind::Budget, Unit::Ns),
+    (Counter::CardNs, "card_ms", Kind::Budget, Unit::Ns),
+    (Counter::PageCopyBytes, "page_copy_mb", Kind::Budget, Unit::Mb),
+    (Counter::PageCopyNs, "page_copy_ms", Kind::Budget, Unit::Ns),
+    (Counter::HeapSyncSlots, "heap_sync_slots", Kind::Budget, Unit::N),
+    (Counter::HeapSyncNs, "heap_sync_ms", Kind::Budget, Unit::Ns),
+    (Counter::PerDrawObjects, "per_draw_objects", Kind::Invariant, Unit::N),
+    (Counter::DeferredSteps, "deferred_steps", Kind::Invariant, Unit::N),
+    (Counter::SubmitOtherNs, "submit_other_ms", Kind::Invariant, Unit::Ns),
+    (Counter::FindPasses, "find_passes", Kind::Invariant, Unit::N),
+    (Counter::CopybackBytes, "copyback_bytes", Kind::Invariant, Unit::Bytes),
+    (Counter::SyncPoints, "sync_points", Kind::Invariant, Unit::N),
+    (Counter::PaceWaitNs, "pace_wait_ms", Kind::Info, Unit::Ns),
+];
+const _: () = {
+    let mut i = 0;
+    while i < COUNT {
+        assert!(SHOWN[i].0 as usize == i, "SHOWN is in Counter order");
+        i += 1;
+    }
+};
+
+static TOTALS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+
+/// Adds `n` to `counter`. Cheap (one relaxed add): call it where the work is.
+#[inline]
+pub fn add(counter: Counter, n: u64) {
+    TOTALS[counter as usize].fetch_add(n, Relaxed);
+}
+
+/// Adds the time since `since` to a nanosecond counter.
+#[inline]
+pub fn add_since(counter: Counter, since: Instant) {
+    add(counter, since.elapsed().as_nanos() as u64);
+}
+
+/// Times a scope into a nanosecond counter: `let _t = budget::timed(Counter::SubmitNs);`.
+pub fn timed(counter: Counter) -> Timed {
+    Timed(counter, Instant::now())
+}
+
+/// See [`timed`].
+pub struct Timed(Counter, Instant);
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        add_since(self.0, self.1);
+    }
+}
+
+/// A frame pacing sleep (`frame::wait`): not a wait on us, shown for reading.
+pub(crate) fn add_pace_wait(d: Duration) {
+    add(Counter::PaceWaitNs, d.as_nanos() as u64);
+}
+
+/// The value of `counter` since the start.
+pub fn total(counter: Counter) -> u64 {
+    TOTALS[counter as usize].load(Relaxed)
+}
+
+/// What the line shows for one interval, given the totals now and at the
+/// interval's start, the frames in it and the seconds since the start.
+fn line(now: &[u64; COUNT], before: &[u64; COUNT], frames: u64, new_frames: u64, secs: u64, missing: u64) -> String {
+    use std::fmt::Write as _;
+    let mut s = format!("new core budget: t {secs} s, frames {frames} (+{new_frames}) | per frame:");
+    let per = new_frames.max(1) as f64;
+    let shown = |s: &mut String, name: &str, unit: Unit, v: f64| {
+        let _ = match unit {
+            Unit::Ns => write!(s, " {name} {:.2}", v / 1e6),
+            Unit::Mb => write!(s, " {name} {:.1}", v / 1e6),
+            Unit::Bytes | Unit::N => write!(s, " {name} {v:.0}"),
+        };
+    };
+    for &(c, name, kind, unit) in &SHOWN {
+        if kind == Kind::Budget {
+            let i = c as usize;
+            shown(&mut s, name, unit, now[i].saturating_sub(before[i]) as f64 / per);
+        }
+    }
+    s.push_str(" | invariants (since start):");
+    for &(c, name, kind, unit) in &SHOWN {
+        if kind == Kind::Invariant {
+            shown(&mut s, name, unit, now[c as usize] as f64);
+        }
+    }
+    let _ = write!(s, " | missing_calls {missing}");
+    for &(c, name, kind, unit) in &SHOWN {
+        if kind == Kind::Info {
+            let i = c as usize;
+            shown(&mut s, name, unit, now[i].saturating_sub(before[i]) as f64 / per);
+        }
+    }
+    s
+}
+
+fn snapshot() -> [u64; COUNT] {
+    std::array::from_fn(|i| TOTALS[i].load(Relaxed))
+}
+
+/// Starts the line (once; device creation calls it): a thread that logs it
+/// every second for the life of the process.
+pub(crate) fn start() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let began = Instant::now();
+        let spawned = std::thread::Builder::new().name("victory-budget".into()).spawn(move || {
+            let mut before = snapshot();
+            let mut frames_before = crate::frame::current();
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let now = snapshot();
+                let frames = crate::frame::current();
+                let missing = crate::object::MISSING_CALLS.load(Relaxed);
+                tracing::info!(
+                    target: "budget",
+                    "{}",
+                    line(&now, &before, frames, frames.saturating_sub(frames_before), began.elapsed().as_secs(), missing)
+                );
+                (before, frames_before) = (now, frames);
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(%e, "new core: no budget line (thread not started)");
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every counter is on the line, zero or not, under its name.
+    #[test]
+    fn every_counter_is_on_the_line() {
+        let zero = [0; COUNT];
+        let l = line(&zero, &zero, 0, 0, 0, 0);
+        for (_, name, _, _) in SHOWN {
+            assert!(l.contains(&format!(" {name} ")), "{name} missing from {l}");
+        }
+        assert!(l.contains("missing_calls 0"));
+    }
+
+    /// Budgets are per frame over the interval; invariants are totals.
+    #[test]
+    fn budgets_per_frame_invariants_total() {
+        let mut now = [0; COUNT];
+        let mut before = [0; COUNT];
+        now[Counter::SubmitNs as usize] = 30_000_000;
+        before[Counter::SubmitNs as usize] = 0;
+        now[Counter::SyncPoints as usize] = 5;
+        before[Counter::SyncPoints as usize] = 4;
+        let l = line(&now, &before, 60, 10, 2, 0);
+        assert!(l.contains("submit_ms 3.00"), "{l}");
+        assert!(l.contains("sync_points 5"), "{l}");
+        assert!(l.contains("frames 60 (+10)"), "{l}");
+    }
+}

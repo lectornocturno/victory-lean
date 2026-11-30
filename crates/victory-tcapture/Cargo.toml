@@ -1,0 +1,13 @@
+[package]
+name = "victory-tcapture"
+description = "The title-side capture's format, method schema and reader, shared by both graphics cores and the player."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

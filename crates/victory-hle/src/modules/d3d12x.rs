@@ -4,8 +4,8 @@
 
 use std::ffi::c_void;
 
-use victory_gpu::device;
-use victory_gpu::object::{HRESULT, Iid, Object};
+use crate::gpu::device;
+use crate::gpu::object::{HRESULT, Iid, Object};
 
 use crate::{HleExport, HleModule};
 
@@ -17,11 +17,11 @@ extern "system" fn create_device(
     iid: *const Iid,
     out: *mut *const Object,
 ) -> HRESULT {
-    victory_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
-    victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
-    victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
+    crate::gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
+    crate::gpu::resource::use_page_mapper(super::xmem::map_alias);
+    crate::gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
     #[cfg(windows)]
-    victory_gpu::on_failure(host_gpu_failed);
+    crate::gpu::on_failure(host_gpu_failed);
     device::create(adapter, parameters, iid, out)
 }
 
@@ -42,7 +42,7 @@ fn host_gpu_failed(what: &str) -> ! {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     #[cfg(windows)]
     {
-        victory_gpu::shader_cache::precompile(container)
+        crate::gpu::shader_cache::precompile(container)
     }
     #[cfg(not(windows))]
     {
@@ -56,7 +56,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
     #[cfg(windows)]
     {
-        victory_gpu::shader_cache::precompile(container).map(|was_there| !was_there)
+        crate::gpu::shader_cache::precompile(container).map(|was_there| !was_there)
     }
     #[cfg(not(windows))]
     {
@@ -71,8 +71,8 @@ pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
 pub fn use_shader_cache(dir: std::path::PathBuf) {
     #[cfg(windows)]
     {
-        victory_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
-        victory_gpu::shader_cache::use_shader_cache(dir);
+        crate::gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
+        crate::gpu::shader_cache::use_shader_cache(dir);
     }
     #[cfg(not(windows))]
     let _ = dir;
@@ -85,24 +85,24 @@ pub(crate) fn module() -> HleModule {
         exports: vec![
             HleExport {
                 name: "D3D12ConfigureVirtualMemoryX",
-                address: victory_gpu::tap_export(0, device::configure_virtual_memory as *const () as usize),
+                address: crate::gpu::tap_export(0, device::configure_virtual_memory as *const () as usize),
             },
             HleExport {
                 name: "D3D12XboxCreateDevice",
-                address: victory_gpu::tap_export(1, create_device as *const () as usize),
+                address: crate::gpu::tap_export(1, create_device as *const () as usize),
             },
             HleExport {
                 name: "D3D12SerializeRootSignature",
-                address: victory_gpu::tap_export(2, victory_gpu::root::serialize as *const () as usize),
+                address: crate::gpu::tap_export(2, crate::gpu::root::serialize as *const () as usize),
             },
             HleExport {
                 name: "D3D12SerializeVersionedRootSignature",
-                address: victory_gpu::tap_export(3, victory_gpu::root::serialize_versioned as *const () as usize),
+                address: crate::gpu::tap_export(3, crate::gpu::root::serialize_versioned as *const () as usize),
             },
             // The AMD upscaler's (Series S).
             HleExport {
                 name: "D3D12CreateRootSignatureDeserializer",
-                address: victory_gpu::tap_export(4, victory_gpu::root::create_deserializer as *const () as usize),
+                address: crate::gpu::tap_export(4, crate::gpu::root::create_deserializer as *const () as usize),
             },
             // A data import: the title reads the id at this address.
             HleExport {

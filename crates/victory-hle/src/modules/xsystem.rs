@@ -1,6 +1,6 @@
 //! XSystem: the console's identity and sandbox, and how analytics describe
 //! the device. Fixed values: one offline retail console, the model the user
-//! chose ([`victory_gpu::console`]).
+//! chose ([`crate::gpu::console`]).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use super::xgameruntime::{
@@ -107,7 +107,7 @@ extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut Anal
         os: OS,
         hosting_os: OS,
         family: text("Xbox"),
-        form: text(victory_gpu::console::current().name()),
+        form: text(crate::gpu::console::current().name()),
     };
     // SAFETY: the caller passes room for the struct.
     unsafe { out.write(info) };
@@ -139,7 +139,7 @@ mod device_type {
 
     use std::ffi::c_void;
 
-    use victory_gpu::console::{self, Console};
+    use crate::gpu::console::{self, Console};
 
     use crate::modules::files::host;
     use crate::{HleModule, hle_export};

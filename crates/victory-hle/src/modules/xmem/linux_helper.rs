@@ -155,10 +155,10 @@ fn libc_einval() -> i64 {
     22
 }
 
-/// The helper's calls for `victory_gpu::native`, if the helper loads.
-pub(super) fn native_ops() -> Option<victory_gpu::native::Ops> {
+/// The helper's calls for `crate::gpu::native`, if the helper loads.
+pub(super) fn native_ops() -> Option<crate::gpu::native::Ops> {
     shared()?;
-    Some(victory_gpu::native::Ops { map: op_map, reserve: op_reserve, protect: op_protect, section_fd, close })
+    Some(crate::gpu::native::Ops { map: op_map, reserve: op_reserve, protect: op_protect, section_fd, close })
 }
 
 /// A unix fd of the section behind `handle` (owned by the caller: [`close`]).

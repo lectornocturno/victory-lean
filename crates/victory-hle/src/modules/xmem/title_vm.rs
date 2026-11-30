@@ -39,7 +39,7 @@ fn met(kind: usize) {
 }
 
 fn answer(address: *const c_void, out: *mut MEMORY_BASIC_INFORMATION, len: usize) -> Option<usize> {
-    let info = victory_gpu::native::query(address as usize)?;
+    let info = crate::gpu::native::query(address as usize)?;
     if out.is_null() || len < size_of::<MEMORY_BASIC_INFORMATION>() {
         return None; // the host says what is wrong
     }
@@ -81,7 +81,7 @@ pub extern "system" fn VirtualQueryEx(
 /// went, `super::title_virtual_free`).
 pub(super) fn virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     let at = address as usize;
-    if victory_gpu::native::query(at).is_some() {
+    if crate::gpu::native::query(at).is_some() {
         if kind & host::MEM_PRESERVE_PLACEHOLDER != 0 {
             let end = at.saturating_add(size);
             let viewed = {
@@ -119,12 +119,12 @@ pub(super) fn virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL
 /// reservation.
 fn forget(from: usize, to: usize) {
     let mut p = physical();
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = crate::gpu::title_memory_remapping();
     let hit: Vec<usize> = p.views.range(from..to).map(|(&a, _)| a).collect();
     for at in hit {
         let Some((size, slice)) = p.views.remove(&at) else { continue };
         shown_mut().forget(at, size, &slice);
-        victory_gpu::title_memory_unmapping(at, size);
+        crate::gpu::title_memory_unmapping(at, size);
     }
-    victory_gpu::native::released(from, to);
+    crate::gpu::native::released(from, to);
 }

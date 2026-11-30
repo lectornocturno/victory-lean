@@ -5,7 +5,7 @@
 
 mod census;
 mod inspect;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, feature = "diagnostics", not(feature = "core-new")))]
 mod replay;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod tplay;
@@ -151,7 +151,7 @@ enum Command {
         title_args: Vec<String>,
     },
     /// Run a captured frame's GPU work again (diagnostics builds).
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(all(windows, feature = "diagnostics", not(feature = "core-new")))]
     Replay(replay::Replay),
     /// Play a title-side capture (`VICTORY_TCAPTURE`) through the core
     /// (diagnostics builds; only `--dry` so far).
@@ -226,7 +226,7 @@ fn main() -> Result<()> {
             victory_hle::runtime::set_title_args(title_args);
             run::run(&exe, unimplemented, strict, execute, console)
         }
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(all(windows, feature = "diagnostics", not(feature = "core-new")))]
         Command::Replay(options) => replay::run(options),
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Tplay(options) => tplay::run(options),

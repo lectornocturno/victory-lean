@@ -129,7 +129,7 @@ fn last_error() -> HRESULT {
 
 // shortcut: screenshots fail as if capture were unavailable. Taking one needs
 // a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `victory_gpu::last_frame() ->
+// row pitch, bytes) on request, e.g. `crate::gpu::last_frame() ->
 // Option<Frame>`, copied from the back buffer after `PresentX`.
 extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
     tracing::info!("screenshot not taken");

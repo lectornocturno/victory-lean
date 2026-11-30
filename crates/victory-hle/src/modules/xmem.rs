@@ -57,7 +57,7 @@ pub(crate) fn on_wine() -> bool {
 /// (`mmap` of the section's file in place, about a microsecond) and not by
 /// Wine (a placeholder split, a view mapped and one unmapped, each through
 /// wineserver, whose cost grows with every view alive). Wine keeps seeing
-/// its placeholder there; `victory_gpu::native` answers questions about that
+/// its placeholder there; `crate::gpu::native` answers questions about that
 /// memory and changes its protection. Decided once for the whole run (views
 /// mapped one way cannot be taken over by the other mid-run); on Windows, or
 /// without the helper, Wine or the host maps them.
@@ -76,8 +76,8 @@ fn native_remap() -> bool {
         match ops {
             Some(ops) => {
                 tracing::info!("native remap: fault self-test passed (a write to a read-only native page reached our handler as a write and went on)");
-                victory_gpu::native::enable(ops);
-                victory_loader::set_memory_query(victory_gpu::native::query);
+                crate::gpu::native::enable(ops);
+                victory_loader::set_memory_query(crate::gpu::native::query);
                 tracing::info!("native remap on: pool views are mapped by the Linux helper");
                 true
             }
@@ -159,7 +159,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
-            victory_gpu::title_vm_reserved(base as usize, size, kind, asked, flags, false);
+            crate::gpu::title_vm_reserved(base as usize, size, kind, asked, flags, false);
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -176,7 +176,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if constrained {
         kind |= MEM_RESERVE;
         // The GPU side copies only the pages the title wrote since its last
-        // copy (`victory_gpu`, decision 0007); placeholders cannot be
+        // copy (`crate::gpu`, decision 0007); placeholders cannot be
         // watched (their physical-page views are copied whole).
         if kind & MEM_RESERVE_PLACEHOLDER == 0 {
             kind |= MEM_WRITE_WATCH;
@@ -223,14 +223,14 @@ pub extern "system" fn XMemVirtualAlloc(
         );
     }
     if !at.is_null() && !placeholder {
-        victory_gpu::title_memory_allocated(at as usize, size);
+        crate::gpu::title_memory_allocated(at as usize, size);
     }
     // A pool reservation: its views are mapped natively from now on.
     if placeholder && constrained && !at.is_null() && native_remap() {
-        victory_gpu::native::reserve(at as usize, size);
+        crate::gpu::native::reserve(at as usize, size);
     }
     note_protection(asked, kind, flags, at as usize, size);
-    victory_gpu::title_vm_reserved(at as usize, size, title_kind, asked, flags, constrained);
+    crate::gpu::title_vm_reserved(at as usize, size, title_kind, asked, flags, constrained);
     at
 }
 
@@ -281,7 +281,7 @@ pub extern "system" fn XMemVirtualQuery(
     unsafe {
         // Natively mapped pool memory: from our table (Wine sees its
         // placeholder there).
-        if let Some(answer) = victory_gpu::native::query(address as usize) {
+        if let Some(answer) = crate::gpu::native::query(address as usize) {
             (*out).host = answer;
         } else if VirtualQueryEx(process, address, out.cast(), size) == 0 {
             return 0;
@@ -416,7 +416,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         if attributes & ALLOC_32BIT != 0 {
             // What the GPU side keeps in place there goes first: the
             // whole reservation, region by region.
-            victory_gpu::title_memory_freeing(address as usize, reservation_bytes(address as usize));
+            crate::gpu::title_memory_freeing(address as usize, reservation_bytes(address as usize));
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -424,7 +424,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
         // The block may be given out again at once: nothing stays in
         // place over it.
-        victory_gpu::title_memory_freeing(user as usize, size - align);
+        crate::gpu::title_memory_freeing(user as usize, size - align);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -571,7 +571,7 @@ impl Drop for Section {
                 })
             };
         }
-        victory_gpu::title_memory_section_gone(self.handle as usize);
+        crate::gpu::title_memory_section_gone(self.handle as usize);
         // Native views keep the file alive on their own.
         if let Some(&Some(fd)) = self.fd.get() {
             linux_helper::close(fd);
@@ -757,7 +757,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    crate::gpu::title_memory_section(handle as usize, size as u64, on_wine());
     let section = Arc::new(Section {
         handle,
         pages: n,
@@ -1017,7 +1017,7 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
         return;
     }
     for (at, bytes) in shown_at(pages, offset, len) {
-        victory_gpu::kernel_will_write(at, bytes);
+        crate::gpu::kernel_will_write(at, bytes);
     }
 }
 
@@ -1068,8 +1068,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
-    // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
+    // into that gap (`crate::gpu::title_memory_remapping`).
+    let _changing = crate::gpu::title_memory_remapping();
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
         return address;
@@ -1134,14 +1134,14 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well,
 /// in place of what `to` shows; `from` 0 unmaps. The GPU's page-mapping
-/// copies (`victory_gpu`, queue `CopyPageMappingsBatchX`):
+/// copies (`crate::gpu`, queue `CopyPageMappingsBatchX`):
 /// the title maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = crate::gpu::title_memory_remapping();
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -1167,7 +1167,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
-    if victory_gpu::native::in_pool(base, len) {
+    if crate::gpu::native::in_pool(base, len) {
         if !show_native(base, len, &slice) {
             return false;
         }
@@ -1189,8 +1189,8 @@ fn show_native(base: usize, len: usize, slice: &Slice) -> bool {
     let Some(fd) = slice.section.unix_fd() else {
         return false;
     };
-    victory_gpu::native::note_file(slice.section.handle as usize, fd);
-    let ok = victory_gpu::native::map(base, len, fd, (slice.index * PAGE) as u64);
+    crate::gpu::native::note_file(slice.section.handle as usize, fd);
+    let ok = crate::gpu::native::map(base, len, fd, (slice.index * PAGE) as u64);
     if !ok {
         tracing::warn!(len, "mapping physical pages natively failed");
     }
@@ -1205,9 +1205,9 @@ fn note_view(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
     // the time the copies of them go.
     shown_mut().note(base, len, &slice);
     // New contents, read-write: the GPU side's copies no longer guard it.
-    victory_gpu::title_memory_remapped(base, len);
+    crate::gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
-    victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    crate::gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
     physical.views.insert(base, (len, slice));
 }
 
@@ -1354,15 +1354,15 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         shown_mut().forget(at, size, &slice);
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
-            victory_gpu::title_memory_splitting(at, size);
+            crate::gpu::title_memory_splitting(at, size);
         }
-        victory_gpu::title_memory_unmapping(at, size);
+        crate::gpu::title_memory_unmapping(at, size);
         // A native view ([`native_remap`]): only the part asked for becomes
         // reserved again; what stays of it stays mapped, with no gap, and is
         // noted again as views of its own.
-        if victory_gpu::native::is_native_view(at) {
+        if crate::gpu::native::is_native_view(at) {
             let (from, to) = (at.max(base), (at + size).min(end));
-            let ok = victory_gpu::native::unmap(at, size, from, to);
+            let ok = crate::gpu::native::unmap(at, size, from, to);
             if !ok {
                 // Still mapped as a whole: noted so again.
                 tracing::warn!(len = to - from, "unmapping physical pages natively failed");
@@ -1435,7 +1435,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-    let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let (gpu_optimal, standard) = crate::gpu::console::current().title_memory();
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
         title_used: counters.PagefileUsage,
@@ -1477,7 +1477,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     let Some(size) = size.checked_next_multiple_of(2 * MIB) else {
         return 0;
     };
-    let standard = victory_gpu::console::current().title_memory().1;
+    let standard = crate::gpu::console::current().title_memory().1;
     let moved = kind == TITLE_TO_SYSTEM
         && TRANSFERRED
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
@@ -1513,7 +1513,7 @@ pub fn player_reserve(at: usize, len: usize) -> bool {
         tracing::warn!(at = format_args!("{at:#x}"), len, error = %std::io::Error::last_os_error(), "player: title memory not reserved at its address");
         return false;
     }
-    victory_gpu::title_memory_allocated(at, len);
+    crate::gpu::title_memory_allocated(at, len);
     true
 }
 
@@ -1539,9 +1539,9 @@ pub fn player_pool(at: usize, len: usize, raw: bool) -> bool {
         return false;
     }
     if raw {
-        victory_gpu::title_memory_allocated(at, len);
+        crate::gpu::title_memory_allocated(at, len);
     } else if native_remap() {
-        victory_gpu::native::reserve(at, len);
+        crate::gpu::native::reserve(at, len);
     }
     true
 }
@@ -1550,15 +1550,15 @@ pub fn player_pool(at: usize, len: usize, raw: bool) -> bool {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
-    victory_gpu::title_vm_released(address as usize, size, kind);
+    crate::gpu::title_vm_released(address as usize, size, kind);
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
-        victory_gpu::title_memory_freed(address as usize, size);
+        crate::gpu::title_memory_freed(address as usize, size);
     }
     title_vm::virtual_free(address, size, kind)
 }
 
-/// The title-side capture's freezer ([`victory_gpu::TitleFreezer`]).
+/// The title-side capture's freezer ([`crate::gpu::TitleFreezer`]).
 #[cfg(feature = "diagnostics")]
 fn freeze_title(most_ms: u64) -> (Box<dyn std::any::Any + Send>, [u32; 3]) {
     struct Held(victory_loader::Frozen);
@@ -1571,7 +1571,7 @@ fn freeze_title(most_ms: u64) -> (Box<dyn std::any::Any + Send>, [u32; 3]) {
 
 pub(crate) fn module() -> HleModule {
     #[cfg(feature = "diagnostics")]
-    victory_gpu::set_title_freezer(freeze_title);
+    crate::gpu::set_title_freezer(freeze_title);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
@@ -1683,7 +1683,7 @@ mod tests {
         assert!(before.title_used > 0);
         assert_eq!(XMemTransferMemory(0, 128 * MIB - 1), 1);
         assert_eq!(XMemTransferMemory(2, MIB), 0, "no tools memory");
-        let standard = victory_gpu::console::current().title_memory().1;
+        let standard = crate::gpu::console::current().title_memory().1;
         assert_eq!(XMemTransferMemory(0, standard), 0, "over budget");
         let mut after = WorkingSet::default();
         XMemGetWorkingSetStatistics(0x2000_0001, &mut after);
@@ -1827,7 +1827,7 @@ mod tests {
                 // (Once at least: the mapping thread may be done before this
                 // one's first turn.)
                 while reads == 0 || !stop.load(Ordering::Relaxed) {
-                    let _reading = victory_gpu::title_memory_reading();
+                    let _reading = crate::gpu::title_memory_reading();
                     // SAFETY: the page is mapped whenever no change of
                     // mapping is under way, and none is while `_reading`
                     // is held.

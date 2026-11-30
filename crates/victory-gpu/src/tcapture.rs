@@ -31,9 +31,7 @@
 
 mod flush;
 mod mem;
-pub mod read;
-pub mod schema;
-pub mod slot;
+pub use victory_tcapture::{read, schema, slot};
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -52,89 +50,13 @@ const SLOTS: usize = 160;
 const TABLES: usize = 32;
 const STUBS: usize = SLOTS * TABLES;
 
-pub const MAGIC: &[u8; 8] = b"VTCAP002";
-pub const VERSION: u32 = 2;
-/// A window's start image, `image-<window>.bin`.
-pub const IMAGE_MAGIC: &[u8; 8] = b"VTIMG001";
-
-/// Record types.
-pub const R_CALL: u8 = 1;
-pub const R_RETURN: u8 = 2;
-pub const R_NOTE: u8 = 3;
-pub const R_MARK: u8 = 4;
-pub const R_DIRTY: u8 = 5;
-/// The start image was written.
-pub const R_IMAGE: u8 = 6;
-/// Title CPU writes before a submission or CPU fence signal.
-pub const R_WRITES: u8 = 7;
-/// Descriptor slots the title changed by CPU, decoded.
-pub const R_SLOTS: u8 = 8;
-/// Title memory the old core put card results into since the last point
-/// (landings, copies back): the `R_WRITES` pages there are the card's.
-pub const R_CARD: u8 = 9;
-/// Upload memory (`AllocateUploadX` blocks: the core's, outside title
-/// memory) the title wrote since the last point, by block.
-pub const R_UPLOAD: u8 = 10;
-/// At a window's start: the lists whose calls of the pre-roll the player
-/// must replay first (open, or closed and not submitted yet).
-pub const R_OPEN: u8 = 11;
-/// Other data in the pages of descriptor heaps (title constants and
-/// buffers kept between descriptors, what lies beside a heap in its edge
-/// pages) that changed since the last point; after that point's `R_SLOTS`.
-pub const R_HEAP_DATA: u8 = 12;
-
-/// Outs the recorder adds to a return record: a resource's GPU address
-/// (creates), a fence value's address (`CreateFence`).
-pub const OUT_GPU_ADDRESS: u8 = 0xfe;
-pub const OUT_FENCE_ADDRESS: u8 = 0xfd;
-
-/// What an `R_WRITES` record comes before.
-pub const WHY_SUBMIT: u8 = 1;
-pub const WHY_SIGNAL: u8 = 2;
-
-/// Marker kinds.
-pub const MARK_START: u8 = 1;
-pub const MARK_PRESENT: u8 = 2;
-pub const MARK_END: u8 = 3;
-
-/// Title memory notifications ([`note`]).
-#[derive(Clone, Copy)]
-#[repr(u8)]
-pub enum Note {
-    Allocated = 1,
-    Freeing,
-    Freed,
-    Remapped,
-    Unmapping,
-    Splitting,
-    Section,
-    SectionGone,
-    View,
-    KernelWriting,
-    KernelWillWrite,
-    /// `XMemVirtualAlloc` done: at (its result), len, the title's kind in
-    /// the low 32 bits and protect in the high (bit 63: the title passed no
-    /// address), flags.
-    Reserved,
-    /// The title's `VirtualFree`: at, len, kind.
-    Released,
-}
-pub const NOTE_NAMES: [&str; 14] = [
-    "?",
-    "allocated",
-    "freeing",
-    "freed",
-    "remapped",
-    "unmapping",
-    "splitting",
-    "section",
-    "section gone",
-    "view",
-    "kernel writing",
-    "kernel will write",
-    "reserved",
-    "released",
-];
+// The capture's format (record types, markers, notes) lives in the shared
+// crate with the reader and the schema, so that a player can drive either core.
+pub use victory_tcapture::{
+    IMAGE_MAGIC, MAGIC, MARK_END, MARK_PRESENT, MARK_START, NOTE_NAMES, Note, OUT_FENCE_ADDRESS, OUT_GPU_ADDRESS, R_CALL,
+    R_CARD, R_DIRTY, R_HEAP_DATA, R_IMAGE, R_MARK, R_NOTE, R_OPEN, R_RETURN, R_SLOTS, R_UPLOAD, R_WRITES, VERSION,
+    WHY_SIGNAL, WHY_SUBMIT,
+};
 
 pub use flush::{preload_texture, read_texture};
 
@@ -219,12 +141,7 @@ struct Capture {
     lists: Mutex<HashMap<u64, (u8, u64)>>,
 }
 
-/// List states in [`R_OPEN`].
-pub const LIST_OPEN: u8 = 1;
-pub const LIST_CLOSED: u8 = 2;
-/// Calls of it came in the pre-roll but its reset came before: its calls
-/// are not all there.
-pub const LIST_INCOMPLETE: u8 = 3;
+pub use victory_tcapture::{LIST_CLOSED, LIST_INCOMPLETE, LIST_OPEN};
 
 /// What a frame of a window counted.
 #[derive(Default, Clone)]

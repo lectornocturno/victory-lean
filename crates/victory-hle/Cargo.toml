@@ -8,7 +8,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-victory-gpu.workspace = true
+# The graphics core, chosen by feature (`src/gpu.rs`): exactly one is built in.
+victory-gpu = { workspace = true, optional = true }
+victory-gpu2 = { workspace = true, optional = true }
+victory-tcapture.workspace = true
 victory-loader.workspace = true
 victory-pe.workspace = true
 victory-formats.workspace = true
@@ -40,8 +43,15 @@ windows-sys = { workspace = true, features = [
 tempfile.workspace = true
 
 [features]
+default = ["core-old"]
+# The graphics core (`src/gpu.rs`): the old one (`victory-gpu`, the default
+# and the behaviour reference) or the new one (`victory-gpu2`, Phase 2). With
+# both on, the new one is used; build it lean with
+# `--no-default-features --features core-new`.
+core-old = ["dep:victory-gpu"]
+core-new = ["dep:victory-gpu2"]
 # Debugging switches (scripted keys and the like).
-diagnostics = ["victory-gpu/diagnostics", "victory-loader/diagnostics"]
+diagnostics = ["victory-gpu?/diagnostics", "victory-gpu2?/diagnostics", "victory-loader/diagnostics"]
 
 [lints]
 workspace = true

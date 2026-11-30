@@ -16,8 +16,11 @@ publish = false
 victory-core = { path = "crates/victory-core" }
 victory-pe = { path = "crates/victory-pe" }
 victory-loader = { path = "crates/victory-loader" }
-victory-hle = { path = "crates/victory-hle" }
+# Its graphics core is a feature (core-old default, core-new): members pick with default-features.
+victory-hle = { path = "crates/victory-hle", default-features = false }
 victory-gpu = { path = "crates/victory-gpu" }
+victory-gpu2 = { path = "crates/victory-gpu2" }
+victory-tcapture = { path = "crates/victory-tcapture" }
 victory-shader = { path = "crates/victory-shader" }
 victory-formats = { path = "crates/victory-formats" }
 victory-pipeline = { path = "crates/victory-pipeline" }

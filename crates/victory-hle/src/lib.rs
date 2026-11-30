@@ -11,35 +11,38 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+pub mod gpu;
 mod host;
 #[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::frame_phase;
+pub use gpu::frame_phase;
 
 pub mod modules;
 mod registry;
 pub mod runtime;
 
+pub use gpu::{console, dxgi};
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
-pub use victory_gpu::console;
-pub use victory_gpu::dxgi;
+/// The frame replay is the old core's (it replays what that core recorded).
+#[cfg(all(windows, feature = "diagnostics", not(feature = "core-new")))]
+pub use gpu::replay;
+/// The title-side capture as the player reads it: the shared format, schema
+/// and reader, and the chosen core's texture access.
 #[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::replay;
+pub mod tcapture {
+    pub use crate::gpu::bench::{preload_texture, read_texture};
+    pub use victory_tcapture::*;
+}
 #[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::tcapture;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::{
-    PresentHook, settle, submit_progress, take_presents, translator_idle, view_faults, waitlog_note,
+pub use gpu::bench::{
+    PresentHook, card_texture_stats, settle, submit_progress, take_presents, translator_idle, view_faults,
+    wait_for_every_pipeline, waitlog_note,
 };
 #[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::pipeline::wait_for_every_pipeline;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::benchread::card_texture_stats;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::resource::use_allocator as use_resource_allocator;
+pub use gpu::resource::use_allocator as use_resource_allocator;
 
 #[cfg(windows)]
-pub use victory_gpu::pipeline::known as known_pipelines;
+pub use gpu::pipeline::known as known_pipelines;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

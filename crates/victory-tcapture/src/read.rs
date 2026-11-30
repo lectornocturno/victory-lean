@@ -154,7 +154,7 @@ impl<'a> Blobs<'a> {
                 let mut at = 0;
                 while at + 8 <= size {
                     let kind = word32(stream, at);
-                    let Some((len, stage)) = crate::pipeline::subobject(kind) else {
+                    let Some((len, stage)) = crate::subobject(kind) else {
                         if self.flags & schema::FLAG_STREAM_UNKNOWN == 0 {
                             return Err("stream subobject of unknown size not flagged".into());
                         }
@@ -1377,7 +1377,7 @@ pub fn dry(path: &Path) -> Result<Dry, String> {
                     *window_methods.entry(name.clone()).or_default() += 1;
                     if let Some((_, f)) = current.as_mut() {
                         f.calls += 1;
-                        if rd.tables.get(call.table as usize).is_some_and(|t| t.kind == crate::object::LIST as u8) {
+                        if rd.tables.get(call.table as usize).is_some_and(|t| t.kind == crate::KIND_LIST) {
                             f.list_calls += 1;
                         }
                     }

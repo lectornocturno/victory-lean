@@ -12,7 +12,7 @@ victory-core.workspace = true
 victory-pe.workspace = true
 victory-loader.workspace = true
 victory-formats.workspace = true
-victory-hle.workspace = true
+victory-hle = { workspace = true, default-features = false }
 victory-shader = { workspace = true, features = ["host"] }
 victory-game.workspace = true
 victory-bench.workspace = true
@@ -27,6 +27,12 @@ zlib-rs.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Memory"] }
 
 [features]
+default = ["core-old"]
+# The graphics core (victory-hle's switch): the old one by default, or the
+# new one (Phase 2): `--no-default-features --features core-new` (with both,
+# the new one is used).
+core-old = ["victory-hle/core-old"]
+core-new = ["victory-hle/core-new"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

@@ -695,9 +695,22 @@ dependencies = [
  "victory-formats",
  "victory-pipeline",
  "victory-shader",
+ "victory-tcapture",
  "windows",
  "windows-sys",
  "zlib-rs",
+]
+
+[[package]]
+name = "victory-gpu2"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "tracing",
+ "victory-tcapture",
+ "windows",
+ "windows-sys",
 ]
 
 [[package]]
@@ -709,8 +722,10 @@ dependencies = [
  "tracing",
  "victory-formats",
  "victory-gpu",
+ "victory-gpu2",
  "victory-loader",
  "victory-pe",
+ "victory-tcapture",
  "windows-sys",
  "zlib-rs",
 ]
@@ -757,6 +772,10 @@ dependencies = [
  "windows-sys",
  "zlib-rs",
 ]
+
+[[package]]
+name = "victory-tcapture"
+version = "0.1.0"
 
 [[package]]
 name = "walkdir"
