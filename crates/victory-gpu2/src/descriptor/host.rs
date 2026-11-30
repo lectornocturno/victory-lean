@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::book::{Book, HostWrite};
+use super::book::{Book, HostWrite, Session};
 pub(crate) use super::book::{HIT, KINDS, MAKE_NS, NONE, NONE_KEY0, NONE_STALE, NONE_WRONG_KIND, NULL_ALREADY, NULL_HIT, UNMIRRORED_HITS};
 use super::make::{self, Made};
 use super::plan::{self, ObjectInfo, Plan};
@@ -289,11 +289,6 @@ impl HostHeap {
         Ok(())
     }
 
-    /// The host writes of this heap's makes, on `device`.
-    pub fn writes<'a>(&'a self, device: &'a ID3D12Device) -> impl HostWrite + 'a {
-        Writes { host: self, device }
-    }
-
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + index as usize * self.step as usize }
     }
@@ -311,21 +306,42 @@ impl HostHeap {
         self.strides.as_ref().map(|s| s.1)
     }
 
+    /// The makes of one job of a sync, on `device` ([`Maker`]).
+    pub fn maker<'a>(&'a self, device: &'a ID3D12Device, raw_constants: bool) -> Maker<'a> {
+        Maker { host: self, device, raw_constants, s: Session::new(&self.book, Writes { host: self, device }) }
+    }
+}
+
+/// The makes of one job of a sync, in a row: a [`Session`] of the heap's
+/// book (the stripe lock held over a row of slots, the job's own counts)
+/// and the plan path.
+pub(crate) struct Maker<'a> {
+    host: &'a HostHeap,
+    device: &'a ID3D12Device,
+    raw_constants: bool,
+    s: Session<'a, Writes<'a>>,
+}
+
+impl Maker<'_> {
+    /// The host writes of this job's makes.
+    pub fn writes(&self) -> &impl HostWrite {
+        &self.s.w
+    }
+
     /// Makes slot `index` from the record at title `handle`, read now under
-    /// the slot's lock: unless the slot was made from that record already
-    /// (`force`: make it anyway). Whether it was made. (Slots written by API
-    /// and retried slots: read last.)
-    pub fn make(&self, device: &ID3D12Device, index: u32, handle: u64, force: bool, raw_constants: bool) -> bool {
-        if index >= self.count {
+    /// the slot's stripe lock: unless the slot was made from that record
+    /// already (`force`: make it anyway). Whether it was made. (Slots written
+    /// by API and retried slots: read last.)
+    pub fn make(&mut self, index: u32, handle: u64, force: bool) -> bool {
+        if index >= self.host.count {
             return false;
         }
-        let started = crate::clock::Instant::now();
-        let _lock = self.book.lock(index);
+        self.s.begin(index);
         let mut words = [0u8; 12];
         crate::memory::read_title(handle, &mut words);
         let w = |i: usize| u32::from_le_bytes(words[4 * i..4 * i + 4].try_into().unwrap_or_default());
         let key = record::key_of([w(0), w(1), w(2)]);
-        self.make_locked(device, index, key, force, raw_constants, started)
+        self.make_locked(index, key, force)
     }
 
     /// Makes slot `index` from record key `key`, which the caller read from
@@ -333,25 +349,23 @@ impl HostHeap {
     /// read of the dirty range serves the compare and the make; a write
     /// after that read dirtied its page again and is the next harvest's).
     /// Whether it was made.
-    pub fn make_key(&self, device: &ID3D12Device, index: u32, key: u64, raw_constants: bool) -> bool {
-        if index >= self.count {
+    pub fn make_key(&mut self, index: u32, key: u64) -> bool {
+        if index >= self.host.count {
             return false;
         }
-        let started = crate::clock::Instant::now();
-        let _lock = self.book.lock(index);
-        self.make_locked(device, index, key, false, raw_constants, started)
+        self.s.begin(index);
+        self.make_locked(index, key, false)
     }
 
-    /// [`make`](Self::make) with the slot's lock held and its record's key read.
-    fn make_locked(&self, device: &ID3D12Device, index: u32, key: u64, force: bool, raw_constants: bool, started: crate::clock::Instant) -> bool {
-        let w = Writes { host: self, device };
-        let done = |class: usize| self.book.done(index, key, class, started);
+    /// A make with the slot's stripe lock held and its record's key read.
+    fn make_locked(&mut self, index: u32, key: u64, force: bool) -> bool {
+        let (host, device, raw_constants) = (self.host, self.device, self.raw_constants);
         // (Not a constant record while T2's raw form is on: the key does not
         // say the form, and the caches hold what the other form makes.)
         let keyed = !(raw_constants && key >> 62 == 1);
         // An unchanged record, a record with no view, a record the key cache
-        // knows (`Book::quick`).
-        if let Some(made) = self.book.quick(&w, index, key, force, keyed, started) {
+        // knows (`Session::quick`).
+        if let Some(made) = self.s.quick(index, key, force, keyed) {
             return made;
         }
         // Read before the mirror is looked up: a record found unmirrored is
@@ -361,16 +375,16 @@ impl HostHeap {
         let regions = crate::memory::REGIONS_EPOCH.load(Ordering::Acquire);
         // A record found unmirrored before, and nothing became locatable
         // since: its null again, without the plan and the look-up.
-        if keyed && let Some((kind, stride)) = self.unmirrored_keys.get(key, locatable) {
-            self.book.write_null(&w, index, kind, stride);
-            self.book.settle(&w, index, true, false);
-            UNMIRRORED_HITS.fetch_add(1, Ordering::Relaxed);
-            return done(NULL_HIT);
+        if keyed && let Some((kind, stride)) = host.unmirrored_keys.get(key, locatable) {
+            self.s.write_null(index, kind, stride);
+            self.s.settle(index, true, false);
+            self.s.tally.unmirrored_hits += 1;
+            return self.s.done(index, key, NULL_HIT);
         }
         // (The resource object stays held while the slot is made.)
         let held = record::view_held(key);
         // A sampler heap holds samplers only; a view heap no samplers.
-        let view = held.as_ref().map(|(v, _)| v.clone()).filter(|v| v.is_sampler() == self.sampler);
+        let view = held.as_ref().map(|(v, _)| v.clone()).filter(|v| v.is_sampler() == host.sampler);
         // (What the view's resource object is: asked once, for the plan and
         // the strides word.)
         let asked: std::cell::Cell<Option<Option<ObjectInfo>>> = std::cell::Cell::new(None);
@@ -383,37 +397,39 @@ impl HostHeap {
             }
         };
         let plan = plan::plan(view.as_ref(), object, raw_constants);
-        let class = count(&plan);
+        let class = class_of(&plan);
+        self.s.tally.kinds[class] += 1;
         if matches!(plan, Plan::Nothing) {
             // Why the slot holds no view: a view that is gone, or one of the
             // other heap kind.
-            NONE[if held.is_none() { NONE_STALE } else { NONE_WRONG_KIND }].fetch_add(1, Ordering::Relaxed);
+            self.s.tally.none[if held.is_none() { NONE_STALE } else { NONE_WRONG_KIND }] += 1;
         }
-        let stride = if self.sampler { 0 } else { plan::stride_word(view.as_ref(), object) };
+        let stride = if host.sampler { 0 } else { plan::stride_word(view.as_ref(), object) };
         // Plans that are a null whatever the mirror holds: no view, a refused
         // one, a texture while texture views are off (PM, 2026-11-30;
         // `make::make`). Written from the typed null block, and remembered
         // for the key.
         let texture = matches!(plan, Plan::Texture { .. });
         if (matches!(plan, Plan::Nothing | Plan::Refused { .. }) || (texture && !super::texture::views_on()))
-            && let Some(kind) = round::null_kind(&plan, false, self.sampler)
+            && let Some(kind) = round::null_kind(&plan, false, host.sampler)
         {
-            self.book.write_null(&w, index, kind, stride);
+            self.s.write_null(index, kind, stride);
             // (A texture not shown stays among those wanting one: `retexture`.)
-            self.book.settle(&w, index, false, texture);
-            if keyed && let Some(table) = &self.book.table {
-                super::fast::put_null(table, self.sampler, key, if texture { round::Cached::Texture(kind) } else { round::Cached::Null(kind) }, stride);
+            self.s.settle(index, false, texture);
+            if keyed && let Some(table) = &host.book.table {
+                self.s.tally.stats[super::fast::NULL_PUTS] += 1;
+                super::fast::put_null(table, host.sampler, key, if texture { round::Cached::Texture(kind) } else { round::Cached::Null(kind) }, stride);
             }
-            return done(class);
+            return self.s.done(index, key, class);
         }
         // Views whose descriptor cannot change while their key holds: made
         // once, in the key cache, and copied from there.
         // (T2's raw constant views are left out: the key does not say the form.)
         if keyed
             && matches!(plan, Plan::Constant { as_raw: false, .. } | Plan::Buffer { .. } | Plan::Sampler(_) | Plan::ConsoleSampler(_))
-            && let Some(fast) = &self.fast
-            && let Some(table) = &self.book.table
-            && let Some((copied, made)) = fast.put(table, self.sampler, device, key, regions, stride, self.cpu(index), |to| {
+            && let Some(fast) = &host.fast
+            && let Some(table) = &host.book.table
+            && let Some((copied, made)) = fast.put(table, host.sampler, device, key, regions, stride, host.cpu(index), |to| {
                 let made = make::make(device, &plan, view.as_ref(), to);
                 // (A typed view off its element is a null of the plan's kind
                 // for as long as the mirror place holds: kept like a view.)
@@ -421,70 +437,75 @@ impl HostHeap {
             })
         {
             if copied {
-                if !self.sampler {
-                    self.write_stride(index, stride);
+                // (Made now, or put meanwhile by another slot of the key.)
+                self.s.tally.stats[if made.is_some() { super::fast::VIEW_PUTS } else { super::fast::VIEW_HITS }] += 1;
+                if !host.sampler {
+                    host.write_stride(index, stride);
                 }
-                self.show(index, round::UNKNOWN);
-                self.book.settle(&w, index, false, false);
-                return done(class);
+                host.show(index, round::UNKNOWN);
+                self.s.settle(index, false, false);
+                return self.s.done(index, key, class);
             }
             // Not in the mirror (the only make of these plans that is not
             // kept): the null of the view's kind, until something becomes
             // locatable.
             debug_assert!(matches!(made, Some(Made::Unmirrored)));
-            if let Some(kind) = round::null_kind(&plan, false, self.sampler) {
-                self.book.write_null(&w, index, kind, stride);
-                self.book.settle(&w, index, true, false);
-                self.unmirrored_keys.put(key, locatable, kind, stride);
-                return done(class);
+            if let Some(kind) = round::null_kind(&plan, false, host.sampler) {
+                self.s.write_null(index, kind, stride);
+                self.s.settle(index, true, false);
+                host.unmirrored_keys.put(key, locatable, kind, stride);
+                return self.s.done(index, key, class);
             }
         }
         // In place: texture views (they keep their texture), T2's raw
         // constants, and anything the key cache had no slot for.
-        let made = if self.sampler && matches!(plan, Plan::Nothing) {
-            make::null_sampler(device, self.cpu(index));
+        let made = if host.sampler && matches!(plan, Plan::Nothing) {
+            make::null_sampler(device, host.cpu(index));
             Made::Null
         } else {
-            make::make(device, &plan, view.as_ref(), self.cpu(index))
+            make::make(device, &plan, view.as_ref(), host.cpu(index))
         };
         // A host write that is not one of the typed nulls: unknown.
-        self.show(index, round::UNKNOWN);
+        host.show(index, round::UNKNOWN);
         let waiting = matches!(made, Made::Texture);
         let kept = match made {
             Made::View(kept) => {
-                self.unmirrored.remove(index);
+                host.unmirrored.remove(index);
                 kept
             }
             Made::Unmirrored => {
-                self.unmirrored.put(index);
+                host.unmirrored.put(index);
                 None
             }
             Made::Waiting(serial) => {
-                self.unmirrored.remove(index);
-                self.upload_wait.lock().unwrap_or_else(|e| e.into_inner()).entry(serial).or_default().push(index);
+                host.unmirrored.remove(index);
+                host.upload_wait.lock().unwrap_or_else(|e| e.into_inner()).entry(serial).or_default().push(index);
                 None
             }
             Made::Texture | Made::Null => {
-                self.unmirrored.remove(index);
+                host.unmirrored.remove(index);
                 None
             }
         };
         if waiting {
-            self.textures.put(index);
+            host.textures.put(index);
         } else {
-            self.textures.remove(index);
+            host.textures.remove(index);
         }
-        self.evicted.remove(index);
+        host.evicted.remove(index);
         let shape = match plan {
             Plan::Texture { unordered, dimension } => (unordered, dimension),
             _ => (false, 0),
         };
-        self.keep(index, kept, shape);
-        if !self.sampler {
-            self.write_stride(index, stride);
+        host.keep(index, kept, shape);
+        if !host.sampler {
+            host.write_stride(index, stride);
         }
-        done(class)
+        self.s.done(index, key, class)
     }
+}
+
+impl HostHeap {
 
     /// The slots that waited for the first upload of the textures with these
     /// serials (now recorded, or given up): to be made again.
@@ -638,9 +659,8 @@ pub(crate) static NULLED: AtomicU64 = AtomicU64::new(0);
 
 /// The [`KINDS`] slots: nothing, constants, constants off 256 (CBV form),
 /// buffers, raw off 16, structured off stride, textures, samplers, refused.
-/// The slot counted.
-fn count(plan: &Plan) -> usize {
-    let i = match plan {
+fn class_of(plan: &Plan) -> usize {
+    match plan {
         Plan::Nothing => 0,
         Plan::Constant { .. } if plan.off_spec() => 2,
         Plan::Constant { .. } => 1,
@@ -650,7 +670,5 @@ fn count(plan: &Plan) -> usize {
         Plan::Texture { .. } => 6,
         Plan::Sampler(_) | Plan::ConsoleSampler(_) => 7,
         Plan::Refused { .. } => 8,
-    };
-    KINDS[i].fetch_add(1, Ordering::Relaxed);
-    i
+    }
 }

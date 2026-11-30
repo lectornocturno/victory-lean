@@ -81,11 +81,6 @@ impl Fast {
             if keep {
                 // SAFETY: as in `copy`.
                 unsafe { device.CopyDescriptorsSimple(1, to, self.at(slot), self.kind) };
-                if fresh {
-                    STATS[VIEW_PUTS].fetch_add(1, Ordering::Relaxed);
-                } else {
-                    STATS[VIEW_HITS].fetch_add(1, Ordering::Relaxed);
-                }
             }
             (keep, (keep, r))
         })
@@ -96,5 +91,4 @@ impl Fast {
 /// `cached` (a null, or a texture null while texture views are off).
 pub(crate) fn put_null(table: &KeyTable, sampler: bool, key: u64, cached: Cached, stride: u32) {
     table.put_null(key, sampler, crate::memory::REGIONS_EPOCH.load(Ordering::Acquire), cached, stride);
-    STATS[NULL_PUTS].fetch_add(1, Ordering::Relaxed);
 }

@@ -55,6 +55,20 @@ impl NullKind {
         }
     }
 
+    /// The kind with this [`code`](Self::code).
+    pub(crate) fn of_code(code: u8) -> Option<NullKind> {
+        let kind = match code {
+            1 => NullKind::Sampler,
+            2 => NullKind::Cbv,
+            3 => NullKind::BufferSrv,
+            4 => NullKind::BufferUav,
+            16..=31 => NullKind::TextureUav(code - 16),
+            32..=63 => NullKind::TextureSrv(code - 32),
+            _ => return None,
+        };
+        Some(kind)
+    }
+
     /// Every kind a view heap can show (not the sampler), in the order of
     /// [`NullKind::index`].
     pub(crate) fn views() -> Vec<NullKind> {
@@ -153,6 +167,34 @@ impl std::hash::Hasher for Carried {
     }
 }
 
+/// The hasher of the key cache's maps: a record key (and the heap kind) is
+/// two multiplications, not the default hasher's rounds over nine bytes
+/// (most of a look-up's cost before). Every bit of the key reaches the
+/// high bits and the low bits (the map's tags and buckets).
+#[derive(Default)]
+pub(crate) struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        let h = self.0.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        h ^ h >> 32
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u8(b);
+        }
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.0 = (self.0 ^ u64::from(n)).rotate_left(23).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    }
+    fn write_u64(&mut self, n: u64) {
+        let h = (self.0 ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ h >> 29;
+    }
+}
+
+type KeyMap<V> = std::collections::HashMap<(u64, bool), V, std::hash::BuildHasherDefault<KeyHasher>>;
+
 /// What the key cache holds for a record key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cached {
@@ -176,16 +218,36 @@ pub(crate) enum Cached {
 /// Keyed by the heap kind too: a sampler record in a view heap (or a view
 /// record in a sampler heap) is no view there, and must never find the
 /// other kind's descriptor.
+///
+/// In front of the shards, the **memo** ([`KeyTable::peek`]): what the
+/// shards answered, read without a lock and without a locked instruction.
+/// A locked instruction between two descriptor copies costs more than the
+/// look-up itself: the host's copies are streaming stores, and every lock
+/// taken flushes the half-filled line of the copy before it (measured
+/// natively: ~55 ns a slot, `book::tests::benchmark_slot_bookkeeping`). The
+/// shards stay the truth: the memo only holds what a look-up under the
+/// lock found or put, with the stamp that says while it holds.
 pub(crate) struct KeyTable {
-    shards: Vec<std::sync::Mutex<KeyShard>>,
+    shards: Vec<Padded<std::sync::Mutex<KeyShard>>>,
+    /// Per shard: how many times its slots were handed out afresh (a
+    /// region left, or it was full). Moved under the shard's lock, before
+    /// any slot is made again; a memo entry of a view holds while this is
+    /// what it was when the entry was written.
+    generations: Box<[std::sync::atomic::AtomicU64]>,
+    memo: Box<[MemoSet]>,
 }
+
+/// On cache lines of its own (a shard's lock and maps: the round's threads
+/// take different shards at the same time).
+#[repr(align(128))]
+struct Padded<T>(T);
 
 struct KeyShard {
     /// (Record key, sampler heap) → (slot of the cache's heap, strides word).
-    views: std::collections::HashMap<(u64, bool), (u32, u32)>,
+    views: KeyMap<(u32, u32)>,
     /// (Record key, sampler heap) → (null or texture null, strides word):
     /// these do not depend on the mirror, and outlive region changes.
-    nulls: std::collections::HashMap<(u64, bool), (Cached, u32)>,
+    nulls: KeyMap<(Cached, u32)>,
     free: Vec<u32>,
     all: std::ops::Range<u32>,
     /// The regions epoch (`memory::REGIONS_EPOCH`) the views were made at.
@@ -194,6 +256,41 @@ struct KeyShard {
 
 const KEY_SHARDS: usize = 64;
 
+/// Two entries of the memo, on one cache line, written under `version` (a
+/// sequence lock: odd while a writer is in; a reader that saw it move reads
+/// nothing).
+#[repr(align(64))]
+#[derive(Default)]
+struct MemoSet {
+    version: std::sync::atomic::AtomicU64,
+    ways: [MemoWay; 2],
+}
+
+#[derive(Default)]
+struct MemoWay {
+    key: std::sync::atomic::AtomicU64,
+    /// 0: empty. Bits 0-31 the strides word, 32-55 the slot of the cache's
+    /// heap (a view) or the null's code, 56-57 what it is (1 a view, 2 a
+    /// null, 3 a texture null), 58 the heap kind (a sampler heap).
+    value: std::sync::atomic::AtomicU64,
+    /// A view: the regions epoch and the shard's generation it was found
+    /// at (32 bits each); it holds while both are the same.
+    stamp: std::sync::atomic::AtomicU64,
+}
+
+fn memo_value(cached: Cached, stride: u32, sampler: bool) -> u64 {
+    let (what, payload) = match cached {
+        Cached::View(slot) => (1u64, u64::from(slot)),
+        Cached::Null(kind) => (2, u64::from(kind.code())),
+        Cached::Texture(kind) => (3, u64::from(kind.code())),
+    };
+    u64::from(stride) | (payload & 0xff_ffff) << 32 | what << 56 | u64::from(sampler) << 58
+}
+
+fn memo_stamp(regions: u64, generation: u64) -> u64 {
+    regions << 32 | generation & 0xffff_ffff
+}
+
 impl KeyTable {
     /// A table over `slots` descriptor slots of the cache's own heap.
     pub(crate) fn new(slots: u32) -> KeyTable {
@@ -201,39 +298,121 @@ impl KeyTable {
         KeyTable {
             shards: (0..KEY_SHARDS as u32)
                 .map(|s| {
-                    std::sync::Mutex::new(KeyShard {
+                    Padded(std::sync::Mutex::new(KeyShard {
                         views: Default::default(),
                         nulls: Default::default(),
                         free: (s * per..(s + 1) * per).rev().collect(),
                         all: s * per..(s + 1) * per,
                         epoch: 0,
-                    })
+                    }))
                 })
                 .collect(),
+            generations: (0..KEY_SHARDS).map(|_| Default::default()).collect(),
+            // (A set for every four slots: the keys in use at once fit with
+            // few sets holding more than their two.)
+            memo: (0..(slots as usize / 4).next_power_of_two().max(64)).map(|_| MemoSet::default()).collect(),
         }
     }
 
-    /// The shard of `key`, its views dropped if a region left since they
-    /// were made (`regions`: the regions epoch now).
-    fn shard(&self, key: u64, regions: u64) -> std::sync::MutexGuard<'_, KeyShard> {
-        let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let mut s = self.shards[(h >> 58) as usize % KEY_SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+    fn shard_of(key: u64) -> usize {
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize % KEY_SHARDS
+    }
+
+    fn memo_of(&self, key: u64) -> &MemoSet {
+        &self.memo[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 24) as usize & (self.memo.len() - 1)]
+    }
+
+    /// The shard of `key` (and which it is), its views dropped if a region
+    /// left since they were made (`regions`: the regions epoch now).
+    fn shard(&self, key: u64, regions: u64) -> (std::sync::MutexGuard<'_, KeyShard>, usize) {
+        let i = Self::shard_of(key);
+        let mut s = self.shards[i].0.lock().unwrap_or_else(|e| e.into_inner());
         if s.epoch < regions {
             s.epoch = regions;
-            s.views.clear();
-            s.free = s.all.clone().rev().collect();
+            self.afresh(&mut s, i);
         }
-        s
+        (s, i)
+    }
+
+    /// The shard's slots are handed out afresh (under its lock): its
+    /// generation moves first, so no memo entry of its views holds any more
+    /// when a slot is made again.
+    fn afresh(&self, s: &mut KeyShard, i: usize) {
+        self.generations[i].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        s.views.clear();
+        s.free = s.all.clone().rev().collect();
+    }
+
+    /// Notes in the memo what the shard (locked by the caller) holds for
+    /// `key`. Left out when another writer is in the set (the next look-up
+    /// under the lock notes it).
+    fn note(&self, key: u64, sampler: bool, cached: Cached, stride: u32, epoch: u64, shard: usize) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+        let set = self.memo_of(key);
+        let v = set.version.load(Acquire);
+        if v & 1 != 0 || set.version.compare_exchange(v, v + 1, AcqRel, Acquire).is_err() {
+            return;
+        }
+        let value = memo_value(cached, stride, sampler);
+        // The key's own entry (of this heap kind), else an empty one, else
+        // one in turn.
+        let same = |w: &MemoWay| w.key.load(Relaxed) == key && w.value.load(Relaxed) >> 58 & 1 == u64::from(sampler);
+        let way = set.ways.iter().position(same).or_else(|| set.ways.iter().position(|w| w.value.load(Relaxed) == 0)).unwrap_or((v >> 1) as usize & 1);
+        let way = &set.ways[way];
+        way.key.store(key, Relaxed);
+        way.value.store(value, Relaxed);
+        way.stamp.store(memo_stamp(epoch, self.generations[shard].load(Acquire)), Relaxed);
+        set.version.store(v + 2, Release);
+    }
+
+    /// What the memo holds for `key` in a heap of this kind, handed to
+    /// `copy` (with its strides word) **without a lock**: `None` when it
+    /// holds nothing that is sure (the caller then asks [`find`](Self::find),
+    /// under the lock). A view's descriptor is copied from a slot no lock
+    /// keeps: the shard's generation is read before and after the copy, and
+    /// if the slots were handed out afresh meanwhile the answer is `None`
+    /// (`copy` did run, and what it copied may be another key's descriptor
+    /// or a torn one: `find`, called next, copies over it).
+    pub(crate) fn peek<R>(&self, key: u64, sampler: bool, regions: u64, copy: impl FnOnce(Cached, u32) -> R) -> Option<R> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
+        let set = self.memo_of(key);
+        let v = set.version.load(Acquire);
+        if v & 1 != 0 {
+            return None;
+        }
+        let way = set.ways.iter().find(|w| w.key.load(Relaxed) == key && w.value.load(Relaxed) >> 58 & 1 == u64::from(sampler))?;
+        let (value, stamp) = (way.value.load(Relaxed), way.stamp.load(Relaxed));
+        // (One entry, read whole: no writer came in between.)
+        if set.version.load(Acquire) != v || value >> 58 & 1 != u64::from(sampler) {
+            return None;
+        }
+        let (stride, payload) = (value as u32, (value >> 32 & 0xff_ffff) as u32);
+        match value >> 56 & 3 {
+            1 => {
+                let generation = &self.generations[Self::shard_of(key)];
+                if stamp != memo_stamp(regions, generation.load(SeqCst)) {
+                    return None;
+                }
+                let r = copy(Cached::View(payload), stride);
+                (stamp == memo_stamp(regions, generation.load(SeqCst))).then_some(r)
+            }
+            // Nulls do not depend on the mirror or on a slot: they hold.
+            2 => Some(copy(Cached::Null(NullKind::of_code(payload as u8)?), stride)),
+            3 => Some(copy(Cached::Texture(NullKind::of_code(payload as u8)?), stride)),
+            _ => None,
+        }
     }
 
     /// What is cached for `key` in a heap of this kind, handed to `copy`
     /// (with its strides word) while the shard's lock is held.
     pub(crate) fn find<R>(&self, key: u64, sampler: bool, regions: u64, copy: impl FnOnce(Cached, u32) -> R) -> Option<R> {
-        let s = self.shard(key, regions);
+        let (s, i) = self.shard(key, regions);
         if let Some(&(slot, stride)) = s.views.get(&(key, sampler)) {
+            self.note(key, sampler, Cached::View(slot), stride, s.epoch, i);
             return Some(copy(Cached::View(slot), stride));
         }
         let &(cached, stride) = s.nulls.get(&(key, sampler))?;
+        self.note(key, sampler, cached, stride, s.epoch, i);
         Some(copy(cached, stride))
     }
 
@@ -246,15 +425,14 @@ impl KeyTable {
     /// region left is not kept. `None`: no slot to make it in (the caller
     /// makes it in place).
     pub(crate) fn put_view<R>(&self, key: u64, sampler: bool, regions: u64, stride: u32, make: impl FnOnce(u32, bool) -> (bool, R)) -> Option<R> {
-        let mut s = self.shard(key, regions);
+        let (mut s, i) = self.shard(key, regions);
         if let Some(&(slot, _)) = s.views.get(&(key, sampler)) {
             return Some(make(slot, false).1);
         }
         if s.free.is_empty() {
             // Full: the shard starts afresh (slots that copied from it hold
             // their own descriptors).
-            s.views.clear();
-            s.free = s.all.clone().rev().collect();
+            self.afresh(&mut s, i);
         }
         let slot = s.free.pop()?;
         let (keep, r) = make(slot, true);
@@ -262,6 +440,7 @@ impl KeyTable {
         // mirror place looked up before a region left.)
         if keep && s.epoch == regions {
             s.views.insert((key, sampler), (slot, stride));
+            self.note(key, sampler, Cached::View(slot), stride, s.epoch, i);
         } else {
             s.free.push(slot);
         }
@@ -271,11 +450,12 @@ impl KeyTable {
     /// `key` makes no view in a heap of this kind, whatever the mirror holds.
     pub(crate) fn put_null(&self, key: u64, sampler: bool, regions: u64, cached: Cached, stride: u32) {
         debug_assert!(!matches!(cached, Cached::View(_)));
-        let mut s = self.shard(key, regions);
+        let (mut s, i) = self.shard(key, regions);
         if s.nulls.len() >= s.all.len().max(1) {
             s.nulls.clear();
         }
         s.nulls.insert((key, sampler), (cached, stride));
+        self.note(key, sampler, cached, stride, s.epoch, i);
     }
 }
 
@@ -586,6 +766,135 @@ mod tests {
     }
 
     #[test]
+    fn null_kinds_come_back_from_their_codes() {
+        let mut all = NullKind::views();
+        all.push(NullKind::Sampler);
+        for k in all {
+            assert_eq!(NullKind::of_code(k.code()), Some(k));
+        }
+        assert_eq!(NullKind::of_code(0), None);
+    }
+
+    /// The memo answers what the shards answered, without their locks, and
+    /// only while it holds.
+    #[test]
+    fn the_memo_holds_what_the_shards_found_while_it_holds() {
+        let t = KeyTable::new(64 * 4);
+        let peek = |key, sampler, regions| t.peek(key, sampler, regions, |c, stride| (c, stride));
+        assert_eq!(peek(6, false, 0), None);
+        // A view put: in the memo at once, for its heap kind only.
+        let slot = t.put_view(6, false, 0, 12, |slot, _| (true, slot)).unwrap();
+        assert_eq!(peek(6, false, 0), Some((Cached::View(slot), 12)));
+        assert_eq!(peek(6, true, 0), None);
+        // A make that gave no view is not noted; nulls are, with their class.
+        t.put_view(7, false, 0, 0, |_, _| (false, ())).unwrap();
+        assert_eq!(peek(7, false, 0), None);
+        t.put_null(8, false, 0, Cached::Texture(NullKind::TextureSrv(9)), 0);
+        t.put_null(9, false, 0, Cached::Null(NullKind::BufferUav), 4);
+        assert_eq!(peek(8, false, 0), Some((Cached::Texture(NullKind::TextureSrv(9)), 0)));
+        assert_eq!(peek(9, false, 0), Some((Cached::Null(NullKind::BufferUav), 4)));
+        // The same key in the other heap kind is another entry.
+        t.put_null(6, true, 0, Cached::Null(NullKind::Sampler), 0);
+        assert_eq!(peek(6, true, 0), Some((Cached::Null(NullKind::Sampler), 0)));
+        assert_eq!(peek(6, false, 0), Some((Cached::View(slot), 12)));
+        // An entry pushed out by others of its set is found under the lock, and noted again.
+        let set = t.memo_of(6) as *const MemoSet;
+        let others: Vec<u64> = (100..).filter(|&k| std::ptr::eq(t.memo_of(k), set)).take(2).collect();
+        for &k in &others {
+            t.put_null(k, false, 0, Cached::Null(NullKind::Cbv), 0);
+        }
+        assert_eq!(peek(6, false, 0), None);
+        assert_eq!(t.find(6, false, 0, |c, _| c), Some(Cached::View(slot)));
+        assert_eq!(peek(6, false, 0), Some((Cached::View(slot), 12)));
+        // A region leaves: the view no longer holds, before any shard was
+        // looked at with the new epoch; nulls hold.
+        assert_eq!(peek(6, false, 1), None);
+        assert_eq!(peek(9, false, 1), Some((Cached::Null(NullKind::BufferUav), 4)));
+        assert_eq!(t.find(6, false, 1, |c, _| c), None, "the shard dropped it");
+        assert_eq!(peek(6, false, 0), None, "its slots were handed out afresh: not even at the old epoch");
+        // A view whose mirror place was looked up before the region left is
+        // handed over, not kept, and not noted.
+        assert!(t.put_view(6, false, 0, 12, |_, fresh| (true, fresh)).unwrap());
+        assert_eq!(peek(6, false, 1), None);
+        // A writer in the set: nothing is read, nothing is noted.
+        let slot = t.put_view(6, false, 1, 12, |slot, _| (true, slot)).unwrap();
+        assert_eq!(peek(6, false, 1), Some((Cached::View(slot), 12)));
+        let set = t.memo_of(6);
+        set.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(peek(6, false, 1), None);
+        t.put_null(6, false, 1, Cached::Null(NullKind::Cbv), 0);
+        set.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(peek(6, false, 1), Some((Cached::View(slot), 12)), "the writer that found the set taken left it");
+    }
+
+    /// A full shard starts afresh while readers peek: a reader never takes a
+    /// slot that was handed to another key for its own (the generation is
+    /// read before and after the copy), and the copy the shard's lock
+    /// covers is always right.
+    #[test]
+    fn a_peek_never_takes_a_slot_handed_to_another_key() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        // Two slots a shard: a shard starts afresh at every third key.
+        const SLOTS: u32 = KEY_SHARDS as u32 * 2;
+        let t = KeyTable::new(SLOTS);
+        // The cache's heap: what each slot's descriptor is of (a key).
+        let heap: Vec<AtomicU64> = (0..SLOTS).map(|_| AtomicU64::new(0)).collect();
+        let stop = AtomicBool::new(false);
+        let (sure, redone) = (AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|scope| {
+            for w in 0..2u64 {
+                let (t, heap, stop) = (&t, &heap, &stop);
+                scope.spawn(move || {
+                    let mut n = w;
+                    while !stop.load(Ordering::Relaxed) {
+                        n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        let key = (n >> 40) % 600 + 1;
+                        t.put_view(key, false, 0, 0, |slot, fresh| {
+                            if fresh {
+                                heap[slot as usize].store(key, Ordering::SeqCst);
+                            }
+                            (true, ())
+                        });
+                    }
+                });
+            }
+            for r in 0..4u64 {
+                let (t, heap, sure, redone) = (&t, &heap, &sure, &redone);
+                scope.spawn(move || {
+                    let mut n = r + 7;
+                    for _ in 0..400_000 {
+                        n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        let key = (n >> 40) % 600 + 1;
+                        let read = |c: Cached, _| match c {
+                            Cached::View(slot) => heap[slot as usize].load(Ordering::SeqCst),
+                            _ => 0,
+                        };
+                        match t.peek(key, false, 0, read) {
+                            Some(of) => {
+                                assert_eq!(of, key, "a slot of another key was taken for sure");
+                                sure.fetch_add(1, Ordering::Relaxed);
+                            }
+                            None => {
+                                if let Some(of) = t.find(key, false, 0, read) {
+                                    assert_eq!(of, key, "under the lock");
+                                    redone.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            // (The readers end by themselves; then the writers are told.)
+            while sure.load(Ordering::Relaxed) + redone.load(Ordering::Relaxed) < 1000 {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(sure.load(Ordering::Relaxed) > 0 && redone.load(Ordering::Relaxed) > 0, "{sure:?} {redone:?}");
+    }
+
+    #[test]
     fn a_full_key_shard_starts_afresh() {
         let t = KeyTable::new(KEY_SHARDS as u32 * 2);
         let mut slots = std::collections::HashSet::new();
@@ -598,10 +907,36 @@ mod tests {
             t.put_null(key << 20, false, 0, Cached::Null(NullKind::Cbv), 0);
         }
         assert!(t.shards.iter().all(|s| {
-            let s = s.lock().unwrap();
+            let s = s.0.lock().unwrap();
             s.views.len() <= 2 && s.nulls.len() <= 2 && s.views.len() + s.free.len() == 2
         }));
         assert!(slots.len() > KEY_SHARDS);
+    }
+
+    /// The key maps' hasher: keys that differ in any one bit, and the two
+    /// heap kinds, spread over the map's buckets (low bits) and tags (the
+    /// top seven), also within one shard of the table (keys whose product's
+    /// top six bits are the same).
+    #[test]
+    fn the_key_hasher_spreads_record_keys() {
+        use std::hash::{BuildHasher, BuildHasherDefault};
+        let hash = |key: u64, sampler: bool| BuildHasherDefault::<KeyHasher>::default().hash_one((key, sampler));
+        let base = hash(0x1234_5678_0000_0042, false);
+        for bit in 0..64 {
+            let h = hash(0x1234_5678_0000_0042 ^ 1 << bit, false);
+            assert!((h ^ base).count_ones() >= 12, "bit {bit}: {:#x}", h ^ base);
+        }
+        assert_ne!(base, hash(0x1234_5678_0000_0042, true));
+        // Record keys as the title's: a small index and a generation.
+        let keys: Vec<u64> = (0..40_000u64).map(|i| (i % 7 + 1) << 32 | i).collect();
+        let in_shard: Vec<u64> = keys.iter().copied().filter(|k| k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58 == 5).collect();
+        assert!(in_shard.len() > 300, "{}", in_shard.len());
+        for set in [&keys, &in_shard] {
+            let low: std::collections::HashSet<u64> = set.iter().map(|&k| hash(k, false) & 0x3ff).collect();
+            let top: std::collections::HashSet<u64> = set.iter().map(|&k| hash(k, false) >> 57).collect();
+            assert!(low.len() as f64 > 0.25 * (set.len().min(1024) as f64), "{} of {}", low.len(), set.len());
+            assert!(top.len() >= 112, "{}", top.len());
+        }
     }
 
     #[test]

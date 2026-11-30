@@ -178,12 +178,17 @@ pub(crate) fn sync(runs: &[PageRun]) {
     let (looked, made_bytes, made_api, retried) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     JOBS.fetch_add(jobs.len() as u64, Ordering::Relaxed);
     pool().run(jobs.len(), &|n| {
+        // The makes' stores into the host heap are streaming stores: out of
+        // this core's buffers before the job is counted done, so before the
+        // pool lets its caller (the harvest) go on. (A drop guard: a job
+        // that panics has fenced what it stored, too.)
+        let _fence = Fence;
         let t = Instant::now();
         match &jobs[n] {
             Job::Compare { work, pieces } => {
                 let w = &works[*work];
                 let Some(host) = w.heap.host.get().and_then(|h| h.as_ref()) else { return };
-                let (seen, made, compare_ns) = compare_and_make(device, &w.heap, host, pieces, &w.asked, raw_constants);
+                let (seen, made, compare_ns) = compare_and_make(&mut host.maker(device, raw_constants), &w.heap, host, pieces, &w.asked);
                 looked.fetch_add(seen, Ordering::Relaxed);
                 made_bytes.fetch_add(made, Ordering::Relaxed);
                 DONE[COMPARE_NS].fetch_add(compare_ns, Ordering::Relaxed);
@@ -193,17 +198,15 @@ pub(crate) fn sync(runs: &[PageRun]) {
                 let w = &works[*work];
                 let Some(host) = w.heap.host.get().and_then(|h| h.as_ref()) else { return };
                 let mut k = 0;
+                let mut maker = host.maker(device, raw_constants);
                 for &index in slots {
-                    k += u64::from(host.make(device, index, w.heap.handle(index), *force, raw_constants));
+                    k += u64::from(maker.make(index, w.heap.handle(index), *force));
                 }
+                drop(maker);
                 if *api { &made_api } else { &retried }.fetch_add(k, Ordering::Relaxed);
                 DONE[MAKE_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
         }
-        // The makes' stores into the host heap are streaming stores: out of
-        // this core's buffers before the job is counted done, so before the
-        // pool lets its caller (the harvest) go on.
-        flush_stores();
     });
     let (looked, made_bytes, made_api, retried) = (looked.into_inner(), made_bytes.into_inner(), made_api.into_inner(), retried.into_inner());
     DONE[LOOKED].fetch_add(looked, Ordering::Relaxed);
@@ -237,14 +240,7 @@ std::thread_local! {
 /// with the keys their host slots were made from and makes those that differ
 /// (but slots in `asked`, sorted). (Records looked at, slots made, thread
 /// nanoseconds of the reads and compares.)
-fn compare_and_make(
-    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
-    heap: &TitleHeap,
-    host: &super::host::HostHeap,
-    pieces: &[(u32, u32)],
-    asked: &[u32],
-    raw_constants: bool,
-) -> (u64, u64, u64) {
+fn compare_and_make(maker: &mut super::host::Maker<'_>, heap: &TitleHeap, host: &super::host::HostHeap, pieces: &[(u32, u32)], asked: &[u32]) -> (u64, u64, u64) {
     let step = u64::from(heap.step);
     let (mut looked, mut made, mut compare_ns) = (0, 0, 0);
     // (Slot, the key read from its record.)
@@ -265,13 +261,13 @@ fn compare_and_make(
                 bytes.resize(len, 0);
             }
             crate::memory::read_title(heap.start + first * step, &mut bytes[..len]);
-            host.compare(&host.writes(device), &bytes[..len], step as usize, first as u32, asked, &mut changed);
+            host.compare(maker.writes(), &bytes[..len], step as usize, first as u32, asked, &mut changed);
         });
         compare_ns += t.elapsed().as_nanos() as u64;
         // Made from the key just read: this one read of the piece (taken
         // after the harvest's reset) serves the compare and the make.
         for &(index, key) in &changed {
-            made += u64::from(host.make_key(device, index, key, raw_constants));
+            made += u64::from(maker.make_key(index, key));
         }
         looked += end - first;
     }
@@ -287,6 +283,15 @@ fn compare_and_make(
 /// Each thread that made slots fences before its job returns, so before the
 /// pool's caller is released. (The locked operations that followed every
 /// make before did this by accident.)
+/// [`flush_stores`] when it drops (a job's end, a panic's unwind too).
+struct Fence;
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        flush_stores();
+    }
+}
+
 #[inline]
 pub(crate) fn flush_stores() {
     #[cfg(target_arch = "x86_64")]
