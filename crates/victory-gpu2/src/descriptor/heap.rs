@@ -275,7 +275,10 @@ impl Drop for TitleHeap {
 }
 
 /// Whether placed heaps are tracked and not bound (`VICTORY_HEAP_TRACKED=1`;
-/// off by default: bound, as before. For the PM to confirm after an A/B run).
+/// off by default: bound, as before).
+///
+/// shortcut: a switch, not yet proven by an A/B house pair. For the PM to
+/// confirm after it: then it becomes the default, or goes (ledger).
 fn heap_tracked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_HEAP_TRACKED").is_ok_and(|v| v == "1"))

@@ -34,9 +34,10 @@
 //! | `HarvestNs` | info | the harvest worker's time in the spine's harvest and the recording of its sync list (2.8b) |
 //! | `ScatterFallbacks` | total | the scatter pass was asked for and could not be made: copies are used (2.8b) |
 //! | `SyncDrainNs`, `ReadbackDrainNs` | info | card time from a sync / readback list's start to the end of its opening barrier: the earlier work draining, not ours (2.8b) |
-//! | `HeapSyncSlots`, `HeapSyncNs` | budget | the descriptor diff worker (2.6) |
+//! | `HeapSyncSlots`, `HeapSyncNs` | budget | the descriptor diff worker (2.6): the slots the harvests' syncs made and those syncs' wall. A pair: slots made by pre-rounds are not counted here (2.8b) |
 //! | `HeapGateNs` | budget | the harvest worker, from the start of the descriptor sync to its end, plus what a harvest request waited behind a pre-round: what a batch pays for it (2.8b) |
 //! | `HeapPreNs`, `HeapPreRounds` | info | the harvest worker's pre-rounds between harvests (the descriptor sync's early look): their wall and their number. Off the batch path: what a request waited behind one is in `HeapGateNs` (2.8b) |
+//! | `HeapPreSlots` | info | the slots the pre-rounds made, apart from `HeapSyncSlots`: with `HeapPreNs` the pre-rounds' pair (that wall includes the write-watch look and the empty rounds). Every slot made over all the time it took: (`HeapSyncSlots` + `HeapPreSlots`) over (`HeapSyncNs` + `HeapPreNs`) (2.8b) |
 //! | `TextureUploadBytes` | budget | texture uploads by dirty page (2.5) |
 //! | `TextureCardBytes` | gauge (total) | card bytes of host textures now (2.5) |
 //! | `PerDrawObjects` | invariant | any host object or descriptor made while translating a draw (2.5-2.8) |
@@ -64,6 +65,9 @@ pub enum Counter {
     CardNs,
     PageCopyBytes,
     PageCopyNs,
+    /// Slots the harvests' descriptor syncs made (by API, from bytes,
+    /// retried) and those syncs' own wall: a pair. What the pre-rounds made
+    /// and took is `HeapPreSlots` and `HeapPreNs`, never here (2.8b).
     HeapSyncSlots,
     HeapSyncNs,
     /// What a batch pays for the descriptor sync: wall time on the harvest
@@ -116,6 +120,9 @@ pub enum Counter {
     /// sync's early compare and make) and how many. Not what a batch pays.
     HeapPreNs,
     HeapPreRounds,
+    /// Slots the pre-rounds made (by API and from bytes): not in
+    /// `HeapSyncSlots`, as their wall is not in `HeapSyncNs`.
+    HeapPreSlots,
     /// The scatter pass was asked for and could not be made (copies are
     /// used instead).
     ScatterFallbacks,
@@ -180,6 +187,7 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::HarvestNs, "harvest_ms", Kind::Info, Unit::Ns),
     (Counter::HeapPreNs, "heap_pre_ms", Kind::Info, Unit::Ns),
     (Counter::HeapPreRounds, "heap_pre_rounds", Kind::Info, Unit::N),
+    (Counter::HeapPreSlots, "heap_pre_slots", Kind::Info, Unit::N),
     (Counter::ScatterFallbacks, "scatter_fallbacks", Kind::Total, Unit::N),
     (Counter::StuckWaits, "stuck_waits", Kind::Total, Unit::N),
     (Counter::TextureCardBytes, "texture_card_mb", Kind::Total, Unit::Mb),

@@ -416,6 +416,14 @@ impl<'a, W: HostWrite> Session<'a, W> {
         let regions = book.regions.load(Ordering::Acquire);
         let copy = |cached: Cached, stride: u32| {
             if let Cached::View(slot) = cached {
+                // "Unknown" **before** the host write, not after the
+                // look-up: a memo copy whose after-check fails
+                // (`KeyTable::peek`) has written the slot, and the shard may
+                // then know nothing of the key (handed out afresh), so the
+                // plan path makes the slot. A null it ends in is then always
+                // written, whatever null the slot showed before. (A plain
+                // store under the stripe's lock: no locked instruction.)
+                book.show(index, round::UNKNOWN);
                 w.copy(index, slot);
             }
             (cached, stride)
@@ -423,7 +431,8 @@ impl<'a, W: HostWrite> Session<'a, W> {
         // The memo first: no lock, and no locked instruction between this
         // slot's streaming stores and the last one's (`KeyTable::peek`). What
         // it is not sure of, the shard answers under its lock, and the copy
-        // is made again there.
+        // is made again there; if the shard does not know the key any more,
+        // the plan path writes the slot (it shows "unknown" by then).
         let (cached, stride) = table.peek(key, book.sampler, regions, copy).or_else(|| table.find(key, book.sampler, regions, copy))?;
         Some(match cached {
             Cached::View(_) => {
@@ -431,9 +440,9 @@ impl<'a, W: HostWrite> Session<'a, W> {
                 if !book.sampler {
                     self.w.stride(index, stride);
                 }
-                // A view: no typed null. (In a view heap, of a mirror place:
+                // A view: no typed null (the slot shows "unknown" since
+                // before its copy, above). (In a view heap, of a mirror place:
                 // the cache keeps constant buffer and buffer views only.)
-                book.show(index, round::UNKNOWN);
                 self.settle(index, false, false, !book.sampler);
                 self.done(index, key, HIT)
             }
@@ -740,6 +749,81 @@ pub(crate) mod tests {
         s.done(5, view_key(7), 3);
         regions.fetch_add(2, Ordering::Relaxed);
         assert!(book.stale_mirror().is_empty(), "it shows no mirror view any more");
+    }
+
+    /// A host that hands the key cache's shard of `key` out afresh in the
+    /// middle of a descriptor copy (as another helper does, whose look-up
+    /// in that shard came with a later regions epoch): the memo copy that
+    /// called it fails its after-check.
+    struct Moving<'a> {
+        plain: &'a Plain,
+        table: &'a KeyTable,
+        key: u64,
+        copies: AtomicU32,
+    }
+
+    impl HostWrite for Moving<'_> {
+        fn copy(&self, to: u32, from: u32) {
+            self.plain.copy(to, from);
+            self.copies.fetch_add(1, Ordering::Relaxed);
+            // (Not kept: the shard only moves on, its views dropped.)
+            assert_eq!(self.table.put_view(self.key, false, 1, 0, |_, fresh| (false, fresh)), Some(true));
+        }
+        fn null(&self, to: u32, kind: NullKind) {
+            self.plain.null(to, kind);
+        }
+        fn stride(&self, to: u32, word: u32) {
+            self.plain.stride(to, word);
+        }
+        fn touch(&self, index: u32) {
+            self.plain.touch(index);
+        }
+        fn unkeep(&self, index: u32) {
+            self.plain.unkeep(index);
+        }
+    }
+
+    /// Review 2 (book.rs, the memo copy): a lock-free memo copy that fails
+    /// its after-check has written the host slot, and the shard may know
+    /// nothing of the key any more. The slot then shows "unknown", so the
+    /// null the plan path ends in is written, though it is exactly the null
+    /// the slot showed before the copy.
+    #[test]
+    fn a_memo_copy_that_fails_its_after_check_leaves_the_slot_unknown() {
+        let book = warm(4096, 100, 0);
+        let plain = Plain::new(4096, 1 << 18);
+        let table = book.table.as_ref().unwrap();
+        // Slot 5 shows the null of an unmirrored buffer record (the plan path's end).
+        {
+            let s = &mut Session::new(&book, &plain);
+            s.begin(5);
+            s.write_null(5, NullKind::BufferSrv, 4);
+            s.settle(5, true, false, false);
+            s.done(5, view_key(5000), 3);
+        }
+        fence();
+        assert_eq!(plain.slot(5), null_slot(NullKind::BufferSrv));
+        assert_eq!(book.shown[5].load(Ordering::Relaxed), round::shown(NullKind::BufferSrv, 4));
+        // The title copies a record in whose view the memo holds; the shard
+        // is handed out afresh during the copy.
+        let Cached::View(cached) = table.find(view_key(7), false, 0, |c, _| c).unwrap() else { panic!() };
+        let w = Moving { plain: &plain, table, key: view_key(7), copies: AtomicU32::new(0) };
+        let s = &mut Session::new(&book, w);
+        s.begin(5);
+        assert_eq!(s.quick(5, view_key(7), false, true), None, "neither the memo nor the shard answers: the plan path's");
+        fence();
+        assert_eq!(s.w.copies.load(Ordering::Relaxed), 1, "the memo's copy ran, and only it");
+        assert_eq!(plain.slot(5), cache_slot(cached), "the host slot was written");
+        assert_eq!(book.shown[5].load(Ordering::Relaxed), round::UNKNOWN, "so it does not show the null any more");
+        // The plan path finds the record unmirrored (its region left): the
+        // same null as before the copy. It is written.
+        s.write_null(5, NullKind::BufferSrv, 4);
+        s.settle(5, true, false, false);
+        s.done(5, view_key(7), 3);
+        fence();
+        assert_eq!(s.tally.none[NULL_ALREADY], 0, "not left out as shown already");
+        assert_eq!((plain.slot(5), plain.stride_of(5)), (null_slot(NullKind::BufferSrv), 4));
+        assert_eq!(book.shown[5].load(Ordering::Relaxed), round::shown(NullKind::BufferSrv, 4));
     }
 
     /// A session holds one stripe's lock at a time, and lets it go at its end.

@@ -32,9 +32,12 @@
 //! a frame synced in < 1 ms, off the submit thread), and `HeapGateNs`: what
 //! a batch pays for the sync, on the harvest worker's clock from the sync's
 //! start to its end ([`Gate`]), plus what a harvest request waited behind a
-//! pre-round. `HeapPreNs`, `HeapPreRounds`: the harvest worker's pre-rounds
-//! between harvests, where the sync makes early what the title has written
-//! so far (`sync`'s text; not on the batch path). The descriptor line
+//! pre-round. `HeapSyncSlots` are the slots the harvests' syncs made, the
+//! pair of `HeapSyncNs`. `HeapPreNs`, `HeapPreRounds`, `HeapPreSlots`: the
+//! harvest worker's pre-rounds between harvests (off by default,
+//! `VICTORY_HEAP_PRE_US`), where the sync makes early what the title has
+//! written so far (`sync`'s text; not on the batch path), and the slots
+//! they made, counted apart from the syncs'. The descriptor line
 //! (target `descriptor`, every 10 s) says what the syncs made.
 //!
 //! [`Gate::HeapSynced`]: crate::line::Gate::HeapSynced
@@ -444,7 +447,7 @@ fn line() {
         locatable_epoch: u64,
         gate_ns: u64,
         pre: [u64; 6],
-        pre_sync: [u64; 5],
+        pre_sync: [u64; 6],
     }
     static LAST: Mutex<Option<(std::time::Instant, [u64; 9], [u64; 10], [u64; 4], u64, More)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -505,8 +508,8 @@ fn line() {
          hit_ns {:.0} null_hit_ns {:.0} none_ns {:.0} constants_ns {:.0} buffers_ns {:.0} textures_ns {:.0} samplers_ns {:.0} refused_ns {:.0} | \
          view_calls {:.0} api_slot_writes {:.0} | pool_wakes_a_sync {:.2} jobs_a_sync {:.2} | sync_wall_p50_us {:.1} sync_wall_p90_us {:.1} (last second, {} syncs) | \
          regions_epoch_moves {} ({:.2} a frame) locatable_epoch_moves {} unmirrored_hits {:.0} | gate_ms {:.3} | \
-         pre: heap_pre_rounds {:.1} (empty {:.1}, with work {:.1}) heap_pre_ms {:.3} (empty ones {:.3}) cut {:.2} waited_ms {:.3} (in gate_ms) \
-         made {:.0} looked {:.0} left_to_later {:.0} put_back {:.0} | views_over_heap {} records_over_heap {} roots_over_heap {} copies_over_heap {} \
+         pre: heap_pre_rounds {:.1} (empty {:.1}, with work {:.1}) heap_pre_ms {:.3} (empty ones {:.3}) cut {:.2} (with work {:.2}) waited_ms {:.3} (in gate_ms) \
+         heap_pre_slots {:.0} (in the slots made by API and by byte copies above; not in the budget line's heap_sync_slots) looked {:.0} left_to_later {:.0} put_back {:.0} | views_over_heap {} records_over_heap {} roots_over_heap {} copies_over_heap {} \
          heaps_not_noted {} | heaps: {}",
         d(sync::SYNCS),
         d(sync::BY_API),
@@ -568,6 +571,7 @@ fn line() {
         (more.pre[2] - m0.pre[2]) as f64 / 1e6 / frames,
         (more.pre[3] - m0.pre[3]) as f64 / 1e6 / frames,
         (more.pre[4] - m0.pre[4]) as f64 / frames,
+        (more.pre_sync[sync::PRE_BEHIND] - m0.pre_sync[sync::PRE_BEHIND]) as f64 / frames,
         (more.pre[5] - m0.pre[5]) as f64 / 1e6 / frames,
         (more.pre_sync[sync::PRE_MADE] - m0.pre_sync[sync::PRE_MADE]) as f64 / frames,
         (more.pre_sync[sync::PRE_LOOKED] - m0.pre_sync[sync::PRE_LOOKED]) as f64 / frames,
@@ -715,15 +719,23 @@ pub mod harness {
     /// nanoseconds of the harvest worker in all of them, in the empty ones,
     /// rounds a harvest request came behind, nanoseconds such requests
     /// waited (counted in [`done`]'s nanoseconds too: the batches paid
-    /// them); then of the pre-rounds' syncs: rounds with work, slots made,
-    /// records looked at, records left to a later round, slots put back.
-    pub fn pre() -> [u64; 11] {
-        let mut out = [0; 11];
+    /// them); then of the pre-rounds' syncs: rounds with work, slots made
+    /// (`heap_pre_slots`: not in `heap_sync_slots`), records looked at,
+    /// records left to a later round, slots put back, rounds with work that
+    /// a harvest was asked for behind.
+    pub fn pre() -> [u64; 12] {
+        let mut out = [0; 12];
         out[..6].copy_from_slice(&crate::memory::pre_counts());
         for (to, from) in out[6..].iter_mut().zip(&super::sync::PRE) {
             *to = from.load(std::sync::atomic::Ordering::Relaxed);
         }
         out
+    }
+
+    /// Whether a pre-round's jobs are under way right now (a harvest asked
+    /// for at this moment comes behind a pre-round with work).
+    pub fn pre_working() -> bool {
+        super::sync::PRE_WORKING.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Sets the idle harvest worker's wait before a pre-round, microseconds

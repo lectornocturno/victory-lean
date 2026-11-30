@@ -127,6 +127,11 @@ impl HostWrite for Writes<'_> {
     fn stride(&self, to: u32, word: u32) {
         self.host.write_stride(to, word);
     }
+    // shortcut: a slot shows a texture without holding it, and this touch
+    // (a view asked for again, or seen again in a dirty tile) is all that
+    // keeps the texture off the budget policy: a view the title wrote once
+    // and never asks for again loses its texture when over the line, and
+    // the slot stays null (ledger; 2.9: lists name textures).
     fn touch(&self, index: u32) {
         if let Some(t) = self.host.kept[index as usize % KEPT].lock().unwrap_or_else(|e| e.into_inner()).payload(index).and_then(|s| s.weak.upgrade()) {
             t.touch_coarse();
@@ -553,6 +558,11 @@ impl HostHeap {
     /// Writes null into every slot showing a texture whose serial is in
     /// `gone` (let go by 2.5's policy) and notes them as evicted: they are made
     /// again when asked for. Harvest worker; not inside a slot's lock. How many.
+    ///
+    /// shortcut: a texture let go is made again only when its view is
+    /// asked for again, and its slot stays null until that first upload is
+    /// recorded: the title may see one frame of the null view (ledger; 2.9:
+    /// lists name textures, upload before the batch).
     pub fn evict_textures(&self, device: &ID3D12Device, gone: &std::collections::HashSet<u32>) -> u64 {
         if self.sampler || gone.is_empty() {
             return 0;

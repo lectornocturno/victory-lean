@@ -26,11 +26,22 @@
 //! (`HostHeap::make`), after the byte compare: a record the title wrote by
 //! API while the compare read the page is made from its new bytes last.
 //!
+//! shortcut: (a known failure, issue #7; ledger) with the heap bound into
+//! the mirror every byte copy of the title is seen, 75-100 k slots a frame
+//! in the house, and the sync takes several milliseconds a frame of the
+//! harvest gate there: the exit's 1 ms holds for the harness proof's 14 k
+//! cases, not for the house (proof `heaps`, case `house`). The PM's.
+//!
 //! # Pre-rounds
+//!
+//! shortcut: built and **off by default** (`VICTORY_HEAP_PRE_US`, 0; 1000
+//! turns them on; the harness proof turns them on for its two pre-round
+//! cases, and off for the cases that time the harvests' syncs alone): in
+//! the game house they found nothing to do. For the PM to confirm (ledger).
 //!
 //! The title writes its records over several milliseconds and then submits.
 //! Between harvests, while none is asked for, the harvest worker runs
-//! **pre-rounds** (`memory`'s `pre_round`): the spine's own write watch of
+//! **pre-rounds** when they are on (`memory`'s `pre_round`): the spine's own write watch of
 //! the placed heaps' memory, then [`pre`]: the same compare and make as a
 //! harvest's, with the API-asked slots taken so far. The harvest's sync
 //! ([`sync`]) then has what was written since the last pre-round, and what
@@ -75,6 +86,12 @@
 //!   under way: grains of at most [`pre_grain`] records. The wait is
 //!   measured by the worker and counted in `heap_gate_ms`.
 //!
+//! Counted apart: the slots a pre-round makes are `heap_pre_slots` on the
+//! budget and descriptor lines (their wall `heap_pre_ms`), never
+//! `heap_sync_slots`, whose pair `heap_sync_ms` is the harvests' syncs'
+//! wall alone (`round::count_made`). [`DONE`]'s slots made (the descriptor
+//! line's "by API", "by byte copies") are of every round.
+//!
 //! In-place rewrites: a pre-round writes host slots earlier than the
 //! harvest would have, while the same earlier batches may be on the card.
 //! That is the assumption the sync already rests on (the title does not
@@ -110,13 +127,20 @@ pub(crate) const MAKE_NS: usize = 8;
 /// What the pre-rounds did, since the start: rounds that had work, slots
 /// they made (by API and from bytes: in [`DONE`] too), records they looked
 /// at, records they left to a later round (a harvest was asked for), slots
-/// by API they put back.
-pub(crate) static PRE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// by API they put back, rounds with work that a harvest was asked for
+/// behind (asked for by the time their jobs had ended: the harvest worker
+/// was still in the round).
+pub(crate) static PRE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 pub(crate) const PRE_ROUNDS: usize = 0;
 pub(crate) const PRE_MADE: usize = 1;
 pub(crate) const PRE_LOOKED: usize = 2;
 pub(crate) const PRE_LEFT: usize = 3;
 pub(crate) const PRE_PUT_BACK: usize = 4;
+pub(crate) const PRE_BEHIND: usize = 5;
+
+/// A pre-round's jobs are under way (the harness proof asks for a harvest
+/// at that moment: `harness::pre_working`).
+pub(crate) static PRE_WORKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The walls of the last second's syncs (the descriptor line's p50 and p90).
 static WALLS: std::sync::Mutex<super::round::Walls> = std::sync::Mutex::new(super::round::Walls::new());
@@ -367,6 +391,9 @@ fn round(what: Round<'_>) {
     };
     let (looked, made_bytes, made_api, retried) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     JOBS.fetch_add(jobs.len() as u64, Ordering::Relaxed);
+    if !gate {
+        PRE_WORKING.store(true, Ordering::Release);
+    }
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         pool().run_on(if shape.inline { 1 } else { usize::MAX }, jobs.len(), &|n| {
             // A harvest is asked for: the pre-round's jobs not begun are left.
@@ -405,6 +432,12 @@ fn round(what: Round<'_>) {
             done[n].store(true, Ordering::Release);
         });
     }));
+    // (Whether a harvest was asked for by the time the pre-round's jobs
+    // had ended: it came behind a pre-round with work.)
+    let behind = stop.is_some_and(|stop| stop());
+    if !gate {
+        PRE_WORKING.store(false, Ordering::Release);
+    }
     // What the round did not get done is kept: the compared records leave
     // the heaps' `left` ranges, the rest stay for the next round; slots by
     // API go back into `asked` (the next round takes them), slots that were
@@ -431,10 +464,14 @@ fn round(what: Round<'_>) {
     DONE[BY_BYTES].fetch_add(made_bytes, Ordering::Relaxed);
     DONE[BY_API].fetch_add(made_api, Ordering::Relaxed);
     DONE[RETRIED].fetch_add(retried, Ordering::Relaxed);
-    crate::budget::add(crate::budget::Counter::HeapSyncSlots, made_bytes + made_api + retried);
+    // On the budget line a harvest's sync and a pre-round count their slots
+    // apart, each beside its own wall (`heap_sync_slots` / `heap_sync_ms`,
+    // `heap_pre_slots` / `heap_pre_ms`).
+    super::round::count_made(gate, made_bytes + made_api + retried);
     if gate {
         ended(started);
     } else {
+        PRE[PRE_BEHIND].fetch_add(u64::from(behind), Ordering::Relaxed);
         PRE[PRE_ROUNDS].fetch_add(1, Ordering::Relaxed);
         PRE[PRE_MADE].fetch_add(made_bytes + made_api, Ordering::Relaxed);
         PRE[PRE_LOOKED].fetch_add(looked, Ordering::Relaxed);
@@ -449,8 +486,9 @@ fn round(what: Round<'_>) {
     }
 }
 
-/// A harvest's sync ended: its wall (the syncs' own; a pre-round's is the
-/// harvest worker's to count, `memory`'s `pre_counts`).
+/// A harvest's sync ended: its wall (the syncs' own, the pair of
+/// `heap_sync_slots`; a pre-round's is the harvest worker's to count,
+/// `memory`'s `pre_round_on`: `heap_pre_ms`).
 fn ended(started: Instant) {
     let nanos = started.elapsed().as_nanos() as u64;
     WALLS.lock().unwrap_or_else(|e| e.into_inner()).push(crate::line::now_ns(), nanos);

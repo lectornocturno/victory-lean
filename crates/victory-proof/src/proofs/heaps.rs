@@ -12,6 +12,11 @@
 //! (a record made early and written again, records written while pre-rounds run, a harvest asked
 //! for behind a pre-round, slots by API) and `house_pre` (the house frame with its records written
 //! over a few milliseconds before each of three submissions, as the title writes them).
+//!
+//! Pre-rounds are off in the game by default (`VICTORY_HEAP_PRE_US`). `speed` and `house` turn
+//! them off whatever the environment says (they time the harvests' syncs, and want the slots made
+//! by those syncs); `pre_rounds` and `house_pre` turn them on; the other cases hold either way.
+//! `pre_rounds`' case of a harvest asked for behind a pre-round fails if none ever came behind one.
 
 use std::time::{Duration, Instant};
 
@@ -378,6 +383,11 @@ fn strides(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
 fn speed(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
     const SOURCES: u32 = 4096;
     const FIRST_SOURCE: u32 = 10_000;
+    // The six shapes time the harvests' syncs, as in sessions 2.6 and 2.8: pre-rounds are off
+    // here whatever the environment says (they are the game's default off, too). Slots a
+    // pre-round made would count as made while their time is on no clock these checks read.
+    // (Takes effect at the worker's next wake: the harvest below, before any timed frame.)
+    let _pre = PreRounds::off();
     let mut rng = Rng::new(0x2626);
     for k in 0..SOURCES {
         let off = rng.below((DATA as u64 - u64::from(N) * 4) / 16) * 16;
@@ -481,14 +491,18 @@ fn speed(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
             split[2] as f64 / 1e6 / f,
             split[3] as f64 / 1e6 / f
         ));
-        r.say(format!("speed:   {}", pre_said(&pre0, &harness::pre(), f)));
+        let pre1 = harness::pre();
+        r.say(format!("speed:   {}", pre_said(&pre0, &pre1, f)));
         if copies == 14_000 && api == [0; 3] {
-            // (Slots must have been made: a sync that made nothing proves nothing.)
-            let per_frame = made_bytes as f64 / f64::from(frames);
+            // (Slots must have been made: a sync that made nothing proves nothing. Made by the
+            // timed syncs: pre-rounds are off here, and a slot one made all the same (before the
+            // switch took effect) is not counted. Strict: that count holds slots by API too.)
+            let early = pre1[7] - pre0[7];
+            let per_frame = made_bytes.saturating_sub(early) as f64 / f64::from(frames);
             r.check(
                 &format!("speed: exit, {name}: synced in < 1 ms a frame"),
                 sync < 1.0 && per_frame > 0.9 * f64::from(copies),
-                format!("{sync:.3} ms, {per_frame:.0} slots made from bytes a frame"),
+                format!("{sync:.3} ms, {per_frame:.0} slots made from bytes a frame by the harvests' syncs ({early} made by pre-rounds over the case, left out)"),
             );
         }
     }
@@ -618,8 +632,12 @@ fn shown(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
 /// A frame shaped like the house (session 2.8's descriptor lines, translation off): 75-100 k
 /// byte-copied slots a frame over 250-300 dirty heap tiles in 25-31 harvests, in the title's mix,
 /// with a writer thread copying records into the heap while the syncs run. Honest: the speed
-/// check is against the exit's 1 ms a frame of what the batches pay, and may fail.
+/// check is against the exit's 1 ms a frame of what the batches pay, and may fail. Pre-rounds
+/// are off (whatever the environment says): the slots the check wants made are the harvests'
+/// syncs' own, the ones the gate's time is of (`house_pre` is the case with pre-rounds).
 fn house(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
+    // (The switch takes effect at the worker's next wake: the first harvest of the warm-up frames.)
+    let _pre = PreRounds::off();
     house_frames(gpu, bed, r, false)
 }
 
@@ -635,11 +653,16 @@ fn house_pre(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
     house_frames(gpu, bed, r, true)
 }
 
-/// Pre-rounds on for a case (at the environment's wait, or 1 ms if it turns them off), and as
-/// they were when it ends.
+/// Pre-rounds on for a case (at the environment's wait, or 1 ms if it turns them off) or off for
+/// it, and as they were when it ends.
 struct PreRounds(u64);
 
 impl PreRounds {
+    /// No pre-rounds in this case (the cases that time the harvests' syncs alone).
+    fn off() -> PreRounds {
+        PreRounds(harness::set_pre_us(0))
+    }
+
     fn on() -> PreRounds {
         let was = harness::set_pre_us(1000);
         if was != 0 {
@@ -656,18 +679,19 @@ impl Drop for PreRounds {
 }
 
 /// What the pre-rounds did between two readings of `harness::pre`, per frame of `frames`.
-fn pre_said(a: &[u64; 11], b: &[u64; 11], frames: f64) -> String {
+fn pre_said(a: &[u64; 12], b: &[u64; 12], frames: f64) -> String {
     let d = |i: usize| (b[i] - a[i]) as f64 / frames;
     format!(
         "pre-rounds a frame {:.1} ({:.1} with nothing dirty, {:.1} with work), their wall {:.3} ms ({:.3} ms of it the empty ones: the idle worker's own cost), \
-         a harvest asked for behind one {:.2} times, waited {:.3} ms (counted in what the batches pay); slots made early {:.0}, records looked at early {:.0}, \
-         left to a later round {:.0}, slots by API put back {:.0}",
+         a harvest asked for behind one {:.2} times ({:.2} behind one with work), waited {:.3} ms (counted in what the batches pay); slots made early {:.0} \
+         (heap_pre_slots: not in heap_sync_slots), records looked at early {:.0}, left to a later round {:.0}, slots by API put back {:.0}",
         d(0),
         d(1),
         d(6),
         d(2) / 1e6,
         d(3) / 1e6,
         d(4),
+        d(11),
         d(5) / 1e6,
         d(7),
         d(8),
@@ -1123,14 +1147,36 @@ fn pre_rounds(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
         longest = longest.max(cycle(gpu, None, |_| Ok(()))?);
         wrong += (0..BIG).filter(|&i| !made(big + i)).count() as u64;
     }
+    // The case proves nothing unless a harvest did come behind a pre-round with work (`pre()[11]`:
+    // asked for by the time that round's jobs had ended). If the moments above all missed, it is
+    // aimed: the block is written, and the harvest is asked for the instant a pre-round's jobs are
+    // seen under way. The same check of every slot after each.
+    const AIMED: u32 = 100;
+    let mut aimed = 0;
+    while harness::pre()[11] == behind0[11] && aimed < AIMED {
+        aimed += 1;
+        for i in 0..BIG {
+            copy_record(bed, st(rng.below(u64::from(SOURCES)) as u32), big + i);
+        }
+        let spin = Instant::now();
+        while !harness::pre_working() && spin.elapsed() < Duration::from_millis(5) {
+            std::hint::spin_loop();
+        }
+        longest = longest.max(cycle(gpu, None, |_| Ok(()))?);
+        wrong += (0..BIG).filter(|&i| !made(big + i)).count() as u64;
+    }
     let behind1 = harness::pre();
+    // (Not exercised is a failure, not a pass: no harvest behind a pre-round with work, no proof.)
+    let exercised = behind1[11] - behind0[11];
     r.check(
         "pre_rounds: a harvest asked for while a pre-round works: every slot is made from its record after it",
-        wrong == 0,
+        wrong == 0 && exercised > 0,
         format!(
-            "{wrong} wrong of {} slots; a harvest came behind a pre-round {} times of {ROUNDS} ({ended_before} times a pre-round with work had ended before) \
+            "{wrong} wrong of {} slots; a harvest came behind a pre-round with work {exercised} times{} ({} times behind any pre-round, of {ROUNDS} rounds at \
+             set moments and {aimed} aimed ones; {ended_before} times a pre-round with work had ended before) \
              and waited {:.3} ms in all (longest harvest {:.3} ms); records left to the harvest {}",
-            u64::from(BIG) * u64::from(ROUNDS),
+            u64::from(BIG) * u64::from(ROUNDS + aimed),
+            if exercised == 0 { " (NOT EXERCISED: the case proved nothing, and fails)" } else { "" },
             behind1[4] - behind0[4],
             (behind1[5] - behind0[5]) as f64 / 1e6,
             longest.as_secs_f64() * 1e3,

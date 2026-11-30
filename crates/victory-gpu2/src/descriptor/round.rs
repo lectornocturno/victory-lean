@@ -372,7 +372,11 @@ impl KeyTable {
     /// keeps: the shard's generation is read before and after the copy, and
     /// if the slots were handed out afresh meanwhile the answer is `None`
     /// (`copy` did run, and what it copied may be another key's descriptor
-    /// or a torn one: `find`, called next, copies over it).
+    /// or a torn one: `find`, called next, copies over it, or finds nothing
+    /// (a shard handed out afresh does not know the key any more), and the
+    /// caller's plan path must then write the slot. `copy` therefore notes
+    /// the slot as showing "unknown" before it writes it:
+    /// `book::Session::quick`).
     pub(crate) fn peek<R>(&self, key: u64, sampler: bool, regions: u64, copy: impl FnOnce(Cached, u32) -> R) -> Option<R> {
         use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
         let set = self.memo_of(key);
@@ -656,6 +660,16 @@ pub(crate) fn undone(works: usize, jobs: &[Job], done: &[std::sync::atomic::Atom
     out
 }
 
+/// The slots a round made (by API, from bytes, retried), on the budget
+/// line: a harvest's sync (`gate`) counts them in `HeapSyncSlots`, whose
+/// pair is that sync's wall (`HeapSyncNs`); a pre-round in `HeapPreSlots`,
+/// whose pair is the pre-rounds' wall (`HeapPreNs`). Never both: a slot
+/// count beside a wall that did not make those slots reads as a gain.
+pub(crate) fn count_made(gate: bool, made: u64) {
+    use crate::budget::Counter;
+    crate::budget::add(if gate { Counter::HeapSyncSlots } else { Counter::HeapPreSlots }, made);
+}
+
 /// How a sync's round is cut ([`shape`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Shape {
@@ -808,6 +822,20 @@ impl Walls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 2 (sync.rs, the budget pair): the slots a pre-round makes
+    /// are not counted beside the harvests' syncs' wall. (Nothing else
+    /// adds to these two counters natively: the sync is the host's.)
+    #[test]
+    fn slots_made_by_pre_rounds_are_counted_apart_from_the_syncs() {
+        use crate::budget::{Counter, total};
+        let read = || (total(Counter::HeapSyncSlots), total(Counter::HeapPreSlots));
+        let before = read();
+        count_made(false, 14_000);
+        assert_eq!(read(), (before.0, before.1 + 14_000), "a pre-round's slots: not in heap_sync_slots");
+        count_made(true, 300);
+        assert_eq!(read(), (before.0 + 300, before.1 + 14_000), "a harvest's sync: not in heap_pre_slots");
+    }
 
     #[test]
     fn null_kinds_have_their_own_codes_and_places() {
