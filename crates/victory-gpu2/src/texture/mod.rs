@@ -468,9 +468,19 @@ mod host {
         (Some(layout), spans, fps.into_iter().zip(rows).collect())
     }
 
+    /// Diagnostics for bisecting a run (`VICTORY_S25_OFF`, comma-separated):
+    /// `textures` makes no host texture at creation, `present` shows black.
+    fn off(what: &str) -> bool {
+        static OFF: OnceLock<String> = OnceLock::new();
+        OFF.get_or_init(|| std::env::var("VICTORY_S25_OFF").unwrap_or_default()).split(',').any(|w| w == what)
+    }
+
     /// The host copy of a texture the card writes, made when the title
     /// creates the resource (`resource::hand_out_resource`).
     pub(crate) fn for_card_written(address: u64, title: &ResourceDesc, state: u32, clear: Option<[u32; 5]>) -> Option<Arc<HostTexture>> {
+        if off("textures") {
+            return None;
+        }
         make(address, title, state, clear)
     }
 
@@ -584,6 +594,9 @@ mod host {
     /// A title texture's host copy and the state it rests in, for a present
     /// to show.
     pub(crate) fn presentable(resource: ResourceRef) -> Option<(ID3D12Resource, u32)> {
+        if off("present") {
+            return None;
+        }
         let t = of_resource(resource, 0)?;
         Some((t.texture.clone(), t.state.load(Relaxed)))
     }
