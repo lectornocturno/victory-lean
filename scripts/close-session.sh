@@ -18,7 +18,7 @@ BUILD_SCRIPT="${VICTORY_LEAN_BUILD_SCRIPT:-$HOME/Projects/gamelab/build-victory.
 CHECK_DIR="${VICTORY_LEAN_CHECK_DIR:-/mnt/M.2/gta6/victory-lean/check}"
 
 common_dir() { git rev-parse --path-format=absolute --git-common-dir; }
-main_checkout() { git worktree list --porcelain | awk '/^worktree /{print $2; exit}'; }
+main_checkout() { git worktree list --porcelain | awk '/^worktree /&&!f{print $2; f=1}'; }  # reads it all: an early exit SIGPIPEs git under pipefail
 here() { git rev-parse --show-toplevel; }
 branch() { git rev-parse --abbrev-ref HEAD; }
 
