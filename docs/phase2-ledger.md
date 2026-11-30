@@ -11,18 +11,15 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 
 | Where | What stands in | Removed by |
 |---|---|---|
-| The family tables of `N/descriptor.rs`, `N/pipeline.rs` and their `fill_device` | Every unwritten vtable slot is a stub that names itself (`object::missing`) and returns `E_NOTIMPL` (the title meets `N/standin.rs` instead, see below). Queue, fence, allocator and list slots the title does not call stay named stubs too. (Heaps and resources: written in 2.5.) | 2.6 (descriptor heaps, views), 2.7 (pipelines), 2.11 (page pools) |
+| The family tables of `N/descriptor.rs`, `N/pipeline.rs` and their `fill_device` | Every unwritten vtable slot is a stub that names itself (`object::missing`) and returns `E_NOTIMPL` (the title meets `N/standin.rs` instead, see below). Queue, fence, allocator and list slots the title does not call stay named stubs too. (Heaps and resources: written in 2.5; descriptor heaps and views: written in 2.6.) | 2.7 (pipelines), 2.11 (page pools) |
 | `N/memory/mod.rs` `fill_device` | Page pool slots 74/75 are 2.3's stand-ins (`N/standin.rs` registers them); a pool becomes a mirror region at its first view | 2.11 |
-| `N/bench.rs` | `view_faults` is (0, 0) | 2.6 |
 | `N/bench.rs`, `N/pipeline.rs`, `N/shader_cache.rs` | No pipelines, so `info` knows none. No pipeline cache, no `known` (`victory warm` does nothing on the new core), and `precompile` refuses | 2.7 |
-| `N/descriptor.rs` | `synced()` is epoch 0, `slot_of` knows no handle, and the diff worker adds no work | 2.6 |
 | `N/lib.rs` | `#![allow(dead_code)]` for the scaffold's parts nothing calls yet | 2.12 |
 
 ## Shortcuts of session 2.3 (line, landing, present)
 
 | Where | What stands in | Removed by |
 |---|---|---|
-| `N/standin.rs` | Descriptor heaps are title memory. View creation writes nothing, and copies are byte copies of the old record size | 2.6 |
 | `N/standin.rs` | Pipelines are title objects only: nothing is made on the host | 2.7 |
 | `N/standin.rs` | Page pools are registered and nothing more (`AllocateUploadX` now comes from `memory::allocate_upload`; the stand-in arena is its fallback only) | 2.11 |
 | `N/list/skeleton.rs`, `N/line/order.rs` (unfold), `N/host.rs` `send` | Translation only cuts recordings at value waits and lists their bottom-of-pipe writes. There are no host lists, so lists execute nothing | 2.8 |
@@ -56,6 +53,16 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 | `N/texture/mod.rs` `filled_parts` | Filled textures: plane 0 only, and none in the XOR swizzle modes (no addressing here); both are said once in the log | 2.9 |
 | `N/host.rs` `same_shape` | A scene plane that is not the swap chain's size and format family is presented black (no scaled single-plane present) | 2.10 |
 
+## Descriptor heaps (session 2.6)
+
+| Where | What stands in | Removed by |
+|---|---|---|
+| `N/descriptor/plan.rs` `buffer` | A raw (or structured, made raw) view whose address is off 16 bytes is made at its exact start: dword loads read right, **8/16-byte loads read from the 16-byte boundary below** (2.1). Counted on the descriptor line (`raw off 16`) | the PM's choice: the translator splits wide loads through heap views, or slots carry a byte bias (digest section 17) |
+| `N/descriptor/make.rs` `make` | A typed buffer view of 12-byte elements whose mirror place is off 12 (the mirror keeps addresses modulo 64 KiB) is null; counted (`typed off element`) | 2.12, if the count is not 0 |
+| `N/descriptor/make.rs` `make` | Texture slots are null views of their dimension until 2.5 sets the maker (`descriptor::set_texture_maker`; `descriptor::retexture` makes them again) | 2.5 |
+| `N/descriptor/host.rs` `RETIRED`, `N/descriptor/heap.rs` `RETIRED` | Objects a slot lets go and released heaps are held 4 frames, not until the batches that could read them have landed | 2.8 (landing epochs) |
+| `N/descriptor/heap.rs` `create_heap` | In the game the heap is not bound into the mirror (no card side, see 2.4's first row), so records the title copies as bytes are not seen, and buffer and constant views are null (counted, `unmirrored`). The harness covers both | 2.8 (with `card::init`) |
+
 ## Carried over from the old core with the forked modules (behaviour unchanged)
 
 | Where | Shortcut | Removed by |
@@ -68,7 +75,8 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 | `N/primitive.rs` | The fourth vertex of rectangle lists is computed from vertex inputs | 2.8 |
 | `N/console.rs` | Series S memory amount is from the first release | 2.10 |
 | `N/resource/sizes.rs` `resource_attributes` (forked in 2.3) | The page size and memory type of committed resources' memory are guessed, not the console runtime's (2.5 has nothing to read the runtime's choice from) | 2.12 |
-| `N/standin.rs` `create_descriptor_heap` (forked in 2.3) | A heap placed in the title's memory is recognised by its size matching the count | 2.6 |
+| `N/descriptor/heap.rs` `create_heap` (forked) | A heap placed in the title's memory is recognised by its size matching the count | 2.12 (or keep, with the PM's word, if no title breaks it) |
+| `N/descriptor/host.rs` `HostHeap::new` (forked) | Title view slots past the host's cap read the null slot: the title's view heap has 1,245,184 slots, the host's (NVIDIA) 1,000,000, the last one the null slot | 2.12, or the PM (see digest section on 2.6) |
 
 ## Outside the new core
 

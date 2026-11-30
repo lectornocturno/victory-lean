@@ -153,6 +153,8 @@ pub extern "system" fn create(
     }
     crate::budget::start();
     subscribe_once();
+    #[cfg(windows)]
+    crate::descriptor::start();
     if *iid == LEVEL_IIDS[8] {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -165,7 +167,7 @@ fn subscribe_once() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         crate::texture::subscribe();
-        crate::memory::subscribe(&crate::descriptor::DiffWorker);
+        crate::descriptor::subscribe();
     });
 }
 

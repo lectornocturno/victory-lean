@@ -1,0 +1,203 @@
+//! The diff worker: brings the host heaps up to the title's records, once
+//! per harvest, on the harvest worker and a few helpers of its own, never on
+//! the submit thread. A batch is sent only after its harvest and every
+//! subscriber's part of it are done (the line's last gate), so the slots a
+//! batch reads are in place before it goes.
+//!
+//! Two sources of changed slots, both taken here:
+//! 1. **API writes** (`Create*View`, `CopyDescriptors*`): the methods mark
+//!    the slot in the heap's `asked` set. Every write made before the title
+//!    submitted a batch is marked before that batch's harvest is asked for
+//!    (the line asks once the batch's other gates are met), so this harvest
+//!    takes it.
+//! 2. **Records the title copies as bytes** with its own code: the heap's
+//!    dirty tiles come with the harvest (the heap is bound into the mirror,
+//!    so the spine watches it); each whole record in them whose key
+//!    (`record::key_of`) differs from the one its host slot was made from is
+//!    made again.
+//!
+//! A slot is always made from the record as it is when its lock is held
+//! (`HostHeap::make` reads it again), so a stale read here at worst makes a
+//! slot once too often. API-asked slots are made after the byte compare:
+//! a record the title wrote by API while the compare read the page is made
+//! from its new bytes last.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use super::heap::{TitleHeap, visible_heaps};
+use super::pool::pool;
+use crate::memory::{PageRun, TILE};
+
+/// What a sync did (since the start; the descriptor line takes differences).
+pub(crate) static DONE: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// [`DONE`]: syncs, slots made from API writes, slots made from byte copies,
+/// slots looked at in dirty tiles, slots retried (unmirrored, textures),
+/// nanoseconds.
+pub(crate) const SYNCS: usize = 0;
+pub(crate) const BY_API: usize = 1;
+pub(crate) const BY_BYTES: usize = 2;
+pub(crate) const LOOKED: usize = 3;
+pub(crate) const RETRIED: usize = 4;
+pub(crate) const NANOS: usize = 5;
+/// Dirty 64 KiB ranges of heaps compared; thread nanoseconds comparing and
+/// making records copied as bytes; nanoseconds making the rest (API, retried).
+pub(crate) const RANGES: usize = 6;
+pub(crate) const COMPARE_NS: usize = 7;
+pub(crate) const MAKE_NS: usize = 8;
+
+/// Slots made per job of the pool.
+const PER_JOB: usize = 512;
+/// Bytes of dirty heap compared per job.
+const COMPARE_BYTES: u64 = TILE;
+
+/// Asks for every texture slot to be made again at the next sync (2.5, when
+/// host textures come or change).
+static RETEXTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn retexture() {
+    RETEXTURE.store(true, Ordering::Release);
+}
+
+/// One sync, for the harvest's dirty `runs`.
+pub(crate) fn sync(runs: &[PageRun]) {
+    let started = Instant::now();
+    let Some(device) = super::device() else { return };
+    let raw_constants = victory_shader::emit::raw_constants();
+    let retexture = RETEXTURE.swap(false, Ordering::AcqRel);
+    let retry_mirror = crate::memory::card::card().is_some();
+    super::heap::sweep_retired();
+    super::host::sweep_retired();
+    for heap in visible_heaps() {
+        let byte_ranges = dirty_in(&heap, runs);
+        let asked = heap.asked.take();
+        let host = heap.host.get_or_init(|| super::host::HostHeap::new(device, heap.samplers(), heap.desc.count));
+        let Some(host) = host.as_ref() else { continue };
+        // 1. Records copied as bytes: compare keys in the dirty tiles and make
+        // what changed, in one pass of the pool (slots asked by API are left
+        // to step 2, which reads them last).
+        DONE[RANGES].fetch_add(byte_ranges.len() as u64, Ordering::Relaxed);
+        let made_bytes = compare_and_make(device, &heap, host, &byte_ranges, &asked, raw_constants);
+        let t = Instant::now();
+        // 2. Slots written by API, after (see the module header).
+        let made_api = make_all(device, &heap, host, &asked, false, raw_constants);
+        // 3. Slots that could not be made before and now may be.
+        let mut again = Vec::new();
+        if retry_mirror && host.unmirrored.len() > 0 {
+            again.extend(host.unmirrored.all());
+        }
+        if retexture && host.textures.len() > 0 {
+            again.extend(host.textures.all());
+        }
+        let retried = make_all(device, &heap, host, &again, true, raw_constants);
+        DONE[MAKE_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        DONE[BY_BYTES].fetch_add(made_bytes, Ordering::Relaxed);
+        DONE[BY_API].fetch_add(made_api, Ordering::Relaxed);
+        DONE[RETRIED].fetch_add(retried, Ordering::Relaxed);
+        crate::budget::add(crate::budget::Counter::HeapSyncSlots, made_bytes + made_api + retried);
+    }
+    let nanos = started.elapsed().as_nanos() as u64;
+    DONE[SYNCS].fetch_add(1, Ordering::Relaxed);
+    DONE[NANOS].fetch_add(nanos, Ordering::Relaxed);
+    crate::budget::add(crate::budget::Counter::HeapSyncNs, nanos);
+}
+
+/// The parts of `runs` inside `heap`'s records, as title byte ranges.
+fn dirty_in(heap: &TitleHeap, runs: &[PageRun]) -> Vec<(u64, u64)> {
+    if !heap.placed {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for r in runs {
+        let (a, b) = (r.address.max(heap.start), (r.address + u64::from(r.tiles) * TILE).min(heap.end()));
+        let mut at = a;
+        while at < b {
+            let to = (at + COMPARE_BYTES).min(b);
+            out.push((at, to));
+            at = to;
+        }
+    }
+    out
+}
+
+std::thread_local! {
+    /// A sync thread's copy of the records it compares (not zeroed again).
+    static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Compares the records in `ranges` with the keys their host slots were made
+/// from and makes those that differ (but slots in `asked`, sorted). How many
+/// were made. Thread time of the comparing and making goes to [`DONE`].
+fn compare_and_make(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    heap: &TitleHeap,
+    host: &super::host::HostHeap,
+    ranges: &[(u64, u64)],
+    asked: &[u32],
+    raw_constants: bool,
+) -> u64 {
+    if ranges.is_empty() {
+        return 0;
+    }
+    let step = u64::from(heap.step);
+    let (looked, made) = (AtomicU64::new(0), AtomicU64::new(0));
+    pool().run(ranges.len(), &|n| {
+        let t = Instant::now();
+        let (from, to) = ranges[n];
+        // Every record with a byte in the range (a record across two ranges is
+        // made once: the second finds its key made).
+        let first = (from - heap.start) / step;
+        let end = (to - heap.start).div_ceil(step).min(u64::from(host.count));
+        if first >= end {
+            return;
+        }
+        let mut changed = Vec::new();
+        SCRATCH.with(|scratch| {
+            let mut bytes = scratch.borrow_mut();
+            let len = ((end - first) * step) as usize;
+            if bytes.len() < len {
+                bytes.resize(len, 0);
+            }
+            crate::memory::read_title(heap.start + first * step, &mut bytes[..len]);
+            for (k, record) in bytes[..len].chunks_exact(step as usize).enumerate() {
+                let w = |i: usize| u32::from_le_bytes(record[4 * i..4 * i + 4].try_into().unwrap_or_default());
+                let index = (first + k as u64) as u32;
+                if super::record::key_of([w(0), w(1), w(2)]) != host.made_key(index) && asked.binary_search(&index).is_err() {
+                    changed.push(index);
+                }
+            }
+        });
+        let compared = Instant::now();
+        let mut k = 0;
+        for index in changed {
+            k += u64::from(host.make(device, index, heap.handle(index), false, raw_constants));
+        }
+        looked.fetch_add(end - first, Ordering::Relaxed);
+        made.fetch_add(k, Ordering::Relaxed);
+        DONE[COMPARE_NS].fetch_add((compared - t).as_nanos() as u64, Ordering::Relaxed);
+        DONE[MAKE_NS].fetch_add(compared.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    });
+    DONE[LOOKED].fetch_add(looked.into_inner(), Ordering::Relaxed);
+    made.into_inner()
+}
+
+/// Makes `slots` (each read again under its lock); how many were made.
+fn make_all(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    heap: &TitleHeap,
+    host: &super::host::HostHeap,
+    slots: &[u32],
+    force: bool,
+    raw_constants: bool,
+) -> u64 {
+    let made = AtomicU64::new(0);
+    pool().run(slots.len().div_ceil(PER_JOB), &|n| {
+        let mut k = 0;
+        for &index in &slots[n * PER_JOB..((n + 1) * PER_JOB).min(slots.len())] {
+            k += u64::from(host.make(device, index, heap.handle(index), force, raw_constants));
+        }
+        made.fetch_add(k, Ordering::Relaxed);
+    });
+    made.into_inner()
+}
+

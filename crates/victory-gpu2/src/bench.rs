@@ -10,7 +10,7 @@
 //! | [`translator_idle`] | wait until every handed-over list call is translated | 2.3 (skeleton), 2.8 |
 //! | [`submit_progress`] | watch for a stall: (entries put in the line, entries sent) | 2.3 (done) |
 //! | [`take_presents`] | get every presented frame read back: `(frame, width, height, format, row pitch, bytes)` | 2.8 (first frame) |
-//! | [`view_faults`] | count (table entries a shader used that held no view, constant views refused for alignment) | 2.6 |
+//! | [`view_faults`] | count (slots left null for want of mirrored memory, constant views refused for alignment) | 2.6 (done) |
 //! | [`wait_for_every_pipeline`] | wait until pipelines being made are made | 2.7 |
 //! | [`preload_texture`] | put a captured texture's subresource straight onto the card copy | 2.5 (done) |
 //! | [`read_texture`] | read a texture's subresource back: (row pitch, width, height, bytes) | 2.5 (done) |
@@ -59,11 +59,10 @@ pub fn submit_progress() -> (u64, u64) {
     crate::line::order::progress()
 }
 
-/// (table entries a shader used that held no view, constant buffer views
-/// refused for their alignment) since the start. shortcut: no descriptors
-/// yet (2.6).
+/// (slots left null because their memory is not in the mirror, constant
+/// buffer views refused for their alignment: none on the new core).
 pub fn view_faults() -> (u64, u64) {
-    (0, 0)
+    crate::descriptor::view_faults()
 }
 
 /// Waits until every pipeline being made is made. shortcut: none are (2.7).

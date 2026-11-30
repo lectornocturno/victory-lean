@@ -1,0 +1,413 @@
+//! The host heap behind a title heap that shaders read: the same slot
+//! order (translated shaders index heaps directly at the title's positions),
+//! every slot made from the record the title slot holds, the strides table,
+//! and the host objects each slot keeps alive.
+//!
+//! There are **no dynamic slots**: no per-draw tables exist in the new core
+//! (`budget::Counter::PerDrawObjects`), so every host slot is a title slot,
+//! up to the null slot at the end that shaders clamp view indices to.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use windows::Win32::Graphics::Direct3D12::*;
+
+use super::heap::Slots;
+use super::make::{self, Made};
+use super::plan::{self, ObjectInfo, Plan};
+use super::record;
+
+/// The host's limit for shader-visible view heaps on resource binding tiers
+/// 1 and 2 (NVIDIA here); hosts that take more get [`UNCAPPED_VIEWS`].
+const PORTABLE_VIEWS: u32 = 1_000_000;
+/// Every host view heap's size where the host takes more than
+/// [`PORTABLE_VIEWS`]: the title's heap (a little over a million) fits.
+const UNCAPPED_VIEWS: u32 = 1 << 21;
+/// Sampler heaps: shaders clamp sampler indices to 2,047.
+const SAMPLER_SLOTS: u32 = 2048;
+
+/// Picks, once, the null slot at the end of every host view heap and tells
+/// the translator (`set_view_heap_limit`): a shader keeps the limit it was
+/// translated with, so this runs at device creation, before any pipeline.
+/// Every host clamps (an index past a heap's end hung NVIDIA and removed
+/// the device on AMD; old core `probe_view_limit`). No raw twins in the new
+/// core: on this host they never fit (a 2^22 heap is refused), and the old
+/// core runs without them here too.
+pub(crate) fn probe_view_limit(device: &ID3D12Device) -> u32 {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        // SAFETY: plain heap creation; released at once.
+        let fits = |count: u32| unsafe {
+            device
+                .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: count,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .is_ok()
+        };
+        let views = if fits(UNCAPPED_VIEWS) { UNCAPPED_VIEWS } else { PORTABLE_VIEWS };
+        victory_shader::emit::set_view_heap_limit(views - 1);
+        tracing::info!(views, "host view heaps hold {views} views; view indices clamp to the null slot at the end");
+        views
+    })
+}
+
+/// Shards of the per-slot locks: whoever makes a slot holds its lock.
+const LOCKS: usize = 512;
+/// Shards of the kept objects.
+const KEPT: usize = 64;
+
+pub(crate) struct HostHeap {
+    pub heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    pub gpu: u64,
+    step: u32,
+    /// Title slots that have host slots (fewer than the title's when the
+    /// host caps the heap: the rest read the null slot).
+    pub count: u32,
+    sampler: bool,
+    /// The record key (`record::key_of`) each slot was last made from; 0:
+    /// null. What the diff worker compares a record against.
+    made: Box<[AtomicU64]>,
+    locks: [Mutex<()>; LOCKS],
+    /// View heaps: the bytes per element of the buffer view at each slot,
+    /// for shaders that pick buffers by a computed index
+    /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
+    /// `SLOT_STRIDES_COUNT` dwords, its card address and its mapping.
+    strides: Option<(ID3D12Resource, u64, usize)>,
+    /// The host object each slot shows, held while it does: shaders index
+    /// heaps directly, so a slot the title has not rewritten since it
+    /// released the object may still be read.
+    kept: Box<[Mutex<HashMap<u32, ID3D12Resource>>]>,
+    /// Slots left null because their memory is not in the mirror yet, and
+    /// slots showing a texture (or waiting for one): made again when the
+    /// mirror or 2.5 can make them ([`HostHeap::retry`], `retexture`).
+    pub unmirrored: Slots,
+    pub textures: Slots,
+    /// Slots that keep an object (`kept`), so a slot that keeps none skips its lock.
+    keeping: Slots,
+    /// Descriptors by record key (`super::fast`).
+    fast: Option<super::fast::Fast>,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the strides mapping is written
+// one aligned dword at a time.
+unsafe impl Send for HostHeap {}
+unsafe impl Sync for HostHeap {}
+
+/// shortcut: held by frame count, not until the batches that could read the
+/// slot have landed (2.8 has the landing epochs).
+/// Objects let go by slots, held a few frames (the card may still read the
+/// slot in a list in flight): frame, object.
+static RETIRED: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
+
+pub(crate) fn sweep_retired() {
+    let now = crate::frame::current();
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(at, _)| now < at + 4);
+}
+
+impl HostHeap {
+    pub fn new(device: &ID3D12Device, sampler: bool, title_count: u32) -> Option<HostHeap> {
+        let (kind, size) = if sampler {
+            (D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_SLOTS)
+        } else {
+            (D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, probe_view_limit(device))
+        };
+        // The last view slot is the null slot shaders clamp to.
+        let count = if sampler { title_count.min(size) } else { title_count.min(size - 1) };
+        // shortcut: (carried over from the old core) title slots past the
+        // host's cap read the null slot.
+        if count < title_count {
+            tracing::warn!(title_count, count, "host heap capped: title slots past it read the null slot");
+        }
+        // SAFETY: plain heap creation.
+        let heap: ID3D12DescriptorHeap = match unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: size, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 })
+        } {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::error!(error = %e, size, sampler, "no host descriptor heap");
+                return None;
+            }
+        };
+        // SAFETY: a live shader-visible heap.
+        let (cpu, gpu, step) = unsafe {
+            (heap.GetCPUDescriptorHandleForHeapStart().ptr, heap.GetGPUDescriptorHandleForHeapStart().ptr, device.GetDescriptorHandleIncrementSize(kind))
+        };
+        let strides = (!sampler).then(|| strides_buffer(device)).flatten();
+        let h = HostHeap {
+            heap,
+            cpu,
+            gpu,
+            step,
+            count,
+            sampler,
+            made: (0..count).map(|_| AtomicU64::new(0)).collect(),
+            locks: [const { Mutex::new(()) }; LOCKS],
+            strides,
+            kept: (0..KEPT).map(|_| Mutex::new(HashMap::new())).collect(),
+            unmirrored: Slots::new(count as usize),
+            textures: Slots::new(count as usize),
+            keeping: Slots::new(count as usize),
+            fast: super::fast::Fast::new(device, sampler),
+        };
+        let started = std::time::Instant::now();
+        if let Err(e) = h.fill_null(device, kind, size) {
+            tracing::warn!(error = %e, "host descriptor heap not made null");
+        }
+        tracing::info!(size, count, sampler, ms = started.elapsed().as_millis() as u64, "host descriptor heap");
+        Some(h)
+    }
+
+    /// Every slot null: one null slot in a CPU-side heap, doubled by copies
+    /// to a block, the block copied over the heap (old core `fill_null`).
+    fn fill_null(&self, device: &ID3D12Device, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
+        const BLOCK: u32 = 1 << 16;
+        // SAFETY: plain heap creation and copies inside live heaps.
+        unsafe {
+            let block: ID3D12DescriptorHeap =
+                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: BLOCK, ..Default::default() })?;
+            let start = block.GetCPUDescriptorHandleForHeapStart();
+            let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + (i * self.step) as usize };
+            if self.sampler {
+                make::null_sampler(device, start);
+            } else {
+                make::null_view(device, start);
+            }
+            let mut filled = 1;
+            while filled < BLOCK {
+                let n = filled.min(BLOCK - filled);
+                device.CopyDescriptorsSimple(n, at(filled), start, kind);
+                filled += n;
+            }
+            let mut done = 0;
+            while done < total {
+                let n = BLOCK.min(total - done);
+                device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
+                done += n;
+            }
+        }
+        Ok(())
+    }
+
+    fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + index as usize * self.step as usize }
+    }
+
+    /// The key slot `index` was last made from (0: null), without its lock.
+    pub fn made_key(&self, index: u32) -> u64 {
+        self.made.get(index as usize).map_or(0, |k| k.load(Ordering::Acquire))
+    }
+
+    /// The card address of the strides table (view heaps).
+    pub fn strides_gpu(&self) -> Option<u64> {
+        self.strides.as_ref().map(|s| s.1)
+    }
+
+    /// Makes slot `index` from the record at title `handle`, read now under
+    /// the slot's lock: unless the slot was made from that record already
+    /// (`force`: make it anyway). Whether it was made.
+    pub fn make(&self, device: &ID3D12Device, index: u32, handle: u64, force: bool, raw_constants: bool) -> bool {
+        if index >= self.count {
+            return false;
+        }
+        let _lock = self.locks[index as usize % LOCKS].lock().unwrap_or_else(|e| e.into_inner());
+        let mut words = [0u8; 12];
+        crate::memory::read_title(handle, &mut words);
+        let w = |i: usize| u32::from_le_bytes(words[4 * i..4 * i + 4].try_into().unwrap_or_default());
+        let key = record::key_of([w(0), w(1), w(2)]);
+        if !force && key == self.made_key(index) {
+            return false;
+        }
+        // A record seen before, of a kind whose descriptor cannot change:
+        // one copy (the slot then shows a mirror view or a sampler, keeps no
+        // object, and is neither unmirrored nor a texture).
+        // (Not a constant record while T2's raw form is on: the key does not
+        // say the form, and the cache holds constant buffer views.)
+        if key != 0
+            && !(raw_constants && key >> 62 == 1)
+            && let Some(fast) = &self.fast
+            && let Some(stride) = fast.copy(device, key, self.cpu(index))
+        {
+            self.unmirrored.remove(index);
+            self.textures.remove(index);
+            self.keep(index, None);
+            if !self.sampler {
+                self.write_stride(index, stride);
+            }
+            if let Some(k) = self.made.get(index as usize) {
+                k.store(key, Ordering::Release);
+            }
+            return true;
+        }
+        // (The resource object stays held while the slot is made.)
+        let held = record::view_held(key);
+        // A sampler heap holds samplers only; a view heap no samplers.
+        let view = held.as_ref().map(|(v, _)| v.clone()).filter(|v| v.is_sampler() == self.sampler);
+        let plan = plan::plan(view.as_ref(), info, raw_constants);
+        count(&plan);
+        let made = if self.sampler && matches!(plan, Plan::Nothing) {
+            make::null_sampler(device, self.cpu(index));
+            Made::Null
+        } else {
+            make::make(device, &plan, view.as_ref(), self.cpu(index))
+        };
+        let kept = match made {
+            Made::View(kept) => {
+                self.unmirrored.remove(index);
+                kept
+            }
+            Made::Unmirrored => {
+                self.unmirrored.put(index);
+                None
+            }
+            Made::Texture | Made::Null => {
+                self.unmirrored.remove(index);
+                None
+            }
+        };
+        if matches!(plan, Plan::Texture { .. }) {
+            self.textures.put(index);
+        } else {
+            self.textures.remove(index);
+        }
+        let cacheable = kept.is_none()
+            && !self.unmirrored_now(index)
+            // (T2's raw constant views are left out: the key does not say the form.)
+            && matches!(plan, Plan::Constant { as_raw: false, .. } | Plan::Buffer { .. } | Plan::Sampler(_) | Plan::ConsoleSampler(_));
+        self.keep(index, kept);
+        let stride = if self.sampler { 0 } else { plan::stride_word(view.as_ref(), info) };
+        if !self.sampler {
+            self.write_stride(index, stride);
+        }
+        if cacheable && key != 0 && let Some(fast) = &self.fast {
+            fast.put(key, stride, |to| {
+                make::make(device, &plan, view.as_ref(), to);
+            });
+        }
+        if let Some(k) = self.made.get(index as usize) {
+            k.store(key, Ordering::Release);
+        }
+        true
+    }
+
+    fn unmirrored_now(&self, index: u32) -> bool {
+        self.unmirrored.contains(index)
+    }
+
+    fn keep(&self, index: u32, kept: Option<ID3D12Resource>) {
+        if kept.is_none() && !self.keeping.contains(index) {
+            return;
+        }
+        if kept.is_some() {
+            self.keeping.put(index);
+        } else {
+            self.keeping.remove(index);
+        }
+        let mut shard = self.kept[index as usize % KEPT].lock().unwrap_or_else(|e| e.into_inner());
+        let old = match kept {
+            Some(r) => shard.insert(index, r),
+            None => shard.remove(&index),
+        };
+        drop(shard);
+        if let Some(old) = old {
+            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::frame::current(), old));
+        }
+    }
+
+    /// The strides table's word for slot `index` (the test bed).
+    pub fn stride(&self, index: u32) -> Option<u32> {
+        let (_, _, data) = self.strides.as_ref()?;
+        // SAFETY: inside the mapping.
+        (index < victory_shader::emit::SLOT_STRIDES_COUNT).then(|| unsafe { (*data as *const u32).add(index as usize).read_volatile() })
+    }
+
+    fn write_stride(&self, index: u32, word: u32) {
+        if let Some((_, _, data)) = &self.strides
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // SAFETY: inside the mapping; shaders read it while we write (an
+            // aligned dword: either value is one the slot had).
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+        }
+    }
+}
+
+/// The strides table: an upload buffer, zeroed.
+fn strides_buffer(device: &ID3D12Device) -> Option<(ID3D12Resource, u64, usize)> {
+    let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: valid descriptions; the mapping is the whole buffer.
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut buffer,
+            )
+            .ok()?;
+        let buffer = buffer?;
+        let mut data = std::ptr::null_mut();
+        buffer.Map(0, None, Some(&mut data)).ok()?;
+        std::ptr::write_bytes(data.cast::<u8>(), 0, bytes as usize);
+        let gpu = buffer.GetGPUVirtualAddress();
+        Some((buffer, gpu, data as usize))
+    }
+}
+
+/// What a resource object is, from its own methods (whoever made it: 2.5's
+/// resources or the stand-ins): `GetDesc` (0x50) and `GetGPUVirtualAddress`
+/// (0x58).
+pub(crate) fn info(resource: usize) -> Option<ObjectInfo> {
+    if resource == 0 {
+        return None;
+    }
+    let this = resource as crate::object::This;
+    if !crate::object::try_add_ref(this) {
+        return None;
+    }
+    let mut desc = [0u32; 14];
+    crate::object::slot::<extern "system" fn(crate::object::This, *mut [u32; 14])>(this, 0x50)(this, &mut desc);
+    let address = crate::object::slot::<extern "system" fn(crate::object::This) -> u64>(this, 0x58)(this);
+    crate::object::release(this);
+    Some(ObjectInfo { dimension: desc[0], address, width: u64::from(desc[4]) | u64::from(desc[5]) << 32 })
+}
+
+
+
+/// Counters of the descriptor line (since the last line): slots made by
+/// plan kind, and views off their element.
+pub(crate) static KINDS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// The [`KINDS`] slots: nothing, constants, constants off 256 (CBV form),
+/// buffers, raw off 16, structured off stride, textures, samplers, refused.
+fn count(plan: &Plan) {
+    let i = match plan {
+        Plan::Nothing => 0,
+        Plan::Constant { .. } if plan.off_spec() => 2,
+        Plan::Constant { .. } => 1,
+        Plan::Buffer { off: Some(plan::Off::Raw16), .. } => 4,
+        Plan::Buffer { off: Some(plan::Off::Stride), .. } => 5,
+        Plan::Buffer { .. } => 3,
+        Plan::Texture { .. } => 6,
+        Plan::Sampler(_) | Plan::ConsoleSampler(_) => 7,
+        Plan::Refused { .. } => 8,
+    };
+    KINDS[i].fetch_add(1, Ordering::Relaxed);
+}

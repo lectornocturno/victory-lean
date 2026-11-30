@@ -5,8 +5,7 @@
 //!
 //! | Here | Owner who replaces it |
 //! |---|---|
-//! //! | descriptor heaps as title memory; view creation writes nothing; copies are byte copies | 2.6 (`descriptor`) |
-//! | pipelines as title objects only, nothing made on the host | 2.7 (`pipeline`) |
+//! //! | pipelines as title objects only, nothing made on the host | 2.7 (`pipeline`) |
 //! | page pools registered, nothing more | 2.4 (`memory`) |
 //! | upload memory from one wrapping arena | 2.4 (`memory::allocate_upload`) |
 //!
@@ -24,7 +23,7 @@
 
 use std::sync::Mutex;
 
-use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, PAGEABLE_IIDS, PIPELINE, S_OK, Table, This, guid};
+use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PAGEABLE_IIDS, PIPELINE, S_OK, Table, This, guid};
 use crate::resource::sizes::Memory;
 
 /// The device slots the stand-ins fill. Chained **first** in
@@ -35,20 +34,6 @@ pub(crate) const fn fill_device(mut f: [*const (); 160]) -> [*const (); 160] {
     f[11] = create_pipeline as *const (); // 0x58 compute
     f[62] = create_compute_x as *const (); // 0x1f0
     f[86] = create_pipeline as *const (); // 0x2b0 stream
-    // Descriptor heaps and views (2.6).
-    f[14] = create_descriptor_heap as *const (); // 0x70
-    f[15] = increment_size as *const (); // 0x78
-    f[17] = object::ignore as *const (); // 0x88 constant buffer view
-    f[18] = object::ignore as *const (); // 0x90 shader resource view
-    f[19] = object::ignore as *const (); // 0x98 unordered access view
-    f[20] = object::ignore as *const (); // 0xa0 render target view
-    f[21] = object::ignore as *const (); // 0xa8 depth view
-    f[22] = object::ignore as *const (); // 0xb0 sampler
-    f[23] = copy_descriptors as *const (); // 0xb8
-    f[24] = copy_descriptors_simple as *const (); // 0xc0
-    f[61] = object::ignore as *const (); // 0x1e8 console sampler
-    f[70] = object::ignore as *const (); // 0x230 placed shader resource view
-    f[71] = object::ignore as *const (); // 0x238 placed unordered access view
     // Page pools (2.4).
     f[74] = register_page_pool as *const (); // 0x250
     f[75] = unregister_page_pool as *const (); // 0x258
@@ -81,175 +66,6 @@ extern "system" fn unregister_page_pool(_: This, handle: usize) -> HRESULT {
             S_OK
         }
         _ => E_INVALIDARG,
-    }
-}
-
-// ---------------------------------------------------------------- descriptors
-
-const DESCRIPTOR_HEAP_IIDS: [Iid; 4] = [
-    guid(0x8efb471d, 0x616c, 0x4f49, [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51]),
-    PAGEABLE_IIDS[0],
-    PAGEABLE_IIDS[1],
-    PAGEABLE_IIDS[2],
-];
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct DescriptorHeapDesc {
-    kind: u32,
-    count: u32,
-    flags: u32,
-    nodes: u32,
-}
-
-/// Newer titles pass the description followed by memory of their own for
-/// the descriptors: an address and its size, or a null address.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct Placement {
-    address: u64,
-    size: u64,
-}
-
-#[repr(C)]
-struct DescriptorHeap {
-    object: Object,
-    desc: DescriptorHeapDesc,
-    start: u64,
-    /// Ours, when the title gave no memory of its own.
-    memory: Option<Memory>,
-}
-
-/// Bytes per descriptor, by heap type (views, samplers, render targets,
-/// depth): the old core's record sizes, which the title copies by.
-fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
-}
-
-extern "system" fn increment_size(_: This, kind: u32) -> u32 {
-    increment(kind).unwrap_or(0)
-}
-
-extern "system" fn create_descriptor_heap(
-    _: This,
-    desc_ptr: *const DescriptorHeapDesc,
-    iid: *const Iid,
-    out: *mut This,
-) -> HRESULT {
-    // SAFETY: the title passes a description (null is tolerated).
-    let Some(&desc) = (unsafe { desc_ptr.as_ref() }) else {
-        return E_INVALIDARG;
-    };
-    let Some(size) = increment(desc.kind).map(|i| u64::from(i) * u64::from(desc.count.max(1))) else {
-        return E_INVALIDARG;
-    };
-    // SAFETY: read only as a hint, as the old core does: a title passing
-    // the plain description has its own stack or data after it.
-    let placement = unsafe { desc_ptr.add(1).cast::<Placement>().read_unaligned() };
-    // A placement is recognised by its size matching the count (the old
-    // core's rule and its shortcut).
-    let placed = placement.address != 0 && placement.size == size;
-    let (start, memory) = if placed {
-        if placement.address.checked_add(size).is_none() {
-            return E_INVALIDARG;
-        }
-        (placement.address, None)
-    } else {
-        match Memory::zeroed(size, 64) {
-            Ok(memory) => (memory.address(), Some(memory)),
-            Err(hr) => return hr,
-        }
-    };
-    let heap = Box::new(DescriptorHeap { object: Object::new(&DESCRIPTOR_HEAP_FUNCTIONS), desc, start, memory });
-    object::hand_out(DESCRIPTOR_HEAP, heap, iid, &DESCRIPTOR_HEAP_IIDS, out)
-}
-
-fn descriptor_heap<'a>(this: This) -> &'a DescriptorHeap {
-    // SAFETY: called from descriptor heap methods only.
-    unsafe { &*this.cast::<DescriptorHeap>() }
-}
-
-extern "system" fn descriptor_heap_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    object::answer(DESCRIPTOR_HEAP, iid, object::is(iid, &DESCRIPTOR_HEAP_IIDS).then_some(this), out)
-}
-extern "system" fn descriptor_heap_release(this: This) -> u32 {
-    object::release_boxed::<DescriptorHeap>(this)
-}
-extern "system" fn descriptor_heap_desc(this: This, out: *mut DescriptorHeapDesc) {
-    if !out.is_null() {
-        // SAFETY: checked non-null.
-        unsafe { out.write(descriptor_heap(this).desc) };
-    }
-}
-/// The same address for the CPU and the GPU start (in a register, as the
-/// old core answers).
-extern "system" fn descriptor_heap_start(this: This) -> u64 {
-    descriptor_heap(this).start
-}
-
-static DESCRIPTOR_HEAP_FUNCTIONS: Table<24> = {
-    let mut f = crate::families::child::<DESCRIPTOR_HEAP, { object::OLD }, 24>();
-    f[0] = descriptor_heap_query as *const ();
-    f[2] = descriptor_heap_release as *const ();
-    f[8] = descriptor_heap_desc as *const (); // 0x40
-    f[9] = descriptor_heap_start as *const (); // 0x48 CPU
-    f[10] = descriptor_heap_start as *const (); // 0x50 GPU
-    Table(f)
-};
-
-/// Device method: `count` descriptors copied as bytes (the title's slots
-/// hold the old core's records, which views would write; here nothing
-/// does, so the copy carries what the title itself put there).
-extern "system" fn copy_descriptors_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
-    let Some(step) = increment(kind).map(u64::from) else {
-        return;
-    };
-    if dst != 0 && src != 0 {
-        // SAFETY: both ranges are descriptor slots the title owns.
-        unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, (u64::from(count) * step) as usize) };
-    }
-}
-
-/// Device method: ranges of descriptors gathered from the sources and
-/// scattered to the destinations, in order.
-#[allow(clippy::too_many_arguments)] // the method's own arguments
-extern "system" fn copy_descriptors(
-    _: This,
-    dst_ranges: u32,
-    dst_starts: *const u64,
-    dst_sizes: *const u32,
-    src_ranges: u32,
-    src_starts: *const u64,
-    src_sizes: *const u32,
-    kind: u32,
-) {
-    let Some(step) = increment(kind) else {
-        return;
-    };
-    if dst_starts.is_null() || src_starts.is_null() {
-        return;
-    }
-    // Each range as (start, count); null sizes mean one descriptor each.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            // SAFETY: the title passes `n` starts and sizes (or null sizes).
-            .map(|i| unsafe { (*starts.add(i), if sizes.is_null() { 1 } else { *sizes.add(i) }) })
-            .collect()
-    };
-    let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
-    let (mut to, mut room) = dst.next().unwrap_or((0, 0));
-    for (mut from, mut left) in src {
-        while left > 0 {
-            while room == 0 {
-                let Some(next) = dst.next() else { return };
-                (to, room) = next;
-            }
-            let n = left.min(room);
-            copy_descriptors_simple(std::ptr::null(), n, to, from, kind);
-            let bytes = u64::from(n) * u64::from(step);
-            (to, from, room, left) = (to + bytes, from + bytes, room - n, left - n);
-        }
     }
 }
 
@@ -341,16 +157,6 @@ pub(crate) fn upload(bytes: u64, align: u64) -> *mut u8 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn descriptor_copies_gather_and_scatter() {
-        let src: Vec<u8> = (0..96).collect();
-        let mut dst = vec![0u8; 96];
-        let s = [src.as_ptr() as u64];
-        let d = [dst.as_mut_ptr() as u64, dst.as_mut_ptr() as u64 + 64];
-        let (dn, sn) = ([2u32, 1], [3u32]);
-        copy_descriptors(std::ptr::null(), 2, d.as_ptr(), dn.as_ptr(), 1, s.as_ptr(), sn.as_ptr(), 0);
-        assert_eq!(dst, src);
-    }
 
     #[test]
     fn uploads_are_aligned_and_wrap() {

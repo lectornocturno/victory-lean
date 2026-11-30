@@ -163,7 +163,7 @@ mod tests {
             (&list::ALLOCATOR.0, K_ALLOCATOR, OLD, true),
             (&list::LIST.0, K_LIST, OLD, true),
             (&list::NEWER_LIST.0, K_LIST, L_NEWER_LIST, true),
-            (&descriptor::DESCRIPTOR_HEAP.0, K_DESCRIPTOR_HEAP, OLD, false),
+            (&descriptor::DESCRIPTOR_HEAP.0, K_DESCRIPTOR_HEAP, OLD, true),
             (&pipeline::PIPELINE.0, K_PIPELINE, OLD, false),
         ];
         for (t, kind, l, written) in tables {

@@ -3,37 +3,99 @@
 //! objects kept alive per slot, views off their element (per 2.1's result).
 //!
 //! Design (`docs/PHASE2-PLAN.md` section 2, "Descriptors"):
-//! - The old record encoding and the title's slot order stay: the title
-//!   copies records as bytes with its own CPU code, keeps ordinary data in
-//!   the same heap, and shaders index heaps directly.
-//! - Slots change at `Create*View` / `CopyDescriptors` (a submission gates
-//!   on those being in place: [`HeapEpoch`], `line::Gate::HeapSynced`) and
-//!   through a dirty-page **diff worker** off the submit thread.
+//! - The old record encoding and the title's slot order stay ([`record`]):
+//!   the title copies records as bytes with its own CPU code, keeps ordinary
+//!   data in the same heap, and shaders index heaps directly. Each heap that
+//!   shaders read has a host heap of the same order (`host`).
+//! - Slots change at `Create*View` / `CopyDescriptors*` and through records
+//!   the title copies as bytes. **Neither makes a host descriptor on the
+//!   title's thread or the submit thread**: the methods write the record and
+//!   mark the slot ([`heap`]); the **diff worker** (`sync`, subscribed to the
+//!   harvest) makes the marked slots and those whose record changed in the
+//!   heap's dirty tiles, on the harvest worker and a pool of its own. The
+//!   harvest is the line's last gate, so a batch never goes before its slots
+//!   are made; [`synced`] (the epoch of [`Gate::HeapSynced`]) is that same
+//!   point. (`line::Gate::HeapSynced` stays met: the harvest covers it.)
+//! - Buffer and constant buffer views are views of the **mirror** at the
+//!   title's own address ([`plan`]); no per-view copy exists. Textures are
+//!   2.5's ([`set_texture_maker`]).
 //! - No dynamic slots, no per-draw tables (`budget::Counter::PerDrawObjects`).
-//!
-//! - The diff worker gets its dirty heap pages from the harvest (it
-//!   subscribes, `memory::DirtySubscriber`; 2.4 alone owns write watching),
-//!   so slot changes made by the title's CPU are synced behind the harvest
-//!   gate. API-written slots are covered by [`HeapEpoch`].
 //!
 //! **Owns** the descriptor heap table ([`DESCRIPTOR_HEAP`]) and the device
 //! slots of [`fill_device`].
 //!
 //! Budget line: `HeapSyncSlots`, `HeapSyncNs` (exit: 14 k byte-copied slots
-//! a frame synced in < 1 ms, off the submit thread).
+//! a frame synced in < 1 ms, off the submit thread). The descriptor line
+//! (target `descriptor`, every 10 s) says what the syncs made.
+//!
+//! [`Gate::HeapSynced`]: crate::line::Gate::HeapSynced
+
+pub mod heap;
+#[cfg(windows)]
+mod fast;
+#[cfg(windows)]
+mod host;
+#[cfg(windows)]
+mod make;
+pub mod plan;
+mod pool;
+pub mod record;
+#[cfg(windows)]
+mod sync;
 
 use crate::families::child;
 use crate::object::{DESCRIPTOR_HEAP as K_DESCRIPTOR_HEAP, OLD, Table};
 
-/// The descriptor heap table. Fill slots 8-10 (`GetDesc` and the two start
-/// handles) before handing out a heap: they return structures through a
-/// hidden pointer, which a stand-in would leave unwritten.
-pub(crate) static DESCRIPTOR_HEAP: Table<24> = Table(child::<K_DESCRIPTOR_HEAP, OLD, 24>());
+pub use record::{RtvRecord, View, dsv_record, forget, record_at, rtv_record, view};
+
+/// The descriptor heap table. Slots 8-10 (`GetDesc` and the two start
+/// handles) return structures through a hidden pointer, so they are filled.
+pub(crate) static DESCRIPTOR_HEAP: Table<24> = {
+    let mut f = child::<K_DESCRIPTOR_HEAP, OLD, 24>();
+    f[0] = heap::heap_query as *const ();
+    f[2] = heap::heap_release as *const ();
+    f[8] = heap::heap_desc as *const (); // 0x40
+    f[9] = heap::heap_start as *const (); // 0x48 CPU
+    f[10] = heap::heap_start as *const (); // 0x50 GPU
+    Table(f)
+};
 
 /// The descriptor device slots: 14, 15, 17-24, 61, 70, 71 (heaps, increment
-/// size, views, samplers, copies, placed views). Today none.
-pub(crate) const fn fill_device(f: [*const (); 160]) -> [*const (); 160] {
+/// size, views, samplers, copies, placed views).
+pub(crate) const fn fill_device(mut f: [*const (); 160]) -> [*const (); 160] {
+    f[14] = heap::create_heap as *const (); // 0x70
+    f[15] = heap::increment_size as *const (); // 0x78
+    f[17] = heap::create_cbv as *const (); // 0x88
+    f[18] = heap::create_srv as *const (); // 0x90
+    f[19] = heap::create_uav as *const (); // 0x98
+    f[20] = heap::create_rtv as *const (); // 0xa0
+    f[21] = heap::create_dsv as *const (); // 0xa8
+    f[22] = heap::create_sampler as *const (); // 0xb0
+    f[23] = heap::copy as *const (); // 0xb8
+    f[24] = heap::copy_simple as *const (); // 0xc0
+    f[61] = heap::create_sampler_x as *const (); // 0x1e8
+    f[70] = heap::create_placed_srv as *const (); // 0x230
+    f[71] = heap::create_placed_uav as *const (); // 0x238
     f
+}
+
+/// At device creation: the null slot shaders clamp view indices to is
+/// picked and told to the translator before any pipeline is made.
+#[cfg(windows)]
+pub(crate) fn start() {
+    if let Some(device) = device() {
+        host::probe_view_limit(device);
+    }
+}
+
+/// The host device descriptors are made on: the card side's when it is made
+/// (the harness makes its own), else the line's.
+#[cfg(windows)]
+pub(crate) fn device() -> Option<&'static windows::Win32::Graphics::Direct3D12::ID3D12Device> {
+    match crate::memory::card::card() {
+        Some(c) => Some(c.device()),
+        None => Some(&crate::host::host().device),
+    }
 }
 
 /// A shader-visible (GPU) descriptor handle as the title passes it to
@@ -44,24 +106,64 @@ pub struct GpuHandle(pub u64);
 /// A slot by heap and index (what a table base becomes on the host).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SlotIndex {
-    /// The descriptor heap object (its address).
+    /// The title's descriptor heap (its first record's address).
     pub heap: usize,
     pub index: u32,
 }
 
-/// The slot a GPU handle names. shortcut: no heaps yet (2.6).
+/// The slot a GPU handle names, in a heap shaders read. No host call.
 pub fn slot_of(handle: GpuHandle) -> Option<SlotIndex> {
-    let _ = handle;
-    None
+    let (h, index) = heap::find(handle.0)?;
+    Some(SlotIndex { heap: h.start as usize, index })
 }
 
-/// The diff worker, subscribed to the harvest at device creation.
-/// shortcut: no heaps yet (2.6); it adds no work.
+/// The host heap behind the title heap whose first record is at `heap`
+/// (2.8 binds it with `SetDescriptorHeaps`; the harness reads through it),
+/// with its strides table's card address (view heaps). `None` until the
+/// first sync made it.
+#[cfg(windows)]
+pub fn host_heap(heap: usize) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap, Option<u64>)> {
+    let h = heap::visible_heaps().into_iter().find(|h| h.start as usize == heap)?;
+    let host = h.host.get()?.as_ref()?;
+    Some((host.heap.clone(), host.strides_gpu()))
+}
+
+/// 2.5's texture view maker ([`make::TextureMaker`]).
+#[cfg(windows)]
+pub use make::{TextureMaker, set_texture_maker};
+
+/// Every slot showing a texture is made again at the next sync (2.5 calls it
+/// when host textures appear or change).
+pub fn retexture() {
+    #[cfg(windows)]
+    sync::retexture();
+}
+
+/// Subscribes the diff worker to the harvest, once (at device creation, and
+/// at the first heap: the test bed makes heaps without a device).
+pub(crate) fn subscribe() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::memory::subscribe(&DiffWorker));
+}
+
+/// The diff worker, subscribed to the harvest ([`subscribe`]).
 pub(crate) struct DiffWorker;
 
 impl crate::memory::DirtySubscriber for DiffWorker {
     fn dirty(&self, epoch: crate::memory::HarvestEpoch, runs: &[crate::memory::PageRun], into: &mut crate::memory::CardWork) {
-        let _ = (epoch, runs, into);
+        // Descriptor writes are CPU stores into the host heaps: no card work.
+        let _ = (epoch, into);
+        #[cfg(windows)]
+        {
+            let synced = heap::WRITTEN.load(std::sync::atomic::Ordering::Acquire);
+            if std::panic::catch_unwind(|| sync::sync(runs)).is_err() {
+                tracing::error!("descriptor sync panicked: slots of this harvest may be missing");
+            }
+            SYNCED.fetch_max(synced, std::sync::atomic::Ordering::AcqRel);
+            line();
+        }
+        #[cfg(not(windows))]
+        let _ = runs;
     }
 }
 
@@ -74,7 +176,192 @@ pub struct HeapEpoch(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SlotAddress(pub u64);
 
-/// The epoch API-written slots have reached. shortcut: no heaps yet (2.6).
+/// API writes counted before the last finished sync began.
+static SYNCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The epoch API-written slots have reached: every slot written by API
+/// before the last finished sync began is made ([`written`] gives the epoch
+/// of the writes so far).
 pub fn synced() -> HeapEpoch {
-    HeapEpoch(0)
+    HeapEpoch(SYNCED.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// The epoch of every API write so far (a gate on [`synced`] reaching it
+/// waits for those slots).
+pub fn written() -> HeapEpoch {
+    HeapEpoch(heap::WRITTEN.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// Binds the memory `view` shows into the mirror, on the title's thread at
+/// the view method, so that the harvest that carries the slot also carries
+/// the memory (a bind made inside the sync would reach the card one harvest
+/// late). Nothing if the memory is bound already (a lock-free look).
+fn bind_for(view: &View) {
+    let object = |r: usize| {
+        #[cfg(windows)]
+        {
+            host::info(r)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = r;
+            None
+        }
+    };
+    let (address, bytes) = match plan::plan(Some(view), object, false) {
+        plan::Plan::Constant { address, bytes, .. } => (address, u64::from(bytes)),
+        plan::Plan::Buffer { address, bytes, .. } => (address, bytes),
+        _ => return,
+    };
+    if crate::memory::locate_clipped(address, bytes).is_none() {
+        crate::memory::make_resident(address, bytes);
+    }
+}
+
+/// (Slots whose memory was not in the mirror when made, constant buffer
+/// views refused for alignment) since the start, for the bench. The new core
+/// refuses none for alignment (the mirror keeps the title's addresses).
+pub fn view_faults() -> (u64, u64) {
+    #[cfg(windows)]
+    {
+        let unmirrored: u64 =
+            heap::visible_heaps().iter().filter_map(|h| h.host.get()?.as_ref()).map(|host| host.unmirrored.len()).sum();
+        (unmirrored, 0)
+    }
+    #[cfg(not(windows))]
+    {
+        (0, 0)
+    }
+}
+
+/// The descriptor line (target `descriptor`), every 10 s while syncs run.
+#[cfg(windows)]
+fn line() {
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: Mutex<Option<(std::time::Instant, [u64; 9], [u64; 10], [u64; 4], u64)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let done = sync::DONE.each_ref().map(|c| c.load(Relaxed));
+    let kinds = host::KINDS.each_ref().map(|c| c.load(Relaxed));
+    let cache = make::STATS.each_ref().map(|c| c.load(Relaxed));
+    let frame = crate::frame::current();
+    let Some((at, d0, k0, c0, f0)) = *last else {
+        *last = Some((now, done, kinds, cache, frame));
+        return;
+    };
+    if now.duration_since(at).as_secs() < 10 {
+        return;
+    }
+    *last = Some((now, done, kinds, cache, frame));
+    drop(last);
+    let frames = (frame - f0).max(1) as f64;
+    let d = |i: usize| (done[i] - d0[i]) as f64 / frames;
+    let k = |i: usize| (kinds[i] - k0[i]) as f64 / frames;
+    let c = |i: usize| (cache[i] - c0[i]) as f64 / frames;
+    let syncs = (done[sync::SYNCS] - d0[sync::SYNCS]).max(1) as f64;
+    tracing::info!(
+        target: "descriptor",
+        "descriptor: per frame (over {frames:.0}) syncs {:.1}, slots made by API {:.0}, by byte copies {:.0} (of {:.0} looked at), retried {:.0}; \
+         sync {:.3} ms a frame, {:.1} us a sync | made: none {:.0} constants {:.0} constants off 256 {:.0} buffers {:.0} raw off 16 {:.0} \
+         structured off stride {:.0} textures {:.0} samplers {:.0} refused {:.0} | typed off element {} | cache calls {:.0} copies {:.0} \
+         uncached {:.0} clears {:.1} | unmirrored now {}",
+        d(sync::SYNCS),
+        d(sync::BY_API),
+        d(sync::BY_BYTES),
+        d(sync::LOOKED),
+        d(sync::RETRIED),
+        d(sync::NANOS) / 1e6,
+        (done[sync::NANOS] - d0[sync::NANOS]) as f64 / 1e3 / syncs,
+        k(0),
+        k(1),
+        k(2),
+        k(3),
+        k(4),
+        k(5),
+        k(6),
+        k(7),
+        k(8),
+        make::OFF_ELEMENT.load(Relaxed),
+        c(0),
+        c(1),
+        c(2),
+        c(3),
+        view_faults().0,
+    );
+}
+
+/// What the test bed (`victory-proof`, proof `heaps`) drives: the title's
+/// own calls with plain types. No title data.
+#[cfg(windows)]
+pub mod harness {
+    use super::heap;
+
+    /// A shader-visible heap of `count` slots of `kind` placed at title
+    /// memory `at` (told to the spine already); its first record. Kept for
+    /// the run.
+    pub fn heap(kind: u32, count: u32, at: u64) -> Option<u64> {
+        let step = heap::increment(kind)?;
+        #[repr(C)]
+        struct Extended(heap::HeapDesc, u64, u64);
+        let e = Extended(heap::HeapDesc { kind, count, flags: 1, nodes: 1 }, at, u64::from(step) * u64::from(count));
+        let mut out: crate::object::This = std::ptr::null();
+        let hr = heap::create_heap(std::ptr::null(), &e.0, &heap::HEAP_IIDS[0], &mut out);
+        (hr == crate::object::S_OK).then_some(at)
+    }
+
+    /// `CreatePlacedShaderResourceViewX` / `...UnorderedAccessViewX` of a
+    /// buffer at `base` with the host-layout view description `view`.
+    pub fn placed_buffer(handle: u64, unordered: bool, base: u64, bytes: u64, view: [u32; 10]) {
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        (resource[4], resource[5]) = (bytes as u32, (bytes >> 32) as u32);
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&view);
+        (desc[10], desc[11]) = (base as u32, (base >> 32) as u32);
+        if unordered {
+            heap::create_placed_uav(std::ptr::null(), &resource, &desc, handle);
+        } else {
+            heap::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
+        }
+    }
+
+    /// `CreateConstantBufferView`.
+    pub fn cbv(handle: u64, address: u64, size: u32) {
+        heap::create_cbv(std::ptr::null(), &[address as u32, (address >> 32) as u32, size, 0], handle);
+    }
+
+    /// `CopyDescriptorsSimple` of view records.
+    pub fn copy(dst: u64, src: u64, count: u32) {
+        heap::copy_simple(std::ptr::null(), count, dst, src, heap::VIEWS_KIND);
+    }
+
+    /// The host heap behind the heap at `start`, and its strides table's address.
+    pub fn host(start: u64) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap, Option<u64>)> {
+        super::host_heap(start as usize)
+    }
+
+    /// The strides table's word for slot `index` of the heap at `start`.
+    pub fn stride(start: u64, index: u32) -> Option<u32> {
+        let h = heap::visible_heaps().into_iter().find(|h| h.start == start)?;
+        h.host.get()?.as_ref()?.stride(index)
+    }
+
+    /// The key a slot was last made from (0: null).
+    pub fn made(start: u64, index: u32) -> Option<u64> {
+        let h = heap::visible_heaps().into_iter().find(|h| h.start == start)?;
+        Some(h.host.get()?.as_ref()?.made_key(index))
+    }
+
+    /// The syncs' counters since the start: syncs, slots made by API, by
+    /// byte copies, slots looked at, retried, nanoseconds, dirty ranges,
+    /// nanoseconds comparing, nanoseconds making.
+    pub fn done() -> [u64; 9] {
+        super::sync::DONE.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Slots made per kind since the start (`host::KINDS`).
+    pub fn kinds() -> [u64; 10] {
+        super::host::KINDS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
 }

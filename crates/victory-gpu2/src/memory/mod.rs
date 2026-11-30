@@ -486,6 +486,16 @@ pub fn locate(address: u64, len: u64) -> Option<MirrorRange> {
     spine().dir.locate(address, len).map(|(offset, len)| MirrorRange { buffer: MirrorBuffer(0), offset, len })
 }
 
+/// As [`locate`], with the range cut at the end of the region that holds
+/// `address` (the console is lax: views reach past their memory). None if
+/// the region's part of it is not wholly bound.
+pub fn locate_clipped(address: u64, len: u64) -> Option<MirrorRange> {
+    let s = spine();
+    let (_, r) = s.dir.lookup(address)?;
+    let len = len.min(r.end() - address);
+    locate(address, len)
+}
+
 /// Binds the mirror tiles of `[address, address + len)` (once, never
 /// rebound) so that it can be [`locate`]d after the next harvest brings its
 /// contents up. False if it is not title memory the directory knows, there
@@ -713,8 +723,13 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     }
 }
 
+/// Bumped whenever a region leaves the directory (a title address may then
+/// come back at another mirror place): caches of mirror places compare it.
+pub static REGIONS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The title freed graphics memory (`len` 0: the whole allocation at `at`).
 pub fn title_memory_freed(at: usize, len: usize) {
+    REGIONS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let s = spine();
     let _free = s.freeing.write().unwrap_or_else(|e| e.into_inner());
     let len = if len != 0 {

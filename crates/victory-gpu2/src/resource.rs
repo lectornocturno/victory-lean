@@ -197,6 +197,10 @@ impl Resource {
 
 impl Drop for Resource {
     fn drop(&mut self) {
+        // Records naming it go stale (2.6: a view of a released resource is
+        // never looked up again; the diff worker holds the object while it
+        // makes a slot, `descriptor::record::view_held`).
+        crate::descriptor::forget(std::ptr::from_ref(self) as usize);
         if let Backing::Placed { heap, .. } = self.backing {
             heap_release(heap);
         }
