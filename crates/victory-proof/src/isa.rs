@@ -42,8 +42,10 @@ pub const fn s_buffer_load(dwords: u32, dst: u32, rsrc: u32, offset: u32) -> [u3
 
 /// MUBUF ops.
 pub const LOAD_DWORD: u32 = 0x0C;
+pub const LOAD_DWORDX2: u32 = 0x0D;
 pub const LOAD_DWORDX4: u32 = 0x0E;
 pub const STORE_DWORD: u32 = 0x1C;
+pub const STORE_DWORDX2: u32 = 0x1D;
 /// (GFX10 numbers x4 before x3: 0x1E is x4, 0x1F x3; loads likewise 0x0E, 0x0F.)
 pub const STORE_DWORDX4: u32 = 0x1E;
 

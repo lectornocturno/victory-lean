@@ -15,7 +15,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::{compare, fill, pattern, probe};
 use crate::Report;
 use crate::gpu::{Bind, Gpu, R, TILE};
-use crate::program::{Read, copy, copy4};
+use crate::program::{Read, SUM_GROUP_BYTES, copy, copy4, copy_wide, sum, sum_dwords};
+use crate::gpu::uav_barrier;
 
 const N: u32 = 1024;
 
@@ -51,8 +52,35 @@ fn body(gpu: &Gpu, r: &mut Report, t: u32, how: &str) -> R<()> {
         gpu.raw_srv(t, &buf, off, u64::from(N) * 16);
         let got = probe4(gpu, &raw4, t, N)?;
         let (bad, what) = compare(&got, &data[(off / 4) as usize..][..(N * 4) as usize]);
-        r.check(&format!("{how}: raw SRV at byte {off}, 16-byte loads and stores"), bad == 0, what);
+        if off % 16 == 0 {
+            r.check(&format!("{how}: raw SRV at byte {off}, 16-byte loads and stores"), bad == 0, what);
+        } else {
+            r.say(format!("record: {how}: raw SRV at byte {off} (off 16), 16-byte loads: {}; {what}", if bad == 0 { "right" } else { "WRONG" }));
+            if bad > 0 {
+                let rounded = &data[(off / 16 * 4) as usize..][..(N * 4) as usize];
+                let (b2, _) = compare(&got, rounded);
+                r.say(format!("        read from the 16-byte boundary below the view's start: {}", if b2 == 0 { "yes, exactly" } else { "no" }));
+            }
+        }
     }
+    let raw2 = gpu.program(&copy_wide(2))?;
+    for off in [0u64, 4, 8, 12] {
+        gpu.raw_srv(t, &buf, off, u64::from(N) * 8);
+        let bytes = u64::from(N) * 8;
+        let out = gpu.card_buffer(bytes)?;
+        gpu.raw_uav(t + 1, &out, 0, bytes);
+        gpu.run(super::LIMIT, |l| {
+            gpu.dispatch(l, &raw2, t, N.div_ceil(crate::program::GROUP));
+            Ok(())
+        })?;
+        let got = super::copy_out(gpu, &out, 0, (N * 2) as usize)?;
+        let (bad, what) = compare(&got, &data[(off / 4) as usize..][..(N * 2) as usize]);
+        r.say(format!("record: {how}: raw SRV at byte {off}, 8-byte loads and stores: {}; {what}", if bad == 0 { "right" } else { "WRONG" }));
+    }
+    if t == 0 {
+        split_cost(gpu, r)?;
+    }
+
     // Views ending at the buffer's last byte, starting on and off 16.
     {
         let end_view = size - u64::from(N) * 4;
@@ -120,7 +148,11 @@ fn body(gpu: &Gpu, r: &mut Report, t: u32, how: &str) -> R<()> {
             r.check(&format!("{how}: reserved 64 GiB, raw SRV at 4.27 GiB + {off}, dword loads"), bad == 0, what);
             let got = probe4(gpu, &raw4, t, N)?;
             let (bad, what) = compare(&got, &data[(off / 4) as usize..][..(N * 4) as usize]);
-            r.check(&format!("{how}: reserved 64 GiB, raw SRV at 4.27 GiB + {off}, 16-byte loads"), bad == 0, what);
+            if off % 16 == 0 {
+                r.check(&format!("{how}: reserved 64 GiB, raw SRV at 4.27 GiB + {off}, 16-byte loads"), bad == 0, what);
+            } else {
+                r.say(format!("record: {how}: reserved 64 GiB at 4.27 GiB + {off}, 16-byte loads: {}", if bad == 0 { "right" } else { "WRONG" }));
+            }
         }
     }
 
@@ -146,6 +178,39 @@ fn body(gpu: &Gpu, r: &mut Report, t: u32, how: &str) -> R<()> {
         r.say(format!("record: {how}: alias window stride {stride} at byte {at} (shift {j}): {what}"));
         let _ = bad;
     }
+    Ok(())
+}
+
+/// What splitting 16-byte loads into dword loads costs: `sum` against `sum_dwords` over 128 MiB.
+fn split_cost(gpu: &Gpu, r: &mut Report) -> R<()> {
+    let bytes = 128u64 << 20;
+    let groups = (bytes / SUM_GROUP_BYTES) as u32;
+    let src = gpu.card_buffer(bytes)?;
+    let out = gpu.card_buffer(u64::from(groups) * 64 * 4)?;
+    gpu.raw_srv(300, &src, 0, bytes);
+    gpu.raw_uav(301, &out, 0, u64::from(groups) * 64 * 4);
+    let mut res = Vec::new();
+    for (name, prog) in [("16-byte loads", gpu.program(&sum())?), ("dword loads", gpu.program(&sum_dwords())?)] {
+        let rb = gpu.readback(30 * 8)?;
+        gpu.run(super::LIMIT, |l| {
+            gpu.timestamp(l, 0);
+            for k in 0..23 {
+                gpu.dispatch(l, &prog, 300, groups);
+                // SAFETY: live resource.
+                unsafe { l.ResourceBarrier(&[uav_barrier(&out)]) };
+                gpu.timestamp(l, k + 1);
+            }
+            gpu.resolve_timestamps(l, 24, &rb);
+            Ok(())
+        })?;
+        let ts = gpu.read(&rb, 0, 48)?;
+        let ts: Vec<u64> = ts.chunks(2).map(|c| u64::from(c[0]) | u64::from(c[1]) << 32).collect();
+        let mut ms: Vec<f64> = (3..23).map(|k| gpu.ms(ts[k + 1] - ts[k])).collect();
+        let med = super::median(&mut ms);
+        r.say(format!("record: split cost: {name}: median {med:.3} ms over 128 MiB"));
+        res.push(med);
+    }
+    r.say(format!("record: split cost: dword/16-byte {:.3}", res[1] / res[0]));
     Ok(())
 }
 

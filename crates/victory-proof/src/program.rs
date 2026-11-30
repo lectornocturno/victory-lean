@@ -102,14 +102,20 @@ pub fn copy(read: Read) -> NativeProgram {
 /// Copy by 16-byte loads: thread `i` reads bytes `16i..16i+16` (one `buffer_load_dwordx4`) and
 /// stores them at the same place of the UAV (one `buffer_store_dwordx4`).
 pub fn copy4() -> NativeProgram {
+    copy_wide(4)
+}
+
+/// As [`copy4`] with `dwords` (2 or 4) per load and store.
+pub fn copy_wide(dwords: u32) -> NativeProgram {
+    let (load, store, shift) = if dwords == 2 { (LOAD_DWORDX2, STORE_DWORDX2, 3) } else { (LOAD_DWORDX4, STORE_DWORDX4, 4) };
     let mut w = prologue();
     w.extend([
-        sop2(S_LSHL_B32, 4, 1, int(6)),     // s4 = group * 64
-        vop2(V_ADD_NC_U32, 1, 4, 0),        // v1 = s4 + v0
-        vop2(V_LSHLREV_B32, 2, int(4), 1), // v2 = v1 * 16
+        sop2(S_LSHL_B32, 4, 1, int(6)),         // s4 = group * 64
+        vop2(V_ADD_NC_U32, 1, 4, 0),            // v1 = s4 + v0
+        vop2(V_LSHLREV_B32, 2, int(shift), 1), // v2 = v1 * 4·dwords
     ]);
-    w.extend(mubuf(LOAD_DWORDX4, 4, Addr::Offen(2), 8, 0));
-    w.extend(mubuf(STORE_DWORDX4, 4, Addr::Offen(2), 12, 0));
+    w.extend(mubuf(load, 4, Addr::Offen(2), 8, 0));
+    w.extend(mubuf(store, 4, Addr::Offen(2), 12, 0));
     w.push(S_ENDPGM);
     native((ResourceType::Srv, 0), GROUP, &w)
 }
@@ -160,6 +166,33 @@ pub fn sum() -> NativeProgram {
     native((ResourceType::Srv, 0), GROUP, &w)
 }
 
+/// As [`sum`] with the sixteen dwords read by sixteen dword loads (what splitting 16-byte loads
+/// would cost).
+pub fn sum_dwords() -> NativeProgram {
+    let mut w = prologue();
+    w.extend([
+        sop2(S_LSHL_B32, 4, 1, int(12)),
+        vop2(V_LSHLREV_B32, 2, int(4), 0),
+        vop2(V_ADD_NC_U32, 2, 4, 2),
+    ]);
+    for k in 0..4u32 {
+        for j in 0..4u32 {
+            w.extend(mubuf(LOAD_DWORD, 4 + 4 * k + j, Addr::Offen(2), 8, 1024 * k + 4 * j));
+        }
+    }
+    for r in 5..20 {
+        w.push(vop2(V_ADD_NC_U32, 4, v(r), 4));
+    }
+    w.extend([
+        sop2(S_LSHL_B32, 5, 1, int(6)),
+        vop2(V_ADD_NC_U32, 1, 5, 0),
+        vop2(V_LSHLREV_B32, 3, int(2), 1),
+    ]);
+    w.extend(mubuf(STORE_DWORD, 4, Addr::Offen(3), 12, 0));
+    w.push(S_ENDPGM);
+    native((ResourceType::Srv, 0), GROUP, &w)
+}
+
 /// Dwords [`constants`] stores.
 pub const CONSTANT_DWORDS: usize = 9;
 
@@ -195,6 +228,8 @@ mod tests {
             ("sum", sum()),
             ("copy4", copy4()),
             ("gather", gather()),
+            ("copy2", copy_wide(2)),
+            ("sum dwords", sum_dwords()),
             ("constants srv", constants(ResourceType::Srv)),
             ("constants cbv", constants(ResourceType::Cbv)),
         ] {
