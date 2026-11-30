@@ -352,9 +352,36 @@ pub fn emit(
         for exact in [true, false] {
             if !exact {
                 // Before anything approximate, the exact forms that cost group barriers.
-                // Every skip left out that the code after it cannot see
-                // ([`ir::without_skips`], `deep`): most of the body is then code every
-                // lane runs, where the two host waves can exchange.
+                // Skips left out that the code after them cannot see ([`ir::without_skips`],
+                // `deep`), so that the places where the two host waves exchange are in code
+                // every lane runs. First only the skips around those places, found as the
+                // lowering names them ([`lower::take_needs`]), one round at a time
+                // ([`ir::without_skips_around`]): the other skips stay branches, which lanes
+                // with nothing to do there jump over. Leaving out every skip makes every lane
+                // walk every skipped body: on capture C (2026-11-29) the two costliest split
+                // programs took 1.15 and 0.47 ms that way, 0.50 and 0.23 ms this way.
+                {
+                    let mut around = std::collections::HashSet::new();
+                    for _ in 0..64 {
+                        let Some((q, st, io, res)) = form(Some(
+                            ir::without_skips_around(p, true, Some(&around)).unwrap_or_else(|| p.clone()),
+                        )) else {
+                            break;
+                        };
+                        lower::take_needs();
+                        let again = emit_program(c, native, &q, &st, &io, &res);
+                        let needs = lower::take_needs();
+                        if done(&again) {
+                            return again.map(|(shader, _)| shader);
+                        }
+                        let n0 = around.len();
+                        around.extend(needs.iter().filter_map(|&b| q.blocks.get(b)).map(|b| b.offset));
+                        if around.len() == n0 {
+                            break;
+                        }
+                    }
+                }
+                // Else every such skip.
                 let deep = form(ir::without_skips(p, true));
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);

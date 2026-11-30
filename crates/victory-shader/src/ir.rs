@@ -815,6 +815,18 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
+    without_skips_around(p, deep, None)
+}
+
+/// As [`without_skips`], but only the skips whose region holds a block starting at one of
+/// `only`'s offsets are left out (early-outs always are): the regions where the lowering
+/// needed every lane ([`super::emit`]'s selective form). The other skips stay branches, so
+/// lanes with nothing to do there do not walk them.
+pub(crate) fn without_skips_around(
+    p: &Program,
+    deep: bool,
+    only: Option<&std::collections::HashSet<usize>>,
+) -> Option<Program> {
     let n = p.blocks.len();
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
@@ -926,7 +938,10 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         };
         let next = early_out_continuation(p, b).or_else(|| {
             let skip = p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz");
-            (skip && skipped(b, taken, not_taken).is_some()).then_some(not_taken)
+            let wanted = |inside: &Vec<bool>| {
+                only.is_none_or(|o| (0..n).any(|x| inside[x] && o.contains(&p.blocks[x].offset)))
+            };
+            (skip && skipped(b, taken, not_taken).is_some_and(|r| wanted(&r))).then_some(not_taken)
         });
         if let Some(next) = next {
             blocks[b].insts.pop();
@@ -1834,6 +1849,32 @@ mod tests {
         let idle = skip(&[SET, USE], &[0xBEFE_0406, 0xBEFE_040C, 0x7E04_0200]);
         assert!(without_skips(&idle, false).is_none());
         assert_eq!(skips(&without_skips(&idle, true).expect("left out")), 0);
+    }
+
+    #[test]
+    fn only_the_skips_around_the_blocks_named_are_left_out() {
+        // two `if (v0 < s0) { v1 = s6 }` one after the other: bodies at bytes 12 and 32
+        let w = [
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0001, // s_cbranch_execz past the body
+            0x7E02_0206, // 12: v_mov_b32 v1, s6
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            0x7D88_0000,
+            0xBE8C_246A,
+            0xBF88_0001,
+            0x7E02_0206, // 32
+            0xBEFE_040C,
+            S_ENDPGM,
+        ];
+        let p = build_words(&w, true);
+        assert_eq!(skips(&p), 2);
+        let around = |at: &[usize]| without_skips_around(&p, true, Some(&at.iter().copied().collect()));
+        assert!(around(&[]).is_none());
+        assert_eq!(skips(&around(&[12]).expect("left out")), 1);
+        assert_eq!(skips(&around(&[32]).expect("left out")), 1);
+        assert_eq!(skips(&around(&[12, 32]).expect("left out")), 0);
+        assert_eq!(skips(&without_skips(&p, true).expect("left out")), 0);
     }
 
     #[test]

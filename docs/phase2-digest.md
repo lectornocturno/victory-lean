@@ -414,3 +414,26 @@ on vkd3d-proton and the NVIDIA card both letting it through, so it is a fallback
 - `selftest.sh` exits 3 when the run window has kernel lines. Run `--only session` (paced, minutes long) through
   the gamelab queue: it holds the card while it looks idle (~4 % card use).
 - A dispatch can have at most 65535 groups: views of 16 MiB read by 64-thread groups at 4 bytes per thread are too big for one dispatch.
+
+## 12. T1 second session: the cost was the translation form, not the split's machinery (2026-11-29)
+Files: `/mnt/M.2/gta6/victory-lean/t1/m2/` (knob patch, variants), replays `t1/out/m2-*`.
+- **Result: frame −0.88 ms on capture C (M).** Base 42.85, 42.84; new 42.01, 41.93 (plain runs, median of 10 loops).
+  Detailed timing: the six heavy split shaders 2.57 → 1.68 ms (4 runs); the two costliest 1.15 → 0.50 and 0.47 → 0.23.
+  Picture held: per 8x8 region against two groups of base runs, 0 regions differ repeatably (base-vs-base control: 6).
+- **What went in (R):** a selective form before the deep one in `emit` (`ir::without_skips_around`): leave out only
+  the skips whose region holds a block where the lowering needed every lane (`lower::take_needs`), one round at a
+  time, instead of every skip the code after it cannot see. The deep form made every lane walk every skipped body.
+  Exact on the same grounds as the deep form (a subset of the same skips). 20 programs change on capture C, 20 on A;
+  no program newly fails (C, A).
+- **Ruled out first, one knob and one replay each (M):**
+  - Exchanges between the halves: replaced by each wave's own value in one shader alone, −0.02 / −0.03 ms in the two
+    costliest. Doubling every exchange barrier: +0.00 there, +0.05 ms each in the two 1024-thread shaders (their only
+    real barrier cost, ~0.1 ms together).
+  - Thread relabelling (LDS counter + atomic): replaced by the flat id, no change.
+  - Registers: unchanged by any knob (128 in the costliest); the driver's ~31 KB of shared memory there stays too.
+- **Trap (M):** the two costliest shaders are indirect dispatches whose size comes from an earlier 1024-thread shader.
+  A knob that breaks that shader's output (exchanges knocked out in all six at once) "halved" them by giving them less
+  work. Change one shader at a time; read a wrong picture as wrong timing too.
+- **What is left (M):** the approximate per-wave form (the split off) runs the two costliest at 0.19 / 0.10 ms, so
+  ~0.45 ms more sits in the same two programs: the skips the selective form still has to leave out, and the code
+  every lane then walks. The 1024-thread pair's exchange barriers are worth ~0.1 ms at most.
