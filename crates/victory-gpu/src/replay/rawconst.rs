@@ -8,8 +8,14 @@
 //!   constant buffer) becomes a root SRV, at the same parameter, with the same flags;
 //! - root binds and command-signature arguments of those parameters: CBV → SRV, same address;
 //! - descriptors: a constant buffer view becomes a raw view of the same bytes
-//!   ([`raw_view`]), except at the slots our own passes read through descriptor tables of CBVs
-//!   (the argument clamps: `indirect.rs`), which stay constant buffer views.
+//!   ([`raw_view`]), except at slots read through descriptor tables of CBVs, which stay constant
+//!   buffer views (no pass of ours has such a table today: the only ones are in ignored tests of
+//!   `indirect.rs`; the keep set is a guard, a union over the frame, not per heap version).
+//!
+//! Root CBV addresses are not checked for 16 bytes: the old core binds a root CBV only on 256
+//! (it copies others to scratch, `draw.rs` `root_view`), so a capture's are. A root SRV has no
+//! size: reads past the constant buffer are not 0 as through the root CBV (a design point of the
+//! new core, which binds them in the mirror).
 
 use std::collections::{HashMap, HashSet};
 
