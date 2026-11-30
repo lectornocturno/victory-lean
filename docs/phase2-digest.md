@@ -633,3 +633,9 @@ the measured sets, and they change `ab5455fc`/`191ecaed`, the two shaders that c
   (`root_layout` takes them). Fail, or `VICTORY_CONSTANTS=raw`: T2's raw views, with a warning. For 2.6: views at the
   title address, size `constants::view_size` (up to 256). For 2.8: root CBVs bound at the title address. What it costs:
   reads past the title's size up to the next 256 bytes see memory there, where the console reads 0 (I: none known).
+- **Probe on this stack (M):** headless new-core run `t2-probe2` (build `lean-t2-new`, the app defaulting to the new
+  core): "constant buffer views at 16-byte offsets (the probe read right)", no device loss, Xid 0. So this stack takes
+  off-spec CBVs. A first probe written as an SM 5.1 shader with a descriptor table (`t2-probe1`) read the root CBV at
+  +16 right but the **table** CBV at +16 wrong: views reached through descriptor tables in DXBC shaders are not safe off
+  256 here, only heap-picked ones as our translated shaders take them. Anything of ours that reads a title CBV must go
+  through the heap.
