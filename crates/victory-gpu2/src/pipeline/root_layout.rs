@@ -18,6 +18,10 @@
 //!
 //! [`layout`] is plain data (tested anywhere); [`serialize`] makes the blob on
 //! the host.
+//!
+//! Status (T2, `docs/phase2-digest.md` section 16): constants as raw views cost
+//! 1.7 ms on capture C and changed its picture; whether the new core keeps them
+//! is the PM's decision. Nothing uses this module yet.
 
 use victory_shader::emit::{HostShader, ROOT_CBV_SPACE, USER_DATA_SPACE};
 

@@ -592,3 +592,33 @@ Files: `/mnt/M.2/gta6/victory-lean/t1/m3/` (knob patch, sets, `regions.py`), rep
 - Harness tests passed on the first run before the review found six blocking bugs: hand-over order, the first "last
   sent", concurrent binds, reads during a free, an unsent sync list, readback staging. None of the first tests could fail on
   them. Tests for hand-over order and a decommit during a harvest were added after.
+
+## 16. T2 constants as raw: costs 1.7 ms and changes the picture on capture C; to the PM (2026-11-29)
+
+Session T2 (translator lane). Files: `/mnt/M.2/gta6/victory-lean/t2/` (`HANDOVER.md`, scripts, shader sets, `out/`).
+Build `lean-t2` (739e8ba + counters), on the translator of 63aa52f: T1's later forms (sections 12, 14) were not in
+the measured sets, and they change `ab5455fc`/`191ecaed`, the two shaders that carry most of the cost. **Exit not met: the PM decides before 2.7 builds on it.**
+- **Card (M):** capture C replay, T1's option set, both sets retranslated by the same build: base 44.35/44.29/44.24 ms
+  (mean 44.29, range 0.11), raw 46.11/45.84/46.08/45.89 (mean 45.98, range 0.27): **+1.69 ms**, far outside the noise.
+  Detailed timing (2 runs each): +1.6 ms over the listed pipelines, of it +0.81 in `ab5455fc` and +0.38 in `191ecaed`
+  (T1's two indirect dispatches, sized by `eae3498e`'s output), +0.13 and +0.10 in two other compute shaders, the rest
+  small and spread.
+- **Picture (M): changed.** Base vs base ~40 dB, raw vs raw ~39-40, raw vs base ~35.5-36.8; the change repeats in the
+  same places (~5 % of 16x16 regions, a few patches in the lower half). Same without the barrier edits (no
+  `--merge-barriers`/`--one-submit`/`join-lists`: raw vs base 36.2). The descriptors are exact: 0 views refused or cut
+  (the 29,784 "nulled" are the capture's own null CBVs). Capture C has no root CBVs (0 in all root signatures).
+- **Not the cause (M):** the optimizer treating raw constant loads as pure (off: same picture as raw); barrier merging.
+  **A pointer:** reading fixed-offset constants a dword at a time instead of 16 bytes at a time changed the picture
+  again (34.9 dB vs base, 36.6 vs raw), though both read the same bytes by construction. So raw-view reads on this stack
+  (vkd3d-proton with `VK_EXT_descriptor_heap`, NVIDIA 615.78) do not behave as the 2.1 proofs suggest for these
+  programs, in a way not found here (I). The 1.7 ms may partly be the picture change (indirect sizes), not only load cost (I).
+- **Mixing base and raw shaders in one replay is not possible on this capture (M):** a second copy of each slot needs
+  2× the heap, and heap 163 already has 1,000,000 slots (the host's cap), used up to the last one.
+- **What went in** (switch off by default; nothing changes for the old core or a title run): translator
+  `set_raw_constants` (rows of 16 bytes on 16 for fixed offsets, dwords for computed ones, root CBVs as root SRVs, refused
+  with raw twins; 7 tests), `victory replay --raw-constants` and `--retranslate ... --raw-constants` (bench only),
+  `victory-gpu2` `pipeline::root_layout` (root views as root descriptors, no CBVs; 3 tests). Reviewed by a fresh agent:
+  no wrong-byte read found in the lowering; root SRVs lose the root CBV's 64 KiB read bound (a new-core design point).
+- **For the PM:** T2 as built costs 1.7 ms of the 3 ms card allowance on capture C and does not hold the picture. The
+  held fallback (off-spec 16-byte CBVs, 2.1 M) avoids both but rests on vkd3d-proton and the driver. A next T2 step, if
+  wanted, is to find why dword and row raw reads differ (a 2.1 harness case with these access shapes) before anything else.
