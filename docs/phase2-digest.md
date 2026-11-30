@@ -1211,3 +1211,79 @@ and joined before the harvest is done; a pre-maker at view creation only if the 
 - The 3 ms depends on the ring's rate in card memory in a game run, never measured.
 - Descriptor sync under 1 ms on the batch path: the estimate after the cheap makes is ~5 ms, less whatever hides
   beside the harvest's later stages.
+
+### Results (2.8b, end of session; M unless said). Exit NOT met; translation stays off by default
+Runs are in `/mnt/M.2/gta6/victory-linux/runs/` (names `s28b-*`), proofs in `/mnt/M.2/gta6/victory-lean/p2/selftest/s28b-*.txt`;
+the run table with builds is in `/mnt/M.2/gta6/victory-lean/s28b/HANDOVER.md`.
+
+**What was built (all on main; switches in brackets)**
+- **Instruments** (`VICTORY_INSTR=1` for the costly ones): a `memory instr:` line, force sources, plan sizes, bytes the
+  landing stores, card time of each list of ours, `card_ms` fed at last. They found everything below.
+- **The ring in card memory** (default; `VICTORY_RING=upload` gives the old place): page copies with translation off
+  14.9 -> 2.75-3.0 ms a frame (40-48 MB).
+- **The scatter pass** (default; `VICTORY_SCATTER=0` gives one copy a run): 8-byte records (dword index in a 1 GiB
+  window, byte mask, data), one dispatch a window. Proven exact above 4 and 8 GiB by table and root views. House, per
+  frame: sync copies 0.5-1.8 M -> 450-1,200; ~1 M records in 0.09-0.17 ms.
+- **Readback that cannot destroy** : a refused entry is carried to the next harvest, not resent; staging 1 GiB; a
+  landing of a card-written range never stores whole (two native tests re-pointed, for the PM to confirm). This
+  removed the title crash (a landing stored a 185 MiB region whole from an old snapshot over live title memory:
+  `s28b/xid31-verdict.md`) and the resend spiral (11k tiles a second sent whole).
+- **A lock-order deadlock fixed** (the 300-harvest log line held the physical lock and asked for the card lock; a
+  landing does the reverse through the guard handler). Stalls now name the lock holders (`memory/held.rs`).
+- **The card-side compare** (`VICTORY_COMPARE=1`, off by default): a reference `R` of every card tile (64 KiB slots, 1 GiB
+  at most), kept equal to the mirror by every write of ours (whole sends, long copies, scatter records through a slot
+  table); a pass per harvest over the declared ranges reports 256-byte blocks where mirror != `R`, copies them out,
+  sets `R := mirror`; the blocks land through `Spine::land_as`. Exact in every harness case (found once, nothing twice,
+  overflow loses nothing, mixed dword reported, scatter records not reported).
+- **Descriptor sync**: retries only when something became locatable, typed nulls not rewritten, one lock a stripe of
+  1,024 slots instead of one a slot, a lock-free memo over the key cache, 4 KiB dirty parts, one pool round a sync.
+  House: 13.9 -> 4.1-4.5 ms a frame (78k slots; hit 100 ns, first-seen buffers 1.4 us). Pre-rounds (`VICTORY_HEAP_PRE_US`,
+  off): 4.66 -> 1.27 ms in the harness house shape, nothing to do in the game (harvests under 1 ms apart).
+
+**House, translation on, per frame (medians, 300 s runs)**
+
+| | 2.8 | 2.8b, whole readback (`r9-on1`, `r10-on1`, `r10-crumbs`) | 2.8b, compare (`c2-on1`, `c2-on2`) | Exit |
+|---|---|---|---|---|
+| Frames a second | ~3, then stall | 6 | 9 | |
+| Sync copies | 0.5-1.6 M | 585-683 | 760-790 | thousands: met |
+| Scatter | - | 0.09-0.11 ms | 0.16 ms | |
+| Page copies | - | 30-37 MB, 0.6-0.7 ms | 43 MB, 0.9 ms | |
+| Readback to PC memory | 135-510 MB | 726-750 MB, 37-38 ms | 51 MB, 2.2 ms | ~12.5-45 MB: not met |
+| Stored at landing | - | 5.6-6.3 MB | 5.3-6.4 MB | |
+| Compare | - | - | 13.1-13.5 ms for ~850 MB (13.2k tiles) | |
+| Our card time (`card_ms`) | - | 38-39 ms | 16.5 ms | 3 ms: not met |
+| Harvest worker | - | 157 ms | 57 ms | |
+| Submit thread / title waiting | - | 1.5 ms / 0 | 1.0 ms / 0 | |
+| Descriptor sync | 12-17 ms | 2.0 ms at this frame rate (64k slots) | 2.1 ms | < 1 ms: not met |
+| Stuck waits, invariants | stall | 0, 0 | 0, 0 | 0 |
+| Card hang | Xid 109 seen | 1 run of 4 (frame 2298) | 3 runs of 3 (frames 2355, 2889, 2904) | Xid 0: not met |
+
+With translation off (the default) the new core runs the house 150 s clean at 24 fps: page copies 48 MB / 3.0 ms,
+descriptor sync 4.2 ms, invariants 0.
+
+**What the numbers say (I)**
+- Declared written ranges are ~700-850 MB a frame and only ~6 MB of card results are real. Narrowing the declarations
+  by program gains ~1 % (counted: `set_*` against `decl_*`). So finding changes costs by what is DECLARED: the compare
+  reads at ~105 GB/s of mirror in the harness (five shader shapes tried, none faster) and ~65 GB/s in the game:
+  6.6 ms for 700 MB, 13 ms for 850 MB. Inside 3 ms it could compare ~230 MB.
+- The 51 MB of readback with the compare is mostly the fixed-size copy of the output buffer (twice the recent peak,
+  27 times a frame); ~10 MB is found blocks. The compare overflowed its cap about once a frame.
+- 77 % of the declared bytes are view memory and a third sit on pages shown at two or more bound addresses, whose card
+  results must travel through title memory to reach the other mirror tiles.
+
+**What is open**
+1. **The card hang** (its own Forgejo issue): frames stop, Xid 109 ten seconds later, Xid 31, the title's watchdog.
+   Frames 2298, 2355, 2889, 2904; with and without the compare; nothing carried, no stall line, `stuck_waits` 0 (the
+   wait is on the card). The clean 300 s runs ended at frames 2595-2814. A breadcrumb run hung too but printed no
+   breadcrumb report.
+2. **The compared volume.** Options, cheapest first: bounds from the dispatch (exact where provable); compare hot
+   blocks every harvest and sweep the rest (a first write to a cold block lands late: the PM's rule); dirty bits set
+   by the translated stores, so the pass reads a map instead of the memory (exact; changes the translation form of
+   every storing shader: the PM's to approve).
+3. **Compare findings not yet merged**: a fix lane (branch `worktree-agent-aaab110ee1f72c93f`, unrun) answers the
+   review's should-fix items (overflow fairness and a higher cap ceiling, a release race on compare sets, a tile left
+   with no ready slot after an unsent sync list, barriers naming `R` and the tables, `find_passes` fed). Until it is
+   run and merged the compare stays off and must not be made the default. Reviews: `s28b/review1.txt`, `review2.txt`,
+   `review-compare.txt`.
+4. Descriptor sync 4.1-4.5 ms against < 1 ms; the one-batch-late landing (the row stays); the house proof's card
+   times growing ~20x over a run in the proof only (unexplained); the heaps proof's three 20-harvest speed cases.
