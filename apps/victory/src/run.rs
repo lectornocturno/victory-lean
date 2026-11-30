@@ -183,6 +183,8 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    #[cfg(all(windows, feature = "diagnostics"))]
+    victory_hle::register_read_trap();
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

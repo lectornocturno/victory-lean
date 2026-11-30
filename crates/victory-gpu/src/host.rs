@@ -7128,7 +7128,7 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let remaining = len - offset;
         // (Diagnostics: pages the read trap closed are not unmapped ones.)
         #[cfg(feature = "diagnostics")]
-        crate::readtrap::release(at as usize, remaining);
+        let _placing = crate::readtrap::placing(at as usize, remaining);
         // SAFETY: the query inspects an address and fills a local structure.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };

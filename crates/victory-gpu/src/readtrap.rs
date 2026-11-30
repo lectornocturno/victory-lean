@@ -461,6 +461,9 @@ pub(crate) fn kernel_begin(at: usize, len: usize) {
         return;
     }
     let end = at.saturating_add(len);
+    // (Under the arming lock: a landing being armed now is done before the
+    // range is opened, and the next one sees the range.)
+    let _arming = ARMING.lock().unwrap_or_else(|e| e.into_inner());
     KERNEL.lock().unwrap_or_else(|e| e.into_inner()).push((at, end));
     release(at, len);
 }
@@ -499,17 +502,19 @@ pub fn open_for_emulation(at: usize, len: usize) -> bool {
     if !active() || len == 0 {
         return false;
     }
+    // Only when the first page is the trap's (not read-only for another reason).
+    if !TRAPPED.test(at / KP) {
+        return false;
+    }
     let (first, last) = (at / KP, at.saturating_add(len).div_ceil(KP).min(at / KP + 1024));
-    let mut pages = Vec::new();
-    TRAPPED.each(first, last, |p| pages.push(p));
     let mut any = false;
-    for p in pages {
+    TRAPPED.each(first, last, |p| {
         if open(p) {
             add(N::Opened, 1);
             log_event(p * KP, 0, true, false);
             any = true;
         }
-    }
+    });
     any
 }
 

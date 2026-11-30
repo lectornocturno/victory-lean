@@ -63,10 +63,6 @@ pub(crate) fn on_wine() -> bool {
 /// without the helper, Wine or the host maps them.
 fn native_remap() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
-        // Diagnostics: the loader's instruction emulation opens pages the
-        // read trap closed (`victory_gpu::readtrap_open`).
-        #[cfg(feature = "diagnostics")]
-        victory_loader::set_trap_opener(victory_gpu::readtrap_open);
         if !on_wine() {
             return false;
         }

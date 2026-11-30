@@ -171,3 +171,11 @@ mod tests {
         assert_eq!(r.classify("rpcrt4.dll", &name("RpcServerRegisterIf")), None);
     }
 }
+
+/// Diagnostics: the loader's instruction emulation opens pages the read
+/// trap closed (`victory_gpu::readtrap_open`). Called once at start-up,
+/// before the title runs.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn register_read_trap() {
+    victory_loader::set_trap_opener(victory_gpu::readtrap_open);
+}
