@@ -29,9 +29,10 @@
 //!   stitch, the lists' pieces, the readback copies, then one host fence
 //!   signal for what was sent together.
 //! - Landing ([`landing`]), after the host fence, in order: the readback list
-//!   entries ([`Landing::Readback`]), bottom-of-pipe values and timestamps
-//!   as CPU stores, fence sets. Nothing else. Query results do not exist on
-//!   this title.
+//!   entries ([`Landing::Readback`]), bottom-of-pipe values, timestamps and
+//!   query results as CPU stores, fence sets. Nothing else. (The plan said
+//!   query results do not exist on this title; they do: the census counts
+//!   36 queries and 4 resolves in two frames, and the old core writes them.)
 //! - A queue's signal with nothing of that queue on the card lands at once
 //!   (by the queue's own last host value), not behind other queues' work.
 //! - Title waits on fences count, beyond card completion, into
@@ -163,8 +164,9 @@ impl Gate {
 
 /// Whether `value` meets a value wait's comparison against `reference`
 /// (the low halves for a 32-bit wait). The codes are the comparison
-/// functions' (1 never .. 8 always, value against reference); one not
-/// known counts as met (the old core's rule and shortcut).
+/// functions' (1 never .. 8 always, value against reference).
+/// shortcut: the codes are inferred, and one not known counts as met (the
+/// old core's rule).
 pub(crate) fn compares(value: u64, comparison: u32, reference: u64, wide: bool) -> bool {
     let (value, reference) = if wide { (value, reference) } else { (value & 0xffff_ffff, reference & 0xffff_ffff) };
     match comparison {

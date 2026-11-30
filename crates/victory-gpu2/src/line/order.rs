@@ -286,7 +286,8 @@ fn serve() {
 }
 
 /// Reads the 4 or 8 bytes at a title address without faulting: `None` if
-/// they cannot be read (the old core counts such a wait as met).
+/// they cannot be read. shortcut: such a wait counts as met (the old core's
+/// rule).
 fn read_value(address: u64, wide: bool) -> Option<u64> {
     let bytes = if wide { 8 } else { 4 };
     let mut raw = [0u8; 8];

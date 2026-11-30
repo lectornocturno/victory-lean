@@ -1,10 +1,11 @@
 //! Session 2.3's translation: what the line needs of a recording while
 //! lists execute nothing. The recording is cut at its waits for memory
 //! values (`WaitOnMemory32X/64X`: the pieces after a wait stand behind it on
-//! the line), and its bottom-of-pipe writes become landing (CPU stores once
-//! the piece has run on the card). Runs on worker threads, never on the
-//! title's or the submit thread. Session 2.8 replaces the body of
-//! [`run`] with translation onto host lists; the cutting rule stays.
+//! the line), and its bottom-of-pipe writes and query resolves become
+//! landing (CPU stores once the piece has run on the card). Runs on worker threads, never on the
+//! title's or the submit thread. shortcut: no host lists; session 2.8
+//! replaces the body of [`run`] with translation onto host lists, and the
+//! cutting rule stays.
 //!
 //! The cut follows the old core (`list.rs` `cut`): a wait before any work of
 //! its piece (first after a reset, or right after another wait) cuts
@@ -107,10 +108,57 @@ pub(crate) fn run(recorded: &Recorded) -> Translated {
                     p.landing.push(landing);
                 }
             }
+            op::RESOLVE_QUERIES => {
+                worked = true;
+                let landing = resolved(arg(1) as u32, arg(3) as u32, arg(4) as crate::object::This, arg(5));
+                if let Some(p) = pieces.last_mut() {
+                    p.landing.extend(landing);
+                }
+            }
             _ => worked = true,
         }
     }
     Translated { pieces, ..Translated::default() }
+}
+
+/// `ResolveQueryData(heap, type, first, count, buffer, offset)`: each
+/// query's result stored into the buffer when its piece lands, as the old
+/// core does. Timestamps (type 2) are the card's clock then; occlusion counts
+/// (0) say a million samples passed and binary occlusion (1) visible, so
+/// nothing is culled by a query; pipeline statistics (3, 88 bytes) and
+/// anything else (16 bytes) are zeros.
+/// shortcut: no query runs on the card; results are plausible values, not
+/// measured ones (the old core's).
+fn resolved(kind: u32, count: u32, buffer: crate::object::This, offset: u64) -> Vec<Landing> {
+    const OCCLUSION: u32 = 0;
+    const BINARY: u32 = 1;
+    const TIMESTAMP: u32 = 2;
+    const PIPELINE_STATISTICS: u32 = 3;
+    if buffer.is_null() {
+        return Vec::new();
+    }
+    // The buffer's address through its own table (`GetGPUVirtualAddress`,
+    // slot 11), whoever made it.
+    let base = crate::object::slot::<extern "system" fn(crate::object::This) -> u64>(buffer, 0x58)(buffer) + offset;
+    let (first, bytes) = match kind {
+        OCCLUSION => (Some(1u64 << 20), 8),
+        BINARY => (Some(1), 8),
+        TIMESTAMP => (None, 8),
+        PIPELINE_STATISTICS => (Some(0), 88),
+        _ => (Some(0), 16),
+    };
+    let mut out = Vec::new();
+    for i in 0..u64::from(count) {
+        let at = base + i * bytes;
+        out.push(match first {
+            None => Landing::Timestamp { address: at, system: false },
+            Some(value) => Landing::Value { address: at, value, wide: true },
+        });
+        for piece in 1..bytes / 8 {
+            out.push(Landing::Value { address: at + piece * 8, value: 0, wide: true });
+        }
+    }
+    out
 }
 
 #[cfg(test)]

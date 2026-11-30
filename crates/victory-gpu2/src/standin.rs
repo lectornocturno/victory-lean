@@ -1,6 +1,6 @@
 //! Stand-ins for the families that sessions 2.4-2.7 write, so that the title
-//! boots on the line of session 2.3 before they exist. **Every item here is
-//! a shortcut** (ledger, `docs/phase2-ledger.md`), and the file goes once
+//! boots on the line of session 2.3 before they exist. shortcut: **every
+//! item here** (ledger, `docs/phase2-ledger.md`), and the file goes once
 //! its last item has moved to the module that owns it:
 //!
 //! | Here | Owner who replaces it |

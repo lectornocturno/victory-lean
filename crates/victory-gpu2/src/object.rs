@@ -477,7 +477,7 @@ pub(crate) const fn missing_table_in<const KIND: usize, const LAYOUT: u8, const 
     table
 }
 
-#[cfg(test)]
+/// The method at byte `offset` of `object`'s table, as `F`.
 pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
     // SAFETY: `object` is ours and its table has the slot.
     let f = unsafe { *(*object).functions.load(Ordering::Relaxed).add(offset / 8) };
