@@ -97,6 +97,7 @@ fn create() -> windows::core::Result<Host> {
         let reached = CreateEventW(None, false, false, None)?;
         let woken = CreateEventW(None, false, false, None)?;
         tracing::info!("host D3D12 device ready (new core)");
+        crate::capture::init();
         Ok(Host { device, queue, fence, signalled: AtomicU64::new(0), reached, woken, presenter: Mutex::new(None) })
     }
 }
