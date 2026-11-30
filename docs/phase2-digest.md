@@ -1137,3 +1137,77 @@ half was run (below), and the new core's budget figures before the stall are rep
 - The texture budget is 5,000 MB in total, with a 120 s idle time.
 - The mirror room is 4 GiB.
 - The player's present read-back waits for the card.
+
+## 22. Session 2.8b: memory consistency redesign (2026-11-30). Design chosen before building
+
+Maps of the code and the 2.8 logs, the seven designs, their attacks and the judges' verdicts are under
+`/mnt/M.2/gta6/victory-lean/s28b/` (`maps/`, `designs/`, `FACTS.md`). Nothing here is measured by this session yet.
+
+### What the maps changed about section 21 (R/M, from 2.8's own logs and vkd3d-proton's source)
+- **Runs per diffed tile are ~90-165, not thousands**, ~9 bytes each; the whole diff payload is ~5 MB a frame. The cost
+  of 0.5-1.6 M copies is the call count (one `vkCmdCopyBuffer2` each, never batched) on the harvest worker. vkd3d-proton
+  barriers come about once a tile, not once a copy.
+- **~200 card tiles a harvest arrive forced** (diffed whole), not write-watched. Source unknown: with translation off it
+  is ~1. `bind_many` forces every range it is given, bound or not (`memory/card.rs`), which is a candidate, not a finding.
+- **The 14.6 ms of page copies with translation off is the ring's place.** Game runs set `no_upload_hvv` (the ring is
+  in PC memory, 3.4 GB/s); the selftest does not (37.5 MB in 1.26 ms).
+- **Declared written ranges are one bool per shader stage**: if a program stores anything, every table UAV whole and
+  every root UAV to its region's end (1 MiB cap) are "written", read-only ones too. The harvest reads the union back
+  every time: 12-15 MB a harvest, 160-510 MB a frame.
+- **The old core fetches 41-45 MB a frame** (about 800 flagged 64 KiB pieces) and stores 12.5 MB of it. The new core's
+  readback is to be compared with the 41-45.
+- **Descriptor sync:** a descriptor copy on this stack is one 32-byte store with no lock and no driver call
+  (`VK_EXT_descriptor_heap`), so the 12-17 ms is our own bookkeeping (locks, two hashes, the plan path for ~27k nulls a
+  frame, unmirrored slots retried at every sync: 138k a frame once the mirror room is full). The old core made ~10k
+  slots a frame, because per-draw tables took the rest.
+- **`card_ms` and the six invariants have no feeder.** They read 0 because nothing can raise them.
+- **The s28j stall** is the harvest worker blocked in one call while recording the sync list, with the card idle. Which
+  call is not known. Run root1 had one Xid 109 and one Xid 31, not two Xid 109.
+- **Stores by a shader of ours into the mirror above 4 GiB have never run.** The house's mirror cursor is past 4 GiB.
+
+### Chosen: memory ("narrow first, exact throughout"; panel design C with grafts from A and D)
+The exact machinery of sections 15 and 17 stays as it is: the CPU "last sent", the undo log and `Spine::land`.
+In build order, each step behind a switch until its proof passes:
+1. **Instruments, then one house run**: a counter per force source, the mirror cursor and card tiles per 1 GiB window,
+   plan size before the sync list is recorded, bytes the landing really stores, readback-list card time, declared
+   bytes under today's rule and under a per-program write set, `card_ms` fed by our passes.
+2. **Harness gates before core code**: a masked store by an HLSL shader of ours into the real mirror through a 1 GiB
+   window, below and above 4 GiB; the ring in card memory (`GPU_UPLOAD`) as a copy source, with `no_upload_hvv` set.
+3. **Cuts**: the ring to card memory with a card-memory check and a counted fallback; `bind_many` forces only what it
+   bound (if the counter names it); the descriptor heap tracked, not bound into the mirror.
+4. **Scatter pass**: the harvest's byte runs on card tiles become 8-byte records (dword index in its window, byte mask,
+   data), one record a dword, applied by one dispatch per 1 GiB window that has records (read, merge by mask, store).
+   Runs over 256 bytes and first whole sends stay copies; order is copies, barrier, dispatch. Exact to the byte.
+5. **Tails**: a batch's readback is recorded by the harvest worker for the batch's own written ranges and sent behind
+   its pieces in the same send. It lands before the batch's values and fences. A tail owns its list, staging and
+   stamps until its own batch lands; a piece whose tail is missing does not go. This closes the one-batch-late row.
+   Any result that would land late counts as a failed exit, because a late result can overwrite a later same-value
+   store.
+6. **Narrower declarations**: written views per program from the translator (whole views only, root cap kept).
+7. **A card-side compare only if the declared volume after step 6 still needs it**: a byte reference packed by slot
+   under 4 GiB (exact), its output room fixed before the send. A hash in its place is the PM's choice, not ours.
+
+### Chosen: descriptor sync (panel design C, narrowed)
+Nothing goes on the host queue or the submit thread. In order: counters; unmirrored slots retried only when something
+became locatable; typed null blocks, with no write when the slot already shows that null; nulls and views-off
+textures cacheable, one hash, no second make; then the round started by the harvest worker beside its own later stages
+and joined before the harvest is done; a pre-maker at view creation only if the unit costs call for it.
+
+### Rejected (one line each)
+- **Memory A, byte twin of every card tile compared after each batch:** reads every declared byte twice, which cannot
+  fit 3 ms at any rate the card reaches, and costs ~1 GB of card memory.
+- **Memory B, hashes with flag-then-fetch:** not exact, its overflow repair is a wait on the card, and seven shaders
+  and a predictor cannot be proven in a session.
+- **Memory D, sum table with output into PC memory:** sound core, but its find is a hash the PM has not approved and
+  it misses 3 ms at the measured volume; its per-batch tail and fixed room are taken into the chosen design.
+- **Descriptor A, make only what lists can reach:** per-draw tracking under another name, and any batch with a
+  computed index falls back to today's sync.
+- **Descriptor B, own write watch and early rounds:** old-core mechanisms, a second owner of the heap's write watch,
+  and a deferred null that opens a use-after-free on the card.
+
+### What no design shows yet (said before building)
+- Readback near the old core's and the 3 ms together. Tails read back the declared volume; whether step 6 cuts it
+  enough is not known until step 1 counts it. A compare costs by declared bytes.
+- The 3 ms depends on the ring's rate in card memory in a game run, never measured.
+- Descriptor sync under 1 ms on the batch path: the estimate after the cheap makes is ~5 ms, less whatever hides
+  beside the harvest's later stages.
