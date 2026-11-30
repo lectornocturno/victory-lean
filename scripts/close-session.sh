@@ -2,6 +2,7 @@
 # Mechanical parts of closing a Claude Code session's worktree (see .claude/skills/close-session/SKILL.md).
 #
 #   close-session.sh status            where am I, what would be merged
+#   close-session.sh check [name]      merge check: priority diag build + tests of the crates the branch touched
 #   close-session.sh merge             fast-forward main to this worktree's branch (one session at a time)
 #   close-session.sh backup            write a dated bundle of every ref to the data disk
 #   close-session.sh push              push main to the private remote (opti)
@@ -13,6 +14,8 @@ set -euo pipefail
 
 BACKUP_DIR="${VICTORY_LEAN_BACKUP_DIR:-/mnt/M.2/gta6/victory-lean/backup}"
 REMOTE="${VICTORY_LEAN_REMOTE:-opti}"
+BUILD_SCRIPT="${VICTORY_LEAN_BUILD_SCRIPT:-$HOME/Projects/gamelab/build-victory.sh}"
+CHECK_DIR="${VICTORY_LEAN_CHECK_DIR:-/mnt/M.2/gta6/victory-lean/check}"
 
 common_dir() { git rev-parse --path-format=absolute --git-common-dir; }
 main_checkout() { git worktree list --porcelain | awk '/^worktree /{print $2; exit}'; }
@@ -31,6 +34,76 @@ cmd_status() {
     echo "commits not in main: $(git rev-list --count main..HEAD)"
     echo "commits in main not here (rebase needed if > 0): $(git rev-list --count HEAD..main)"
     git log --format='  %h %s' main..HEAD
+}
+
+# The crate (package name) a changed file belongs to; nothing for files outside the workspace's members.
+crate_of() {
+    local dir
+    case "$1" in
+        apps/*/* | crates/*/*) dir="$(cut -d/ -f1,2 <<<"$1")" ;;
+        xtask/*) dir=xtask ;;
+        *) return 0 ;;
+    esac
+    [[ -f "$dir/Cargo.toml" ]] || return 0
+    sed -n '/^\[package\]/,/^name *=/s/^name *= *"\(.*\)"/\1/p' "$dir/Cargo.toml"
+}
+
+# Never starts a game run. --priority is for this merge check only: the gamelab queue lets the build go next.
+cmd_check() {
+    cd "$(here)"
+    local name="${1:-}"
+    [[ -n "$name" ]] || { name="$(branch)"; name="mc-${name: -8}"; }
+    # Everything the branch changed since it left main, uncommitted and untracked files included.
+    local base files code
+    base="$(git merge-base main HEAD)"
+    files="$( { git diff --name-only --no-renames "$base"; git ls-files --others --exclude-standard; } | sort -u)"
+    code="$(grep -E '^(apps|crates|xtask|tests|linux|\.cargo)/|^(Cargo\.(toml|lock)|rust-toolchain\.toml)$' <<<"$files" \
+        | grep -v '\.md$' || true)"
+    if [[ -z "$code" ]]; then
+        echo "check: SKIPPED (doc-only or script-only branch: no build, no tests)"
+        return 0
+    fi
+
+    if ! "$BUILD_SCRIPT" --priority "$(here)" "$name" diag; then
+        echo "check: FAIL (build $name diag; tests not run)"
+        return 1
+    fi
+
+    local crates=() c
+    while IFS= read -r c; do
+        [[ -n "$c" ]] && crates+=("$c")
+    done < <(while IFS= read -r f; do crate_of "$f"; done <<<"$code" | sort -u)
+    if [[ ${#crates[@]} == 0 ]]; then
+        echo "check: PASS (build $name diag; no crate touched, no tests)"
+        return 0
+    fi
+
+    export PATH="$HOME/.cargo/bin:$PATH"
+    local lock="${CARGO_TARGET_DIR:-target}/debug/.cargo-lock"
+    if [[ -e "$lock" ]] && ! flock -n "$lock" true; then
+        export CARGO_TARGET_DIR="$CHECK_DIR/target-$name"
+        echo "check: another build holds the default target dir; testing in $CARGO_TARGET_DIR"
+    fi
+    mkdir -p "$CHECK_DIR"
+    local log rc failed=()
+    for c in "${crates[@]}"; do
+        log="$CHECK_DIR/$name-test-$c.log"
+        rc=0
+        # tool class: a queued run may take the card right after the build, and only a tool job may run beside it.
+        scripts/heavy.sh --wait 1800 tool -- cargo test -p "$c" >"$log" 2>&1 || rc=$?
+        if [[ $rc == 0 ]]; then
+            echo "check: test $c PASS"
+        else
+            echo "check: test $c FAIL (exit $rc, log: $log)"
+            grep -E '^(error|test .* FAILED$|test result: FAILED|heavy:)|panicked at' "$log" | head -20 || tail -20 "$log"
+            failed+=("$c")
+        fi
+    done
+    if [[ ${#failed[@]} != 0 ]]; then
+        echo "check: FAIL (build $name diag passed; tests failed: ${failed[*]})"
+        return 1
+    fi
+    echo "check: PASS (build $name diag; tests: ${crates[*]})"
 }
 
 cmd_merge() {
@@ -123,9 +196,10 @@ cmd_cleanup() {
 
 case "${1:-status}" in
     status) cmd_status ;;
+    check) shift; cmd_check "$@" ;;
     merge) cmd_merge ;;
     backup) cmd_backup ;;
     push) cmd_push ;;
     cleanup) shift; cmd_cleanup "$@" ;;
-    *) echo "usage: $0 status|merge|backup|push|cleanup [--yes]" >&2; exit 2 ;;
+    *) echo "usage: $0 status|check [name]|merge|backup|push|cleanup [--yes]" >&2; exit 2 ;;
 esac
