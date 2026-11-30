@@ -2212,11 +2212,19 @@ const STUCK_S: u64 = 120;
 /// Ends the play when it makes no progress for [`STUCK_S`]: `card-lost.txt`
 /// in `out`, exit code `DXGI_ERROR_DEVICE_HUNG` (the bench counts it as an
 /// old-core card loss).
+/// Set once the play is over and the core is finishing its own work
+/// (the new core's pipeline workers, drained before its library is saved):
+/// no call is expected then, so the watchdog stands down.
+static PLAY_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn watchdog(out: Option<PathBuf>) {
     std::thread::spawn(move || {
         let (mut last, mut since) = (u64::MAX, Instant::now());
         loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
+            if PLAY_OVER.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
             let now = PROGRESS.load(std::sync::atomic::Ordering::Relaxed);
             if now != last {
                 (last, since) = (now, Instant::now());
@@ -2735,7 +2743,12 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     // log the pipelines line and save the library (the old core's runs keep
     // their cache folder as it was).
     #[cfg(feature = "core-new")]
-    victory_hle::gpu::pipeline::save_pipeline_cache();
+    {
+        PLAY_OVER.store(true, std::sync::atomic::Ordering::Relaxed);
+        let drain = Instant::now();
+        victory_hle::gpu::pipeline::save_pipeline_cache();
+        println!("pipeline library saved after {:.1} s of draining", drain.elapsed().as_secs_f64());
+    }
     if p.pending.len() > 64 {
         bail!("{} calls without a return", p.pending.len());
     }

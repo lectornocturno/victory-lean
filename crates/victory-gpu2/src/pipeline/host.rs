@@ -947,6 +947,41 @@ fn root_signature(
     Ok((root, blob))
 }
 
+/// Tells the translator what the host's waves are (once per process, on the
+/// first device asked; forked from the old core's host creation): the widest
+/// wave (32 on NVIDIA gets console wave64 compute programs whose cross-lane
+/// code stays in 32-lane halves translated for waves of 32; without it they
+/// ask for waves of 64 and the host refuses their pipelines), and whether it
+/// is AMD RDNA (waves of 32 and 64). Before anything is translated: the
+/// translations depend on it and are kept for the run.
+pub(crate) fn tell_translator(device: &ID3D12Device) {
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| {
+        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: the query writes the structure of the given size.
+        if unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32) }.is_err() {
+            tracing::warn!("host wave lanes not known: wave64 programs are translated for waves of 64");
+            return;
+        }
+        let amd = vendor(device) == 0x1002;
+        tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, amd, "host wave lanes");
+        victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+        victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+    });
+}
+
+/// The PCI vendor of `device`'s adapter (0: not known).
+fn vendor(device: &ID3D12Device) -> u32 {
+    use windows::Win32::Graphics::Dxgi::*;
+    // SAFETY: plain DXGI queries on live objects.
+    unsafe {
+        let luid = device.GetAdapterLuid();
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else { return 0 };
+        let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid) else { return 0 };
+        adapter.GetDesc1().map_or(0, |d| d.VendorId)
+    }
+}
+
 /// Whether the host takes anisotropic filters with point mip filtering.
 fn aniso_point_mip(device: &ID3D12Device) -> bool {
     static ANISO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

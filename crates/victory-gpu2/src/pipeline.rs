@@ -227,13 +227,15 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
 /// settled, since a translation is kept in memory for the run. In a title
 /// run that is the host device's creation (`crate::constants::decide`: how
 /// constants are read); the harness makes its own card side and sets the
-/// translator itself. Then the view heap's null slot (2.6's
+/// translator itself. The host's waves (`host::tell_translator`, also run at
+/// host device creation, before the constants probe translates). Then the view heap's null slot (2.6's
 /// `descriptor::start`, once; also run at title device creation).
 #[cfg(windows)]
 pub(crate) fn settle_translator() {
     if crate::constants::chosen().is_none() && crate::memory::card::card().is_none() {
         let _ = crate::host::host();
     }
+    host::tell_translator(&device());
     crate::descriptor::start();
 }
 
@@ -733,6 +735,7 @@ pub fn from_native(
     programs: &[(&'static str, victory_shader::NativeProgram)],
     graphics: Option<host::GraphicsState>,
 ) -> Result<Arc<PipelineInfo>, String> {
+    settle_translator();
     let mut shaders = Vec::new();
     for (stage, native) in programs {
         let host = translate_native(native)?;
