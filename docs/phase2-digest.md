@@ -1333,3 +1333,49 @@ read by the stuck report (one run names the dispatch), then that program's trans
 should-fix answered in code (allocator ownership, refused arena released, arena made outside the lock, mesh topology,
 no pipeline wait under the landing lock, rectangle expansion off); nits left: first-fit chunk search, a whole chunk
 per small upload, triangle fans sent as D3D's.
+
+## 24. Session 2.8e: name the dispatch (2026-11-30). Cause not found; an ordering problem, narrowed by four runs
+
+Runs and the handover are in `/mnt/M.2/gta6/victory-lean/s28e/` (`HANDOVER.md`). House, headless, `VICTORY_TRANSLATE=1
+VICTORY_ROOT_VIEW_MB=1 VICTORY_COMPARE=1`, 600 s, unless said.
+
+**The chain's programs, read.** The 11 programs of the stuck reports, disassembled offline from the game's shader
+archive (found by their run-log hash; local only): all wave64 (two 32-lane host waves here), none has `s_barrier`.
+Five are tiny with no loop. Six are large with 23-78 loops each, nested up to 6 deep: counted loops whose counts come
+from title memory (`i++` then `s_cmp_eq_u32 i, n`). The translator caps each loop at 256 iterations per entry and per
+lane (`emit/lower.rs` `LOOP_LIMIT`), so nesting gives no practical bound: one garbage count runs for minutes. A garbage
+count would hang the console too, so the chain reads data the console never gives it. The barrier-at-cap mechanism
+of 2.8c is ruled out (no barriers). Three hung runs also reported a read fault at a near-zero card address (0x20000,
+0x40000), consistent with a view or descriptor that is zero.
+
+**Dispatch marks** (diagnostics builds, `VICTORY_MARKS=1`, merged): "started"/"finished" words around every translated
+dispatch, each between buffer transitions that vkd3d turns into global barriers (shader -> copy -> shader), read by
+the card-stuck report. They serialize every translated dispatch. `VICTORY_DUMP_COMPUTE=<folder>` (diagnostics) writes
+the title's compute containers out (folder under `/mnt/M.2/gta6/victory-lean/`).
+
+| Run | Change (run-only unless said) | Result |
+|---|---|---|
+| m1-on1 | marks on (diag build) | **600 s clean**, 6,297 frames, Xid 0 (no stuck report to read) |
+| c1-nomarks | same binary, marks off | HUNG frame 2,901 in the chain |
+| h1-on1 | title barriers (legacy buffer/UAV, enhanced groups, SYNC) as a global barrier ALL->ALL | HUNG frame 1,255 in the chain |
+| f1-on1 | h1 + a full barrier at the start of every host list a recording opens | crashed at 50 s (frame 1,148): title CPU read of -1, no Xid; inconclusive |
+| h2-on1 | a UAV barrier before every translated dispatch (on main) | HUNG frame 1,436 in the chain |
+
+**What that settles.** It is an ordering (or timing) problem, not a program that loops on good data: serializing every
+dispatch with shader<->copy barriers removed the hang where the same binary without them hung. Not enough: a full
+barrier at the title's own barrier points (which include one right before the chain's first dispatch, so all earlier
+work is ordered before the chain), nor a shader-only barrier before every dispatch. Left: the copy side of the marks'
+barriers before and after each dispatch, the time they add, or ordering against work sent after the chain. The title's
+barrier groups in the chain are buffer barriers shader->shader (and indirect around the left-out ExecuteIndirect), so a
+UAV barrier already covers what the title asks inside the chain.
+
+**Leads, not tested.** (1) The per-frame descriptor sync into the host heap (~90k slots a frame): CPU writes into a
+shader-visible heap; if a slot the chain's tables use is rewritten while the card still runs an earlier frame's chain,
+a view goes to zero or elsewhere (fits the near-zero read faults and garbage counts). (2) A fresh review found that a
+gate met by order puts producer and consumer pieces of different title queues in one host `ExecuteCommandLists` with
+nothing between them (vkd3d adds no barrier between the lists of one submission, nor between submissions on NVIDIA:
+`vkd3d_driver_implicitly_syncs_host_readback`); h1 covers this for work before the chain but not for work after it.
+f1 was meant to test it and crashed early. (3) Run marks on with the barrier only on the copy side, or a marks run
+that hangs anyway, to read the named dispatch.
+
+**Not merged:** the barrier candidates (h1, f1: backed out on the branch), the run-only trees.
