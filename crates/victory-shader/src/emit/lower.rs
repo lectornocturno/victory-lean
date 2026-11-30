@@ -328,6 +328,8 @@ struct Lower<'a> {
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
+    /// With `split_lds`: the LDS accesses whose barrier is left out ([`super::split::lds_plan`]).
+    lds_skip: HashSet<(usize, usize)>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -351,6 +353,14 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// With `exchange` between two host waves: dwords for exchanges that run once
+    /// ([`Self::exchange_many`]): the first, dwords per exchange (a pair per console wave), how
+    /// many exchanges they hold, and how many are taken.
+    once_slots: Option<(u32, u32, u32, u32)>,
+    /// With `exchange`: twice this thread's console wave in the group (made in the entry block).
+    wave2: Option<V>,
+    /// With `once_slots`: per IR block, whether it can run more than once ([`super::split::loop_blocks`]).
+    loops: Vec<bool>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -1412,6 +1422,7 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        let mut once_slots: Option<(u32, u32, u32, u32)> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -1495,6 +1506,16 @@ impl<'a> Lower<'a> {
                                 // numbers go through two exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 s.lds_dwords += 2 * group.div_ceil(64);
+                                if group > 32 && !LOCAL_WAVES.get() {
+                                    // and, for exchanges that run once, dwords of their own: at
+                                    // most 128 (512 bytes)
+                                    let per = 2 * group.div_ceil(64);
+                                    let n = 128 / per;
+                                    if n > 0 {
+                                        once_slots = Some((s.lds_dwords, per, n, 0));
+                                        s.lds_dwords += n * per;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1509,6 +1530,16 @@ impl<'a> Lower<'a> {
                 s.wave_size = Some(wave);
             }
         }
+        let lds_skip = match (&x.native.io, split_lds) {
+            (StageIo::Cs(cs), true) => super::split::lds_plan(
+                p,
+                x.st,
+                cs.threads,
+                lds_meet.as_ref().map(|m| m.0.as_slice()),
+                lds_meet.as_ref().map(|m| m.1.as_slice()),
+            ),
+            _ => HashSet::new(),
+        };
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
@@ -1621,6 +1652,7 @@ impl<'a> Lower<'a> {
             console_lanes,
             split_lds,
             lds_meet,
+            lds_skip,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -1637,6 +1669,9 @@ impl<'a> Lower<'a> {
             exchange,
             clane: None,
             pair: None,
+            wave2: None,
+            loops: if once_slots.is_some() { super::split::loop_blocks(p, x.st) } else { Vec::new() },
+            once_slots,
             halves,
             wave_base: None,
             flat: None,
@@ -2123,8 +2158,8 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1) = self.exchange_halves(self.cur, r_lo);
-            let (hi0, hi1) = self.exchange_halves(self.cur, r_hi);
+            let both = self.exchange_many(self.cur, &[r_lo, r_hi]);
+            let ((lo0, lo1), (hi0, hi1)) = (both[0], both[1]);
             let c = self.cur;
             let d0 = self
                 .s
@@ -4115,42 +4150,106 @@ impl<'a> Lower<'a> {
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
     /// (lower half's, upper half's). A group with no upper half gets 0 for it.
     fn exchange_halves(&mut self, at: usize, mine: V) -> (V, V) {
+        self.exchange_many(at, &[mine])[0]
+    }
+
+    /// Whether code in DXIL block `at` runs at most once in a thread: the entry block, or a block
+    /// of an IR block on no cycle ([`Self::loops`]). The lowering makes no loop of its own around
+    /// an exchange.
+    fn runs_once(&self, at: usize) -> bool {
+        if at == self.s.entry {
+            return true;
+        }
+        let ir = if at == self.cur {
+            Some(self.cur_ir)
+        } else {
+            self.tail.iter().position(|t| *t == Some(at))
+        };
+        ir.is_some_and(|b| !self.loops.get(b).copied().unwrap_or(true))
+    }
+
+    /// [`Self::exchange_halves`] for several values at once. Where the exchange runs once
+    /// ([`Self::runs_once`]) and there are dwords of its own left (`once_slots`), the values go
+    /// there together: one group barrier, and none after the reads, since nothing writes those
+    /// dwords again. Otherwise each goes through the console wave's pair of dwords, with a
+    /// barrier after the reads before the pair is written again.
+    fn exchange_many(&mut self, at: usize, mine: &[V]) -> Vec<(V, V)> {
         let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
             let z = self.s.m.i32(0);
-            return (mine, z);
+            return mine.iter().map(|&m| (m, z)).collect();
         };
         if small {
             let z = self.s.m.i32(0);
-            return (mine, z);
+            return mine.iter().map(|&m| (m, z)).collect();
         }
         if self.local {
             // each host wave on its own: its half holds `mine`, the other nothing
             let cl = self.console_lane();
             let (k32, z) = (self.s.m.i32(32), self.s.m.i32(0));
             let upper = self.s.m.cmp(at, pred::IUGE, cl, k32);
-            let lo = self.s.m.select(at, upper, z, mine);
-            let hi = self.s.m.select(at, upper, mine, z);
-            return (lo, hi);
+            return mine
+                .iter()
+                .map(|&m| {
+                    let lo = self.s.m.select(at, upper, z, m);
+                    let hi = self.s.m.select(at, upper, m, z);
+                    (lo, hi)
+                })
+                .collect();
         }
-        // the pair of dwords of this thread's console wave: its half's, then both
-        let pair = self.exchange_pair(slot);
+        let own = match self.once_slots {
+            Some((first, per, n, used)) if used + mine.len() as u32 <= n && self.runs_once(at) => {
+                self.once_slots = Some((first, per, n, used + mine.len() as u32));
+                Some((first, per, used))
+            }
+            _ => None,
+        };
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
-        let index = self.s.m.bin(at, Bin::Add, pair, half);
         let lds = self.s.lds();
-        let ptr = self.s.m.element(at, lds, index);
-        self.s.m.store(at, ptr, mine);
-        self.group_sync(at);
-        let one = self.s.m.i32(1);
-        let k1 = self.s.m.bin(at, Bin::Add, pair, one);
-        let p0 = self.s.m.element(at, lds, pair);
-        let p1 = self.s.m.element(at, lds, k1);
-        let lo = self.s.m.load(at, p0);
-        let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        self.group_sync(at);
-        (lo, hi)
+        if let Some((first, per, used)) = own {
+            // dwords of their own: per value, a pair for each console wave
+            let wave2 = self.wave2();
+            let mut pairs = Vec::new();
+            for (k, &m) in mine.iter().enumerate() {
+                let base = self.s.m.i32(first + (used + k as u32) * per);
+                let pair = self.s.m.bin(at, Bin::Add, base, wave2);
+                let index = self.s.m.bin(at, Bin::Add, pair, half);
+                let ptr = self.s.m.element(at, lds, index);
+                self.s.m.store(at, ptr, m);
+                pairs.push(pair);
+            }
+            self.group_sync(at);
+            let one = self.s.m.i32(1);
+            return pairs
+                .into_iter()
+                .map(|pair| {
+                    let k1 = self.s.m.bin(at, Bin::Add, pair, one);
+                    let p0 = self.s.m.element(at, lds, pair);
+                    let p1 = self.s.m.element(at, lds, k1);
+                    (self.s.m.load(at, p0), self.s.m.load(at, p1))
+                })
+                .collect();
+        }
+        // the pair of dwords of this thread's console wave: its half's, then both
+        let pair = self.exchange_pair(slot);
+        let index = self.s.m.bin(at, Bin::Add, pair, half);
+        let mut out = Vec::new();
+        for &m in mine {
+            let ptr = self.s.m.element(at, lds, index);
+            self.s.m.store(at, ptr, m);
+            self.group_sync(at);
+            let one = self.s.m.i32(1);
+            let k1 = self.s.m.bin(at, Bin::Add, pair, one);
+            let p0 = self.s.m.element(at, lds, pair);
+            let p1 = self.s.m.element(at, lds, k1);
+            let lo = self.s.m.load(at, p0);
+            let hi = self.s.m.load(at, p1);
+            // the slots are written again only after every thread read them
+            self.group_sync(at);
+            out.push((lo, hi));
+        }
+        out
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
@@ -4160,14 +4259,25 @@ impl<'a> Lower<'a> {
             return v;
         }
         let e = self.s.entry;
+        let twice = self.wave2();
+        let base = self.s.m.i32(slot);
+        let v = self.s.m.bin(e, Bin::Add, base, twice);
+        self.pair = Some(v);
+        v
+    }
+
+    /// Twice this thread's console wave in the group (made in the entry block).
+    fn wave2(&mut self) -> V {
+        if let Some(v) = self.wave2 {
+            return v;
+        }
+        let e = self.s.entry;
         let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
         let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
-        let base = self.s.m.i32(slot);
-        let v = self.s.m.bin(e, Bin::Add, base, twice);
-        self.pair = Some(v);
+        let v = self.s.m.bin(e, Bin::Shl, wave, one);
+        self.wave2 = Some(v);
         v
     }
 
@@ -5281,6 +5391,7 @@ impl<'a> Lower<'a> {
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
+            && !self.lds_skip.contains(&(b, i))
         {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
@@ -8740,8 +8851,8 @@ impl<'a> Lower<'a> {
                     } else {
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        let (lo_has, hi_has) = self.exchange_halves(c, has);
-                        let (lo, hi) = self.exchange_halves(c, mine);
+                        let both = self.exchange_many(c, &[has, mine]);
+                        let ((lo_has, hi_has), (lo, hi)) = (both[0], both[1]);
                         let z = self.s.m.i32(0);
                         let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
