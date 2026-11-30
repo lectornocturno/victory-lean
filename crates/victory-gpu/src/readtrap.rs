@@ -332,19 +332,33 @@ pub(crate) fn flush() {
     }
 }
 
+/// What [`open`] found.
+#[derive(PartialEq, Eq)]
+enum Opening {
+    /// Open now (by this thread or another).
+    Open,
+    /// Another thread is still opening it.
+    Busy,
+    /// The protection could not be changed (the page went).
+    Failed,
+}
+
 /// Opens trapped page `page` if this thread can claim it; whether it is open.
 fn open(page: usize) -> bool {
+    open_page(page) == Opening::Open
+}
+
+fn open_page(page: usize) -> Opening {
     if CLAIMED.set(page) {
         // Another thread opens it: wait for its trap bit to go.
         for _ in 0..1 << 20 {
             if !TRAPPED.test(page) {
-                return true;
+                return Opening::Open;
             }
             std::hint::spin_loop();
         }
-        // Still being opened: a fault comes back here; a release says so.
         add(N::Waited, 1);
-        return !TRAPPED.test(page);
+        return if TRAPPED.test(page) { Opening::Busy } else { Opening::Open };
     }
     let mut old = 0;
     // SAFETY: a page the trap made no-access.
@@ -353,8 +367,9 @@ fn open(page: usize) -> bool {
     CLAIMED.clear(page);
     if !ok {
         add(N::OpenFailed, 1);
+        return Opening::Failed;
     }
-    ok
+    Opening::Open
 }
 
 /// From `crate::watch`'s vectored handler, first: an access violation at
@@ -366,12 +381,17 @@ pub(crate) fn on_fault(at: usize, write: bool, rip: usize, ours: bool) -> bool {
     }
     let page = at / KP;
     if TRAPPED.test(page) {
-        if open(page) {
-            add(N::Opened, 1);
-            log_event(at, rip, write, ours);
-            return true;
-        }
-        return false;
+        return match open_page(page) {
+            Opening::Open => {
+                add(N::Opened, 1);
+                log_event(at, rip, write, ours);
+                true
+            }
+            // Another thread is opening it: the access faults again and
+            // comes back here (never handed on: that is the crash reporter).
+            Opening::Busy => true,
+            Opening::Failed => false,
+        };
     }
     if !EVER.test(page) {
         return false;
