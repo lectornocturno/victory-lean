@@ -45,6 +45,82 @@ fn doing(what: u64) {
     DOING.store(what, Ordering::Relaxed);
 }
 
+/// 2.8c (the card hang): once the card's completed value has stood for
+/// [`CARD_STUCK`] while something sent waits to land, says once per stall
+/// what the oldest waiting batches hold: the title recordings in them (list,
+/// recording, its pieces) and the pipelines those recordings bind (their
+/// shaders). Called once a second by `line::watch`; takes the items' lock
+/// only if it is free.
+pub(crate) fn watch() {
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    static SINCE: AtomicU64 = AtomicU64::new(0);
+    static TOLD: AtomicU64 = AtomicU64::new(u64::MAX);
+    let done = super::order::card().completed();
+    let now = super::now_ns();
+    if LAST.swap(done, Ordering::Relaxed) != done {
+        SINCE.store(now, Ordering::Relaxed);
+        return;
+    }
+    if now.saturating_sub(SINCE.load(Ordering::Relaxed)) < CARD_STUCK.as_nanos() as u64 || TOLD.load(Ordering::Relaxed) == done {
+        return;
+    }
+    let Ok(i) = ITEMS.try_lock() else { return };
+    let waiting: Vec<_> = i.by_value.iter().filter(|(k, _)| k.0 > done).take(3).collect();
+    if waiting.is_empty() {
+        return;
+    }
+    TOLD.store(done, Ordering::Relaxed);
+    let secs = now.saturating_sub(SINCE.load(Ordering::Relaxed)) / 1_000_000_000;
+    tracing::error!(
+        completed = done,
+        waiting = i.by_value.len(),
+        secs,
+        landing = doing_now(),
+        frame = crate::frame::current(),
+        "card stuck: its completed value has not moved while sent work waits; the oldest waiting batches follow"
+    );
+    for (key, (landing, keep)) in waiting {
+        let mut seen: Vec<*const crate::list::Recorded> = Vec::new();
+        let mut host_lists = 0;
+        for k in keep {
+            if let Some(lists) = k.downcast_ref::<Vec<std::sync::Arc<super::HostList>>>() {
+                host_lists += lists.len();
+            }
+            let Some(r) = k.downcast_ref::<std::sync::Arc<crate::list::Recorded>>() else { continue };
+            if seen.contains(&std::sync::Arc::as_ptr(r)) {
+                continue;
+            }
+            seen.push(std::sync::Arc::as_ptr(r));
+            #[cfg(windows)]
+            let pipelines: Vec<String> = {
+                let mut names: Vec<String> = r.held.0.iter().filter_map(|h| h.info()).map(|p| p.name.clone()).collect();
+                names.sort();
+                names.dedup();
+                names
+            };
+            #[cfg(not(windows))]
+            let pipelines: Vec<String> = Vec::new();
+            tracing::error!(
+                value = key.0,
+                list = format_args!("{:#x}", r.list),
+                recording = r.number,
+                kind = r.kind,
+                calls = r.calls,
+                pieces = r.translated().map_or(0, |t| t.pieces.len()),
+                pipelines = pipelines.len(),
+                "card stuck: batch {} holds recording; pipelines: {}",
+                key.0,
+                pipelines.join(" ; ")
+            );
+        }
+        tracing::error!(value = key.0, landings = landing.len(), recordings = seen.len(), host_lists, "card stuck: batch {} in all", key.0);
+    }
+}
+
+/// How long the card's completed value may stand with work waiting before
+/// [`watch`] speaks.
+const CARD_STUCK: Duration = Duration::from_secs(3);
+
 /// What the landing thread is doing and for how long, in words (no lock).
 pub(crate) fn doing_now() -> String {
     let what = match DOING.load(Ordering::Relaxed) {

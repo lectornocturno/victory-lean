@@ -515,6 +515,7 @@ pub(crate) fn watch() {
     crate::memory::watch();
     fence::watch();
     order::watch();
+    landing::watch();
     // Entries blocked on a fence are looked at again only when something
     // moves; a look a second lets their stuck check run.
     order::wake();
