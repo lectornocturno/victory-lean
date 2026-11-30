@@ -658,8 +658,9 @@ impl Player {
         if options.raw_constants {
             let plan = rawconst::plan(&player.frame.roots, &mut player.commands, &mut player.frame.signatures)?;
             player.notes.push(format!(
-                "raw constants: {} root parameters, {} root binds and {} command-signature arguments as SRVs; {} slots of our own passes kept as CBVs",
+                "raw constants: {} root parameters (of {} root CBVs in all), {} root binds and {} command-signature arguments as SRVs; {} slots of our own passes kept as CBVs",
                 plan.params,
+                rawconst::ROOT_CBVS.load(std::sync::atomic::Ordering::Relaxed),
                 plan.binds,
                 plan.arguments,
                 plan.keep.len()
@@ -1207,7 +1208,19 @@ impl Player {
                             Some((o, r)) => self.device.CreateShaderResourceView(&o.res, Some(&r), at),
                             None => {
                                 if described {
-                                    RAW_CONSTANTS_NULLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let n = RAW_CONSTANTS_NULLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if n < 8 {
+                                        let o = self.objects.get(&s.res);
+                                        tracing::warn!(
+                                            "raw constants: null for a CBV of res {} at {:#x} size {} (buffer va {:#x}, width {:?}, offset {:#x})",
+                                            s.res,
+                                            d.BufferLocation,
+                                            d.SizeInBytes,
+                                            o.map_or(0, |o| o.va),
+                                            o.map(|o| o.res.GetDesc().Width),
+                                            s.address()
+                                        );
+                                    }
                                 }
                                 let null = D3D12_SHADER_RESOURCE_VIEW_DESC {
                                     Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,

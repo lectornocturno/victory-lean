@@ -48,6 +48,9 @@ struct Root {
     cbv_tables: HashMap<u32, Vec<(u32, u32)>>,
 }
 
+/// Root CBVs seen in any space (for the notes).
+pub(super) static ROOT_CBVS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Tables of more descriptors than this (unbounded ranges) keep this many.
 const MOST_KEPT: u32 = 4096;
 
@@ -77,6 +80,10 @@ unsafe fn root(blob: &[u8], space: u32) -> Result<(Option<Vec<u8>>, Root)> {
         let mut changed = params.to_vec();
         for (i, p) in params.iter().enumerate() {
             let i = i as u32;
+            if p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV {
+                tracing::debug!("root CBV in space {}", p.Anonymous.Descriptor.RegisterSpace);
+                ROOT_CBVS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV && p.Anonymous.Descriptor.RegisterSpace == space {
                 changed[i as usize].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
                 out.srv.insert(i);
