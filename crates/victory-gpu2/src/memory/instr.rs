@@ -461,6 +461,12 @@ pub(crate) struct Gauges {
     /// the most one entry stored into title memory (bytes).
     pub max_entry: u64,
     pub max_entry_stored: u64,
+    /// Sealed card tiles now; sealed view pages lost without a fetch, and
+    /// dirty marks on sealed pages the harvest dropped, since the start
+    /// (2.8d; the physical counts when the lock was free).
+    pub sealed: u64,
+    pub sealed_lost: u64,
+    pub sealed_dropped: u64,
 }
 
 static MAX_ENTRY: AtomicU64 = AtomicU64::new(0);
@@ -679,6 +685,9 @@ fn shown(now: &Snapshot, before: &Snapshot, new_frames: u64, gauges: &Gauges, wi
         }
     }
     let _ = write!(s, " | rb_max_entry_bytes {} rb_max_entry_stored_bytes {}", gauges.max_entry, gauges.max_entry_stored);
+    if gauges.sealed != 0 || gauges.sealed_lost != 0 {
+        let _ = write!(s, " | sealed_now {} sealed_lost {} sealed_dropped {}", gauges.sealed, gauges.sealed_lost, gauges.sealed_dropped);
+    }
     if let Some(b) = &gauges.both {
         let _ = write!(
             s,

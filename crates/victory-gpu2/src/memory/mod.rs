@@ -1327,7 +1327,7 @@ pub(crate) fn watch() {
     // nothing was said.
     // The "both" set's gauges and the windows walk every card tile: only
     // with `VICTORY_INSTR=1`.
-    static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     instr::line(
         || {
             SPINE.get().map_or_else(instr::Gauges::default, |s| {
@@ -1337,9 +1337,16 @@ pub(crate) fn watch() {
                 if let Some(t) = s.card_tiles_now() {
                     LAST[1].store(t as u64, Relaxed);
                 }
+                if let Some(p) = s.physical.try_lock(held::At::Gauges) {
+                    LAST[2].store(p.sealed_lost, Relaxed);
+                    LAST[3].store(p.sealed_skipped, Relaxed);
+                }
                 instr::Gauges {
                     cursor: LAST[0].load(Relaxed),
                     card_tiles: LAST[1].load(Relaxed) as usize,
+                    sealed: harvest::SEALED.load(Relaxed),
+                    sealed_lost: LAST[2].load(Relaxed),
+                    sealed_dropped: LAST[3].load(Relaxed),
                     both: if instr::on() { s.both_now() } else { None },
                     ..instr::Gauges::default()
                 }
