@@ -110,6 +110,53 @@ no passing option or the read trap finds wide CPU reads of card-written memory.
 Bench cap as in V2: more than half a day making the capture play on the new core, and the session judges by live
 headless runs instead.
 
+### Carried into 2.8 (collected 2026-11-29 from sessions 2.0-2.5, T2 and the blind-spot fix; each item names its source)
+
+2.8 reads this list in full and says in its digest section what it did with each item. Check digest sections 8-18 and
+the ledger for detail; 2.6 and 2.7 may add to it.
+
+**Wiring 2.8 owns (ledger rows):** `card::init` at host device creation; at send, `take_harvest` and execute its card
+work before the piece; `card_writes` at translation (UAVs, copy destinations, storing root views); the texture state
+model (`N/texture/state.rs`) wired into lists and the stitch; harvests taken by the line (2.4, 2.5).
+
+**The readback protocol (digest 17; the module cannot enforce it, so add checks that catch a violation):**
+1. Per range a list writes: `card_writes`; if `must_read_back`, `readback::written` (split per region), and
+   `card.record_readback(list, idx)` at the end of the list. `CopyRoute::Card(idx)` comes with its entry recorded.
+2. Takes and sends on one thread, in the same order; keep the take's `through` with the batch.
+3. Landing, after the host fence, in send order: `memory::landed(epoch)` first, then `readback::land(idx, through)` per
+   entry in recording order.
+4. `readback::release(idx)` only after the last batch that used the entry has landed (count submissions per entry; the
+   title resets lists right after submitting). Two submissions of one list in flight must not share staging (ledger).
+5. A copy-back never overwrites a title store made meanwhile (the undo log's rule: the title wins). Confirm it in the game.
+
+**Rules from earlier sessions:**
+- Constants (section 0, 16): off-spec CBVs at the title address, size `constants::view_size`, root CBVs at the title
+  address; anything of ours that reads a title CBV goes through the heap (DXBC tables at +16 read wrong).
+- Views not on their element (2.1): 8- or 16-byte reads through a view not on 16 bytes read wrong. Never hand a shader
+  such a view; use 2.6's chosen way out.
+- Card-side copies: barriers in both directions (2.1; the stack can't catch a missing copy → read barrier).
+- Title copies into memory no mirrored buffer covers stay CPU copies (2.2); `CopyRoute` decides.
+- The harvest is the last gate, after value and fence gates (plan section 2).
+- The resubmitted list (2.0, section 8): one list is submitted every frame and never reset; its contents are unknown
+  (recorded before any capture). The old core ran it empty from the second time; the new core keeps recordings, so it
+  must translate and re-arm its value writes every time. Find out what it contains (a capture from the first frame).
+- Rectangle-list vertices are expanded on the CPU from title memory: wrong if the card wrote them. Detect and refuse loudly.
+- Translation threads: the old core's eight-thread race is not established (digest 6). Make the count a setting; the
+  bench plays use one.
+
+**Measure at speed check 1 (do not tune before it; mandate item 5):**
+- `readback MB per frame` on the budget line, as a budget, replacing the copy-back counter (which now reads 0 by
+  definition). Estimate ~19 MB at the house; whole written ranges are copied, so sparse large UAVs cost full size.
+- Sync copy count (exact byte runs give more, smaller copies).
+- Texture card memory against the old core on the same house run: 3.6 GB made at creation vs ~1.7 GB made at first use
+  (2.5). Card memory is the tightest constraint (~1.2-1.6 GB of room for buffers, study C).
+- Submit thread: 1.3 ms a frame in 2.5 against < 1 ms (present copy, harvest asks).
+- The landing blocked by the `UPLOADS` lock while textures detile (2.5); the serial harvest worker; guard re-arming
+  faults on title threads per batch (2.4); a loud warning if constants fell back to raw (budget line).
+
+**Process:** a fresh-eyes review before the first game run and before closing (every session so far had bugs only the
+review found, and tests that could not fail); bench cap half a day, then judge by live headless runs.
+
 ### Wave C: to the city
 
 | # | Scope | Exit criteria | Read / reuse |
