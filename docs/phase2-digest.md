@@ -1006,3 +1006,129 @@ textures 3,622 MB, VRAM max 5,416 MB, victory-harvest 48 s: the same as main (`s
   its `err:` line before guessing at root signatures.
 - Translations are kept in memory for the run and on disk by `host_settings`; anything that changes what the
   translator is told (waves, constants, view limit) must happen before the first translation, not just before the key.
+
+## 21. Session 2.8: lists and first frame (2026-11-30, overnight, unattended). Exit NOT met; speed check 1 not run
+
+**In short.** The wiring is in and works: the mirror is live in the game, harvests are taken and sent, and the harvest
+rate is down from ~245 to ~25 a frame. Lists are translated onto host lists, and the title's own picture reaches the
+screen: its account-picker screen. But from the house load, translation overloads the card side and the line stalls
+within 50-150 s. So translation is merged **off by default** (`VICTORY_TRANSLATE=1` turns it on). Texture views stay
+off (their exit is not met). Speed check 1 needs a first frame with the line healthy, so it was not run. The old core's
+half was run (below), and the new core's budget figures before the stall are reported, but not as the official result.
+
+### Runs (M; headless house, `lean-house`, run names under `/mnt/M.2/gta6/victory-linux/runs/`)
+- **Old core on main a81ab47** (`lean-s28-main`, 300 s): `s28-sc1-old1` / `old2`.
+  - Frame median 46.8 / 45.8 ms (p90 63.9 / 66.5).
+  - Submit thread worked 44.8 / 42.5 ms a frame (CPU 29.5 / 28.7).
+  - Title waited at presents 8.7 / 8.0 ms.
+  - ~40 MB up and ~12.5 MB copied back a frame. VRAM max 11.0 / 10.9 GB. Xid 0.
+  - Texture memory at the house (`s29-cen1`): written 1.9 + filled 3.2 = **5.1 GB**.
+- **Wiring only, before translation** (`s28b`, `s28c`, `s28d`): from boot, every harvest sent ~2,960 whole tiles (a
+  194 MB **mapped** range that write watching cannot see: `GetWriteWatch` fails on section views), 4-6 GB a frame, ~3 fps.
+  - Fixed: such ranges leave their view tiles to the guards (`fb288da`, with a test that fails without it).
+  - After the fix (`s28d-new-house1`): page copies ~48 MB a frame, against 2.2's estimate of 31-54 MB.
+  - Harvests 2 a frame at boot, ~25 in the scene. ~28-30 fps (no draws). Invariants 0, stuck 0, Xid 0.
+- **Descriptor sync with the heap mirrored** (`s28d`): 75-100k byte-copied slots made a frame (of 265-320k looked
+  at), at 12-17 ms a frame of wall time on the harvest gate.
+  - The old core counts ~60k new records a frame at 17 ms. So 2.6's 14k-slot exit case undercounts the title ~5x.
+  - Raw views off 16 bytes are now seen: ~500-860 a frame (2.6 counted 0, because byte copies were not seen then).
+  - Issue #7, comment 84.
+- **Translation on** (`s28e`, `s28e-root1`, `s28g`, `s28i`, `s28j`):
+  - Frames 128-150 show the title's **account picker** (its own text). Frames 750-900 show untextured geometry.
+    Texture views are off.
+  - From the house load (~45-50 s): readback 135-510 MB a frame, and sync copies 0.5-1.6 M a frame.
+  - Xid 109 twice in `root1`.
+  - The line stalls. In `s28j` the harvest stood at stage 3, recording a sync list of hundreds of thousands of
+    `CopyBufferRegion`s (vkd3d-proton puts a barrier between copy writes into the mirror: section 11). Stuck_waits
+    6-7. In two runs the title's watchdog then crashed it.
+  - Issue #8.
+- **Bench** (`scripts/p1/tbench.sh` house8, player `lean-s28e-player`, `TPLAY_STATE=s28/state`, against
+  `p1/m3/last8`): play PASS (two presents, 0 card losses). reference.presents and last.presents FAIL (15.7 / 4.6 dB).
+  - Present 1 looks like the preloaded start picture.
+  - Present 2 is black: the known shape mismatch (ledger, 2.10).
+  - It cannot judge the picture yet. ~10 minutes of the 2 h bench cap used.
+- **Texture views** (`s28f-views-on/off`, pre-translation build, 180 s).
+  - On: 7.1-7.5 GB of textures (filled 3.65 + written 3.45, over a 5,000 MB budget), VRAM 11.95 GB, heavy churn.
+  - Off: 3.6 GB. p50 33 ms both ways (no draws).
+  - **Exit not met: default stays off.** The gap is the written textures made at creation: 3.45 GB against the old
+    core's 1.9 GB (2.5's finding). The filled working set (~3.65 GB) is the old core's size.
+
+### Why translation overloads (R/I), and the options for the PM
+1. **Sync copies.** About 10.5k mirror tiles are card-written, and the title rewrites many of them each frame.
+   - Exact byte runs against "last sent" (section 17) give thousands of runs a tile, and one `CopyBufferRegion` each.
+     vkd3d-proton serialises them with a barrier between copy writes into the mirror.
+   - Joining gaps is only safe for tiles with no write in flight. Per-frame recordings keep most tiles in flight.
+   - Options: (a) one scatter pass a harvest (a compute shader copies the runs from the ring: one dispatch). This is
+     card work of ours, so it counts against the 3 ms budget. (b) Coarser "last sent" units with a CPU merge at landing.
+2. **Readback volume.** Written ranges are whole views: UAVs reached through tables, and root UAVs to their region's
+   end, capped. They come to ~2.7 MB a range and tens of GB per 10 s, even read back once per harvest. The old core
+   copies back ~12.5 MB a frame.
+   - Options: (a) narrower ranges from the shaders' own bounds (the translator knows which views a program writes, not
+     how far). (b) Readback only for the readback list's known kinds plus a card-side compare of "last sent". The
+     compare is a find pass, so it needs the PM under mandate item 1.
+3. **Descriptor sync volume** (75-100k slots a frame), above.
+
+### What was done with every "Carried into 2.8" item and every ledger row naming 2.8
+- **`card::init` at host device creation: done** (`host.rs`; room `VICTORY_MIRROR_ROOM_MB`, default 4096). Row removed.
+- **Mirror tiles bound from the bind worker, before the gate: done.** Resources bind through `bind_soon`; translation
+  calls `make_resident` on its worker; nothing is bound on the submit thread.
+- **The heap bound into the mirror: done.** Row removed. The cost is above.
+- **The line takes harvests and sends their card work before each piece: done.** Take order is send order.
+- **Landing calls `memory::landed`, then `readback::land`: done.** Readbacks are now `ReadbackOnce`, landed before
+  `Harvested` (through = H-1).
+- **`put_back`: done.** It was already in `harvest_now`. Lost readbacks now resend their tiles whole (`memory::resend`).
+- **RETIRED until landing: done.** Held until the host value sent at retirement has landed. Row removed.
+- **Cut the harvest rate: done.** One harvest per submission, plus a fresh one only when a title-visible gate was seen
+  met after the asking. ~25 a frame against ~245.
+  - heap_sync_ms is not under 1 ms (12-17 ms), for the volume reason above. The heaps proof's speed cases were not
+    rerun: they are synthetic, and the live number answers the question.
+  - 4 KiB dirty pages from the spine: not done, because the volume is in slots, not pages.
+- **B (translation): done, behind a switch.** Covered: draw state, pipelines held at record time (a pipeline that
+  never arrives is skipped and counted), root constants, tables, root views at mirror addresses, vertex/index views,
+  targets from a view cache (0 per draw), clears, copies, title barriers, value-wait cuts, queries (landing values as
+  before), `settle_translator`, and the thread count (`VICTORY_TRANSLATE_THREADS`).
+  - **Barriers.** The resting convention is used instead of state.rs's stitch (taken overnight, for the PM to confirm;
+    ledger row).
+  - **Depth/colour twins kept alike: not done.** With views off no shader writes a twin. Row moved to 2.9.
+  - **Rectangle lists: done for direct draws.** They are expanded at translation, refused loudly where the card wrote
+    the vertices, and indexed ones are left out. Row narrowed to 2.9.
+  - **The resubmitted list.** It is translated once and sent every time, with its value writes re-armed (landings
+    cloned per submission). It loses draws whose pipeline was not made at translation (ledger, 2.9).
+  - **`card_writes` and the readback protocol: done**, with checks in `translate/checks.rs` that each fail once on an
+    injected violation. Rule 4b is fixed for written ranges, since entries now belong to a harvest; card-route copies
+    still share staging (detected, ledger).
+  - **One protocol point is open** (ledger): a batch's fence and value landings are not held for its readback, so the
+    title can read card results one batch late.
+  - **Bench hooks.** `take_presents` reads presents back: done, row removed. The player's raw pools told as pools: not
+    done, row moved to 2.9.
+- **C (texture views): done and reviewed three times.** Slots hold no texture; idle filled textures go least recently
+  used under `VICTORY_TEXTURE_BUDGET_MB` (default 5000, written counted); evicted slots are nulled on the harvest worker
+  and remade when asked; `VICTORY_TEXTURE_VIEWS` is kept. **Default not flipped** (exit not met, above).
+- **Rules carried over.**
+  - Constants: off-spec CBVs are used where the probe passes ("constants cbv" on every line).
+  - Views off 16 bytes: counted, ~500-860 a frame now (PM ruling open).
+  - Card-side copies: barriers both ways (2.4's `before_copy`/`after_copy`).
+  - Copies into memory no mirror covers stay CPU copies (`CopyRoute::Cpu`).
+  - The harvest is the last gate.
+- **Measure at speed check 1:** not run as such (exit D not met). Old-core half done; new-core figures above,
+  pre-stall.
+- **Process.** A fresh-eyes review ran before the first game run and before each merge step. Ten review rounds found
+  real bugs every time, including a line ordering bug: a fence wait met by order did not tie its queue's later signal,
+  and the line test caught it 2 times in 5.
+
+### Also found and fixed (M/R)
+- A harvest with the ring full slept 1 ms per tile that did not fit: at a scene load one harvest took minutes (stage 2).
+- The submit thread could miss a wakeup (now a flag, with idle waits bounded at 20 ms).
+- The new core had no frame capture: `VICTORY_CAPTURE` (diagnostics builds) now saves presents through the present
+  hook. Every present then waits for the card, so it is for picture runs only.
+- `tbench.sh` takes `TPLAY_STATE`, like `tplay.sh`.
+
+### Decisions taken overnight, for the PM to confirm
+- Translation and texture views both off by default.
+- The resting-state convention for textures between lists.
+- Root views bound to their region's end, capped at 16 MB (`VICTORY_ROOT_VIEW_MB`).
+- A root UAV's written range is capped at 1 MB (`VICTORY_ROOT_WRITE_MB`).
+- Readback once per harvest, so card results land one batch later.
+- The texture budget is 5,000 MB in total, with a 120 s idle time.
+- The mirror room is 4 GiB.
+- The player's present read-back waits for the card.
