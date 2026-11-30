@@ -55,6 +55,23 @@ const COMPARE_BYTES: u64 = TILE;
 /// host textures come or change).
 static RETEXTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Serials of filled textures whose first upload is recorded (or given up):
+/// the slots that waited for them are made at the next sync.
+static READY: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+static READY_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn textures_ready(serials: &[u32]) {
+    READY.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(serials);
+    READY_ANY.store(true, Ordering::Release);
+}
+
+fn take_ready() -> Vec<u32> {
+    if !READY_ANY.swap(false, Ordering::AcqRel) {
+        return Vec::new();
+    }
+    std::mem::take(&mut *READY.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 pub(crate) fn retexture() {
     RETEXTURE.store(true, Ordering::Release);
 }
@@ -65,13 +82,16 @@ pub(crate) fn sync(runs: &[PageRun]) {
     let Some(device) = super::device() else { return };
     let raw_constants = victory_shader::emit::raw_constants();
     let retexture = RETEXTURE.swap(false, Ordering::AcqRel);
+    let ready = take_ready();
     let retry_mirror = crate::memory::card::card().is_some();
     super::heap::sweep_retired();
     super::host::sweep_retired();
     for heap in visible_heaps() {
         // Nothing to do for this heap: no API writes, no dirty tile of it,
         // nothing waiting (the common case: a sync runs at every harvest).
-        let waiting = heap.host.get().and_then(|h| h.as_ref()).is_some_and(|h| (retry_mirror && h.unmirrored.len() > 0) || (retexture && h.textures.len() > 0));
+        let ready_slots = if ready.is_empty() { Vec::new() } else { heap.host.get().and_then(|h| h.as_ref()).map_or_else(Vec::new, |h| h.take_waiting(&ready)) };
+        let waiting = !ready_slots.is_empty()
+            || heap.host.get().and_then(|h| h.as_ref()).is_some_and(|h| (retry_mirror && h.unmirrored.len() > 0) || (retexture && h.textures.len() > 0));
         if heap.asked.len() == 0 && !waiting && heap.host.get().is_some() && !runs.iter().any(|r| r.address < heap.end() && r.address + u64::from(r.tiles) * TILE > heap.start) {
             continue;
         }
@@ -88,7 +108,7 @@ pub(crate) fn sync(runs: &[PageRun]) {
         // 2. Slots written by API, after (see the module header).
         let made_api = make_all(device, &heap, host, &asked, false, raw_constants);
         // 3. Slots that could not be made before and now may be.
-        let mut again = Vec::new();
+        let mut again = ready_slots;
         if retry_mirror && host.unmirrored.len() > 0 {
             again.extend(host.unmirrored.all());
         }

@@ -90,6 +90,9 @@ pub(crate) struct HostHeap {
     /// Slots written null because their texture was let go: made again when
     /// asked for (the title re-creates most views every frame).
     pub evicted: Slots,
+    /// Slots null until a filled texture's first upload is recorded, by
+    /// the texture's serial (taken by [`HostHeap::take_waiting`]).
+    upload_wait: Mutex<std::collections::HashMap<u32, Vec<u32>>>,
     /// Slots that keep an object (`kept`), so a slot that keeps none skips its lock.
     keeping: Slots,
     /// Descriptors by record key (`super::fast`).
@@ -165,6 +168,7 @@ impl HostHeap {
             unmirrored: Slots::new(count as usize),
             textures: Slots::new(count as usize),
             evicted: Slots::new(count as usize),
+            upload_wait: Mutex::new(Default::default()),
             keeping: Slots::new(count as usize),
             fast: super::fast::Fast::new(device, sampler),
         };
@@ -286,6 +290,11 @@ impl HostHeap {
                 self.unmirrored.put(index);
                 None
             }
+            Made::Waiting(serial) => {
+                self.unmirrored.remove(index);
+                self.upload_wait.lock().unwrap_or_else(|e| e.into_inner()).entry(serial).or_default().push(index);
+                None
+            }
             Made::Texture | Made::Null => {
                 self.unmirrored.remove(index);
                 None
@@ -319,6 +328,16 @@ impl HostHeap {
             k.store(key, Ordering::Release);
         }
         true
+    }
+
+    /// The slots that waited for the first upload of the textures with these
+    /// serials (now recorded, or given up): to be made again.
+    pub fn take_waiting(&self, ready: &[u32]) -> Vec<u32> {
+        let mut w = self.upload_wait.lock().unwrap_or_else(|e| e.into_inner());
+        if w.is_empty() {
+            return Vec::new();
+        }
+        ready.iter().filter_map(|s| w.remove(s)).flatten().collect()
     }
 
     /// A slot whose record is unchanged was looked at again (asked for, or in
@@ -359,8 +378,18 @@ impl HostHeap {
     /// `gone` (let go by 2.5's policy) and notes them as evicted: they are made
     /// again when asked for. Harvest worker; not inside a slot's lock. How many.
     pub fn evict_textures(&self, device: &ID3D12Device, gone: &std::collections::HashSet<u32>) -> u64 {
-        if self.sampler || gone.is_empty() || self.keeping.len() == 0 {
+        if self.sampler || gone.is_empty() {
             return 0;
+        }
+        // Slots waiting for the first upload of a texture that has gone: null
+        // already; made again when asked for.
+        {
+            let mut w = self.upload_wait.lock().unwrap_or_else(|e| e.into_inner());
+            for s in gone {
+                for slot in w.remove(s).into_iter().flatten() {
+                    self.evicted.put(slot);
+                }
+            }
         }
         let mut candidates = Vec::new();
         for shard in self.kept.iter() {

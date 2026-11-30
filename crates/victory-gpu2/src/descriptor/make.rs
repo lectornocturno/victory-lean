@@ -33,6 +33,9 @@ pub(crate) enum Made {
     /// Null: a texture view 2.5 has no host copy for (counted in
     /// `texture::NOT_MADE`; made again at `descriptor::retexture`).
     Texture,
+    /// Null: a filled texture whose first upload is not recorded (its
+    /// serial); the slot is made when it is (`HostHeap::take_waiting`).
+    Waiting(u32),
     /// Null: refused by the plan, or no view.
     Null,
 }
@@ -73,18 +76,22 @@ pub(crate) fn make(device: &ID3D12Device, plan: &Plan, view: Option<&View>, at: 
         // host texture; the budget policy (`texture::policy`) lets idle ones
         // go and nulls their slots until asked for again.
         Plan::Texture { unordered, dimension } => {
+            let mut waiting = None;
             if super::texture::views_on()
                 && let Some(v) = view
-                && let Some(kept) = super::texture::make(device, v, at)
             {
-                return Made::View(Some(kept));
+                match super::texture::make(device, v, at) {
+                    super::texture::Got::View(kept) => return Made::View(Some(kept)),
+                    super::texture::Got::Waiting(serial) => waiting = Some(serial),
+                    super::texture::Got::No => {}
+                }
             }
             if unordered {
                 null_uav(device, false, dimension, at);
             } else {
                 null_texture(device, dimension, at);
             }
-            Made::Texture
+            waiting.map_or(Made::Texture, Made::Waiting)
         }
         Plan::Constant { address, bytes, as_raw } => {
             let Some((card, offset, len)) = mirrored(address, u64::from(bytes)) else {

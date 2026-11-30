@@ -166,6 +166,13 @@ pub(crate) fn textures_gone(serials: &[u32]) {
     let _ = serials;
 }
 
+/// Filled textures whose first upload is recorded (or given up): slots
+/// waiting for them are made at the next sync.
+#[cfg(windows)]
+pub(crate) fn textures_ready(serials: &[u32]) {
+    sync::textures_ready(serials);
+}
+
 /// Slots now null because their texture was let go and not asked for again.
 pub(crate) fn evicted_slots() -> u64 {
     #[cfg(windows)]

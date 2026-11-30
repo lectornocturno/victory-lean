@@ -184,6 +184,15 @@ mod host {
             }
         }
 
+        /// Its first upload cannot happen (memory the spine does not know,
+        /// nothing that fits the ring, nothing that detiles): its views show
+        /// it as it is rather than wait for ever. Counted ([`GAVE_UP`]).
+        pub(crate) fn give_up(&self) {
+            if !self.ever_uploaded.swap(true, Relaxed) {
+                GAVE_UP.fetch_add(1, Relaxed);
+            }
+        }
+
         /// Whether its first upload is recorded (a filled texture).
         pub fn uploaded(&self) -> bool {
             self.uploaded.load(Relaxed)
@@ -219,7 +228,10 @@ mod host {
             }
             match crate::memory::track(want.0, want.1) {
                 Some(token) => *t = Some((want, token)),
-                None => once_warn("a filled texture's memory is not title memory the spine knows: it is not uploaded"),
+                None => {
+                    once_warn("a filled texture's memory is not title memory the spine knows: it is not uploaded");
+                    self.give_up();
+                }
             }
         }
 
@@ -254,6 +266,9 @@ mod host {
     /// Filled textures made, and made again after being let go.
     pub static MADE: AtomicU64 = AtomicU64::new(0);
     pub static REMADE: AtomicU64 = AtomicU64::new(0);
+    /// Filled textures whose first upload could not happen: their views are
+    /// made without waiting for it.
+    pub static GAVE_UP: AtomicU64 = AtomicU64::new(0);
 
     fn once_warn(what: &'static str) {
         static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
@@ -737,11 +752,11 @@ mod host {
         tracing::info!(
             target: "texture",
             made = d(0), evicted = d(1), remade = d(2), refused = d(3),
-            made_total = cur[0], evicted_total = cur[1], remade_total = cur[2],
+            made_total = cur[0], evicted_total = cur[1], remade_total = cur[2], gave_up = GAVE_UP.load(Relaxed),
             null_slots = crate::descriptor::evicted_slots(),
             alive, card_mb = bytes >> 20, filled_mb, written_mb, budget_mb = budget() >> 20,
-            "textures (10 s): made {} evicted {} remade {} refused {}, {} slots null from eviction, {} alive, {} MB on the card ({} filled, {} written, budget {} MB)",
-            d(0), d(1), d(2), d(3), crate::descriptor::evicted_slots(), alive, bytes >> 20, filled_mb, written_mb, budget() >> 20
+            "textures (10 s): made {} evicted {} remade {} refused {}, {} given up, {} slots null from eviction, {} alive, {} MB on the card ({} filled, {} written, budget {} MB)",
+            d(0), d(1), d(2), d(3), GAVE_UP.load(Relaxed), crate::descriptor::evicted_slots(), alive, bytes >> 20, filled_mb, written_mb, budget() >> 20
         );
         *last = Some((now, cur));
     }

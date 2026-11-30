@@ -206,7 +206,10 @@ fn record(epoch: u64, runs: &[(u64, u64)], textures: &[Arc<HostTexture>]) -> Res
     let mut scratch: Vec<u8> = Vec::new();
     let mut planned: Vec<(Arc<HostTexture>, Vec<Copy>)> = Vec::new();
     let mut bytes = 0u64;
-    let mut first_upload = false;
+    // Textures whose first upload is recorded in this list, and those that
+    // gave up on it: marked after the list is closed.
+    let mut firsts: Vec<Arc<HostTexture>> = Vec::new();
+    let mut gave_up: Vec<Arc<HostTexture>> = Vec::new();
     let list = uploads(|u| -> Result<Option<ID3D12GraphicsCommandList>, String> {
         for t in textures {
             let Some(layout) = t.layout.as_ref() else { continue };
@@ -217,8 +220,13 @@ fn record(epoch: u64, runs: &[(u64, u64)], textures: &[Arc<HostTexture>]) -> Res
                 .filter(|s| s.mip >= first)
                 .collect();
             if spans.is_empty() {
+                // Nothing at or above the first shown level, at a first upload.
+                if whole {
+                    gave_up.push(t.clone());
+                }
                 continue;
             }
+            let mut hard = false;
             // The title memory it shows, read once.
             let len = layout.bytes_from(first) as usize;
             scratch.clear();
@@ -232,6 +240,7 @@ fn record(epoch: u64, runs: &[(u64, u64)], textures: &[Arc<HostTexture>]) -> Res
                 if size > RING_BYTES / 2 {
                     // Never fits: said, not tried again at every harvest.
                     tracing::warn!(size, mip = s.mip, slice = s.slice, "texture subresource larger than the upload ring: not uploaded");
+                    hard = true;
                     continue;
                 }
                 let Some(at) = u.alloc(size) else {
@@ -245,11 +254,16 @@ fn record(epoch: u64, runs: &[(u64, u64)], textures: &[Arc<HostTexture>]) -> Res
                         copies.push(Copy { index: s.index, at, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, Footprint: fp.Footprint } });
                         bytes += size;
                     }
-                    Err(e) => tracing::warn!(?e, mip = s.mip, slice = s.slice, "texture subresource not detiled"),
+                    Err(e) => {
+                        tracing::warn!(?e, mip = s.mip, slice = s.slice, "texture subresource not detiled");
+                        hard = true;
+                    }
                 }
             }
             if !copies.is_empty() {
                 planned.push((t.clone(), copies));
+            } else if hard && whole {
+                gave_up.push(t.clone());
             }
         }
         u.ring.close(epoch);
@@ -286,19 +300,31 @@ fn record(epoch: u64, runs: &[(u64, u64)], textures: &[Arc<HostTexture>]) -> Res
             };
             t.state.store(state::SHADER_RESOURCE, Relaxed);
             t.uploaded.store(true, Relaxed);
-            first_upload |= !t.ever_uploaded.swap(true, Relaxed);
+            if !t.ever_uploaded.load(Relaxed) {
+                firsts.push(t.clone());
+            }
             UPLOADED.fetch_add(copies.len() as u64, Relaxed);
         }
         // SAFETY: recorded above.
         unsafe { list.Close() }.map_err(|e| e.to_string())?;
-        if first_upload {
-            // Slots waiting for these textures' first upload are made now:
-            // the diff worker runs after this trigger in the same harvest, so
-            // the batch that shows them goes after the upload.
-            crate::descriptor::retexture();
-        }
         Ok(Some(list))
     })??;
+    // The lists are closed: the first uploads are recorded (and those that
+    // cannot happen are given up). Slots waiting for these textures are made
+    // at the diff worker's step of this harvest, which runs after this
+    // trigger, so the batch that shows them goes after the upload.
+    let mut ready = Vec::new();
+    for t in &firsts {
+        t.ever_uploaded.store(true, Relaxed);
+        ready.push(t.serial);
+    }
+    for t in &gave_up {
+        t.give_up();
+        ready.push(t.serial);
+    }
+    if !ready.is_empty() {
+        crate::descriptor::textures_ready(&ready);
+    }
     Ok(list.map(|l| (l, bytes)))
 }
 

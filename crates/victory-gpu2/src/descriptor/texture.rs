@@ -44,9 +44,27 @@ pub(crate) fn views_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_TEXTURE_VIEWS").is_ok_and(|v| v == "1"))
 }
 
-/// Makes the texture view `view` at `at`; what the slot keeps, or `None`
-/// (then the caller makes it null).
-pub(crate) fn make(device: &ID3D12Device, view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
+/// What making a texture view came to.
+pub(crate) enum Got {
+    /// Made; the slot notes the texture.
+    View(Kept),
+    /// Not made: the filled texture with this serial has no first upload
+    /// recorded yet; the slot waits for it (`descriptor::textures_ready`).
+    Waiting(u32),
+    /// Not made (no host copy, or a depth texture with no twin).
+    No,
+}
+
+/// Makes the texture view `view` at `at` (the caller makes the slot null
+/// unless it is [`Got::View`]).
+pub(crate) fn make(device: &ID3D12Device, view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Got {
+    make_view(device, view, at).map_or(Got::No, |r| match r {
+        Ok(k) => Got::View(k),
+        Err(serial) => Got::Waiting(serial),
+    })
+}
+
+fn make_view(device: &ID3D12Device, view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Result<Kept, u32>> {
     use std::sync::atomic::Ordering::Relaxed;
     // The first level shown: word 4 of a texture shader view (MostDetailedMip,
     // the union's first field whatever the dimension), word 2 of an unordered
@@ -68,10 +86,11 @@ pub(crate) fn make(device: &ID3D12Device, view: &View, at: D3D12_CPU_DESCRIPTOR_
     };
     // A filled texture whose first upload is not recorded yet: the slot stays
     // null until it is (`upload.rs` asks `retexture`), so no batch samples
-    // it in its copy state.
+    // it in its copy state. (A texture whose upload cannot happen has given
+    // up: `ever_uploaded` is set then, and its views show it as it is.)
     if t.filled && t.layout.is_some() && !t.ever_uploaded.load(Relaxed) {
         NOT_MADE[2].fetch_add(1, Relaxed);
-        return None;
+        return Some(Err(t.serial));
     }
     if unordered {
         // A depth texture shaders write: they write its colour twin.
@@ -107,5 +126,5 @@ pub(crate) fn make(device: &ID3D12Device, view: &View, at: D3D12_CPU_DESCRIPTOR_
         // SAFETY: a live resource; a slot of ours.
         unsafe { device.CreateShaderResourceView(&t.texture, desc.as_ref().map(std::ptr::from_ref), at) };
     }
-    Some(t)
+    Some(Ok(t))
 }
