@@ -5,7 +5,7 @@
 //! Tests: `alias`, `remap`, `mixed_page`, `same_value_rewrite`, `copy_order`, `value_later_list`,
 //! `out_of_order`, `decommit`, `budget`.
 //!
-//! The sync mode is the game's switch (`VICTORY_SCATTER`, read by `card::init`): unset, a harvest's
+//! The sync mode is the game's switch (`VICTORY_SCATTER`, read by `card::init`): `0`, a harvest's
 //! runs on card tiles are one copy each; `1` (table windows) or `root`, runs of at most 256 bytes go
 //! through the scatter pass. The proof says which ran, and with the pass on it checks that the
 //! card-tile cases really went through it (their title stores are short runs: the patterns of two

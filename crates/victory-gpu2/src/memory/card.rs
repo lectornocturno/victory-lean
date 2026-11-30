@@ -103,14 +103,18 @@ pub struct Card {
     scatter: std::sync::OnceLock<(scatter::Pass, bool)>,
 }
 
-/// What `VICTORY_SCATTER` asks for: `None` copies only (unset, empty, `0`),
+/// What `VICTORY_SCATTER` asks for: `None` copies only (empty or `0`; unset is the pass, table windows),
 /// `Some(false)` the scatter pass through the windows' table views (`1`),
 /// `Some(true)` through root views (`root`).
 fn scatter_asked() -> Option<bool> {
     match std::env::var("VICTORY_SCATTER").as_deref() {
-        Ok("1") => Some(false),
+        // On by default since 2.8b (for the PM to confirm): with list
+        // translation on, one copy a run is 0.5-1.8 M copy commands a frame
+        // at the house; the pass brings that to hundreds (run s28b-r9-on1).
+        // `0` gives the copies back.
+        Ok("1") | Err(_) => Some(false),
         Ok("root") => Some(true),
-        Ok("" | "0") | Err(_) => None,
+        Ok("" | "0") => None,
         Ok(other) => {
             tracing::error!(value = other, "mirror: VICTORY_SCATTER is neither 0, 1 nor root: the scatter pass stays off");
             None
@@ -396,7 +400,7 @@ impl Card {
     /// `1 ` with a space, leaves the pass off with an error line, and a proof
     /// that passed in copies mode would be read as the pass's).
     pub fn scatter_asked() -> bool {
-        !matches!(std::env::var("VICTORY_SCATTER").as_deref(), Err(_) | Ok("" | "0"))
+        !matches!(std::env::var("VICTORY_SCATTER").as_deref(), Ok("" | "0"))
     }
 
     /// Card bytes bound so far (no lock).

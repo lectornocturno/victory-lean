@@ -9,7 +9,7 @@
 //! worker's time. Synthetic memory only, no title data. Opt-in (`--only house`), alone in its
 //! process.
 //!
-//! The mode is the game's switch: `VICTORY_SCATTER` unset or `0` is one copy a run (two frames
+//! The mode is the game's switch: `VICTORY_SCATTER=0` is one copy a run (two frames
 //! only by default: every run is a host call), `1` the scatter pass by table windows, `root` by
 //! root windows. The proof says which ran.
 //!
