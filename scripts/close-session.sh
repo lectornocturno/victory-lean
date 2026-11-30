@@ -48,6 +48,15 @@ crate_of() {
     sed -n '/^\[package\]/,/^name *=/s/^name *= *"\(.*\)"/\1/p' "$dir/Cargo.toml"
 }
 
+# What a failed `cargo test` log says: every result line, failed test, panic message and compile error.
+test_report() {
+    local out
+    out="$(grep -E -A1 '^(error|heavy:)|^test .* FAILED$|^test result:|panicked at' "$1" | grep -v -e '^--$' -e ' \.\.\. ok$')" \
+        || out="$(tail -20 "$1")"
+    head -150 <<<"$out" | sed 's/^/    /'
+    if [[ $(wc -l <<<"$out") -gt 150 ]]; then echo "    ... cut at 150 lines: read the log"; fi
+}
+
 # Never starts a game run. --priority is for this merge check only: the gamelab queue lets the build go next.
 cmd_check() {
     cd "$(here)"
@@ -90,12 +99,12 @@ cmd_check() {
         log="$CHECK_DIR/$name-test-$c.log"
         rc=0
         # tool class: a queued run may take the card right after the build, and only a tool job may run beside it.
-        scripts/heavy.sh --wait 1800 tool -- cargo test -p "$c" >"$log" 2>&1 || rc=$?
+        scripts/heavy.sh --wait 1800 tool -- cargo test --no-fail-fast -p "$c" >"$log" 2>&1 || rc=$?
         if [[ $rc == 0 ]]; then
             echo "check: test $c PASS"
         else
             echo "check: test $c FAIL (exit $rc, log: $log)"
-            grep -E '^(error|test .* FAILED$|test result: FAILED|heavy:)|panicked at' "$log" | head -20 || tail -20 "$log"
+            test_report "$log"
             failed+=("$c")
         fi
     done
