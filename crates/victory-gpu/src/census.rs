@@ -94,6 +94,12 @@ struct Window {
     cpu: HashSet<usize>,
     card_kp: HashSet<usize>,
     card_pg: HashSet<usize>,
+    /// 4 KiB pages the askings found written (watched memory only).
+    cpu_kp: HashSet<usize>,
+    /// 64 KiB blocks guard faults opened (view memory: no 4 KiB detail).
+    guard_pg: HashSet<usize>,
+    /// Per frame: 4 KiB pages both the CPU and the card wrote that frame, summed.
+    both_kp_frames: u64,
     values: u64,
     value_writes: Vec<(usize, usize)>,
     remaps: Vec<(usize, usize, bool)>,
@@ -105,6 +111,14 @@ struct Census {
     /// This frame's askings and the 64 KiB pages they found.
     frame_asks: u64,
     frame_set: HashSet<usize>,
+    /// This frame's 4 KiB pages the askings found, and card results.
+    frame_cpu_kp: HashSet<usize>,
+    frame_card_kp: HashSet<usize>,
+    /// Since the start: 4 KiB pages (watched) and 64 KiB blocks (views)
+    /// both the CPU and the card wrote within one window (what an in-place
+    /// move "once" would collect).
+    ever_both_kp: HashSet<usize>,
+    ever_both_view_pg: HashSet<usize>,
 }
 
 static CENSUS: LazyLock<Mutex<Census>> = LazyLock::new(Mutex::default);
@@ -150,6 +164,13 @@ pub(crate) fn asked(_first: usize, _last: usize, pages: &[(usize, u16)]) {
         c.window.found_kp += u64::from(parts.count_ones());
         lost += u64::from(put(&mut c.frame_set, page, CAP));
         lost += u64::from(put(&mut c.window.cpu, page, CAP));
+        for bit in 0..16 {
+            if parts & (1 << bit) != 0 {
+                let kp = page * (PAGE / KP) + bit;
+                lost += u64::from(put(&mut c.window.cpu_kp, kp, CAP_KP));
+                lost += u64::from(put(&mut c.frame_cpu_kp, kp, CAP_KP));
+            }
+        }
     }
     dropped(lost);
 }
@@ -162,7 +183,9 @@ pub(crate) fn guard_opened(block: usize) {
     let mut c = census();
     let c = &mut *c;
     c.window.guard += 1;
-    let lost = u64::from(put(&mut c.frame_set, block, CAP)) + u64::from(put(&mut c.window.cpu, block, CAP));
+    let lost = u64::from(put(&mut c.frame_set, block, CAP))
+        + u64::from(put(&mut c.window.cpu, block, CAP))
+        + u64::from(put(&mut c.window.guard_pg, block, CAP));
     dropped(lost);
 }
 
@@ -203,6 +226,10 @@ pub(crate) fn frame() {
     c.window.asks_max = c.window.asks_max.max(c.frame_asks);
     c.frame_asks = 0;
     c.frame_set.clear();
+    let both = c.frame_cpu_kp.intersection(&c.frame_card_kp).count() as u64;
+    c.window.both_kp_frames += both;
+    c.frame_cpu_kp.clear();
+    c.frame_card_kp.clear();
 }
 
 /// Card results went into title memory `[at, at + len)`.
@@ -222,7 +249,19 @@ pub(crate) fn card_wrote(kind: CardKind, at: usize, len: usize) {
         return;
     }
     let mut c = census();
+    let c = &mut *c;
     note_card(&mut c.window, kind, at, len);
+    note_frame_card(&mut c.frame_card_kp, at, len);
+}
+
+fn note_frame_card(set: &mut HashSet<usize>, at: usize, len: usize) {
+    let end = at.saturating_add(len);
+    for kp in at / KP..end.div_ceil(KP) {
+        if put(set, kp, CAP_KP) {
+            dropped(1);
+            break;
+        }
+    }
 }
 
 fn note_card(w: &mut Window, kind: CardKind, at: usize, len: usize) {
@@ -255,6 +294,8 @@ pub(crate) fn value_written(at: usize, bytes: usize) {
         return;
     }
     let mut c = census();
+    let c = &mut *c;
+    note_frame_card(&mut c.frame_card_kp, at, bytes);
     let w = &mut c.window;
     w.values += 1;
     note_card(w, CardKind::Value, at, bytes);
@@ -350,7 +391,18 @@ pub(crate) fn line(frames: f64) {
     if !on() {
         return;
     }
-    let w = std::mem::take(&mut census().window);
+    let (w, ever_kp, ever_view) = {
+        let mut c = census();
+        let c = &mut *c;
+        let w = std::mem::take(&mut c.window);
+        for &kp in w.cpu_kp.intersection(&w.card_kp) {
+            put(&mut c.ever_both_kp, kp, CAP_KP);
+        }
+        for &pg in w.guard_pg.intersection(&w.card_pg) {
+            put(&mut c.ever_both_view_pg, pg, CAP);
+        }
+        (w, c.ever_both_kp.clone(), c.ever_both_view_pg.clone())
+    };
     let n = if w.frames > 0 { w.frames as f64 } else { frames.max(1.0) };
 
     // Title buffers: all, and those with a host copy.
@@ -382,6 +434,23 @@ pub(crate) fn line(frames: f64) {
     }
 
     let both = w.cpu.intersection(&w.card_pg).count();
+    let both_kp = w.cpu_kp.intersection(&w.card_kp).count();
+    let both_view = w.guard_pg.intersection(&w.card_pg).count();
+    // Title buffers holding a page of the in-place set (since the start):
+    // an in-place move covers whole views, so this is its real extent.
+    let held = {
+        let mut kps: Vec<u64> = ever_kp.iter().map(|&k| (k * KP) as u64).collect();
+        kps.extend(ever_view.iter().map(|&p| (p * PAGE) as u64));
+        kps.sort_unstable();
+        let mut hit = Vec::new();
+        for &(a, b, _) in &ext {
+            let i = kps.partition_point(|&k| k + (KP as u64) <= a);
+            if i < kps.len() && kps[i] < b {
+                hit.push((a, b));
+            }
+        }
+        sum(&merged(hit))
+    };
 
     let started = std::time::Instant::now();
     let (now, scan_dirty, unwatched) = scan(&all);
@@ -418,7 +487,9 @@ pub(crate) fn line(frames: f64) {
         " both_pg={:.1} both_pg_win={both} cpu_pg_win={} card_pg_win={} remap_pg={:.1} remap_buf_pg={:.1} \
          remap_view_pg={:.1} val={:.1} val_addr={} val_buf={val_buf} val_inplace={val_inplace} val_pg={} \
          dropped={} scan_dirty_kp={scan_dirty} scan_dirty_mb={:.1} unwatched_mb={:.1} scan_new_kp={:.1} \
-         scan_ms={scan_ms:.1} ext_mb={:.1} ext_copy_mb={:.1}",
+         scan_ms={scan_ms:.1} ext_mb={:.1} ext_copy_mb={:.1} both_kp_frame={:.1} both_kp_win={both_kp} \
+         cpu_kp_win={} card_kp_win={} both_view_pg_win={both_view} guard_pg_win={} ever_both_kp={} \
+         ever_both_view_pg={} ever_both_mb={:.1} ever_held_mb={:.1}",
         both as f64 / n,
         w.cpu.len(),
         w.card_pg.len(),
@@ -434,6 +505,14 @@ pub(crate) fn line(frames: f64) {
         new as f64 / n,
         mb(sum(&all)),
         mb(sum(&copies)),
+        per(w.both_kp_frames),
+        w.cpu_kp.len(),
+        w.card_kp.len(),
+        w.guard_pg.len(),
+        ever_kp.len(),
+        ever_view.len(),
+        mb(ever_kp.len() as u64 * KP as u64 + ever_view.len() as u64 * PAGE as u64),
+        mb(held),
     );
     tracing::info!("{s}");
 }
