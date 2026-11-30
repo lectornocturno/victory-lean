@@ -1709,6 +1709,10 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     #[cfg(feature = "diagnostics")]
     crate::tcapture::card_wrote(at, title.len());
+    // (Every shader write-back goes through here: the copy-back, the card
+    // merges and the relay's merges.)
+    #[cfg(feature = "diagnostics")]
+    crate::census::card_wrote(crate::census::CardKind::CopyBack, at, title.len());
     crate::watch::writing(at, title.len());
     crate::safecopy::install();
     PUT[0].fetch_add(1, Ordering::Relaxed);
@@ -2680,8 +2684,6 @@ impl Shadow {
                 // in: only the dwords that differ are written.
                 let was: Vec<u8> = title.iter().zip(&mask).map(|(now, changed)| now ^ changed).collect();
                 if !runs.is_empty() {
-                    #[cfg(feature = "diagnostics")]
-                    crate::census::card_wrote(crate::census::CardKind::CopyBack, start + at + first, n);
                     written += put_changed(start + at + first, &was[..n], &title[..n]);
                 }
             }
@@ -3559,8 +3561,6 @@ impl Shadow {
                 *o = merged;
             }
             if differs != 0 {
-                #[cfg(feature = "diagnostics")]
-                crate::census::card_wrote(crate::census::CardKind::CardMerge, start + at, was.len());
                 written = put_changed(start + at, &was, title);
             }
         } else {

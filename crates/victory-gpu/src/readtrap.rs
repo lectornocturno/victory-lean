@@ -195,7 +195,7 @@ fn add(n: N, v: u64) {
 /// The fault ring: address, instruction, flags (bit 0 write, bit 1 one of
 /// our safe copies, bit 2 present) and the thread, written by the handler,
 /// drained by [`line`].
-const RING: usize = 1 << 16;
+const RING: usize = 1 << 20;
 struct Event {
     at: AtomicU64,
     rip: AtomicU64,
@@ -621,6 +621,8 @@ pub(crate) fn line(frames: f64) {
             let who = match &m {
                 None => Who::Title,
                 Some((_, true, _)) => Who::Ours,
+                // The title's own image, as the loader names it.
+                Some((_, _, name)) if name.starts_with("victory-image-") => Who::Title,
                 Some(_) => Who::Other,
             };
             let place = match m {
