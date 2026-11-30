@@ -1435,3 +1435,51 @@ of the same shape (`m3-on1`, `-on2`) show the spread by the title's own work: co
 the old core's ~12.5 MB: near, not at. Compare + page copies + scatter ~5.8 ms against ~3 ms: not met. Harvest worker
 ~35 ms a frame at ~55 ms frames: under a frame, not "well under". First-touch fetches counted: met. Translation stays off
 by default (the exit is not met in full).
+
+## 26. Speed check 1 (end of 2.8, 2026-11-30). Two limits met, our card work 2.3x over, frame slower than the old core
+
+Builds from main `17e8cc1`, release: `lean-sc1-new` (+ run-only `5be1362`, core-new default) and `lean-sc1-old`. Four
+headless house runs, 300 s, `--headless lean-house`, fresh `frozen-house1`, alternated: `20261130-150231-sc1-new1`,
+`-150745-sc1-old1`, `-151259-sc1-new2`, `-151816-sc1-old2`. New core with `VICTORY_TRANSLATE=1 VICTORY_ROOT_VIEW_MB=1
+VICTORY_COMPARE=1 VICTORY_HANG_CHAIN_OFF=1 VICTORY_SEAL=1`. All four ran to time, Xid 0, no device loss. Medians over
+t >= 120 s by `/mnt/M.2/gta6/victory-lean/sc1/sc1.py` (frame times from MangoHud's per-frame CSV for both cores; the
+cores' own 1 s lines; output `sc1/sc1.jsonl`). All (M) unless marked.
+
+| House, per frame | New 1 | New 2 | Old 1 | Old 2 | Budget (V2 s.4) |
+|---|---|---|---|---|---|
+| Frame p50 / p90 / p99 (ms) | 53.4 / 69.1 / 103 | 51.7 / 67.1 / 100 | 46.0 / 74.1 / 98.5 | 44.8 / 78.2 / 125 | < 33 in a city drive |
+| Frames a second | 18.1 | 18.6 | 19.4 | 19.1 | |
+| Card busy (digest, whole run) | 30 % | 30 % | 93 % | 92 % | |
+| Submit thread worked (ms) | 1.24 | 1.27 | 43.6 | 42.0 | <= 5: **met** |
+| Title waited on us (ms) | 0.00 | 0.00 | 8.7 at presents | 8.0 at presents | <= 3: reads met, see below |
+| Our card work `card_ms` | 6.85 | 6.80 | not on one line (passes 5.5, copy-back 13.8 CPU) | same | <= 3: **not met, 2.3x** |
+| of it: compare | 275 MB / 4.28 | 276 MB / 4.35 | | | |
+| of it: readback | 28.4 MB / 1.22 | 28.0 MB / 1.22 | copied back 12.0 MB | 11.9 MB | |
+| of it: page copies | 61 MB / 1.31 | 55 MB / 1.18 | sent up 28 MB (copies 38 MB / 8.9 ms) | 28 MB | |
+| Heap sync | 66.8k slots / 7.1 | 68.1k / 7.3 | | | |
+| Harvests / sync copies | 26 / 1016 | 26 / 944 | | | |
+| Harvest worker (ms) | 36.6 | 34.8 | | | |
+| Texture card memory | 3.62 GB | 3.63 GB | ~7.6 GB (study C) | | <= old: **met** |
+| Card memory in use (MangoHud) | 10.24 GB | 10.25 GB | 10.82 GB | 10.85 GB | |
+| Process memory (RSS max) | 15.0 GB | 14.9 GB | 30.8 GB | 30.5 GB | |
+
+Invariants at the end of both new runs: per-draw objects, deferred steps, submit other, copy-back bytes, sync points,
+missing calls, stuck waits, scatter / compare fallbacks all 0; `find_passes` counts the approved compare. First-touch
+fetches 145 / 186 a run. Card frame on a capture-C replay: not part of this check (speed check 2).
+
+**What it says.**
+- The line did what V2 set out to do: the submit thread went from ~43 ms a frame to ~1.25 ms, and the title no
+  longer waits at presents (8-9 ms on the old core). Texture and process memory are about half the old core's.
+- **Our card work is 6.8 ms against 3 ms**: far off its figure (mandate: stops Wave C until the PM decides). Two thirds
+  is the compare (~4.3 ms), the open alias decision of section 25; readback 1.2 and page copies 1.2-1.3 follow.
+- **The frame is ~15 % slower than the old core at p50** (52 vs 45 ms) though steadier at p90 (68 vs 76), and the card
+  is busy only ~30 % of the time (old core ~92 %). So the frame is paced on the PC side, by something the budget line
+  does not count: `title_wait_ms` reads 0 while the card idles. The line's limits are met and the frame is not.
+  Candidates, none measured as the cause (I): write-watch first-write faults on the title's threads (~10-12k a second,
+  ~600 a frame, plan risk 2); the serial harvest worker (~36 ms a frame) behind the last gate; the heap gate (~7 ms a
+  frame, 67k slots synced). The title's own threads used about the same CPU per frame on both cores (whole run, M).
+- Measured as asked at this check: readback 28 MB a frame (estimate ~19); ~1,000 sync copies a frame; harvests 26 a
+  frame (2.6 asked ~245: cut); submit thread 1.25 ms (2.5: 1.3).
+
+**To the PM:** (1) the alias decision of section 25 (it is most of the card-work overrun); (2) whether to name what paces
+the frame before Wave C, since the frame is the goal and the line's counters do not see it.
