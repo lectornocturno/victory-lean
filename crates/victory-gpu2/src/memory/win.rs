@@ -215,7 +215,7 @@ pub(crate) fn install() {
         let Some(spine) = super::spine_if_made() else {
             return EXCEPTION_CONTINUE_SEARCH;
         };
-        let mut p = spine.physical();
+        let mut p = spine.physical_at(super::held::At::Fault);
         if p.write_fault(at, &mut WinProtect) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }

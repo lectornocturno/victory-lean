@@ -382,6 +382,16 @@ impl Directory {
     pub fn cursor(&self) -> u64 {
         self.change.lock().unwrap_or_else(|e| e.into_inner()).cursor
     }
+
+    /// [`cursor`](Self::cursor) if the regions' lock is free now (the watch:
+    /// it never waits for a lock).
+    pub fn cursor_now(&self) -> Option<u64> {
+        match self.change.try_lock() {
+            Ok(c) => Some(c.cursor),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner().cursor),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
 }
 
 /// Bits `[from, to)` of a word.

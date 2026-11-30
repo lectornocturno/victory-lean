@@ -63,6 +63,11 @@ pub(crate) static BYTES: AtomicU64 = AtomicU64::new(0);
 /// Of them, bytes the landings stored into title memory (2.8b).
 pub(crate) static STORED: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the list's lock is taken right now (a look by the watch).
+pub(crate) fn busy() -> bool {
+    super::held::busy(&TABLE)
+}
+
 fn table() -> std::sync::MutexGuard<'static, Table> {
     TABLE.lock().unwrap_or_else(|e| e.into_inner())
 }

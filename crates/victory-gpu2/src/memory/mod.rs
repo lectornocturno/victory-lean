@@ -66,6 +66,7 @@ use std::sync::{Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGu
 pub mod card;
 mod directory;
 pub(crate) mod harvest;
+pub(crate) mod held;
 pub(crate) mod instr;
 pub mod narrow;
 mod physical;
@@ -327,6 +328,20 @@ fn harvests() -> std::sync::MutexGuard<'static, Harvests> {
     HARVESTS.0.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// [`harvests`] for the worker when it marks a harvest done: its wait for
+/// the lock is said ([`held`]).
+fn harvests_waited() -> std::sync::MutexGuard<'static, Harvests> {
+    let _waiting = held::waiting(held::At::Harvests);
+    harvests()
+}
+
+/// The harvest worker is about to wait in the descriptor pool (`join`: for
+/// its helpers' last jobs; else for its turn): said by the watch until the
+/// guard drops. Nothing on any other thread.
+pub(crate) fn waiting_on_pool(join: bool) -> Option<held::Waiting> {
+    held::waiting(if join { held::At::PoolJoin } else { held::At::PoolTurn })
+}
+
 /// Asks for the harvest of everything dirty up to now (the line, once a
 /// batch's fence and value gates are met). Returns at once; a worker does it.
 pub fn request_harvest() -> HarvestEpoch {
@@ -414,6 +429,86 @@ mod take_tests {
         assert!(!spine().is_forced(at + TILE));
     }
 
+    /// The watch runs on the thread that must say a stall: with the card
+    /// lock and the physical lock held by someone who does not come back
+    /// (as at the two stalls of 2.8b, where this thread's lines stopped at
+    /// its first look), it still returns, and the gauges show their last
+    /// values. (Before: `card_tiles()` waited for the card lock for ever.)
+    #[test]
+    fn the_watch_waits_for_no_lock_a_stall_may_hold() {
+        let s = spine();
+        s.with_card_and_physical_held(|| {
+            // (The instruments' line is shown, so its gauges are read.)
+            instr::add(instr::N::Asks, 1);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                watch();
+                let _ = tx.send(());
+            });
+            assert!(rx.recv_timeout(std::time::Duration::from_secs(20)).is_ok(), "the watch waited for a lock a stall holds");
+            let [card, physical] = s.lock_states();
+            assert!(matches!(card.held, Some((held::At::Test, _, _))), "{card:?}");
+            assert!(matches!(physical.held, Some((held::At::Test, _, _))), "{physical:?}");
+            assert!(s.card_tiles_now().is_none() && s.both_now().is_none() && s.card_windows().is_empty());
+        });
+        // (Another test may hold the lock for a moment: looked for a while.)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while s.card_tiles_now().is_none() {
+            assert!(std::time::Instant::now() < deadline, "the gauge reads again once the lock is free");
+            std::thread::yield_now();
+        }
+    }
+
+    /// What the stall line says: the counters, the worker's stage and what
+    /// it waits on, who holds what, and loudly when the worker is idle.
+    #[test]
+    fn the_stall_line_names_the_worker_the_holders_and_an_idle_worker() {
+        let view = |stage, wait: held::WorkerWait| StallView {
+            ms: 3012,
+            asked: 4044,
+            done: 4042,
+            counters_stale: 0,
+            stage,
+            stage_ms: 3010,
+            wait,
+            parts: vec![
+                held::LockState { what: held::At::Card, held: Some((held::At::Land, 0x1f8, 3011)), waiting: 2 }.shown(),
+                held::LockState { what: held::At::Physical, held: None, waiting: 0 }.shown(),
+            ],
+            busy: vec![("forced", false), ("ring", true), ("staging", true)],
+        };
+        let stuck = view(2, held::WorkerWait { what: held::At::Card, at: held::At::HarvestTile, ms: 3009 });
+        assert!(!stuck.idle_bug());
+        assert_eq!(
+            stall_line(&stuck),
+            "memory: a harvest has been asked and not done for 3012 ms: asked 4044 done 4042 | worker: stage 2 (spine) for 3010 ms, \
+             waiting on the card lock at harvest-tile for 3009 ms | the card lock: held at land by thread 0x1f8 for 3011 ms, 2 waiting | \
+             the physical lock: free, 0 waiting | other locks taken right now: ring staging (of 3)"
+        );
+        let idle = view(0, held::WorkerWait { what: held::At::Idle, at: held::At::Nothing, ms: 3009 });
+        assert!(idle.idle_bug());
+        let l = stall_line(&idle);
+        assert!(l.contains("stage 0 (between harvests)") && l.contains("waiting on the idle condvar (no harvest asked) for 3009 ms"), "{l}");
+        assert!(l.contains("THE WORKER IS IDLE WITH A HARVEST ASKED: A BUG"), "{l}");
+        // In a call of the host's (nothing we mark): said as such, not as idle.
+        let host = view(13, held::WorkerWait { what: held::At::Nothing, at: held::At::Nothing, ms: 0 });
+        assert!(!host.idle_bug());
+        assert!(stall_line(&host).contains("stage 13 (subscriber 3) for 3010 ms, waiting on nothing we mark"), "{}", stall_line(&host));
+        let mut stale = view(2, held::WorkerWait { what: held::At::Harvests, at: held::At::Nothing, ms: 5 });
+        stale.counters_stale = 4;
+        assert!(stall_line(&stale).contains("done 4042 (as last read: the harvests' lock was taken at the last 4 looks)"));
+    }
+
+    /// The mapping lock says who holds it to write (a remap) while it is held.
+    #[test]
+    fn a_remap_in_hand_is_named() {
+        let held = title_memory_remapping();
+        let l = mapping_shown(crate::line::now_ns() / 1_000_000);
+        assert!(l.contains(&format!("held to write by thread {:#x}", held::thread())), "{l}");
+        drop(held);
+        assert!(mapping_shown(0).contains("not held to write"));
+    }
+
     fn done(h: &mut Harvests, first: u64, last: u64, bytes: u64) {
         let mut x = Harvest::default();
         x.work.bytes = bytes;
@@ -453,6 +548,7 @@ mod take_tests {
 /// harvest begins, and so before that harvest is marked done. The harvest
 /// stays the last gate of every batch.
 fn worker() {
+    held::worker_is_me();
     let mut pre = PreClock::new();
     #[cfg(windows)]
     let mut os = win::Win::new();
@@ -461,6 +557,7 @@ fn worker() {
     loop {
         let upto = {
             let mut h = harvests();
+            let _idle = held::waiting(held::At::Idle);
             loop {
                 if h.asked != h.done {
                     break h.asked;
@@ -499,7 +596,7 @@ fn worker() {
                 Harvest { epoch: HarvestEpoch(first), ..Harvest::default() }
             }
         };
-        let mut h = harvests();
+        let mut h = harvests_waited();
         h.ready.insert(first, (upto, Some(harvest)));
         h.done = upto;
         // Harvests nobody took (the line asks without taking until 2.8)
@@ -913,16 +1010,176 @@ static STAGE_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static PLAN_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PLAN_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Milliseconds the harvest in hand spent by stage ([`stage_class`]), for
+/// the line of a harvest that took over a second.
+static SPENT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// A stage's class: 0 idle, 1 remap lock, 2 spine, 3 sync list, 4 readback
+/// list, 5 subscribers.
+fn stage_class(n: u64) -> usize {
+    match n {
+        0..=4 => n as usize,
+        _ => 5,
+    }
+}
+
+fn stage_name(n: u64) -> String {
+    match n {
+        0 => "0 (between harvests)".into(),
+        1 => "1 (remap lock)".into(),
+        2 => "2 (spine)".into(),
+        3 => "3 (sync list)".into(),
+        4 => "4 (readback list)".into(),
+        n => format!("{n} (subscriber {})", n.saturating_sub(10)),
+    }
+}
+
 fn stage(n: u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    STAGE_SINCE.store(crate::line::now_ns() / 1_000_000, Relaxed);
+    let now = crate::line::now_ns() / 1_000_000;
+    let before = STAGE.load(Relaxed);
+    SPENT[stage_class(before)].fetch_add(now.saturating_sub(STAGE_SINCE.load(Relaxed)), Relaxed);
+    STAGE_SINCE.store(now, Relaxed);
     STAGE.store(n, Relaxed);
 }
 
-/// Reports a harvest stage that has lasted over 2 s (once a stage); called
-/// every second with the line's watch.
+/// What the watch saw of a harvest asked and not done ([`stall_line`]).
+struct StallView {
+    ms: u64,
+    asked: u64,
+    done: u64,
+    /// The harvests' lock was taken at this many looks in a row (the
+    /// counters are then those of the last look that had it).
+    counters_stale: u64,
+    stage: u64,
+    stage_ms: u64,
+    wait: held::WorkerWait,
+    /// The watched locks, the mapping lock, the landing thread: one part each.
+    parts: Vec<String>,
+    /// The other locks: taken right now or not.
+    busy: Vec<(&'static str, bool)>,
+}
+
+impl StallView {
+    /// The worker sits at its idle wait with a harvest asked: nothing will
+    /// ever do it (a lost request or wake-up).
+    fn idle_bug(&self) -> bool {
+        self.wait.what == held::At::Idle
+    }
+}
+
+/// The line of a harvest asked and not done for over 2 s.
+fn stall_line(v: &StallView) -> String {
+    let mut l = format!(
+        "memory: a harvest has been asked and not done for {} ms: asked {} done {}{} | worker: stage {} for {} ms, {}",
+        v.ms,
+        v.asked,
+        v.done,
+        if v.counters_stale != 0 { format!(" (as last read: the harvests' lock was taken at the last {} looks)", v.counters_stale) } else { String::new() },
+        stage_name(v.stage),
+        v.stage_ms,
+        v.wait.shown(),
+    );
+    if v.idle_bug() {
+        l.push_str(" | THE WORKER IS IDLE WITH A HARVEST ASKED: A BUG (a lost request or wake-up; nothing will do this harvest)");
+    }
+    for part in &v.parts {
+        l.push_str(" | ");
+        l.push_str(part);
+    }
+    let taken: Vec<&str> = v.busy.iter().filter(|b| b.1).map(|b| b.0).collect();
+    l.push_str(" | other locks taken right now: ");
+    l.push_str(&if taken.is_empty() { "none".to_string() } else { taken.join(" ") });
+    l.push_str(&format!(" (of {})", v.busy.len()));
+    l
+}
+
+/// The harvests' counters as the watch last read them (it only ever tries
+/// the lock): asked, done, and how many looks in a row found the lock taken.
+static SEEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Says when a harvest has been asked and not done for over 2 s (once, then
+/// every 10 s while it lasts; counted once in `stuck_waits`), whatever the
+/// worker is doing: the counters, the worker's stage and what it waits on,
+/// who holds the card lock and the physical lock and how many wait for each,
+/// the mapping lock, which other locks are taken right now, and what the
+/// landing thread is doing. **It waits for no lock** (it tries them): the
+/// thread it runs on must never be caught in the stall it is there to say.
+fn stall_watch() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static WATCH: Mutex<held::StallWatch> = Mutex::new(held::StallWatch::new());
+    let Ok(mut watch) = WATCH.try_lock() else { return };
+    let now = crate::line::now_ns() / 1_000_000;
+    match HARVESTS.0.try_lock() {
+        Ok(h) => {
+            SEEN[0].store(h.asked, Relaxed);
+            SEEN[1].store(h.done, Relaxed);
+            SEEN[2].store(0, Relaxed);
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let h = e.into_inner();
+            SEEN[0].store(h.asked, Relaxed);
+            SEEN[1].store(h.done, Relaxed);
+            SEEN[2].store(0, Relaxed);
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            SEEN[2].fetch_add(1, Relaxed);
+        }
+    }
+    let (asked, done, stale) = (SEEN[0].load(Relaxed), SEEN[1].load(Relaxed), SEEN[2].load(Relaxed));
+    // (The lock taken at several looks in a row is a stall of its own: the
+    // line asks under it.)
+    let Some(stall) = watch.look(now, if stale >= 2 { asked.max(done + 1) } else { asked }, done) else { return };
+    drop(watch);
+    if stall.first {
+        crate::budget::add(crate::budget::Counter::StuckWaits, 1);
+    }
+    let mut parts = Vec::new();
+    let mut busy: Vec<(&'static str, bool)> = vec![("harvests", stale != 0), ("hand-over", narrow::busy())];
+    if let Some(s) = SPINE.get() {
+        parts.extend(s.lock_states().iter().map(|l| l.shown()));
+        busy.extend(s.busy_locks());
+        busy.push(("regions", s.dir.cursor_now().is_none()));
+    }
+    parts.push(mapping_shown(now));
+    #[cfg(windows)]
+    {
+        if let Some(c) = card::card() {
+            busy.extend(c.busy_locks());
+        }
+        busy.push(("readback-list", readback::busy()));
+        busy.push(("native-table(write)", crate::native::table_busy()));
+    }
+    parts.push(format!(
+        "landing thread: {}; host values sent {} landed {}",
+        crate::line::landing::doing_now(),
+        crate::line::order::sent(),
+        crate::line::landing::landed()
+    ));
+    let v = StallView {
+        ms: stall.ms,
+        asked,
+        done,
+        counters_stale: stale,
+        stage: STAGE.load(Relaxed),
+        stage_ms: now.saturating_sub(STAGE_SINCE.load(Relaxed)),
+        wait: held::worker_wait(),
+        parts,
+        busy,
+    };
+    if v.idle_bug() {
+        tracing::error!(target: "memory", "{}", stall_line(&v));
+    } else {
+        tracing::warn!(target: "memory", "{}", stall_line(&v));
+    }
+}
+
+/// Reports a harvest asked and not done for over 2 s ([`stall_watch`]) and a
+/// harvest stage that has lasted over 2 s (once a stage); called every
+/// second with the line's watch. Waits for no lock.
 pub(crate) fn watch() {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    stall_watch();
     static TOLD: AtomicU64 = AtomicU64::new(u64::MAX);
     let (n, since) = (STAGE.load(Relaxed), STAGE_SINCE.load(Relaxed));
     if n != 0 && (crate::line::now_ns() / 1_000_000).saturating_sub(since) > 2000 && TOLD.swap(since, Relaxed) != since {
@@ -931,21 +1188,35 @@ pub(crate) fn watch() {
             stage = n,
             plan_copies = PLAN_COPIES.load(Relaxed),
             plan_bytes = PLAN_BYTES.load(Relaxed),
+            waiting = held::worker_wait().shown(),
             "memory: a harvest has stood at one stage for over 2 s (1 remap lock, 2 spine, 3 sync list, 4 readback list, 5 pre-round, 10+ subscriber; the plan is the last one that reached stage 3)"
         );
     }
     // The instruments' line (2.8b), on this thread once a second.
     // (Never makes the spine: a line with no spine shows no gauges.)
-    // The "both" set's gauges and the windows walk every card tile under the
-    // card lock, then the physical lock (the harvest, the landings and
-    // translation wait on those): only with `VICTORY_INSTR=1`.
+    // The gauges only try the locks they read under (a gauge whose lock is
+    // taken right now shows its last value; the "both" set and the windows
+    // are left off that line): at both stalls of 2.8b this thread's lines
+    // stopped at its first look after the stall, parked on a lock here, and
+    // nothing was said.
+    // The "both" set's gauges and the windows walk every card tile: only
+    // with `VICTORY_INSTR=1`.
+    static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     instr::line(
         || {
-            SPINE.get().map_or_else(instr::Gauges::default, |s| instr::Gauges {
-                cursor: s.dir.cursor(),
-                card_tiles: s.card_tiles(),
-                both: instr::on().then(|| s.both()),
-                ..instr::Gauges::default()
+            SPINE.get().map_or_else(instr::Gauges::default, |s| {
+                if let Some(c) = s.dir.cursor_now() {
+                    LAST[0].store(c, Relaxed);
+                }
+                if let Some(t) = s.card_tiles_now() {
+                    LAST[1].store(t as u64, Relaxed);
+                }
+                instr::Gauges {
+                    cursor: LAST[0].load(Relaxed),
+                    card_tiles: LAST[1].load(Relaxed) as usize,
+                    both: if instr::on() { s.both_now() } else { None },
+                    ..instr::Gauges::default()
+                }
             })
         },
         || SPINE.get().map_or_else(Vec::new, |s| s.card_windows()),
@@ -998,8 +1269,32 @@ fn abandon(readbacks: &[(ReadbackIndex, HarvestEpoch)], taken: &Taken) {
 
 /// One harvest, numbered by the first epoch it serves, into `out`.
 fn harvest_now(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let started = std::time::Instant::now();
+    held::harvest_begins();
+    stage(0);
+    for s in &SPENT {
+        s.store(0, Relaxed);
+    }
     harvest_staged(epoch, out, taken);
     stage(0);
+    // A harvest that took over a second says where the time went (every
+    // batch waits for it): by stage, and its longest single wait.
+    let ms = started.elapsed().as_millis() as u64;
+    if ms > 1000 {
+        let spent: Vec<u64> = SPENT.iter().map(|s| s.load(Relaxed)).collect();
+        tracing::warn!(
+            target: "memory",
+            "memory: harvest {epoch} took {ms} ms: remap lock {} spine {} sync list {} readback list {} subscribers {} | longest wait: {} | readback entries {}",
+            spent[1],
+            spent[2],
+            spent[3],
+            spent[4],
+            spent[5],
+            held::longest_wait(),
+            out.readbacks.len(),
+        );
+    }
 }
 
 fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
@@ -1021,7 +1316,10 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
         let s = spine();
         // No remap while title memory is read.
         stage(1);
-        let _reading = title_memory_reading();
+        let _reading = {
+            let _waiting = held::waiting(held::At::Mapping);
+            title_memory_reading()
+        };
         stage(2);
         let mut os = win::Win::new();
         if let Some(c) = card::card() {
@@ -1040,6 +1338,7 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                 if started.elapsed().as_millis() >= 50 || !c.ring.lock().unwrap_or_else(|e| e.into_inner()).in_flight(taken) {
                     return false;
                 }
+                let _waiting = held::waiting(held::At::RingRoom);
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 true
             });
@@ -1596,8 +1895,33 @@ fn write_title(at: u64, bytes: &[u8]) {
 /// not see a remap half done take it to read.
 static MAPPING: RwLock<()> = RwLock::new(());
 
+/// The mapping lock's writers, for the watch: the thread that holds it to
+/// write (0: none), since when (ms), and how many wait to.
+static MAPPING_BY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAPPING_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAPPING_WANTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The mapping lock in words (no lock taken; `now` in ms).
+fn mapping_shown(now: u64) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let wanted = MAPPING_WANTED.load(Relaxed);
+    match MAPPING_BY.load(Relaxed) {
+        0 => format!("the mapping lock: not held to write, {wanted} remaps waiting"),
+        by => format!(
+            "the mapping lock: held to write by thread {by:#x} for {} ms, {wanted} remaps waiting",
+            now.saturating_sub(MAPPING_SINCE.load(Relaxed))
+        ),
+    }
+}
+
 /// Held while the OS layer changes title mappings ([`title_memory_remapping`]).
 pub struct Remapping(#[allow(dead_code)] RwLockWriteGuard<'static, ()>);
+
+impl Drop for Remapping {
+    fn drop(&mut self) {
+        MAPPING_BY.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 /// Held while reading title memory that must not be remapped meanwhile
 /// ([`title_memory_reading`]).
 pub struct Reading(#[allow(dead_code)] RwLockReadGuard<'static, ()>);
@@ -1631,7 +1955,13 @@ fn protect() -> win::WinProtect {
 
 /// The OS layer is about to change title mappings: until the guard drops.
 pub fn title_memory_remapping() -> Remapping {
-    Remapping(MAPPING.write().unwrap_or_else(|e| e.into_inner()))
+    use std::sync::atomic::Ordering::Relaxed;
+    MAPPING_WANTED.fetch_add(1, Relaxed);
+    let held = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    MAPPING_WANTED.fetch_sub(1, Relaxed);
+    MAPPING_SINCE.store(crate::line::now_ns() / 1_000_000, Relaxed);
+    MAPPING_BY.store(u64::from(held::thread()), Relaxed);
+    Remapping(held)
 }
 
 /// Holds remaps off while the caller reads title memory.

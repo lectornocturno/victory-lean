@@ -32,6 +32,33 @@ fn items() -> std::sync::MutexGuard<'static, Items> {
     ITEMS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What the landing thread is doing (diagnostics, `memory::watch`): 0
+/// waiting for something to land, 1 waiting for the card, 2 a harvest's
+/// `Harvested`, 3 a readback entry, 4 a value or timestamp, 5 a fence set,
+/// 6 after an item's landings (its checks, releases and what it kept); and
+/// since when (ms).
+static DOING: AtomicU64 = AtomicU64::new(0);
+static DOING_SINCE: AtomicU64 = AtomicU64::new(0);
+
+fn doing(what: u64) {
+    DOING_SINCE.store(super::now_ns() / 1_000_000, Ordering::Relaxed);
+    DOING.store(what, Ordering::Relaxed);
+}
+
+/// What the landing thread is doing and for how long, in words (no lock).
+pub(crate) fn doing_now() -> String {
+    let what = match DOING.load(Ordering::Relaxed) {
+        0 => "waiting for something to land",
+        1 => "waiting for the card",
+        2 => "in a harvest's landed",
+        3 => "in a readback entry",
+        4 => "in a value store",
+        5 => "in a fence set",
+        _ => "after an item's landings (checks, releases, drops)",
+    };
+    format!("{what} for {} ms", (super::now_ns() / 1_000_000).saturating_sub(DOING_SINCE.load(Ordering::Relaxed)))
+}
+
 /// Lands `what` once the host fence reaches `value`.
 pub(crate) fn put(value: u64, what: Vec<Landing>) {
     put_keeping(value, what, Vec::new());
@@ -79,7 +106,9 @@ fn serve() {
                         break (key, what);
                     }
                     drop(i);
+                    doing(1);
                     card.wait(key.0);
+                    doing(0);
                     i = items();
                     continue;
                 }
@@ -102,6 +131,7 @@ fn serve() {
             }
             land(l, done);
         }
+        doing(6);
         crate::list::translate::checks::landed(key.0, &landed);
         // A harvest's readback entries go once landed (after the checks).
         for i in once {
@@ -117,11 +147,18 @@ fn serve() {
         };
         LANDED.fetch_max(upto, Ordering::AcqRel);
         super::order::wake();
+        doing(0);
     }
 }
 
 /// Does one landing item; `done` is when the card was seen to finish.
 fn land(l: Landing, done: u64) {
+    doing(match &l {
+        Landing::Harvested(_) => 2,
+        Landing::Readback(..) | Landing::ReadbackOnce(..) => 3,
+        Landing::Value { .. } | Landing::Timestamp { .. } => 4,
+        Landing::FenceSet { .. } => 5,
+    });
     match l {
         Landing::Harvested(epoch) => crate::memory::landed(epoch),
         #[cfg(windows)]
