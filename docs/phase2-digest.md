@@ -1287,3 +1287,49 @@ descriptor sync 4.2 ms, invariants 0.
    `review-compare.txt`.
 4. Descriptor sync 4.1-4.5 ms against < 1 ms; the one-batch-late landing (the row stays); the house proof's card
    times growing ~20x over a run in the proof only (unexplained); the heaps proof's three 20-harvest speed cases.
+
+## 23. Session 2.8c: the card hang (2026-11-30). Cause narrowed to one compute chain, not fixed
+
+Runs and the handover are in `/mnt/M.2/gta6/victory-lean/s28c/` (`HANDOVER.md`). House, headless, `VICTORY_TRANSLATE=1
+VICTORY_ROOT_VIEW_MB=1 VICTORY_COMPARE=1` unless said. M unless said.
+
+**Where the card stops.** The new core sends everything on one host queue, so the oldest batch not done is where the
+card is. A card-stuck report (once the completed value stands 3 s with work waiting) names its recordings, programs
+and calls. In all 5 reports (d1, x1, d2, d4, y1) it is the same title work: a compute-queue list run once a frame,
+WAIT_VALUE64 on a counter whose reference is the frame number, a chain of ~7-12 direct dispatches (1 to ~3,800 groups,
+sizes from the CPU), in one variant an ExecuteIndirect, then WRITE64 of the counter. In d1 and x1 the stuck batch held
+that list's host list and nothing of ours. Xid 109 (context-switch timeout) follows ~10 s later: a dispatch that does
+not finish, not a fault.
+
+**Settled by runs.**
+| Question | Run | Answer |
+|---|---|---|
+| Upload ring wraps over memory in use? | g1n-on1 (old ring, gauges); f1 (new ring) | No: hung at frame 2,175 with the ring 9.4 MB of 64 and 0 wraps; the title uses ~11 KB a frame from frame ~1,300 (wraps near frame 7,500, seen with translation off). f1 never reuses memory in use and hung at 4,642 |
+| Something fills up over time? | gauges, gpu.csv, harvest counts | No: mirror regions 15 (of 65,536), refused 0, room flat, VRAM peak 10.2 of 12.3 GB (same in clean runs), card load flat ~33 % to the stop; hang frames 1,428-5,706 and harvest counts 24k-47k overlap clean runs |
+| Translation off past frame 3,000? | g1n-off1 | Yes: 600 s, 15,009 frames, Xid 0 |
+| Inside a dispatch of the chain, or its barriers / our lists? | d5 (all 12 programs left out by a run-only switch) | A dispatch: 600 s clean, 8,224 frames, the furthest any translation run has gone |
+| One program alone? | d4 (only the last one left out) | No single obvious one: still hung (d3, early ones left out, hung in later ones fed by them) |
+| The chain's left-out ExecuteIndirect? | y1 (compute lists with a left-out indirect run no dispatches) | No: hung at 2,520; the stuck copy of the chain had no ExecuteIndirect |
+| The topology bug (below)? | x1 | No: hung at 1,428 with it fixed |
+
+**Not settled: which dispatch and why.** Each translated loop is capped at 256 iterations per entry (same translator
+as the old core), dispatch sizes are small, so a run past ~10 s needs nested data-bound loops or a lane leaving at the
+loop cap while its group waits at a barrier. What differs from the old core is the chain's inputs (work translation
+leaves out elsewhere, or a value the memory layer lands late). Next: a marker written before and after each dispatch,
+read by the stuck report (one run names the dispatch), then that program's translated loops and inputs.
+
+**Fixed on the way (merged).**
+- Draw topologies: translation tested draws against the pipeline topology TYPES (rectangles 19, quads 32); the console's
+  draw topologies are rectangles 17, line loop 18, quads 19, quad strip 20 (old core `draw.rs`). Every rectangle list
+  went to the host as 0x11 ("Unhandled primitive topology", ~25k log lines a run). Now: rectangles take the rectangle
+  stage; without it they are left out (shortcut, ledger: the CPU expansion reads at close, not at submission); line
+  loops, quads, quad strips and values D3D does not define are left out, counted; mesh dispatches skip the topology.
+- `AllocateUploadX` memory: 16 KiB chunks from write-watched, mirrored 64 MiB arenas, owned by the list's allocator
+  (D3D12) and held by every recording made from it; reused only after the allocator is reset and every batch that sent
+  those recordings has landed. The wrapping arena and the stand-in's are gone (ledger row of `standin.rs` updated).
+- `gauges:` line a second (upload memory, mirror regions and room); the card-stuck report.
+
+**Reviews.** Three fresh reviews (upload ownership; topology and report; the reverted rule): every must-fix and
+should-fix answered in code (allocator ownership, refused arena released, arena made outside the lock, mesh topology,
+no pipeline wait under the landing lock, rectangle expansion off); nits left: first-fit chunk search, a whole chunk
+per small upload, triangle fans sent as D3D's.
