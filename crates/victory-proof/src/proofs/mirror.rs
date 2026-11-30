@@ -59,7 +59,7 @@ fn body(gpu: &Gpu, o: &Options, r: &mut Report) -> R<()> {
 /// The largest reserved buffer among a few sizes, and the size the soak uses.
 fn capacity(gpu: &Gpu, o: &Options, r: &mut Report) -> R<u64> {
     let mut ok = Vec::new();
-    for gib in [4096u64, 1024, 256, 64, 16] {
+    for gib in o.capacity_gib.iter().map(|&g| u64::from(g)) {
         let t = Instant::now();
         let made = gpu.reserved(gib * GIB);
         let ms = t.elapsed().as_secs_f64() * 1e3;
@@ -72,7 +72,11 @@ fn capacity(gpu: &Gpu, o: &Options, r: &mut Report) -> R<u64> {
         }
     }
     let want = u64::from(o.mirror_gib);
-    let size = if ok.contains(&want) { want } else { ok.iter().copied().filter(|&g| g <= want).max().unwrap_or(0) };
+    let size = if ok.contains(&want) || gpu.reserved(want * GIB).is_ok() {
+        want
+    } else {
+        ok.iter().copied().filter(|&g| g <= want).max().unwrap_or(0)
+    };
     r.check(&format!("reserved buffer of {} GiB for the soak", o.mirror_gib), size == want, format!("{size} GiB"));
     if size == 0 {
         return Err("no reserved buffer".into());

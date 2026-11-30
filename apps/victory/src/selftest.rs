@@ -28,6 +28,9 @@ pub struct Selftest {
     /// Read-cost repetitions.
     #[arg(long, default_value_t = 20)]
     reps: u32,
+    /// Mirror: reserved-buffer sizes to try, GiB (above ~896 GiB the driver logs its refusal).
+    #[arg(long, value_delimiter = ',', default_values_t = [256u32, 64, 16])]
+    capacity: Vec<u32>,
 }
 
 pub fn run(a: Selftest) -> Result<()> {
@@ -39,6 +42,7 @@ pub fn run(a: Selftest) -> Result<()> {
         mirror_gib: a.mirror_gib,
         regions: !a.no_regions,
         reps: a.reps,
+        capacity_gib: a.capacity,
     };
     let reports = victory_proof::run(&o);
     println!("== summary");

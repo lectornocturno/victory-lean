@@ -29,6 +29,9 @@ pub struct Options {
     pub regions: bool,
     /// Read-cost repetitions per buffer.
     pub reps: u32,
+    /// Mirror: reserved-buffer sizes to try, GiB. Above the card's address range (about 896 GiB here)
+    /// the driver logs its refusal and a failed free at exit, so the default stays below it.
+    pub capacity_gib: Vec<u32>,
 }
 
 impl Default for Options {
@@ -41,6 +44,7 @@ impl Default for Options {
             mirror_gib: 64,
             regions: true,
             reps: 20,
+            capacity_gib: vec![256, 64, 16],
         }
     }
 }
