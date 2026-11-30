@@ -663,7 +663,7 @@ fn worker() {
 static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Microseconds the idle harvest worker waits before a pre-round
-/// (`VICTORY_HEAP_PRE_US`, default 1000; 0: no pre-rounds). `u64::MAX`: not
+/// (`VICTORY_HEAP_PRE_US`, default 0: no pre-rounds; 1000 was measured, see the ledger). `u64::MAX`: not
 /// read yet. (The wait is a condition variable's: on Windows it is rounded
 /// up to whole milliseconds.)
 static PRE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -672,7 +672,7 @@ fn pre_us() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     match PRE_US.load(Relaxed) {
         u64::MAX => {
-            let us = std::env::var("VICTORY_HEAP_PRE_US").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1000).min(1_000_000);
+            let us = std::env::var("VICTORY_HEAP_PRE_US").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).min(1_000_000);
             // (Kept if the harness set it meanwhile.)
             match PRE_US.compare_exchange(u64::MAX, us, Relaxed, Relaxed) {
                 Ok(_) => us,
