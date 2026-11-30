@@ -639,3 +639,74 @@ the measured sets, and they change `ab5455fc`/`191ecaed`, the two shaders that c
   +16 right but the **table** CBV at +16 wrong: views reached through descriptor tables in DXBC shaders are not safe off
   256 here, only heap-picked ones as our translated shaders take them. Anything of ours that reads a title CBV must go
   through the heap.
+
+## 17. The "last sent" blind spot: in-place for pages both write is refuted; to the PM (2026-11-29)
+
+Session "last sent" (short, memory spine follow-up). Question: can pages written by both the title and the card stay as one in-place copy in PC
+memory (the old core's `inplace.rs`) instead of being mirrored, to close 2.4's same-value-rewrite risk (section 15)?
+**Answer: no, not as proposed (R/I, confirmed by an independent review). Nothing was built in the memory module; the
+blind spot stays open and needs a PM decision before 2.8 calls `card_writes`.**
+
+### Size (M, house only; `s29-cen1`, build `lean-s29cen`, old core, headless 300 s, ~20 fps, first minute skipped)
+New `VICTORY_CENSUS` fields (`crates/victory-gpu/src/census.rs`, diagnostics only): `both_kp_frame`, `both_kp_win`,
+`ever_both_kp`, `ever_both_view_pg`, `ever_both_mb`, `ever_held_mb`.
+
+| 4 KiB pages written by both the title's CPU and the card | House |
+|---|---|
+| within one frame | ~1,170 a frame (window means 1,050-1,590): **~4.8 MB a frame** |
+| distinct within a ~5 s window | ~3,900 (~16 MB); of 6,100 CPU-written and 13,000 card-written 4 KiB pages |
+| view memory (64 KiB only: guard faults) | ~80 blocks a window |
+| collected since the start (what "move once" would gather) | ~16,700 × 4 KiB + ~146 × 64 KiB = **~78 MB, flat after the first minute** |
+| title buffer extents holding at least one such page | **~460 MB** of 1,142 MB of all title buffer extents |
+
+- **Upper bounds (R, found by the review):** the old core's own landing stores of card results go straight into title
+  memory (`land.rs`, ~22-27 MB a frame in this run) and the next write-watch asking reports those pages as CPU writes.
+  So "both" counts our stores too. 2.2's 44-49 % "both" 64 KiB figure has the same flaw. A tight count needs the census
+  to drop pages our own stores touched since the last asking (a lower bound) or the private read trap's title-thread
+  faults. Not done: the verdict below does not rest on the size. Also small: `ever_held_mb` tests view blocks with a 4 KiB
+  width (slightly low).
+- City: no 4 KiB data (needs a PM desk drive). 2.2's 64 KiB counts are ~1.5× the house's (746 against 495 a window) (I).
+
+### Why in-place does not work here (R/I)
+1. **Not at page or tile granularity.** Tile mappings into a heap opened on PC memory removed the device on the
+   software adapter (`inplace.rs` header). That is untested on vkd3d-proton, and it would be a rebind of tiles bound once
+   in any case (section 11, decision 1). So in-place bytes need their own placed buffer (another `MirrorBuffer`). `locate`'s
+   contract (one region, one mirror buffer) then makes the unit a **whole directory region**: an allocation, or a whole
+   page pool for views. That is at least the ~460 MB above (buffer extents; regions are larger, not measured). View memory
+   cannot be in place by title address under Wine at all: a remap leaves the card on the old pages, and pools remap
+   117-664 pages a frame (section 10).
+2. **The move is not exact and needs a card wait.** A page is recognised at the harvest that sees the title's store, after
+   the store. Merging the mirror (card bytes) with title memory (title bytes) needs to know whose byte is whose, which is
+   the same blind spot, once per page. Bringing the card's bytes over needs the in-flight lists to finish (a sync point) or
+   a card-side copy that would overwrite title stores made in between. Every descriptor, root view and resubmitted list made
+   from the old `locate` answer goes stale.
+3. **The card has never written PC memory in place on this stack.** Old-core in-place memory gets 0 MB of card results
+   (section 10; every old-core log reads "0 written by the card"). UAV writes and atomics into imported host memory would
+   need a harness proof first.
+4. **Cost.** V2's lever is the opposite move: the card mostly waits on PC memory, and ~1.07 GB of in-place buffers moved to
+   the card is worth ~2.9 ms. At ~2.8 ms per GB, ≥ 460 MB of hot, card-written buffers in PC memory is ≥ ~1.3 ms of card
+   time (I), against a card budget of ≤ 33 ms that is already expected at 33-34.5.
+
+### Where the blind spot is (R)
+- **View memory is already exact:** `must_read_back` reads card results in page pools back after every batch, and the
+  landing sets "last sent" to them (`landed_bytes`), so a later store of the old value differs and goes up. Fixed readback
+  entries likewise.
+- **Open: card-written, write-watched private memory that is not on the readback list.** It is latent until 2.8 calls
+  `card_writes`.
+
+### Proof (M)
+- Harness `same_value_rewrite` (`crates/victory-proof/src/proofs/spine.rs`): the card writes a counter, a 1 KiB run and a
+  lone dword into a card-written tile, and the title stores back exactly what it held. **`s29-spine1`: FAIL, 8 of 8 rounds
+  read the card's bytes (258 dwords each), as expected on today's spine**; every other spine check PASS, 0 driver lines.
+  The case stays in the suite as the bug's test: a FAIL there alone is not a regression. Native `harvest.rs`
+  `a_same_value_rewrite_reaches_the_mirror` is the same, `#[ignore]` while open.
+
+### For the PM (options, none built)
+- (a) **Read back card-written watched tiles after each batch, as views already are.** Exact by the existing landing
+  mechanism. About +7 MB a frame card → PC at the house (19 − 12 MB, section 10) (I). It brings the views' landing race
+  (a title store during the batch is overwritten), and it is copy-back outside the readback list, so it is the PM's call
+  under mandate item 1.
+- (b) **Send card-written tiles' dirty 4 KiB parts whole (no diff).** Then a same-value store is exact, but a page that
+  both write in one batch loses the card's bytes (2.4's mixed page).
+- (c) Leave it open and add a tight census first (above) if the size matters to the choice.
+- The memory module's outward functions are unchanged by this session (2.5, 2.6).
