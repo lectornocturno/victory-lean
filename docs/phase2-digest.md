@@ -919,6 +919,9 @@ end, no device loss, Xid 0, no stall, `missing_calls 0`, all invariants 0.
   read null. The old core had the same cap and saw slots up to ~720,000 used.
 
 ### For the PM
+**Decided (PM, 2026-11-30): merged with texture views off** (texture slots null views; `VICTORY_TEXTURE_VIEWS=1` turns
+them on) until the texture-view policy below is chosen.
+
 1. **Texture views make every texture's host copy (design question, plan risk 3).** A texture view asks 2.5 for the
    host copy and the slot holds it, so 2.5 cannot let it go: house textures 7.5 GB against 3.6 GB, the harvest
    tracking all of them (its CPU doubled). This is most of the 30 → 22 fps gap. The old core avoided it by making

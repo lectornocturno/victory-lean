@@ -36,6 +36,13 @@ fn view_format(view: u32, t: &HostTexture) -> u32 {
     view
 }
 
+/// Whether texture views are made (`VICTORY_TEXTURE_VIEWS=1`; off by default:
+/// see `make::make`).
+pub(crate) fn views_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TEXTURE_VIEWS").is_ok_and(|v| v == "1"))
+}
+
 /// Makes the texture view `view` at `at`; what the slot keeps, or `None`
 /// (then the caller makes it null).
 pub(crate) fn make(device: &ID3D12Device, view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {

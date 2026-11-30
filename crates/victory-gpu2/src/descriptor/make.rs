@@ -68,8 +68,13 @@ pub(crate) fn make(device: &ID3D12Device, plan: &Plan, view: Option<&View>, at: 
             sampler(device, &crate::sampler::console(&words), at);
             Made::View(None)
         }
+        // shortcut: texture views are off by default (PM, 2026-11-30): made,
+        // each would make and hold its texture's host copy (house: 7.5 GB of
+        // textures against 3.6 GB, digest section 19). `VICTORY_TEXTURE_VIEWS=1`
+        // turns them on until the texture-view policy is decided.
         Plan::Texture { unordered, dimension } => {
-            if let Some(v) = view
+            if super::texture::views_on()
+                && let Some(v) = view
                 && let Some(kept) = super::texture::make(device, v, at)
             {
                 return Made::View(Some(kept));
