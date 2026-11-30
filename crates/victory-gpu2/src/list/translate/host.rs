@@ -21,8 +21,10 @@
 //! - one that reads title memory by address (`SLOT_MEMORY`: the structure
 //!   builder, off) or a root view that is not mirrored;
 //! - `ExecuteIndirect` (session 2.9: indirect argument clamps);
-//! - rectangle lists drawn without the pipeline's rectangle stage, and
-//!   quads (shortcut: session 2.8 P3);
+//! - indexed rectangle lists drawn without the pipeline's rectangle stage
+//!   (direct ones are expanded at translation: [`Recorder::rectangles`]),
+//!   rectangles whose vertices the card writes (refused loudly), and quads
+//!   (shortcut: 2.9);
 //! - copies between buffers and textures (shortcut: 2.9);
 //! - `ExecuteIndirect` and indirect mesh dispatches (shortcut: 2.9).
 
@@ -64,6 +66,8 @@ enum C {
     Unmirrored,
     Indirect,
     Rects,
+    RectsExpanded,
+    RectsCardWritten,
     Quads,
     BufferTextureCopies,
     TargetViews,
@@ -106,13 +110,14 @@ fn line() {
     let v = checks::counts();
     tracing::info!(
         target: "translate",
-        "translate: recordings {} pieces {} draws {} dispatches {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} \
-         unmirrored {} indirect {} rects {} quads {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
+        "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} \
+         unmirrored {} indirect {} rects {} (card-written {}) quads {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
          | failed lists {} | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
         d(C::Recordings),
         d(C::Pieces),
         d(C::Draws),
         d(C::Dispatches),
+        d(C::RectsExpanded),
         d(C::NoPipeline),
         d(C::WrongKind),
         d(C::NoHeap),
@@ -120,6 +125,7 @@ fn line() {
         d(C::Unmirrored),
         d(C::Indirect),
         d(C::Rects),
+        d(C::RectsCardWritten),
         d(C::Quads),
         d(C::BufferTextureCopies),
         d(C::TargetViews),
@@ -807,7 +813,7 @@ impl Recorder {
 
     /// Draw state the draw needs besides the pipeline's: vertex and index
     /// views, topology, targets, viewports and the rest.
-    fn graphics(&mut self, l: &ID3D12GraphicsCommandList, p: &PipelineInfo, indexed: bool) -> bool {
+    fn graphics(&mut self, l: &ID3D12GraphicsCommandList, p: &PipelineInfo, indexed: bool, expanded: bool) -> bool {
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
         let mut n = 0;
         for (slot, view) in views.iter_mut().enumerate() {
@@ -838,12 +844,10 @@ impl Recorder {
             unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
         let topology = match self.t.topology {
-            RECTANGLES if p.rects => 4,
+            RECTANGLES if p.rects || expanded => 4,
             RECTANGLES => {
-                // shortcut: rectangles without the pipeline's rectangle
-                // stage are left out (2.8 P3: expanded at translation).
                 count(C::Rects, 1);
-                once!(pipeline = p.name, "translate: a rectangle list without the rectangle stage is left out (counted)");
+                once!(pipeline = p.name, "translate: an indexed rectangle list without the rectangle stage is left out (counted)");
                 return false;
             }
             QUADS => {
@@ -1151,18 +1155,88 @@ impl Recorder {
     fn draw(&mut self, indexed: bool, w: &[u64]) {
         let word = |i: usize| w.get(i).copied().unwrap_or(0);
         let Some((l, p)) = self.prepare(false, false, None) else { return };
-        if !self.graphics(&l, &p, indexed) {
+        // Rectangles without the pipeline's rectangle stage: expanded here.
+        let expand = !indexed && self.t.topology == RECTANGLES && !p.rects;
+        if !self.graphics(&l, &p, indexed, expand) {
             return;
+        }
+        let (mut n, mut first) = (word(0) as u32, word(2) as u32);
+        if expand {
+            if !self.rectangles(&l, &p, first, n) {
+                return;
+            }
+            (n, first) = (n / 3 * 6, 0);
         }
         // SAFETY: an open list with everything set.
         unsafe {
             if indexed {
-                l.DrawIndexedInstanced(word(0) as u32, word(1) as u32, word(2) as u32, word(3) as i64 as i32, word(4) as u32);
+                l.DrawIndexedInstanced(n, word(1) as u32, first, word(3) as i64 as i32, word(4) as u32);
             } else {
-                l.DrawInstanced(word(0) as u32, word(1) as u32, word(2) as u32, word(3) as u32);
+                l.DrawInstanced(n, word(1) as u32, first, word(3) as u32);
             }
         }
         count(C::Draws, 1);
+    }
+
+    /// Binds vertex buffers holding the rectangles of the `n` vertices from
+    /// `first` on as triangles (`primitive::expand_rects`), expanded now from
+    /// title memory into upload memory (mirrored; it goes up with the
+    /// batch's harvest). Refused, loudly, where a list writes the vertices
+    /// on the card: title memory may not hold the card's bytes yet.
+    fn rectangles(&mut self, l: &ID3D12GraphicsCommandList, p: &PipelineInfo, first: u32, n: u32) -> bool {
+        let rects = u64::from(n / 3);
+        if rects == 0 {
+            return false;
+        }
+        for slot in 0..32u32 {
+            let elements: Vec<(u32, u32)> =
+                p.inputs.iter().filter(|e| e.slot == slot && !e.per_instance).map(|e| (e.offset, e.format)).collect();
+            if elements.is_empty() {
+                continue;
+            }
+            let v = self.t.vertex[slot as usize];
+            let stride = u64::from(v.stride);
+            let from = v.address + u64::from(first) * stride;
+            let bytes = rects * 3 * stride;
+            if v.address == 0 || stride == 0 || u64::from(first) * stride + bytes > u64::from(v.size) {
+                count(C::Rects, 1);
+                once!(slot, "translate: rectangle vertices outside their buffer: the draw is left out");
+                return false;
+            }
+            if crate::memory::card_written(from, bytes) {
+                count(C::RectsCardWritten, 1);
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Relaxed) < 8 {
+                    tracing::error!(
+                        pipeline = p.name,
+                        "translate: rectangle vertices the card writes cannot be expanded on the CPU: the draw is left out (first 8 said, all counted)"
+                    );
+                }
+                return false;
+            }
+            let mut src = vec![0u8; bytes as usize];
+            crate::memory::read_title(from, &mut src);
+            let out = rects * 6 * stride;
+            let Some(at) = crate::memory::allocate_upload(out, 256) else {
+                count(C::Rects, 1);
+                once!("translate: no upload memory for expanded rectangles: the draw is left out");
+                return false;
+            };
+            self.kept.push(Box::new(Upload(at, out)));
+            // SAFETY: upload memory of ours, `out` bytes, written only here.
+            let dst = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, out as usize) };
+            crate::primitive::expand_rects(&src, dst, stride as usize, &elements);
+            let Some((gpu, len)) = self.mirror(at, out) else {
+                count(C::Unmirrored, 1);
+                once!("translate: upload memory is not mirrored: expanded rectangles are left out");
+                return false;
+            };
+            let view = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: gpu, SizeInBytes: len as u32, StrideInBytes: v.stride };
+            // SAFETY: an open list; the view is in the mirror.
+            unsafe { l.IASetVertexBuffers(slot, Some(&[view])) };
+        }
+        count(C::RectsExpanded, 1);
+        true
     }
 
     fn dispatch(&mut self, x: u32, y: u32, z: u32, flags: u32) {
@@ -1177,13 +1251,23 @@ impl Recorder {
 
     fn dispatch_mesh(&mut self, x: u32) {
         let Some((l, p)) = self.prepare(false, true, None) else { return };
-        if !self.graphics(&l, &p, false) {
+        if !self.graphics(&l, &p, false, false) {
             return;
         }
         let Ok(l6) = l.cast::<ID3D12GraphicsCommandList6>() else { return };
         // SAFETY: an open list with everything set (the host takes 65,535).
         unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
         count(C::Draws, 1);
+    }
+}
+
+/// Upload memory of expanded rectangles, given back with the translation
+/// (after the last batch that read it has landed).
+struct Upload(u64, u64);
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        crate::memory::free_upload(self.0, self.1);
     }
 }
 

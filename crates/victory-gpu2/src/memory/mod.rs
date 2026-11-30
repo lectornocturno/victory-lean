@@ -617,10 +617,17 @@ pub fn force(address: u64, len: u64) {
 /// (a UAV, a copy destination, a storing root view): from the next harvest
 /// on, only the bytes the title changes go up there. Its results must be read
 /// back ([`must_read_back`], [`readback::written`]) or "last sent" goes
-/// stale. shortcut: nobody tells it yet (2.8, when lists write through views
-/// and copies).
+/// stale. List translation tells it (`list::translate`): root UAVs, unordered
+/// buffer views in tables, copy destinations (`Card::record_copy`).
 pub fn card_writes(address: u64, len: u64) {
     spine().card_writes(address, len);
+}
+
+/// Whether the card writes any tile of `[address, address + len)` (a list
+/// told [`card_writes`] so). Rectangle vertices expanded on the CPU must not
+/// come from there (the title memory may not hold the card's bytes yet).
+pub fn card_written(address: u64, len: u64) -> bool {
+    spine().card_written(address, len)
 }
 
 /// Whether card results written to `[address, address + len)` must be read

@@ -328,6 +328,18 @@ impl Spine {
         }
     }
 
+    /// Whether a list told [`Self::card_writes`] any tile of `[at, at + len)`.
+    pub fn card_written(&self, at: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let c = self.card.lock().unwrap_or_else(|e| e.into_inner());
+        if c.is_empty() {
+            return false;
+        }
+        (at / TILE..at.saturating_add(len).div_ceil(TILE)).any(|tile| c.contains_key(&(tile * TILE)))
+    }
+
     /// Title memory `[at, at + len)` shows something else, or nothing: the
     /// "last sent" of its tiles goes (taken again at the next harvest, after
     /// the tile goes up whole).

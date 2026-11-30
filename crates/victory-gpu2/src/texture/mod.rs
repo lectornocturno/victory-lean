@@ -128,9 +128,8 @@ mod host {
         /// Card bytes the host gives it (its twins included).
         pub bytes: u64,
         /// The host state it rests in outside lists (uploads, presents and the
-        /// bench move it and put it back). shortcut: lists change the states of
-        /// written textures and nothing keeps this up with them yet: the line's
-        /// stitch (`state::Current`) must keep it from 2.8.
+        /// bench move it and put it back; 2.8's host lists move it from here at
+        /// first use and back here at their end: `list::translate::rest`).
         pub state: AtomicU32,
         pub twin: Option<Twin>,
         pub(crate) key: Key,
