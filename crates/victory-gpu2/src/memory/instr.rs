@@ -9,6 +9,17 @@
 //! sizes `both_*_mb` and the card tiles in view memory `card_view_*`). A
 //! second with nothing counted has no line.
 //!
+//! After the per-source groups: `rb_max_entry_bytes` and
+//! `rb_max_entry_stored_bytes`, the largest single readback entry landed
+//! since the last line and the most one entry stored (gauges).
+//!
+//! **The costly ones are behind `VICTORY_INSTR=1`** ([`on`], off by default):
+//! the gauges that walk every card tile (`both_*`, `card_view_*`,
+//! `card_windows`: left off the line without it), the per-harvest walk of
+//! the readback ranges (`rb_decl_bytes` to `rb_view_alias_bytes`: 0 without
+//! it) and translation's per-draw counts (`decl_root` to `set_table_bytes`,
+//! `set_piece_*`, `store_stages`, `unknown_stages`: 0 without it).
+//!
 //! ```text
 //! memory instr: frames +30 cursor_mb 5120.0 card_tiles 10500 | asks 31 ... | forced_asked: bind_new 0 ... |
 //!   forgot: ... | forced_taken: ... | forced_diffed: ... | card_windows 0:812 3:9688
@@ -57,9 +68,10 @@ pub(crate) enum Src {
     RingFull,
     /// `memory::abandon`: a harvest that panicked or that nobody took.
     Abandon,
-    /// A written range with no readback entry left (`readback::written`).
+    /// (Not used since 2.8b: a written range with no readback entry left is
+    /// carried, not forced. The name stays on the line.)
     NoEntry,
-    /// A written range whose readback copy was not recorded.
+    /// A written range that cannot be read back at all (`narrow::read_back`).
     NotOk,
     /// A recording dropped before its translation finished.
     RecorderDrop,
@@ -198,14 +210,33 @@ pub(crate) enum N {
     RbEntries,
     RbEntryBytes,
     RbLists,
-    /// Written ranges that got no readback (the tiles go up whole and the
-    /// card's results there are lost): no entry left, or no copy recorded.
+    /// Written ranges (pieces) with no readback entry left (carried: they
+    /// are in `rb_carried` too), and those that cannot be read back at all
+    /// (`rb_not_ok`: the tiles go up whole and the card's results there are
+    /// lost).
     RbNoEntry,
     RbNoEntryBytes,
     RbNotOk,
     RbNotOkBytes,
+    /// Written ranges (pieces) not read back by the harvest that took them
+    /// and handed to the next one (`narrow::read_back`): no staging room, no
+    /// entry left (those are in `rb_no_entry` too), or the list not recorded.
+    /// Nothing is forced for them.
+    RbCarried,
+    RbCarriedBytes,
     /// Bytes landings stored into title memory.
     RbStoredBytes,
+    /// Bytes of written entries a landing did **not** store, because only a
+    /// whole store could have taken them (`Spine::land_as`): all of them;
+    /// those on tiles with no "last sent"; those on tiles a later harvest
+    /// sent whole. The card's results there are lost; title memory stays.
+    RbWholeSkippedBytes,
+    RbWholeSkippedNoSentBytes,
+    RbWholeSkippedWholeUndoBytes,
+    /// The card side's always-on guards: copies, scatter pieces and readback
+    /// entries left out because their range would pass the mirror, the ring
+    /// or the staging (must be 0; each one is an error line too).
+    GuardRefused,
     /// `Card::bind_many` with `VICTORY_BIND_FORCE_NEW=1`: tiles bound
     /// already that were not forced again.
     BindAgainSkipped,
@@ -281,7 +312,13 @@ const NAMES: [&str; COUNT] = [
     "rb_no_entry_bytes",
     "rb_not_ok",
     "rb_not_ok_bytes",
+    "rb_carried",
+    "rb_carried_bytes",
     "rb_stored_bytes",
+    "rb_whole_skipped_bytes",
+    "rb_whole_skipped_no_sent_bytes",
+    "rb_whole_skipped_whole_undo_bytes",
+    "guard_refused",
     "bind_again_skipped",
     "decl_root",
     "decl_root_bytes",
@@ -325,13 +362,49 @@ pub(crate) fn readback(c: &super::harvest::ReadbackCounts) {
     add(N::RbViewAliasBytes, c.view_alias);
 }
 
-/// The line's gauges: the mirror cursor, the card tiles, the "both" set and
-/// the card tiles in view memory.
+/// The line's gauges: the mirror cursor, the card tiles, and (only with
+/// [`on`]) the "both" set and the card tiles in view memory.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Gauges {
     pub cursor: u64,
     pub card_tiles: usize,
-    pub both: super::harvest::BothGauges,
+    pub both: Option<super::harvest::BothGauges>,
+    /// The largest single readback entry landed since the last line, and
+    /// the most one entry stored into title memory (bytes).
+    pub max_entry: u64,
+    pub max_entry_stored: u64,
+}
+
+static MAX_ENTRY: AtomicU64 = AtomicU64::new(0);
+static MAX_ENTRY_STORED: AtomicU64 = AtomicU64::new(0);
+
+/// A readback entry of `len` bytes landed and stored `stored` of them (for
+/// `rb_max_entry_bytes` and `rb_max_entry_stored_bytes`: the largest of each
+/// since the last line. A written entry stores only what differs from "last
+/// sent": one that stores most of a large range is worth a look).
+pub(crate) fn landed_entry(len: u64, stored: u64) {
+    MAX_ENTRY.fetch_max(len, Relaxed);
+    MAX_ENTRY_STORED.fetch_max(stored, Relaxed);
+}
+
+/// Whether the costly instruments run (`VICTORY_INSTR=1`; off by default,
+/// read once): the once-a-second gauges that walk every card tile under the
+/// spine's locks (`both_*`, `card_view_*`, `card_windows`), the per-harvest
+/// walk of the readback ranges (`rb_decl_bytes` to `rb_view_alias_bytes`),
+/// and translation's per-draw counts (`decl_root` to `set_table_bytes`,
+/// `set_piece_*`, `store_stages`, `unknown_stages`). Without it those read 0
+/// (the gauges are left off the line) and nothing of them runs: no walk, and
+/// nothing per draw. Every other counter is one add where the work is, per
+/// harvest, per piece or per landing, and stays on.
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_INSTR").is_ok_and(|v| v == "1");
+        if on {
+            tracing::warn!(target: "memory", "memory: VICTORY_INSTR=1: the costly instruments run (card-tile walks once a second and per harvest, per-draw counts in translation)");
+        }
+        on
+    })
 }
 
 static TOTALS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
@@ -340,6 +413,32 @@ static TOTALS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 #[inline]
 pub(crate) fn add(counter: N, n: u64) {
     TOTALS[counter as usize].fetch_add(n, Relaxed);
+}
+
+/// The card time of one landed list of ours from its four timestamps
+/// (before its opening barrier, after it, after the barrier behind its
+/// copies, at its end), in the timestamps' unit: (sync copies, sync drain,
+/// readback copies, readback drain, scatter pass).
+/// - A sync list: copies from stamp 1 to 2, the scatter pass from 2 to 3.
+/// - A readback list: its copies and closing barrier from stamp 1 to 3.
+/// - Either: stamp 0 to 1 is the work sent before the list draining at its
+///   opening barrier, which is not ours ("drain").
+///
+/// Stamps out of order (never written) count nothing.
+pub(crate) fn list_ticks(stamps: [u64; 4], readback: bool) -> [u64; 5] {
+    let [a, b, c, d] = stamps;
+    if !(a <= b && b <= c && c <= d) {
+        return [0; 5];
+    }
+    if readback { [0, 0, d - b, b - a, 0] } else { [c - b, b - a, 0, 0, d - c] }
+}
+
+/// The budget line's `card_ms` of [`list_ticks`]' sums: the card time of all
+/// our own passes (page copies from after the opening barrier, the scatter
+/// pass, readback copies). The drains are in no budget (`sync_drain_ms` and
+/// `readback_drain_ms` are printed beside it).
+pub(crate) fn own_card(sums: &[u64; 5]) -> u64 {
+    sums[0] + sums[2] + sums[4]
 }
 
 /// A plan of more copies than this is said before its sync list is recorded.
@@ -469,18 +568,20 @@ fn shown(now: &Snapshot, before: &Snapshot, new_frames: u64, gauges: &Gauges, wi
             let _ = write!(s, " {} {}", SRC_NAMES[k], now.1[g][k].saturating_sub(before.1[g][k]));
         }
     }
-    let b = &gauges.both;
-    let _ = write!(
-        s,
-        " | both_dirty_ever_mb {:.1} both_changed_ever_mb {:.1} both_dirty_recent_mb {:.1} both_changed_recent_mb {:.1} card_view_tiles {} card_view_alias_tiles {} card_view_alias_card_tiles {}",
-        b.sets[0] as f64 / 1e6,
-        b.sets[1] as f64 / 1e6,
-        b.sets[2] as f64 / 1e6,
-        b.sets[3] as f64 / 1e6,
-        b.view_tiles,
-        b.view_alias_tiles,
-        b.view_alias_card_tiles
-    );
+    let _ = write!(s, " | rb_max_entry_bytes {} rb_max_entry_stored_bytes {}", gauges.max_entry, gauges.max_entry_stored);
+    if let Some(b) = &gauges.both {
+        let _ = write!(
+            s,
+            " | both_dirty_ever_mb {:.1} both_changed_ever_mb {:.1} both_dirty_recent_mb {:.1} both_changed_recent_mb {:.1} card_view_tiles {} card_view_alias_tiles {} card_view_alias_card_tiles {}",
+            b.sets[0] as f64 / 1e6,
+            b.sets[1] as f64 / 1e6,
+            b.sets[2] as f64 / 1e6,
+            b.sets[3] as f64 / 1e6,
+            b.view_tiles,
+            b.view_alias_tiles,
+            b.view_alias_card_tiles
+        );
+    }
     if let Some(w) = windows {
         s.push_str(" | card_windows");
         if w.is_empty() {
@@ -504,7 +605,8 @@ pub(crate) fn windows(mirror_offsets: impl Iterator<Item = u64>) -> Vec<(u64, u6
 }
 
 /// Logs the line (every second, from `memory::watch`). `gauges` gives the
-/// gauges; `card_windows` the windows, asked at most every 5 s.
+/// gauges; `card_windows` the windows, asked at most every 5 s and only
+/// with [`on`] (it walks every card tile).
 pub(crate) fn line(gauges: impl FnOnce() -> Gauges, card_windows: impl FnOnce() -> Vec<(u64, u64)>) {
     static LAST: std::sync::Mutex<Option<(Snapshot, u64, u64)>> = std::sync::Mutex::new(None);
     let now = snapshot();
@@ -513,8 +615,9 @@ pub(crate) fn line(gauges: impl FnOnce() -> Gauges, card_windows: impl FnOnce() 
     let (before, frames_before, ticks) = last.take().unwrap_or((([0; COUNT], [[0; SOURCES]; GROUPS]), frames, 0));
     let moved = now != before;
     // (The gauges walk the card tiles: only for a line that will be shown.)
-    let g = if moved { gauges() } else { Gauges::default() };
-    let w = (ticks % 5 == 4).then(card_windows);
+    let mut g = if moved { gauges() } else { Gauges::default() };
+    (g.max_entry, g.max_entry_stored) = (MAX_ENTRY.swap(0, Relaxed), MAX_ENTRY_STORED.swap(0, Relaxed));
+    let w = (ticks % 5 == 4 && on()).then(card_windows);
     if let Some(l) = shown(&now, &before, frames.saturating_sub(frames_before), &g, w.as_deref()) {
         tracing::info!(target: "memory", "{l}");
     }
@@ -538,6 +641,28 @@ mod tests {
         assert_eq!(SRC_NAMES[Src::Other as usize], "other");
         assert_eq!(SRC_NAMES[Src::BindAgain as usize], "bind_again");
         assert!(SOURCES <= 32, "a source is one bit of a u32");
+    }
+
+    /// Task 3 of 2.8b: `card_ms` is page copies (from after the opening
+    /// barrier), the scatter pass and readback copies; the drains are beside
+    /// it; no list, or a list whose stamps were never written, is 0.
+    #[test]
+    fn card_time_is_our_own_passes_and_nothing_else() {
+        // A sync list: drain 10, copies 30, scatter 5.
+        let sync = list_ticks([100, 110, 140, 145], false);
+        assert_eq!(sync, [30, 10, 0, 0, 5]);
+        // A readback list: drain 7, copies (to its end) 20.
+        let rb = list_ticks([200, 207, 220, 227], true);
+        assert_eq!(rb, [0, 0, 20, 7, 0]);
+        let sums: [u64; 5] = std::array::from_fn(|i| sync[i] + rb[i]);
+        assert_eq!(own_card(&sums), 30 + 5 + 20, "copies + scatter + readback, no drain");
+        assert_eq!((sums[1], sums[3]), (10, 7), "the drains, beside it");
+        // A frame with no lists.
+        assert_eq!(own_card(&[0; 5]), 0);
+        // Stamps never written (zeros) or out of order count nothing.
+        assert_eq!(list_ticks([0; 4], false), [0; 5]);
+        assert_eq!(list_ticks([500, 400, 600, 700], false), [0; 5]);
+        assert_eq!(list_ticks([500, 600, 550, 700], true), [0; 5]);
     }
 
     #[test]
@@ -569,8 +694,17 @@ mod tests {
         now.0[N::Asks as usize] = 7;
         now.1[By::Taken as usize][Src::BindAgain as usize] = 200;
         let mut g = Gauges { cursor: 5 << 30, card_tiles: 12, ..Gauges::default() };
-        g.both.sets = [8_000_000, 4_000_000, 2_000_000, 1_000_000];
-        (g.both.view_tiles, g.both.view_alias_tiles, g.both.view_alias_card_tiles) = (9, 5, 2);
+        // Without the switch: no "both" gauges on the line (not zeros).
+        let l = shown(&now, &zero, 30, &g, None).unwrap();
+        assert!(!l.contains("both_dirty_ever_mb") && !l.contains("card_windows"), "{l}");
+        assert!(l.contains(" rb_carried 0 rb_carried_bytes 0 "), "{l}");
+        g.max_entry = 4096;
+        g.max_entry_stored = 12;
+        let l = shown(&now, &zero, 30, &g, None).unwrap();
+        assert!(l.ends_with("| rb_max_entry_bytes 4096 rb_max_entry_stored_bytes 12"), "{l}");
+        let mut both = super::super::harvest::BothGauges { sets: [8_000_000, 4_000_000, 2_000_000, 1_000_000], ..Default::default() };
+        (both.view_tiles, both.view_alias_tiles, both.view_alias_card_tiles) = (9, 5, 2);
+        g.both = Some(both);
         let l = shown(&now, &zero, 30, &g, Some(&[(0, 3), (4, 9)])).unwrap();
         for name in NAMES {
             assert!(l.contains(&format!(" {name} ")), "{name} missing from {l}");

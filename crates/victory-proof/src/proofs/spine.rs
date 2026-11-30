@@ -55,7 +55,13 @@ pub fn run(gpu: &Gpu, _o: &Options) -> Report {
         card.sync_mode(),
         std::env::var("VICTORY_SCATTER").unwrap_or_else(|_| "(not set)".into())
     ));
-    r.check("mode: the scatter pass runs when VICTORY_SCATTER asks for it", !asked || card.sync_mode() != "copies", card.sync_mode());
+    // (Asked in any spelling: a value the core does not know leaves the pass off, and the proof
+    // must not then pass in copies mode as if it had run.)
+    r.check(
+        "mode: the scatter pass runs when VICTORY_SCATTER asks for it (any value but empty or 0)",
+        !asked || card.sync_mode() != "copies",
+        format!("{} (VICTORY_SCATTER={:?})", card.sync_mode(), std::env::var("VICTORY_SCATTER").unwrap_or_default()),
+    );
     let tests: [(&str, fn(&Gpu, &Program, &Card, &mut Report) -> R<()>); 8] = [
         ("alias", alias),
         ("remap", remap),

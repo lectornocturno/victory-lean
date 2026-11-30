@@ -102,6 +102,9 @@ pub(crate) struct Plan {
     /// The dirty 4 KiB parts of every tile of `runs`, in address order (for
     /// the subscribers that look only at what was written).
     pub parts: Vec<TileParts>,
+    /// Title bytes the plan sends: its copies' lengths and the bytes its
+    /// scatter records carry (their runs' lengths; the records themselves
+    /// take 8 ring bytes a dword, which is not counted). `page_copy_mb`.
     pub bytes: u64,
     /// Tiles looked at; of them diffed against "last sent".
     pub tiles: u64,
@@ -183,6 +186,19 @@ impl Ring {
     /// Takes back a promise that will not be placed.
     pub fn unreserve(&mut self, len: u64) {
         self.reserved -= len;
+    }
+
+    /// Takes back every promise (the start of a harvest: only a harvest
+    /// promises, one at a time, so any promise still there is a dead
+    /// harvest's).
+    pub fn drop_promises(&mut self) {
+        self.reserved = 0;
+    }
+
+    /// Bytes promised and not placed (tests).
+    #[cfg(test)]
+    pub fn promised(&self) -> u64 {
+        self.reserved
     }
 
     /// Places a piece of `len` promised bytes: the offset. (None cannot
@@ -502,6 +518,18 @@ impl Spine {
         self.forced.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(tile / TILE * TILE))
     }
 
+    /// Whether title tile `tile` has a write in flight (tests).
+    #[cfg(test)]
+    pub fn is_in_flight(&self, tile: u64) -> bool {
+        self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).has(tile)
+    }
+
+    /// The "last sent" of card tile `tile`, if it keeps one (tests).
+    #[cfg(test)]
+    pub fn last_sent(&self, tile: u64) -> Option<Vec<u8>> {
+        self.card.lock().unwrap_or_else(|e| e.into_inner()).get(&tile).and_then(|t| t.sent.as_ref().map(|s| s.to_vec()))
+    }
+
     /// A write over `[at, at + len)` is in flight (`true`: from a live
     /// translation or a readback taken; `false`: it went or landed).
     pub fn in_flight(&self, at: u64, len: u64, add: bool) {
@@ -564,6 +592,15 @@ impl Spine {
     /// (a diff would leave the card's bytes in the mirror and a stale "last
     /// sent"). The card's results there are lost; mirror, "last sent" and
     /// title memory agree again.
+    ///
+    /// It destroys every card result on the tiles that has not landed, and
+    /// sends 64 KiB a tile: only for results that are **gone or unknowable**
+    /// (a list that never ran or whose recorder died, an abandoned harvest,
+    /// a range no longer mirrored as one piece; each caller says why). A
+    /// readback that only finds no room now is carried to the next harvest
+    /// (`narrow::read_back`), never resent: at the house that fed on itself
+    /// (0.7-0.8 GB a second refused, ~11,000 tiles a second sent whole, their
+    /// card results overwritten with stale title bytes; run s28b-r4-scatter).
     pub fn resend(&self, at: u64, len: u64, why: Src) {
         self.forget_sent(at, len, why);
         self.force(at, len, why);
@@ -591,16 +628,36 @@ impl Spine {
     /// the title's later store wins). Landings come in the order their
     /// batches were sent (one host queue), and a batch's entries in the order
     /// they were recorded. Memory the spine no longer knows (freed) is
-    /// skipped. shortcut: if a later harvest sent the tile whole (no "last
-    /// sent" before it: a remap), or the tile has no "last sent", the chunk
-    /// is stored whole and "last sent" is left as it is, so the next harvest
-    /// brings the card's bytes back to the mirror; a title store made during
-    /// the batch to other bytes of it is lost.
-    pub fn land(&self, at: u64, bytes: &[u8], after: u64, mut store: impl FnMut(u64, &[u8])) -> u64 {
+    /// skipped.
+    ///
+    /// **A written entry never stores whole** (2.8b, after run r4: a landing
+    /// stored a whole 185 MiB region from a mirror snapshot at least a batch
+    /// old over live title memory, and the title crashed on its own data).
+    /// shortcut: where its tile keeps no "last sent" (never told
+    /// card-written, the first whole send still pending, forgotten, put
+    /// back), or a later harvest sent the tile whole (a remap, a resend),
+    /// there is nothing to tell the card's bytes from stale ones: **nothing
+    /// is stored** for that tile, the bytes are counted ([`Landing`]:
+    /// `no_sent`, `whole_undo`) and the card's results there are lost. Title
+    /// memory stays the truth; the tile goes up whole from it (or just did),
+    /// which is what `resend` says of such tiles.
+    ///
+    /// A **copy destination** ([`Landed::CopyDest`]: the result of a title
+    /// copy into memory no mirrored buffer covers, which exists nowhere but
+    /// in these bytes) is stored whole in those cases, as before: its range
+    /// is the copy's own destination, which the copy overwrites anyway.
+    pub fn land_as(&self, kind: Landed, at: u64, bytes: &[u8], after: u64, mut store: impl FnMut(u64, &[u8])) -> Landing {
+        self.land_traced(kind, at, bytes, after, |a, b, _| store(a, b))
+    }
+
+    /// [`land_as`](Self::land_as); `store` is also told whether the chunk is
+    /// stored whole (else: only what differed from "last sent").
+    pub fn land_traced(&self, kind: Landed, at: u64, bytes: &[u8], after: u64, mut store: impl FnMut(u64, &[u8], bool)) -> Landing {
+        let mut out = Landing::default();
         self.landed_after.fetch_max(after, std::sync::atomic::Ordering::AcqRel);
         let mut c = self.card.lock().unwrap_or_else(|e| e.into_inner());
         let end = at + bytes.len() as u64;
-        let (mut a, mut stored) = (at, 0u64);
+        let mut a = at;
         while a < end {
             let tile = a / TILE * TILE;
             let to = (tile + TILE).min(end);
@@ -615,8 +672,13 @@ impl Spine {
                     undo.retain(|u| u.epoch > after);
                     let sent = &mut sent[off..off + len];
                     if undo.iter().any(|u| u.whole) {
-                        store(a, now);
-                        stored += len as u64;
+                        match kind {
+                            Landed::Written => out.whole_undo += len as u64,
+                            Landed::CopyDest => {
+                                store(a, now, true);
+                                out.stored += len as u64;
+                            }
+                        }
                         a = to;
                         continue;
                     }
@@ -642,21 +704,29 @@ impl Spine {
                                 continue;
                             }
                             let j = (i..y).find(|&k| later[k]).unwrap_or(y);
-                            store(a + i as u64, &now[i..j]);
+                            store(a + i as u64, &now[i..j], false);
                             sent[i..j].copy_from_slice(&now[i..j]);
-                            stored += (j - i) as u64;
+                            out.stored += (j - i) as u64;
                             i = j;
                         }
                     }
                 }
-                _ => {
-                    store(a, now);
-                    stored += len as u64;
-                }
+                _ => match kind {
+                    Landed::Written => out.no_sent += len as u64,
+                    Landed::CopyDest => {
+                        store(a, now, true);
+                        out.stored += len as u64;
+                    }
+                },
             }
             a = to;
         }
-        stored
+        out
+    }
+
+    /// [`land_as`](Self::land_as) for a written entry: the bytes stored.
+    pub fn land(&self, at: u64, bytes: &[u8], after: u64, store: impl FnMut(u64, &[u8])) -> u64 {
+        self.land_as(Landed::Written, at, bytes, after, store).stored
     }
 
     /// Batches sent up to harvest `epoch` have landed (`memory::landed`):
@@ -822,6 +892,9 @@ impl Spine {
         // Tile → dirty parts.
         let mut tiles: BTreeMap<u64, u16> = BTreeMap::new();
         let mut whole_unwatched = 0u64;
+        // (Instruments: tiles taken whole because write watching failed for
+        // them. Nothing says the title wrote them.)
+        let mut unwatched: std::collections::HashSet<u64> = std::collections::HashSet::new();
         // 1. Write-watched regions, their bound (or tracked) runs.
         let mut pages = Vec::new();
         for r in self.dir.live() {
@@ -864,6 +937,7 @@ impl Spine {
                         }
                         whole_unwatched += 1;
                         tiles.insert(t, WHOLE);
+                        unwatched.insert(t);
                     }
                 }
             }
@@ -935,6 +1009,27 @@ impl Spine {
         let scatter_on = self.scatter.load(std::sync::atomic::Ordering::Acquire);
         let mut bufs = self.scatter_bufs.lock().unwrap_or_else(|e| e.into_inner());
         let ScatterBufs { windows, active, long } = &mut *bufs;
+        // Every harvest starts with no record and no ring promise. A harvest
+        // that panicked after committing records (the worker survives it)
+        // would else leave them, and their promised ring room, to be sent
+        // with this one's: two records for one dword in one dispatch, and
+        // the dead one's value could win. (Nothing to do on the normal path:
+        // a harvest empties both when it ends.)
+        {
+            let stale = !active.is_empty() || windows.iter().any(|w| !w.records.is_empty() || !w.tiles.is_empty() || w.reserved != 0);
+            if stale {
+                tracing::error!("harvest: scatter records left by a harvest that did not finish are dropped");
+                for win in windows.iter_mut() {
+                    win.records.clear();
+                    win.tiles.clear();
+                    win.reserved = 0;
+                    win.bytes = 0;
+                }
+                active.clear();
+            }
+            long.clear();
+            ring.lock().unwrap_or_else(|e| e.into_inner()).drop_promises();
+        }
         let mut alloc = |len: u64, plan: &mut Plan, room: &mut dyn FnMut() -> bool| -> Option<u64> {
             loop {
                 if let Some(at) = ring.lock().unwrap_or_else(|e| e.into_inner()).alloc(len) {
@@ -991,7 +1086,16 @@ impl Spine {
                     let mut runs = changed(&scratch, sent, mask);
                     // (Instruments, the "both" set: parts the title dirtied,
                     // parts with a changed byte.)
-                    let by_title = if forced_by.contains_key(&tile) { title_parts.get(&tile).copied().unwrap_or(0) } else { mask };
+                    // A tile taken whole for failed write watching is not
+                    // "dirtied by the title" (it comes whole at every
+                    // harvest, written or not), forced as well or not.
+                    let by_title = if unwatched.contains(&tile) {
+                        0
+                    } else if forced_by.contains_key(&tile) {
+                        title_parts.get(&tile).copied().unwrap_or(0)
+                    } else {
+                        mask
+                    };
                     for (k, d) in both.dirty.iter_mut().enumerate() {
                         if by_title & (1 << k) != 0 {
                             *d = seq;
@@ -1062,6 +1166,10 @@ impl Spine {
                                     memory.bytes(at, len).copy_from_slice(&scratch[a..b]);
                                     plan.copies.push(SyncCopy { ring: at, mirror: mirror + a as u64, len });
                                     plan.bytes += len;
+                                } else {
+                                    // (The bytes sent, not the records' 8 a dword.)
+                                    plan.bytes += (b - a) as u64;
+                                    win.bytes += (b - a) as u64;
                                 }
                             }
                             undo.push(visit);
@@ -1132,7 +1240,6 @@ impl Spine {
                 Some(at) => {
                     memory.bytes(at, bytes).copy_from_slice(super::scatter::as_bytes(&win.records));
                     plan.scatter.push(ScatterPiece { window: w as u64 * super::scatter::WINDOW, ring: at, count: win.records.len() as u32 });
-                    plan.bytes += bytes;
                 }
                 None => {
                     // No room for the window's records after all: every tile
@@ -1147,7 +1254,7 @@ impl Spine {
                         lost += u64::from(gone) * c.len;
                         !gone
                     });
-                    plan.bytes -= lost;
+                    plan.bytes -= lost + win.bytes;
                     let mut card = self.card.lock().unwrap_or_else(|e| e.into_inner());
                     for &(t, _) in &win.tiles {
                         undo_epoch(&mut card, t, epoch);
@@ -1160,6 +1267,7 @@ impl Spine {
             }
             win.records.clear();
             win.tiles.clear();
+            win.bytes = 0;
         }
         drop(bufs);
         if !put_back.is_empty() {
@@ -1208,6 +1316,27 @@ impl Spine {
     }
 }
 
+/// What a landing's bytes are ([`Spine::land_as`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Landed {
+    /// Card results of a declared written range, read back from the mirror:
+    /// stored only where "last sent" tells them from stale bytes.
+    Written,
+    /// The result of a title copy into memory no mirrored buffer covers.
+    CopyDest,
+}
+
+/// What one landing did, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Landing {
+    /// Stored into title memory.
+    pub stored: u64,
+    /// Of a written entry, not stored: on tiles with no "last sent".
+    pub no_sent: u64,
+    /// Of a written entry, not stored: on tiles a later harvest sent whole.
+    pub whole_undo: u64,
+}
+
 /// Undoes what harvest `epoch` changed in the "last sent" of card tile
 /// `tile` (from its undo log), as if the harvest had not visited it.
 fn undo_epoch(card: &mut HashMap<u64, CardTile>, tile: u64, epoch: u64) {
@@ -1242,6 +1371,9 @@ struct WindowBuf {
     records: Vec<super::scatter::Record>,
     /// Ring bytes promised for the records so far.
     reserved: u64,
+    /// Title bytes the records carry (their runs' lengths: what
+    /// [`Plan::bytes`] counts for them).
+    bytes: u64,
     /// The tiles whose records these are (title tile, mirror tile).
     tiles: Vec<(u64, u64)>,
 }
@@ -1342,7 +1474,8 @@ struct CardTile {
 /// Per 4 KiB part of a card tile, the harvest (the spine's count of them,
 /// from 1; 0: never) that last found it **dirty** by the title's hand (write
 /// watching, or a view guard, which reports all 16 parts; a forced tile's
-/// parts do not count unless the title dirtied them too) and that last found
+/// parts do not count unless the title dirtied them too, and a tile taken
+/// whole because write watching failed for it never counts) and that last found
 /// a **changed** byte in it (the diff against "last sent", however the tile
 /// came to the harvest). Kept from the tile's first diff on, through a
 /// dropped "last sent". Counted only (`Spine::both`, `Spine::readback_counts`).
@@ -1494,6 +1627,8 @@ pub(crate) mod tests {
         pub readonly: HashSet<usize>,
         /// Ranges write watching fails for (mapped memory).
         pub unwatchable: Vec<(u64, u64)>,
+        /// A read of this tile panics (a harvest that dies half way).
+        pub panic_read: Option<u64>,
     }
 
     impl FakeOs {
@@ -1531,6 +1666,7 @@ pub(crate) mod tests {
             true
         }
         fn read(&mut self, at: usize, dst: &mut [u8], _checked: bool) -> bool {
+            assert!(self.panic_read != Some(at as u64 / TILE * TILE), "the test's read fault");
             for (i, d) in dst.iter_mut().enumerate() {
                 let a = at as u64 + i as u64;
                 *d = self.mem.get(&(a / TILE * TILE)).map_or(0, |t| t[(a % TILE) as usize]);
@@ -1609,15 +1745,53 @@ pub(crate) mod tests {
     }
 
     /// [`setup`], with the scatter pass's records on or off.
-    fn setup_in(scatter: bool) -> (Spine, FakeOs, Mutex<Ring>, Vec<u8>) {
+    pub(crate) fn setup_in(scatter: bool) -> (Spine, FakeOs, Mutex<Ring>, Vec<u8>) {
         let s = Spine::new(64 * TILE);
         s.set_scatter(scatter);
         (s, FakeOs::default(), Mutex::new(Ring::new(32 * TILE)), vec![0; 32 * TILE as usize])
     }
 
     /// Whether a plan sends nothing, by copy or by record.
-    fn nothing(p: &Plan) -> bool {
+    pub(crate) fn nothing(p: &Plan) -> bool {
         p.copies.is_empty() && p.scatter.is_empty()
+    }
+
+    /// 2.8b review: the worker survives a harvest that panics. One that
+    /// dies after committing a tile's records must leave nothing behind:
+    /// the next harvest sends only its own records (one a dword), and no
+    /// ring room stays promised.
+    #[test]
+    fn a_harvest_that_panics_after_committing_records_leaves_nothing_for_the_next_one() {
+        let (s, mut os, ring, mut mem) = setup_in(true);
+        let mut mirror = vec![0u8; 64 * TILE as usize];
+        let base = 0x100_0000u64;
+        s.dir.add(base, 2 * TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 2);
+        s.card_writes(base, 2 * TILE);
+        let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        apply(&mut mirror, &mem, &p);
+        // The title stores into both tiles; the harvest commits the first
+        // tile's record and dies reading the second.
+        os.write(base + 8, &[1]);
+        os.write(base + TILE + 8, &[2]);
+        os.panic_read = Some(base + TILE);
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.harvest(2, &mut os, &ring, &mut mem, || false)));
+        assert!(died.is_err(), "the harvest died");
+        assert_ne!(ring.lock().unwrap_or_else(|e| e.into_inner()).promised(), 0, "it had promised ring room for its record");
+        os.panic_read = None;
+        // The title stores another value into the same dword.
+        os.write(base + 8, &[3]);
+        let p = s.harvest(3, &mut os, &ring, &mut mem, || false);
+        assert_eq!(ring.lock().unwrap_or_else(|e| e.into_inner()).promised(), 0, "no promise outlives a harvest");
+        // (`records_of` fails on two records for one dword.)
+        let records = records_of(&mem, &p);
+        assert_eq!(records.len(), 1, "only this harvest's record: {records:?}");
+        assert_eq!((records[0].0, records[0].1, records[0].2 & 0xFF), (8, 1, 3), "the dword at 8, its first byte, the new value");
+        assert!(p.copies.is_empty());
+        apply(&mut mirror, &mem, &p);
+        assert_eq!(mirror[8], 3);
+        // And the harvest after it starts clean too.
+        assert!(nothing(&s.harvest(4, &mut os, &ring, &mut mem, || false)));
     }
 
     /// Runs a test with every run a copy, then with short runs as scatter
@@ -1741,6 +1915,52 @@ pub(crate) mod tests {
         assert_eq!(s.both().sets, [3 * PAGE, 2 * PAGE, 0, 0]);
         let n = s.readback_counts(&[(at + PAGE, PAGE)]);
         assert_eq!((n.dirty_within, n.changed_recent, n.changed_ever), ([0, 0, PAGE], 0, PAGE));
+    }
+
+    /// 2.8b review: a card tile taken whole because write watching fails
+    /// for its range comes to every harvest, written or not. It is not
+    /// "dirtied by the title"; a byte that did change still counts as changed.
+    #[test]
+    fn the_both_set_does_not_take_failed_write_watching_for_title_writes() {
+        let (s, mut os, ring, mut mem) = setup();
+        let at = 0x100_0000u64;
+        s.dir.add(at, TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 1);
+        s.card_writes(at, TILE);
+        os.unwatchable.push((at, at + TILE));
+        s.harvest(1, &mut os, &ring, &mut mem, || false);
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert_eq!((p.whole_unwatched, p.diffed), (1, 1), "whole, for want of write watching");
+        assert_eq!(s.both().sets, [0; 4], "nothing says the title wrote it");
+        os.write(at + 5000, &[1]);
+        s.harvest(3, &mut os, &ring, &mut mem, || false);
+        assert_eq!(s.both().sets, [0, PAGE, 0, PAGE], "changed, still not known dirty");
+        // Forced as well: the same.
+        s.force(at, 1, Src::Other);
+        s.harvest(4, &mut os, &ring, &mut mem, || false);
+        assert_eq!(s.both().sets[0], 0);
+    }
+
+    /// 2.8b review: `page_copy_mb` (the plan's bytes) is the title bytes
+    /// sent, in both modes: a record's 8 ring bytes a dword are not counted.
+    #[test]
+    fn a_plan_counts_the_bytes_it_sends_in_both_modes() {
+        for scatter in [false, true] {
+            let (s, mut os, ring, mut mem) = setup_in(scatter);
+            let at = 0x100_0000u64;
+            s.dir.add(at, TILE, RegionKind::Watched).unwrap();
+            s.dir.bind_mark(0, 1);
+            s.card_writes(at, TILE);
+            s.harvest(1, &mut os, &ring, &mut mem, || false);
+            // A 1-byte run, a 9-byte run over three dwords, a 300-byte run.
+            os.write(at + 3, &[1]);
+            os.write(at + 4096 + 2, &[2; 9]);
+            os.write(at + 8192, &[3; 300]);
+            let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+            assert_eq!(p.bytes, 1 + 9 + 300, "scatter {scatter}");
+            assert_eq!((p.copies.len(), p.records()), if scatter { (1, 4) } else { (3, 0) });
+            assert_eq!(p.counts.card_copy_bytes, p.bytes);
+        }
     }
 
     /// 2.8b: card tiles in view memory, those with bound aliases, and a view
@@ -2063,8 +2283,10 @@ pub(crate) mod tests {
         assert_eq!(s.land(0x900_0000, &[1; 8], 0, |_, _| panic!("stored into memory nobody knows")), 0);
     }
 
+    /// (Until 2.8b this was `a_landing_after_a_whole_resend_stores_whole`,
+    /// for every entry. The copy-destination half: unchanged.)
     #[test]
-    fn a_landing_after_a_whole_resend_stores_whole() {
+    fn a_copy_destination_landing_after_a_whole_resend_stores_whole() {
         let (s, mut os, ring, mut mem) = setup();
         s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
         s.dir.bind_mark(0, 1);
@@ -2072,17 +2294,82 @@ pub(crate) mod tests {
         s.harvest(1, &mut os, &ring, &mut mem, || false);
         s.forget_sent(0x100_0000, TILE, Src::Other);
         s.harvest(2, &mut os, &ring, &mut mem, || false);
-        assert_eq!(s.land(0x100_0000, &[0; 16], 1, |_, _| {}), 16, "the limit: whole");
+        let n = s.land_as(Landed::CopyDest, 0x100_0000, &[0; 16], 1, |_, _| {});
+        assert_eq!(n, Landing { stored: 16, no_sent: 0, whole_undo: 0 }, "the limit: whole");
     }
 
+    /// The written-entry half (2.8b, re-pointed; for the PM to confirm): a
+    /// later harvest sent the tile whole, so nothing tells the card's bytes
+    /// from stale ones. Nothing is stored, the bytes are counted, and what
+    /// the title wrote meanwhile is kept.
     #[test]
-    fn a_landing_where_no_last_sent_is_kept_stores_everything() {
+    fn a_written_landing_after_a_whole_resend_stores_nothing() {
+        let (s, mut os, ring, mut mem) = setup();
+        let mut mirror = vec![0u8; 64 * TILE as usize];
+        s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 1);
+        s.card_writes(0x100_0000, TILE);
+        let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        apply(&mut mirror, &mem, &p);
+        // A batch's results, read back before the tile is forgotten and resent.
+        mirror[4] = 9;
+        let back = mirror[..16].to_vec();
+        s.forget_sent(0x100_0000, TILE, Src::Other);
+        os.write(0x100_0000 + 8, &[7; 4]);
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        apply(&mut mirror, &mem, &p);
+        let n = s.land_as(Landed::Written, 0x100_0000, &back, 1, |_, _| panic!("a written entry stored whole"));
+        assert_eq!(n, Landing { stored: 0, no_sent: 0, whole_undo: 16 }, "nothing stored, counted");
+        assert_eq!(os.mem[&0x100_0000][8..12], [7; 4], "the title's store meanwhile is kept");
+        assert_eq!(mirror[..TILE as usize], os.mem[&0x100_0000][..], "title memory is the truth, and the mirror has it");
+        assert!(nothing(&s.harvest(3, &mut os, &ring, &mut mem, || false)));
+    }
+
+    /// (Until 2.8b this was
+    /// `a_landing_where_no_last_sent_is_kept_stores_everything`, for every
+    /// entry. The copy-destination half: unchanged.)
+    #[test]
+    fn a_copy_destination_landing_where_no_last_sent_is_kept_stores_everything() {
         let s = Spine::new(64 * TILE);
         s.dir.add(0x100_0000, 2 * TILE, RegionKind::Watched).unwrap();
         let mut got = Vec::new();
-        let n = s.land(0x100_0000 + TILE - 8, &[1; 16], 0, |a, b| got.push((a, b.len())));
-        assert_eq!(n, 16);
+        let n = s.land_as(Landed::CopyDest, 0x100_0000 + TILE - 8, &[1; 16], 0, |a, b| got.push((a, b.len())));
+        assert_eq!(n, Landing { stored: 16, no_sent: 0, whole_undo: 0 });
         assert_eq!(got, vec![(0x100_0000 + TILE - 8, 8), (0x100_0000 + TILE, 8)], "split at the tile");
+    }
+
+    /// The written-entry half (2.8b, re-pointed; for the PM to confirm): no
+    /// "last sent" on the tile (never told card-written; told, with its first
+    /// whole send still to come; forgotten). Nothing is stored, the bytes
+    /// are counted, the title's bytes stay, and the tile goes up from them.
+    #[test]
+    fn a_written_landing_where_no_last_sent_is_kept_stores_nothing() {
+        // Never told card-written.
+        let s = Spine::new(64 * TILE);
+        s.dir.add(0x100_0000, 2 * TILE, RegionKind::Watched).unwrap();
+        let n = s.land_as(Landed::Written, 0x100_0000 + TILE - 8, &[1; 16], 0, |_, _| panic!("a written entry stored whole"));
+        assert_eq!(n, Landing { stored: 0, no_sent: 16, whole_undo: 0 });
+        // A card tile whose "last sent" was dropped (a refused readback did
+        // this to ~10,000 tiles a second in run r4), with a title store made
+        // since the snapshot.
+        let (s, mut os, ring, mut mem) = setup();
+        let mut mirror = vec![0u8; 64 * TILE as usize];
+        s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 1);
+        s.card_writes(0x100_0000, TILE);
+        let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        apply(&mut mirror, &mem, &p);
+        mirror[4] = 9;
+        let back = mirror[..TILE as usize].to_vec();
+        os.write(0x100_0000 + 8, &[7; 4]);
+        s.forget_sent(0x100_0000, TILE, Src::Other);
+        let n = s.land_as(Landed::Written, 0x100_0000, &back, 1, |_, _| panic!("a written entry stored whole"));
+        assert_eq!(n, Landing { stored: 0, no_sent: TILE, whole_undo: 0 }, "nothing stored, counted");
+        assert_eq!(os.mem[&0x100_0000][8..12], [7; 4], "the title's store is not rolled back");
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert_eq!(p.counts.card_first, 1, "the tile goes up whole from title memory");
+        apply(&mut mirror, &mem, &p);
+        assert_eq!(mirror[..TILE as usize], os.mem[&0x100_0000][..]);
     }
 
     #[test]
@@ -2238,6 +2525,8 @@ pub(crate) mod tests {
     /// the mirror with its translation gone already).
     #[test]
     fn a_handed_range_not_yet_taken_keeps_exact_runs() {
+        // (The hand-over is one for the process: one test at a time on it.)
+        let _alone = super::super::narrow::HAND_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let (s, mut os, ring, mut mem) = setup();
         let tile = 0x300_0000u64;
         s.dir.add(tile, TILE, RegionKind::Watched).unwrap();

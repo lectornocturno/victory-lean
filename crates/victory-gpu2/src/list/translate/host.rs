@@ -77,6 +77,12 @@ enum C {
     Written,
     WrittenBytes,
     TableUavs,
+    /// A view whose mirror range would pass the mirror: left out (guard).
+    Outside,
+    /// Draws and dispatches prepared with a one-slot fallback heap bound.
+    FallbackHeap,
+    /// Draws made with a topology value the host does not know (not changed).
+    UnknownTopology,
     Failed,
 }
 const COUNTERS: usize = C::Failed as usize + 1;
@@ -115,7 +121,7 @@ fn line() {
         target: "translate",
         "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} \
          unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
-         | failed lists {} panics {} | readbacks sent alone {} | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
+         | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} | readbacks sent alone {} | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
         d(C::Recordings),
         d(C::Pieces),
         d(C::Draws),
@@ -139,6 +145,9 @@ fn line() {
         d(C::TableUavs),
         d(C::Failed),
         c[C::Panics as usize],
+        d(C::Outside),
+        d(C::FallbackHeap),
+        d(C::UnknownTopology),
         crate::line::order::ALONE.load(Relaxed),
         v[0],
         v[1],
@@ -464,6 +473,10 @@ pub(crate) struct Recorder {
     pending_how: Vec<(bool, bool)>,
     pending_stages: (u64, u64),
     written_by_set: Ranges,
+    /// Whether those instruments run (`VICTORY_INSTR=1`, read when the
+    /// recorder is made). Off: nothing of them is done per draw (no vector,
+    /// no write-set lookup, no shared counter).
+    instr: bool,
     /// Ranges told to `card_writes` (by draws, and by card-route copies of
     /// the open piece): forced up whole if their readback never lands.
     told: Vec<(u64, u64)>,
@@ -501,6 +514,7 @@ impl Recorder {
             pending_how: Vec::new(),
             pending_stages: (0, 0),
             written_by_set: Ranges::default(),
+            instr: crate::memory::instr::on(),
             told: Vec::new(),
             copied: Vec::new(),
             finished: false,
@@ -620,6 +634,14 @@ impl Recorder {
         let len = want.min(crate::memory::region_rest(address)?);
         let r = crate::memory::locate(address, len)
             .or_else(|| crate::memory::make_resident(address, len).then(|| crate::memory::locate(address, len)).flatten())?;
+        // Guard (always on): a view that would pass the mirror is never
+        // handed to the host (every root CBV, SRV and UAV, vertex and index
+        // view comes through here). Left out as unmirrored, and counted.
+        if !crate::memory::inside(r.offset, r.len, crate::memory::mirror_capacity()) {
+            count(C::Outside, 1);
+            once!(offset = r.offset, len = r.len, "translate: a view outside the mirror is refused (guard; counted as outside)");
+            return None;
+        }
         Some((card.address(r.offset), r.len))
     }
 
@@ -628,35 +650,47 @@ impl Recorder {
     /// write set holds the view (both counted only).
     fn writes(&mut self, address: u64, len: u64, table: bool, in_set: bool) {
         self.pending.push((address, len));
-        self.pending_how.push((table, in_set));
+        if self.instr {
+            self.pending_how.push((table, in_set));
+        }
     }
 
     /// The draw or dispatch just prepared is recorded: what it writes is
     /// told to the spine and read back at the end of the piece. (A draw left
     /// out after its writes were found tells nothing.)
     fn commit(&mut self) {
-        use crate::memory::instr::{N, add};
-        let how = std::mem::take(&mut self.pending_how);
-        for (k, (address, len)) in std::mem::take(&mut self.pending).into_iter().enumerate() {
+        // (The vectors keep their room: no allocation a draw.)
+        let mut pending = std::mem::take(&mut self.pending);
+        for (k, (address, len)) in pending.drain(..).enumerate() {
             crate::memory::card_writes(address, len);
             crate::memory::writes_alive(address, len, true);
             self.told.push((address, len));
             self.written.add(address, len);
-            // (Counted: today's rule, and the write-set rule beside it.)
-            let (table, in_set) = how.get(k).copied().unwrap_or((false, true));
-            let (n, bytes, set_n, set_bytes) =
-                if table { (N::DeclTable, N::DeclTableBytes, N::SetTable, N::SetTableBytes) } else { (N::DeclRoot, N::DeclRootBytes, N::SetRoot, N::SetRootBytes) };
-            add(n, 1);
-            add(bytes, len);
-            if in_set {
-                add(set_n, 1);
-                add(set_bytes, len);
-                self.written_by_set.add(address, len);
+            if self.instr {
+                // (Counted: today's rule, and the write-set rule beside it.)
+                use crate::memory::instr::{N, add};
+                let (table, in_set) = self.pending_how.get(k).copied().unwrap_or((false, true));
+                let (n, bytes, set_n, set_bytes) =
+                    if table { (N::DeclTable, N::DeclTableBytes, N::SetTable, N::SetTableBytes) } else { (N::DeclRoot, N::DeclRootBytes, N::SetRoot, N::SetRootBytes) };
+                add(n, 1);
+                add(bytes, len);
+                if in_set {
+                    add(set_n, 1);
+                    add(set_bytes, len);
+                    self.written_by_set.add(address, len);
+                }
             }
         }
-        let (stores, unknown) = std::mem::take(&mut self.pending_stages);
-        add(N::StoreStages, stores);
-        add(N::UnknownStages, unknown);
+        self.pending = pending;
+        if self.instr {
+            use crate::memory::instr::{N, add};
+            self.pending_how.clear();
+            let (stores, unknown) = std::mem::take(&mut self.pending_stages);
+            if stores != 0 {
+                add(N::StoreStages, stores);
+                add(N::UnknownStages, unknown);
+            }
+        }
     }
 
     // ------------------------------------------------------------ binding
@@ -709,6 +743,11 @@ impl Recorder {
             }
         }
         // A one-slot heap only where the title set none of that kind.
+        // (Counted: its one slot is as the runtime makes it, so a shader
+        // that indexes it reads an unwritten descriptor.)
+        if view_heap.is_none() || sampler_heap.is_none() {
+            count(C::FallbackHeap, 1);
+        }
         let view_heap = view_heap.or_else(|| fallback(false));
         let sampler_heap = sampler_heap.or_else(|| fallback(true));
         let (false, Some(view_heap), Some(sampler_heap)) = (missing, view_heap, sampler_heap) else {
@@ -759,7 +798,7 @@ impl Recorder {
         for stage in &p.stages {
             let tr = stage.translated();
             let stores = tr.stores;
-            if stores {
+            if stores && self.instr {
                 self.pending_stages.0 += 1;
                 self.pending_stages.1 += u64::from(tr.writes.unknown);
             }
@@ -838,7 +877,8 @@ impl Recorder {
                     return None;
                 };
                 if stores {
-                    self.writes(at, len.min(root_write_cap()), false, tr.writes.root(slot));
+                    let in_set = self.instr && tr.writes.root(slot);
+                    self.writes(at, len.min(root_write_cap()), false, in_set);
                 }
                 // SAFETY: an open list; the mirror lives as long as the process.
                 unsafe {
@@ -862,7 +902,8 @@ impl Recorder {
                             && let Some(r) = crate::memory::locate_clipped(address, bytes)
                         {
                             count(C::TableUavs, 1);
-                            self.writes(address, r.len, true, tr.writes.table(group.slot, u.table_offset_dwords));
+                            let in_set = self.instr && tr.writes.table(group.slot, u.table_offset_dwords);
+                            self.writes(address, r.len, true, in_set);
                         }
                     }
                 }
@@ -961,7 +1002,15 @@ impl Recorder {
             }
             // Not set (D3D12's default is undefined): triangles.
             u32::MAX => 4,
-            t => t,
+            t => {
+                // (Counted, not changed: a value that is no D3D primitive
+                // topology: points to fans, the adjacency ones, patches.)
+                if !matches!(t, 1..=6 | 10..=13 | 33..=64) {
+                    count(C::UnknownTopology, 1);
+                    once!(topology = t, "translate: a draw with a topology the host does not know (counted, sent as it is)");
+                }
+                t
+            }
         };
         if self.set.topology != Some(topology) {
             // SAFETY: an open list.
@@ -1134,8 +1183,10 @@ impl Recorder {
                     // (Card: the copy told the spine and recorded its own
                     // readback; its entry covers the destination.)
                     crate::memory::card::CopyRoute::Card(i) => {
-                        crate::memory::instr::add(crate::memory::instr::N::DeclCopy, 1);
-                        crate::memory::instr::add(crate::memory::instr::N::DeclCopyBytes, len);
+                        if self.instr {
+                            crate::memory::instr::add(crate::memory::instr::N::DeclCopy, 1);
+                            crate::memory::instr::add(crate::memory::instr::N::DeclCopyBytes, len);
+                        }
                         crate::memory::writes_alive(dst, len, true);
                         self.told.push((dst, len));
                         self.copied.push((dst, len));
@@ -1438,6 +1489,10 @@ impl Drop for Recorder {
             crate::memory::readback::release(i);
         }
         for &(address, len) in self.told.iter().chain(&self.copied) {
+            // resend: the recorder died half way (a panic). Which of its
+            // pieces were sent, and whether their ranges reached the
+            // hand-over for a readback, is not known here: the card may have
+            // written these ranges with nothing to read them back.
             crate::memory::resend_from(crate::memory::instr::Src::RecorderDrop, address, len);
         }
         for &(address, len) in &self.told {
@@ -1688,20 +1743,25 @@ impl Sink for Recorder {
         let copied = std::mem::take(&mut self.copied);
         for &(a, len) in &copied {
             self.written.add(a, len);
-            self.written_by_set.add(a, len);
+            if self.instr {
+                self.written_by_set.add(a, len);
+            }
         }
         let written = self.written.take();
         count(C::Written, written.len() as u64);
         count(C::WrittenBytes, written.iter().map(|w| w.1).sum());
         {
-            // Instruments (2.8b): what the piece declares, and what it would
-            // by the programs' write sets alone (counted, not declared).
+            // Instruments (2.8b), once a piece: what the piece declares, and
+            // (only with `VICTORY_INSTR=1`: it is gathered per draw) what it
+            // would by the programs' write sets alone (counted, not declared).
             use crate::memory::instr::{N, add};
-            let by_set = self.written_by_set.take();
             add(N::DeclPieceRanges, written.len() as u64);
             add(N::DeclPieceBytes, written.iter().map(|w| w.1).sum());
-            add(N::SetPieceRanges, by_set.len() as u64);
-            add(N::SetPieceBytes, by_set.iter().map(|w| w.1).sum());
+            if self.instr {
+                let by_set = self.written_by_set.take();
+                add(N::SetPieceRanges, by_set.len() as u64);
+                add(N::SetPieceBytes, by_set.iter().map(|w| w.1).sum());
+            }
         }
         let Some(o) = self.open.take() else {
             // Nothing was recorded: nothing written, nothing to read back
@@ -1723,6 +1783,12 @@ impl Sink for Recorder {
                 // what it would have written goes up whole again.
                 self.piece.clear();
                 for &(address, len) in &written {
+                    // resend: the piece's list never runs and hands no range
+                    // over (`written` is returned empty), but its ranges were
+                    // told card-written, and its card-route copies made
+                    // readback entries that are dropped above: no readback
+                    // will come for them. Whole, so that mirror, "last sent"
+                    // and title memory agree again.
                     crate::memory::resend_from(crate::memory::instr::Src::ListFailed, address, len);
                 }
                 self.set = Set::default();

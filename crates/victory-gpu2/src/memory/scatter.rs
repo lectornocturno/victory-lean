@@ -439,10 +439,14 @@ void main(uint3 id : SV_DispatchThreadID) {
             let (pipeline, table, address) = match target {
                 Target::Window(base) => {
                     let w = window(base);
-                    // Made once, before the first list that uses it is closed
-                    // (two threads at once write the same bytes).
-                    if !self.windows[w as usize].swap(true, Ordering::AcqRel) {
+                    // Made before the first list that uses it is closed. The
+                    // flag is set only after the view is written: a second
+                    // recorder at the same moment writes it too (the same
+                    // bytes) rather than go on with a slot the first has
+                    // not written yet.
+                    if !self.windows[w as usize].load(Ordering::Acquire) {
                         self.make(w, base, WINDOW.min(self.capacity - base));
+                        self.windows[w as usize].store(true, Ordering::Release);
                     }
                     (&self.table, Some(slot(w)), 0)
                 }
