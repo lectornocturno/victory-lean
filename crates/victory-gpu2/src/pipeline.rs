@@ -164,7 +164,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
 /// 2.8e (diagnostics builds): `VICTORY_DUMP_COMPUTE=<folder>` writes each
 /// compute container the title passes to `<folder>/<hash>.bin` (to read a
-/// program offline; the folder is local run output, never committed).
+/// program offline; the folder is local run output under
+/// `/mnt/M.2/gta6/victory-lean/`, never inside the repository or committed).
 #[cfg(feature = "diagnostics")]
 fn dump(stage: &str, hash: &str, bytes: &[u8]) {
     static TO: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
