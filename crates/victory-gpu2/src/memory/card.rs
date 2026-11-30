@@ -491,11 +491,21 @@ impl Card {
                     return Err("readback staging full".into());
                 }
                 spine.card_writes(dst, len);
-                before_copy(list, &self.mirror)?;
-                // SAFETY: ranges inside the mirror (located).
-                unsafe { list.CopyBufferRegion(&self.mirror, dm, &self.mirror, sm, len) };
-                after_copy(list, &self.mirror)?;
-                self.record_readback(list, index)?;
+                let recorded = (|| {
+                    before_copy(list, &self.mirror)?;
+                    // SAFETY: ranges inside the mirror (located).
+                    unsafe { list.CopyBufferRegion(&self.mirror, dm, &self.mirror, sm, len) };
+                    after_copy(list, &self.mirror)?;
+                    self.record_readback(list, index)
+                })();
+                if let Err(e) = recorded {
+                    // Nothing of this copy reaches the card in a usable list:
+                    // the entry goes, and the destination is not left marked
+                    // card-written with no readback ("last sent" taken again).
+                    super::readback::release(index);
+                    spine.forget_sent(dst, len);
+                    return Err(e);
+                }
                 Ok(CopyRoute::Card(index))
             }
             (None, Some((sm, _))) => {
