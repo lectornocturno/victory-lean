@@ -27,9 +27,10 @@
 //! barriers by count; changing the count only on ways every thread takes changes it the same for
 //! every wave, so whatever matching held before still holds.
 //!
-//! [`loop_blocks`] finds the IR blocks that can run more than once (they sit on a cycle), for
-//! the exchanges between the halves: an exchange that runs once can use dwords of its own and
-//! needs no barrier after its reads (nothing writes those dwords again).
+//! Not done here: leaving out the second barrier of an exchange between the halves
+//! (`exchange_halves` in lower.rs) where the exchange runs once, with dwords of its own. Tried
+//! on capture C (2026-11-29): no measurable card time, and the replay's picture changed
+//! repeatably in the same places, for a reason not found.
 
 use std::collections::{HashMap, HashSet};
 
