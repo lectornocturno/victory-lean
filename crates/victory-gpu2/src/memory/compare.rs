@@ -474,6 +474,130 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 }
 "#;
 
+    /// The head every variant of the shader shares.
+    const HEAD: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), DescriptorTable(UAV(u0)), DescriptorTable(UAV(u1, numDescriptors=2))"
+cbuffer Part : register(b0) { uint count; uint width; uint cap; uint data; };
+ByteAddressBuffer entries : register(t0);
+RWByteAddressBuffer window : register(u0);
+RWByteAddressBuffer twin : register(u1);
+RWByteAddressBuffer found : register(u2);
+"#;
+
+    /// Variant 4: as [`SOURCE`], but `R`'s block is read first (16 loads),
+    /// then the mirror's in a loop of its own.
+    const SPLIT: &str = r#"
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
+    uint e = gid.y * width + gid.x;
+    if (e >= count) return;
+    uint base = entries.Load(e * 16u);
+    uint slot = entries.Load(e * 16u + 4u);
+    uint span = entries.Load(e * 16u + 8u);
+    uint id = entries.Load(e * 16u + 12u);
+    uint block = tid.x;
+    if (block < (span & 0xFFFFu) || block >= (span >> 16)) return;
+    uint m = (base << 2) + (block << 8);
+    uint r = (slot << 16) + (block << 8);
+    uint4 a[16];
+    uint4 v[16];
+    uint k;
+    for (k = 0u; k < 16u; k++) a[k] = twin.Load4(r + k * 16u);
+    uint4 acc = uint4(0u, 0u, 0u, 0u);
+    for (k = 0u; k < 16u; k++) {
+        v[k] = window.Load4(m + k * 16u);
+        acc |= v[k] ^ a[k];
+    }
+    if (!any(acc != uint4(0u, 0u, 0u, 0u))) return;
+    uint n;
+    found.InterlockedAdd(0u, 1u, n);
+    if (n >= cap) return;
+    found.Store(16u + n * 8u, id);
+    found.Store(20u + n * 8u, block);
+    uint d = data + (n << 8);
+    for (k = 0u; k < 16u; k++) {
+        found.Store4(d + k * 16u, v[k]);
+        twin.Store4(r + k * 16u, v[k]);
+    }
+}
+"#;
+
+    /// Variants 1 to 3: `GROUP_THREADS` threads a group, each over
+    /// `THREAD_BLOCKS` blocks of the tile (their product is 256), in a loop. A block's 64 dwords are compared
+    /// with no branch (the XORs of mirror and `R` OR-ed together, tested
+    /// once) and nothing is kept: a block that differs is read from the
+    /// mirror again for the out buffer and for `R` (nothing writes the
+    /// mirror while the compare's list runs, so it reads the same bytes).
+    const LOOPED: &str = r#"
+[RootSignature(RS)]
+[numthreads(GROUP_THREADS, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
+    uint e = gid.y * width + gid.x;
+    if (e >= count) return;
+    uint base = entries.Load(e * 16u);
+    uint slot = entries.Load(e * 16u + 4u);
+    uint span = entries.Load(e * 16u + 8u);
+    uint id = entries.Load(e * 16u + 12u);
+    uint from = span & 0xFFFFu;
+    uint to = span >> 16;
+    uint j;
+    [loop] for (j = 0u; j < THREAD_BLOCKS; j++) {
+        uint block = tid.x * THREAD_BLOCKS + j;
+        if (block >= from && block < to) {
+            uint m = (base << 2) + (block << 8);
+            uint r = (slot << 16) + (block << 8);
+            uint4 acc = uint4(0u, 0u, 0u, 0u);
+            uint k;
+            for (k = 0u; k < 16u; k++) {
+                acc |= window.Load4(m + k * 16u) ^ twin.Load4(r + k * 16u);
+            }
+            if (any(acc != uint4(0u, 0u, 0u, 0u))) {
+                uint n;
+                found.InterlockedAdd(0u, 1u, n);
+                if (n < cap) {
+                    found.Store(16u + n * 8u, id);
+                    found.Store(20u + n * 8u, block);
+                    uint d = data + (n << 8);
+                    for (k = 0u; k < 16u; k++) {
+                        uint4 v = window.Load4(m + k * 16u);
+                        found.Store4(d + k * 16u, v);
+                        twin.Store4(r + k * 16u, v);
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+
+    /// The shader's variants ([`Pass::set_variant`]), by number. All give
+    /// the same out buffer and the same `R`; they differ in what a thread
+    /// reads and keeps.
+    const VARIANTS: [&str; 5] = [
+        "0: a block a thread (256 threads a group), four-dword loads, the mirror's 64 dwords kept for the out buffer",
+        "1: a block a thread (256), XORs OR-ed with no branch, nothing kept: a differing block is read again",
+        "2: 1 KiB a thread (64 threads, 4 blocks each in a loop), XORs OR-ed, a differing block read again",
+        "3: 4 KiB a thread (16 threads, 16 blocks each in a loop), XORs OR-ed, a differing block read again",
+        "4: a block a thread (256), R's block read first, then the mirror's in its own loop, both kept",
+    ];
+
+    fn source(variant: usize) -> String {
+        match variant {
+            0 => SOURCE.to_string(),
+            1 => format!("#define GROUP_THREADS 256\n#define THREAD_BLOCKS 1u\n{HEAD}{LOOPED}"),
+            2 => format!("#define GROUP_THREADS 64\n#define THREAD_BLOCKS 4u\n{HEAD}{LOOPED}"),
+            3 => format!("#define GROUP_THREADS 16\n#define THREAD_BLOCKS 16u\n{HEAD}{LOOPED}"),
+            _ => format!("{HEAD}{SPLIT}"),
+        }
+    }
+
+    /// The variant a pass starts with: `VICTORY_COMPARE_SHADER` (0 to 4),
+    /// else 0 (the one the harness proof passed with first).
+    fn first_variant() -> usize {
+        std::env::var("VICTORY_COMPARE_SHADER").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v < VARIANTS.len()).unwrap_or(0)
+    }
+
     /// The compare on one mirror: `R`, the slot tables, the out buffer and
     /// the shader. Made once ([`Pass::new`]); it adds the `R` store to the
     /// scatter pass it is made on (`scatter::Pass::with_reference`).
@@ -487,7 +611,10 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         /// The list that set the tables, kept for as long as the queue may
         /// hold it.
         _first: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
-        pipeline: scatter::Pipeline,
+        /// One pipeline a variant of the shader (or why it could not be
+        /// made: only variant 0 must be), and the one dispatches use.
+        pipelines: Vec<R<scatter::Pipeline>>,
+        variant: std::sync::atomic::AtomicUsize,
         slots: u32,
         cap_max: u32,
         windows: u32,
@@ -579,7 +706,16 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             let closed = unsafe { list.Close() }.map_err(err);
             recorded?;
             closed?;
-            let pipeline = scatter::compile(device, SOURCE, "compare")?;
+            // Variant 0 must be there; another that cannot be made is said
+            // and left out (`set_variant` refuses it).
+            let mut pipelines = vec![Ok(scatter::compile(device, &source(0), "compare")?)];
+            for v in 1..VARIANTS.len() {
+                let made = scatter::compile(device, &source(v), &format!("compare (variant {v})"));
+                if let Err(e) = &made {
+                    tracing::error!(variant = v, error = e, "mirror: a variant of the compare's shader could not be made");
+                }
+                pipelines.push(made);
+            }
             {
                 use windows::core::Interface;
                 let l: ID3D12CommandList = list.cast().map_err(err)?;
@@ -588,7 +724,33 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             }
             // Last: from here on the scatter's dispatches look the slot up.
             scatter.with_reference(device)?;
-            Ok(Pass { twin, tables, found, init, _first: (alloc, list), pipeline, slots, cap_max, windows })
+            let first = first_variant();
+            let variant = std::sync::atomic::AtomicUsize::new(if pipelines[first].is_ok() { first } else { 0 });
+            Ok(Pass { twin, tables, found, init, _first: (alloc, list), pipelines, variant, slots, cap_max, windows })
+        }
+
+        /// The shader's variants, by number: what each reads.
+        pub fn variants() -> &'static [&'static str] {
+            &VARIANTS
+        }
+
+        /// The variant dispatches recorded from now on run.
+        pub fn variant(&self) -> usize {
+            self.variant.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        /// Chooses the variant (the harness, to time them side by side).
+        /// `Err`: that variant could not be made (why); the pass stays on
+        /// the one it has.
+        pub fn set_variant(&self, variant: usize) -> R<()> {
+            match self.pipelines.get(variant) {
+                Some(Ok(_)) => {
+                    self.variant.store(variant, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                }
+                Some(Err(e)) => Err(e.clone()),
+                None => Err(format!("no variant {variant}")),
+            }
         }
 
         /// Slots of `R`.
@@ -660,6 +822,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             if set.dispatches.iter().any(|d| d.window / scatter::WINDOW >= u64::from(self.windows) || !d.window.is_multiple_of(scatter::WINDOW)) {
                 return Err("a compare dispatch for no window".into());
             }
+            let pipeline = self.pipelines[self.variant()].as_ref().map_err(|e| e.clone())?;
             let mut first = true;
             for d in &set.dispatches {
                 if d.count == 0 {
@@ -681,8 +844,8 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
                 // the list ran.
                 unsafe {
                     l.SetDescriptorHeaps(&[Some(scatter.heap().clone())]);
-                    l.SetComputeRootSignature(&self.pipeline.root);
-                    l.SetPipelineState(&self.pipeline.pso);
+                    l.SetComputeRootSignature(&pipeline.root);
+                    l.SetPipelineState(&pipeline.pso);
                     l.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.SetComputeRootShaderResourceView(1, entries + u64::from(d.first) * ENTRY_BYTES);
                     l.SetComputeRootDescriptorTable(2, window);
