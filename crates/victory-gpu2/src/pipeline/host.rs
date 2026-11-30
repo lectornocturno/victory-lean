@@ -520,7 +520,7 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                    tracing::warn!(error = %e, ?shaders, params = ?layout.params, samplers = samplers.len(), heap_samplers = ?hosts.iter().map(|(h, _)| h.samplers.len()).collect::<Vec<_>>(), "host pipeline refused");
                     return None;
                 }
             };
@@ -676,7 +676,7 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                tracing::warn!(error = %e, ?shaders, params = ?layout.params, samplers = samplers.len(), "host pipeline refused");
                 return None;
             }
         };
