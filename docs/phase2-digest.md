@@ -1486,3 +1486,75 @@ the frame before Wave C, since the frame is the goal and the line's counters do 
 
 **PM decision (2026-11-30):** find what paces the frame first: session **2.8f** added to the plan ahead of Wave C. The
 alias decision waits behind it (the card is mostly idle, so its overrun does not cost frame time at the house today).
+
+## 27. Session 2.8f: what paces the frame (2026-11-30). The harvest worker, at 99 % load; the title waits ~23 ms a frame in PresentX behind it
+
+Branch commits `7dbdd34`, `6eef6ec`, `b8fe552` (counters only, no behaviour change; two fresh reviews, no bugs). Two
+release headless house runs, 300 s, fresh `frozen-house1`, speed check 1's configuration (`VICTORY_TRANSLATE=1
+VICTORY_ROOT_VIEW_MB=1 VICTORY_COMPARE=1 VICTORY_HANG_CHAIN_OFF=1 VICTORY_SEAL=1`), tree = branch + run-only core-new
+default: `20261130-155431-f28-new1`, `20261130-160524-f28-new2`. Both ran to time, Xid 0, no device loss. Medians over
+t >= 120 s by `/mnt/M.2/gta6/victory-lean/f28/pace.py` (sc1.py plus the new fields and the worker's load; output
+`f28/pace.jsonl`). M unless marked.
+
+**Offline, before any run** (speed check 1's runs and the code).
+- *The lead: could the line see the frame at all?* No, by its definition. `title_wait_ms` (`line/fence.rs`) counts
+  only blocking `SetEventOnCompletion` calls with a null event, and only their part after landing saw the card
+  finish. Not seen: a title held in `PresentX` (`order::present` blocks while the line holds more than one unsent
+  present; never counted), a title waiting on an event in its own code (its waits go straight to the host kernel),
+  and every millisecond an entry spends before the card (translation, gates, the harvest worker). The worker's time
+  was on the line as cost (`harvest_ms`, `heap_gate_ms`), never as a wait, and its readback stage not at all.
+- *Logs.* The old core's frame is set by its one serial thread: the submit thread worked 42.0-43.6 ms of a 44.8-46.0 ms
+  frame (~95 %), the title waited 8.0-8.7 ms at presents. The new core moved the serial work onto the one **harvest
+  worker** every batch waits on (the last gate): `harvest_ms` + `heap_gate_ms` alone were 42-44 ms a frame, ~790-800 ms
+  of every second, steady to 3 % while the frame went 50-63 ms: the signature of a saturated thread.
+- *Not the gap (I, digest 26):* the title's threads use the same CPU a frame on both cores, so the ~655 write-watch
+  faults a frame (11.8k a second) are paid on both; the card is busy ~30 % and clocks down (P3, ~1.8 GHz vs 2.8).
+- *Hypothesis H1:* the harvest worker paces the frame and the title is held at `PresentX` behind it. Wrong if the
+  worker's wall is ≤ 80 % of the frame and the `PresentX` wait is ~0.
+
+**Counters added (on the budget line, staying; Info kind, per frame):** `present_wait_ms` (title held in `PresentX`),
+`event_lag_ms` (title fence events, asked to set: an upper bound of its own event waits), `harvest_busy_ms` (the
+worker's whole wall in harvests; with `heap_pre_ms`, its load), and the worker's parts: `harvest_watch_ms` (step 1,
+write watching asked over every watched region), `harvest_views_ms` (step 2, view guards), `harvest_read_ms` (step 4,
+read, diff and copy into the ring, scatter records; includes ring-room waits: none after boot in these runs),
+`harvest_record_ms` (sync list recording), `harvest_readback_ms` (the readback stage, outside `harvest_ms`). Run 1 had
+the first five; run 2 all.
+
+| House, per frame (medians, t >= 120 s) | f28-new1 | f28-new2 |
+|---|---|---|
+| Frame p50 / p90 / p99 (ms) | 54.9 / 70.9 / 104 | 53.0 / 67.4 / 96.5 |
+| **Harvest worker load** (wall in harvests a second / 1000; p10-p90) | **0.99** (0.97-1.00) | **0.99** (0.98-1.01) |
+| `harvest_busy_ms` | 55.7 | 54.8 |
+| of it: write watch (step 1) | 7.9 | 7.6 |
+| of it: view guards (step 2) | | 6.0 |
+| of it: read, diff, copy into the ring (step 4) | | 19.0 |
+| of it: sync list recording | | 0.5 |
+| of it: rest of `harvest_ms` (steps 1b/3, scans, sealed fetches) | | 3.5 |
+| of it: readback stage | 10.9 | 9.4 |
+| of it: descriptor sync (`heap_gate_ms`) | 7.4 | 7.6 |
+| of it: hand-over and locks (busy minus the parts) | ~0 | ~1.2 |
+| **Title held in `PresentX`** | **23.2** | **22.5** |
+| Title's own frame (frame p50 minus `PresentX` wait) | 31.7 | 30.5 |
+| `event_lag_ms` / `title_wait_ms` / `pace_wait_ms` | 0 / 0 / 0 | 0 / 0 / 0 |
+| Harvests | 26 | 26 |
+
+**What it says.**
+- **The pacer is the harvest worker** (M): loaded 99 % in both runs, ~55 ms of work a frame against a 53-55 ms frame.
+  The title spends ~23 ms a frame held in `PresentX` behind it (the line keeps one unsent present, and a present goes
+  only once every batch before it has passed its harvest gate). Fence events lag 0: the title does not wait on them.
+- **The gap to the old core (~7-9 ms) is all of it** (M/I): the old core's serial thread did ~42-44 ms a frame (95 %
+  load), the new core's does ~55 ms (99 %); the frame follows the serial thread in both.
+- **The distance to 33 ms (~20-22 ms) is all of it too** (I from M): the title's own frame is ~31 ms on this core
+  (frame minus its `PresentX` wait), so with the worker under ~30 ms a frame the house frame would be set by the title,
+  near 31 ms. Whether something else (the card, clocked down today) then shows is not measured.
+- **Where the worker's 55 ms goes** (run 2): reading, diffing and copying dirty tiles into the ring 19.0; the
+  readback stage 9.4; write watching asked 26 times a frame 7.6; descriptor sync 7.6; view guards 6.0; rest ~5.
+- **What would remove it** (none small; the PM's): the plan's design says dirty pages are "harvested once per batch by
+  **workers**"; today one thread does every harvest's every stage in series. (a) Step 4 is per-tile and independent:
+  split across worker threads (19 ms). (b) The descriptor sync beside the spine's harvest instead of after it (7.6 ms;
+  `budget.rs` already anticipates it). (c) The readback stage (9.4 ms) off the worker's path, or cut by the alias
+  decision of section 25 (it records the compare). (d) Fewer harvests a frame, or one write-watch look for several
+  (step 1 is ~0.3 ms paid per harvest whatever it finds). (a) + (b) alone would bring the worker to ~30 ms on this
+  content if they parallelise cleanly (I); they change the worker's design, so they go to the PM. No fix made in 2.8f.
+- **The budget line now sees the frame:** `harvest_busy_ms` against the frame time, and `present_wait_ms`, read 0
+  when the worker keeps up.
