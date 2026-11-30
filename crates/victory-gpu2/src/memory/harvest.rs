@@ -233,6 +233,12 @@ pub(crate) struct Spine {
     /// readback has not landed ([`super::narrow`]): their sync copies stay
     /// exact byte runs; others may be joined ([`join`]).
     in_flight: Mutex<super::narrow::InFlight>,
+    /// Whether card tiles with no write in flight join their sync runs
+    /// (`VICTORY_SYNC_JOIN=1`; off by default, taken overnight in 2.8: "in
+    /// flight" knows only translation's writes, so a card write told to the
+    /// spine any other way, as the spine proof's mixed page does, is joined
+    /// over before its result lands).
+    pub(crate) join_gaps: bool,
     /// Held to read by a harvest's reads of title memory, to write by a free
     /// (`title_memory_freeing`): nothing is freed under a read.
     pub freeing: RwLock<()>,
@@ -247,6 +253,7 @@ impl Spine {
             card: Mutex::new(HashMap::new()),
             tracked: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(super::narrow::InFlight::default()),
+            join_gaps: std::env::var("VICTORY_SYNC_JOIN").is_ok_and(|v| v == "1"),
             landed_after: std::sync::atomic::AtomicU64::new(0),
             freeing: RwLock::new(()),
         }
@@ -697,7 +704,7 @@ impl Spine {
                         os.read(tile as usize + from, &mut scratch[from..to], checked.contains(&tile));
                     }
                     let mut runs = changed(&scratch, sent, mask);
-                    if !busy.contains(&tile) {
+                    if self.join_gaps && !busy.contains(&tile) {
                         runs = join(&runs, mask);
                     }
                     for (a, b) in runs {
@@ -1422,7 +1429,8 @@ pub(crate) mod tests {
     #[test]
     fn only_tiles_with_no_write_in_flight_are_joined() {
         for in_flight in [true, false] {
-            let (s, mut os, ring, mut mem) = setup();
+            let (mut s, mut os, ring, mut mem) = setup();
+            s.join_gaps = true;
             let tile = 0x100_0000u64;
             s.dir.add(tile, TILE, RegionKind::Watched).unwrap();
             s.dir.bind_mark(0, 1);
