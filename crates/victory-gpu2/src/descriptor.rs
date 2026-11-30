@@ -492,6 +492,47 @@ pub mod harness {
         (hr == crate::object::S_OK).then_some(at)
     }
 
+    /// A view heap shaders do **not** read, of `count` slots placed at
+    /// memory `at` (the title's staging heaps: views are made there by API
+    /// and copied into the heap shaders read as bytes, so a record's first
+    /// sight by the sync is a byte copy). Its first record. Kept for the run.
+    pub fn staging_heap(count: u32, at: u64) -> Option<u64> {
+        #[repr(C)]
+        struct Extended(heap::HeapDesc, u64, u64);
+        let e = Extended(heap::HeapDesc { kind: heap::VIEWS_KIND, count, flags: 0, nodes: 1 }, at, 32 * u64::from(count));
+        let mut out: crate::object::This = std::ptr::null();
+        let hr = heap::create_heap(std::ptr::null(), &e.0, &heap::HEAP_IIDS[0], &mut out);
+        (hr == crate::object::S_OK).then_some(at)
+    }
+
+    /// `CreatePlacedShaderResourceViewX` / `...UnorderedAccessViewX` of a
+    /// 2D texture placed at `address`, with view dimension `dimension` (the
+    /// host's numbers). With texture views off (the default) its slots are
+    /// null views of that dimension and no texture is asked for.
+    pub fn placed_texture(handle: u64, unordered: bool, address: u64, dimension: u32) {
+        let mut resource = [0u32; 14];
+        resource[0] = 3;
+        let mut desc = [0u32; 16];
+        desc[1] = dimension;
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        if unordered {
+            heap::create_placed_uav(std::ptr::null(), &resource, &desc, handle);
+        } else {
+            heap::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
+        }
+    }
+
+    /// Whether texture views are made (`VICTORY_TEXTURE_VIEWS=1`).
+    pub fn texture_views() -> bool {
+        super::texture::views_on()
+    }
+
+    /// The key cache's counters since the start: view hits, views put, null
+    /// hits, texture-null hits, nulls put (`fast::STATS`).
+    pub fn key_cache() -> [u64; 5] {
+        super::fast::STATS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     /// `CreatePlacedShaderResourceViewX` / `...UnorderedAccessViewX` of a
     /// buffer at `base` with the host-layout view description `view`.
     pub fn placed_buffer(handle: u64, unordered: bool, base: u64, bytes: u64, view: [u32; 10]) {
