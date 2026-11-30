@@ -1,0 +1,152 @@
+# Phase 2 implementation plan: the new core
+
+Owner: the PM. Approved 2026-11-29. Goals, budgets and rules are in `REWRITE-PLAN-V2.md`; facts in
+`phase2-digest.md`. Each session below is started from its row here.
+
+## Context
+
+Gate 0, Gate 1, Phase 1 and the three V2 studies are done. `docs/REWRITE-PLAN-V2.md` sets the goal: **frame under
+33 ms in a heavy city drive**. Today's core (`crates/victory-gpu`, 91k lines) cannot get there by tuning: one serial
+thread (`victory-submit`) does all memory, descriptor and constant work for every submission, and a landing thread
+copies every shader write back before the title hears anything. This plan builds the replacement, in sessions small
+enough to finish, ordered so that nothing is built on an unproven mechanism.
+
+The plan was checked against the code by four read-only passes (outward surface, frame flow, tooling, and an
+adversarial design review). Their corrections are folded in.
+
+## 1. The mandate (reads first in every session)
+
+The goal comes before the plan. A session that meets its exit criteria by weakening the design has failed.
+
+1. **Design invariants, counted from the first build.** The new core prints one **budget line** per second, and
+   these counters must read as stated at every exit:
+   - host objects or descriptors made per draw: **0**
+   - CPU steps deferred from a draw to submission: **0**
+   - work on the submit thread other than order, gates, stitch, send: **0 ms**
+   - card passes that only find changes (hash, compare): **0**
+   - copy-back of shader writes outside the readback list: **0 bytes**
+   - sync points added (waits on the card inside a frame): **0**
+2. **Budgets** (V2 section 4) appear on the same line: submit thread worked ms, title waited ms *beyond card
+   completion*, our card-work ms, page-copy MB and ms, heap-sync slots and ms. A phase reports them on whatever
+   content it can run, even before they can be judged at the frame.
+3. **No old-core mechanism comes back without the PM.** If a session can only make something work by per-draw
+   tracking, a mirror refresh on the submit thread, or copy-back-all, it stops and reports.
+4. **Shortcut ledger.** Every shortcut is marked `shortcut:` in code and listed in `docs/phase2-ledger.md` with the
+   session that removes it. Phase 2 is not done while the ledger has entries.
+5. **Speed is judged at the frame**, at two fixed points (after first frame at the house; at "drives the city").
+   Between them nobody tunes, and nobody reports a stage timing as a gain.
+6. V2's rules and `CLAUDE.md` apply in full: runs through the gamelab queue, heavy jobs fenced, runner agent for
+   builds and runs, no game data off the machine.
+
+## 2. The design in one page
+
+Decided now (from the code review); items marked **[proof]** are settled by session 2.1 before anything depends on them.
+
+- **Crate:** `crates/victory-gpu2`, selected by features on `victory-hle` (`core-old` default, `core-new`) through a
+  facade module (`victory-hle` names ~55 `victory_gpu::` items; they become `crate::gpu::`). Reusable modules are
+  **forked by copy** and cut free; the old crate cannot be used as a library (its `host()` singleton creates the
+  device). The old core stays frozen. Only the pure capture reader and schema (`tcapture/read.rs`, `schema.rs`) move
+  to a small shared crate so the player can drive either core through a ~10-function **bench surface**.
+- **Line:** five title queues onto one host queue. The submit thread does only order, gates, stitch, send. Gates:
+  list translated, fence, memory value, heap synced, and **the dirty harvest as the last gate** (after value and
+  fence gates, or a released list can read memory the title wrote in response).
+- **Landing:** after the host fence, in order: the readback list, bottom-of-pipe values as CPU stores, fence sets.
+  Nothing else. Query results don't exist on this title (stub).
+- **Memory:** a card-resident mirror keyed by title address, **bound once and never rebound** on title remaps (a
+  remap marks pages dirty; aliases of one physical page are separate tiles; dirtiness tracked physically as
+  `watch.rs` does today). Dirty pages are harvested once per batch by workers into an upload ring; a sync list copies
+  them up before the batch on the same queue. Title buffer copies run card-side, mirror to mirror, at list position.
+  Pages the card writes (under a UAV view, a copy destination, or a storing shader's root view) keep a "last sent"
+  copy so only changed byte runs go up. Mirror shape **[proof]**: reserved buffer with tiles, or committed regions.
+- **Descriptors:** the old record encoding and title slot order stay (the title copies records as bytes; shaders
+  index heaps directly). Slots change at `Create*View`/`CopyDescriptors` and through a dirty-page diff worker the
+  submission gates on. No dynamic slots, no per-draw tables.
+- **Constants [proof]:** constant buffers become **raw views at the title's own slot** read with raw loads (console
+  constants sit on 16 bytes, which raw views accept; the 256-byte rule only binds CBVs). Root CBVs become root SRVs.
+  ~150-300 translator lines; precedent exists (`raw_twin`, `constant_at`). The risk is card time, so it is measured
+  on the capture C replay first. Fallback, PM only: parallel fills at the gate.
+- **Textures:** state follows the title's own barriers plus a stitch at submission; uploads are triggered by dirty
+  pages of live texture memory, not by draws walking tables. Card memory used by textures must not exceed the old
+  core's on the same run.
+- **Kept card work:** indirect argument clamps (safety, ~1 ms), the ambient stand-in (ray tracing is off), twins,
+  cast, water readback, compose. **Dropped:** hash/compare passes, dispatches standing for CPU writes, card steps.
+
+## 3. Sessions
+
+Each row is one session unless marked. Rows marked **∥** can run at the same time in separate worktrees; session 2.0
+lays down the module skeleton and internal interfaces so they don't collide. Paths: `G/` = `crates/victory-gpu/src/`,
+`S/` = `crates/victory-shader/src/`, `N/` = `crates/victory-gpu2/src/`.
+
+### Wave A: foundations and proofs (start together)
+
+| # | Scope | Exit criteria | Read / reuse |
+|---|---|---|---|
+| **2.0 Scaffold** | New crate with every vtable slot filled by a naming stub (fork `object`, `device`, `dxgi`, `console`, `native`, `clock`, `cores`, `sampler`, `primitive`, `tdr`, `root`, `signature`, `query`, `frame`). Feature switch + facade in `victory-hle`. Budget line and invariant counters. Shared crate for capture reader/schema; bench surface defined. Module skeleton + internal interfaces for 2.3-2.9. Call census from capture `house8`: methods by frequency, and what the list resubmitted without re-recording contains. `docs/phase2-ledger.md`. | Both cores build. Old-core bench (`scripts/p1/tbench.sh` on `house8`) unchanged against last good. New-core build reaches device creation in a headless house run and names its first missing calls. Census written to the digest. | `G/lib.rs`, `G/object.rs`, `G/tcapture/schema.rs`, `G/tcapture/read.rs`, `crates/victory-hle/src/lib.rs`, `modules/d3d12x.rs`, `apps/victory/src/tplay/play.rs` |
+| **2.1 Mechanism proofs ∥** | A no-game-data harness on the real stack (Wine + card, `scripts/p2/selftest.sh` modelled on `scripts/p1/tplay.sh`), built from the shader crate's host harness and hand-built `NativeProgram`s. Proves, each with pass/fail and the kernel log: (a) reserved buffer with tile binds under a bind-churn soak vs committed regions; (b) raw-view constants at 16-byte offsets, and a CBV at +16 for the record; (c) buffer views off their element (raw not on 16, structured not on stride); (d) card-side buffer copies in order. The harness stays as the new core's test bed. **Timebox: one session; an unproven item takes its named fallback.** | A written decision for the mirror shape and for constants, in the digest. Driver lines 0 for the chosen mirror under the soak. | `S/emit/host.rs`, `S/emit/size_tests.rs`, `S/emit/waterfall_tests.rs`, `G/inplace.rs`, `G/descriptor/host.rs:1146-1161, 2922-2955` |
+| **2.2 Old-core censuses ∥** | Diag-only counters on the old core (no behaviour change; the one exemption to "frozen"): dirty pages and write-watch resets per submission and per frame; remapped pages inside buffer extents; pages both CPU- and card-written; value-write addresses inside card-read buffers; a **read trap** (pages the card wrote made no-access to the title, faults logged) for the readback list. House headless ≥ 2 runs + one PM desk city run. This also performs V2's check 1. **Timebox: one session.** | Numbers in the digest. Go/no-go on "shader writes stay on the card": the readback list is short and known, or the PM hears otherwise. Expected page-copy MB per frame stated. | `G/watch.rs:83` (`written_since`), `G/shadow.rs`, `G/queue.rs:618-655`, `G/safecopy.rs`, `p0/scripts/g0ibs.py` |
+| **T1 Narrow split ∥** (translator lane, 1-2 sessions, any time) | Barriers only where the two halves of a split wave exchange data; less shared memory in the six compute shaders the Gate 0 addendum names. | Capture C replay: picture unchanged against base, card ms over ≥ 3 runs each way. Target 1-2 ms. | `S/emit/`, `p0/GATE0-ADDENDUM.md`, `p0/replay.sh` |
+
+**After Wave A** the lead session records the two decisions in the digest. The PM is asked only if a mechanism has
+no passing option or the read trap finds wide CPU reads of card-written memory.
+
+### Wave B: to the first frame
+
+| # | Scope | Exit criteria | Read / reuse |
+|---|---|---|---|
+| **2.3 Line, landing, present** (after 2.0; ∥ with 2.1/2.2) | Queues, allocators and lists as recorders only, `ExecuteCommandLists`, the line with gates, value waits and list cuts, frame tokens, fences, landing thread, `PresentX`, compose, frame pacing. Lists execute nothing yet. | The title boots and presents black for 60 s headless with no stuck wait. Submit thread < 1 ms per frame on the budget line. | `G/queue/behind.rs`, `G/queue.rs`, `G/fence.rs`, `G/list.rs:285-342, 1930-2085`, `G/list/thin.rs`, `G/compose.rs`, `G/frame.rs` |
+| **T2 Constants as raw ∥** (translator lane; after 2.1 says yes) | Kind-13 loads become raw loads at the four sites; root CBVs as root SRVs; cache version bump; root-signature builder. Measured on the old-core capture C replay through a retranslation. | Picture unchanged; card delta over ≥ 3 runs each way reported. If it costs more than 1 ms of card time, to the PM before 2.7 builds on it. | `S/emit/lower.rs:2818, 6183-6220, 6650, 7120, 7187-7212, 11589`, `G/pipeline/host.rs:505-520` |
+| **2.4 Memory spine** (after 2.1, 2.2) | `title_memory_*` notifications (14 functions, same guard types), address directory (lock-free lookups), the mirror, physical dirty tracking with aliases, harvest as the last gate, upload ring + sync list, "last sent" diff for card-written pages, card-side buffer copies, upload arenas, readback list. | Harness tests pass: alias, remap, mixed page, copy order, value write seen by a later list. Page-copy MB and ms on the budget line. | `G/watch.rs`, `G/native.rs`, `G/inplace.rs` + `inplace/`, `G/upload.rs`, `G/host/place.rs`, `G/safecopy.rs`, `crates/victory-hle/src/modules/xmem.rs` |
+| **2.5 Resources and textures** (after 2.4; ∥ with 2.6) | Fork formats, footprints, detile and staging (`resource.rs:1-900`, ~55 % of `texture.rs`). Heaps and placed/committed resources. Host-texture making and room policy. State model from the title's barriers + stitch. Upload trigger by dirty page. Depth/colour twins. | Harness: a title-filled texture sampled; a render target round trip. Texture card memory ≤ the old core's on the same house run once 2.9 can measure it (ledger entry until then). | `G/resource.rs`, `G/texture.rs`, `G/texture/ahead.rs`, `G/list.rs:803-812, 2045-2063`, `G/residency.rs` |
+| **2.6 Descriptor heaps** (after 2.4; ∥ with 2.5) | Records as data in title slot order, view creation, diff worker and its gate, strides table, objects kept alive per slot, off-element views per 2.1's result. | 14 k byte-copied slots per frame synced in < 1 ms, off the submit thread. Dynamic slots: none exist. | `G/descriptor.rs:146, 391-586, 958-1048`, `G/descriptor/host.rs`, `G/descriptor/viewcache.rs` |
+| **2.7 Pipelines** (small: roll into 2.6 or 2.8) | Fork `pipeline/*` and `shader_cache.rs` (~90 % kept), `TablePlan` moved along, root signatures per T2, test-only constructor from a `NativeProgram`. | The pipelines of capture `house8` create; the library reloads. | `G/pipeline.rs`, `G/pipeline/{host,make,library,known}.rs`, `G/shader_cache.rs`, `G/draw.rs:30-112` |
+| **2.8 Lists and first frame** | Translation workers onto host lists: draw state, pipeline, root constants, table base slots, vertex/index views into the mirror, barriers, rectangle lists, the resubmitted list, value-wait cuts; bench hooks. | **First frame.** `house8` plays two presents on the new core, compared against the old core's play (`tbench`). Live headless house boot shows the title's first frame. All invariants at their stated values. | `G/list/thin.rs`, `G/draw.rs:1270-1640, 3085-3351, 3419-3600`, `G/primitive.rs`, `scripts/p1/tplay.sh`, `tbench.sh` |
+| **Speed check 1** (end of 2.8) | Budget line on ≥ 2 headless house runs, beside the old core's. | All limits reported to the PM. A limit far from its V2 figure stops Wave C until the PM decides. | `gate1/ab.py`, `p0/scripts/g0parse.py` |
+
+Bench cap as in V2: more than half a day making the capture play on the new core, and the session judges by live
+headless runs instead.
+
+### Wave C: to the city
+
+| # | Scope | Exit criteria | Read / reuse |
+|---|---|---|---|
+| **2.9 Coverage A** | Indirect draws and argument clamps, the by-address memory directory for raw-address shaders, castable views, whatever the census ranks next. | Menus and house gameplay headless without missing-call lines for these. | `G/indirect.rs`, `G/indirect/batch.rs`, `G/memory.rs`, `G/cast.rs` |
+| **2.10 Coverage B** | Water readback, exposure readbacks, the ambient stand-in, Series S compose plane. Stability pass. | House gameplay headless 300 s, pictures against the old core with `tcompare`. Card losses over ≥ 10 runs counted against the 7 % baseline. | `G/texback.rs`, `G/ambient.rs`, `G/compose.rs`, `G/host.rs:1983-1987` |
+| **2.11 City readiness** | Streaming churn (page-mapping copies applied at once, 200-400 µs each today), residency policy in lane C's priority order, texture room, a soak. V2's check 2 (texture churn with buffers on the card). Frame recording of the new core for card-time replay. | A PM desk drive through the city without loss. Kernel log clean of driver mapping errors traced to us. | `G/queue.rs:901-906`, `xmem.rs:1030-1036`, `G/residency.rs`, `G/replay/record.rs`, `v2-studies/C-memory-fit/REPORT.md` |
+| **Speed check 2** (PM desk drive) | One measured city drive each side: frame, all three limits, page-copy cost, card time from a replay of a new-core capture. No tuning before it. | Goes to the PM with the ledger. | — |
+
+### Wave D: to the goal
+
+| # | Scope | Exit criteria |
+|---|---|---|
+| **2.12 Close to budgets** (1-2 sessions) | Remove every ledger entry; fix each invariant or budget the speed check found off. Card residency filled to what the room allows. T1 merged. | Ledger empty. Every budget in V2 section 4 met in a city drive, or the gap reported with its measured cause. |
+| **2.13 Parity and stability** | Equal output on captured frames against the old core; ≥ 27 headless house runs for the fault tally. | Card-loss rate at or below the old core's. Bench comparison recorded. |
+| **Acceptance** | V2 section 5.4: ≥ 3 PM drives each side, same route. | The PM's word. |
+
+## 4. What each session receives and leaves
+
+- **Receives:** `CLAUDE.md`, `docs/REWRITE-PLAN-V2.md`, `docs/phase2-digest.md`, its row of this plan, the ledger.
+- **Leaves:** its exit evidence (run names, budget lines), ledger updates, a few "learned" lines in the digest, and
+  its work merged through the `close-session` skill. A session that cannot meet its exit says so and stops; it does
+  not redefine the exit.
+
+## 5. Risks this plan carries (so nobody is surprised)
+
+1. **The card has no margin** (33-34.5 ms expected on the heaviest driving frame). Raw-view constants, sync copies on
+   the draw queue and the clamps all draw on a 3 ms allowance. T2's measurement and the budget line exist for this.
+2. **Per-batch harvest cost.** An old run copied 120 MB a frame; today's figure is unknown until 2.2. Resetting write
+   watching several times a frame can add first-write faults on the title's threads.
+3. **Textures** have no natural trigger once draws stop walking tables, and the card is already full of them in the
+   city. 2.5 owns this; it is the likeliest place for a redesign.
+4. **Driver stability.** Binding bursts at world load are the fault class of Gate 1, and the old core's 7 % loss rate
+   has no established cause. Bind once, soak in 2.1 and 2.11.
+5. **Size.** About 14 sessions plus two translator lanes; first frame around session 8.
+
+## 6. Verification, end to end
+
+- Every session: both cores build through the runner agent; `cargo xtask policy --staged` before each commit; the
+  old-core bench unchanged.
+- Mechanisms: the 2.1 harness (`scripts/p2/selftest.sh`, fenced, under the card lock).
+- Frames: `scripts/p1/tplay.sh` / `tbench.sh` on `house8` from 2.8; live runs
+  `gamelab queue add --wait run victory-linux <run> 300 --build <name> --config LEAN3 --headless lean-house`.
+- Speed: the budget line parsed beside the old core's lines; card time by `p0/replay.sh` on a new-core capture.
+- Final: PM desk drives.

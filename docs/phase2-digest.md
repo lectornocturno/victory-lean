@@ -1,7 +1,7 @@
 # Phase 2 digest: what the new core needs to know
 
 The one page a Phase 2 agent reads after `docs/REWRITE-PLAN-V2.md` (goals, budgets, rules) and `CLAUDE.md` (hard
-rules). It collects facts from the reports and says where they are; read a report only when you need its detail.
+rules). The sessions, their order and exit criteria are in `docs/PHASE2-PLAN.md`. It collects facts from the reports and says where they are; read a report only when you need its detail.
 Labels: **M** measured, **I** inferred, **R** read from code. All sections FINAL as of 2026-11-29.
 
 ## 0. Decisions in force (PM, 2026-11-29)
