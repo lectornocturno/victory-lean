@@ -24,6 +24,8 @@
 //! frame without recording it again; see `line`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod marks;
 pub(crate) mod record;
 pub(crate) mod translate;
 

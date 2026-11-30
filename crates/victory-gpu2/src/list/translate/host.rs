@@ -495,6 +495,10 @@ pub(crate) struct Recorder {
     /// Every entry of the recording (released with it).
     entries: Vec<ReadbackIndex>,
     kept: Vec<Box<dyn std::any::Any + Send + Sync>>,
+    /// Dispatch marks (2.8e, diagnostics): the recording's number and its
+    /// dispatches so far.
+    #[cfg(feature = "diagnostics")]
+    marks: (u64, u32),
 }
 
 // SAFETY: D3D12 objects are free-threaded; the recorder is used by one
@@ -528,6 +532,8 @@ impl Recorder {
             piece: Vec::new(),
             entries: Vec::new(),
             kept: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            marks: (recorded.number, 0),
         })
     }
 
@@ -1480,8 +1486,15 @@ impl Recorder {
         if x > 65_535 || y > 65_535 || z > 65_535 {
             once!(x, y, z, "translate: a dispatch of more groups than the host takes: cut to 65,535");
         }
+        #[cfg(feature = "diagnostics")]
+        let mark = {
+            self.marks.1 += 1;
+            crate::list::marks::before(&self.device, &l, self.marks.0, self.marks.1, &p.name, [x, y, z])
+        };
         // SAFETY: an open list with everything set (the host takes 65,535).
         unsafe { l.Dispatch(x.min(65_535), y.min(65_535), z.min(65_535)) };
+        #[cfg(feature = "diagnostics")]
+        crate::list::marks::after(&l, mark);
         self.commit();
         count(C::Dispatches, 1);
     }

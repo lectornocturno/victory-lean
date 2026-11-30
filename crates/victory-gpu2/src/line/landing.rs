@@ -156,6 +156,10 @@ pub(crate) fn watch() {
         );
         tracing::error!(value = r.value, recording = r.number, "card stuck: the recording's calls:{}", r.ops);
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(m) = crate::list::marks::report() {
+        tracing::error!("card stuck: dispatch marks: {m}");
+    }
     for (value, landings, recordings, host_lists) in batches {
         tracing::error!(value, landings, recordings, host_lists, "card stuck: batch {value} in all");
     }
