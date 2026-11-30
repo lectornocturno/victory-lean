@@ -45,6 +45,7 @@
 //! | `CompareFallbacks` | total | the compare was asked for and could not be made: whole ranges are read back (2.8b) |
 //! | `HarvestNs` | info | the harvest worker's time in the spine's harvest and the recording of its sync list (2.8b) |
 //! | `HarvestWatchNs` | info | the harvest's step 1, asking write watching of every watched region; inside `HarvestNs` once the card side is up (before it, harvests count here and not there) (2.8f) |
+//! | `HarvestViewsNs`, `HarvestReadNs`, `HarvestRecordNs` | info | of `HarvestNs` (as `HarvestWatchNs`): step 2, view memory's guards taken and made again; step 4, reading, diffing and copying the dirty tiles into the ring with the scatter records; the recording of the sync list (2.8f) |
 //! | `HarvestReadbackNs` | info | the harvest worker's time in a harvest's readback stage (the narrow readback list), outside `HarvestNs` (2.8f) |
 //! | `HarvestBusyNs` | info | the harvest worker's whole wall in harvests (every stage, its locks and its hand-over), from leaving its idle wait with a harvest asked to the end of that harvest: every batch waits on this one thread, so this plus `HeapPreNs` (pre-rounds, not in it) over the frame is its load (2.8f) |
 //! | `PresentWaitNs` | info | title threads blocked in `PresentX` until the present before is sent (the line holds one unsent present): a wait on us that `TitleWaitNs` does not see (2.8f) |
@@ -171,6 +172,11 @@ pub enum Counter {
     /// Of `HarvestNs`: step 1 of the spine's harvest, the write-watch look
     /// over every watched region (2.8f).
     HarvestWatchNs,
+    /// Of `HarvestNs`: step 2 (view memory's guards), step 4 (read, diff,
+    /// copy into the ring) and the sync list's recording (2.8f).
+    HarvestViewsNs,
+    HarvestReadNs,
+    HarvestRecordNs,
     /// The harvest worker's time in a harvest's readback stage, outside
     /// `HarvestNs` (2.8f).
     HarvestReadbackNs,
@@ -268,6 +274,9 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::ReadbackDrainNs, "readback_drain_ms", Kind::Info, Unit::Ns),
     (Counter::HarvestNs, "harvest_ms", Kind::Info, Unit::Ns),
     (Counter::HarvestWatchNs, "harvest_watch_ms", Kind::Info, Unit::Ns),
+    (Counter::HarvestViewsNs, "harvest_views_ms", Kind::Info, Unit::Ns),
+    (Counter::HarvestReadNs, "harvest_read_ms", Kind::Info, Unit::Ns),
+    (Counter::HarvestRecordNs, "harvest_record_ms", Kind::Info, Unit::Ns),
     (Counter::HarvestReadbackNs, "harvest_readback_ms", Kind::Info, Unit::Ns),
     (Counter::HarvestBusyNs, "harvest_busy_ms", Kind::Info, Unit::Ns),
     (Counter::PresentWaitNs, "present_wait_ms", Kind::Info, Unit::Ns),

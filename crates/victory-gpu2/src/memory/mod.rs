@@ -1561,7 +1561,11 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                 crate::budget::add(crate::budget::Counter::ScatterWindows, plan.scatter.len() as u64);
                 out.work.bytes += plan.bytes;
             };
-            match c.record_sync(epoch, &plan.copies, &plan.scatter, &plan.refs) {
+            // Recording the sync list: `harvest_record_ms` (2.8f).
+            let record_started = std::time::Instant::now();
+            let recorded = c.record_sync(epoch, &plan.copies, &plan.scatter, &plan.refs);
+            crate::budget::add_since(crate::budget::Counter::HarvestRecordNs, record_started);
+            match recorded {
                 Ok(Some(list)) => {
                     out.work.host.push(list);
                     sent(out);

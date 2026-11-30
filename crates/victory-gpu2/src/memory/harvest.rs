@@ -1398,11 +1398,14 @@ impl Spine {
         for (&t, &m) in &early.unseen {
             *tiles.entry(t).or_default() |= m;
         }
-        // 2. View memory (guard, then read below).
+        // 2. View memory (guard, then read below). Its wall is
+        // `harvest_views_ms` (2.8f).
+        let views_started = std::time::Instant::now();
         let views = {
             let mut p = self.physical_at(At::HarvestViews);
             p.take_dirty(os, |a| self.watched(a as u64))
         };
+        crate::budget::add_since(crate::budget::Counter::HarvestViewsNs, views_started);
         let mut whole_views = 0u64;
         // (Instruments: which tiles came from a view guard, which forced.)
         let mut from_views: std::collections::HashSet<u64> = std::collections::HashSet::new();
@@ -1511,6 +1514,9 @@ impl Spine {
                 }
             }
         };
+        // Reading, diffing and copying into the ring, tile by tile, and the
+        // scatter windows' records: `harvest_read_ms` (2.8f).
+        let read_started = std::time::Instant::now();
         for (&tile, &mask) in &tiles {
             let Some(mirror) = self.bound_mirror(tile) else { continue };
             plan.tiles += 1;
@@ -1797,6 +1803,7 @@ impl Spine {
             win.bytes = 0;
         }
         drop(bufs);
+        crate::budget::add_since(crate::budget::Counter::HarvestReadNs, read_started);
         if !put_back.is_empty() {
             let mut f = self.forced.lock().unwrap_or_else(|e| e.into_inner());
             for &(t, _) in &put_back {
