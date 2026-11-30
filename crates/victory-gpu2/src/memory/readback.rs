@@ -95,7 +95,10 @@ pub(crate) fn fixed() -> Vec<Readback> {
 /// and [`release`] it with the translation. Its staging is made at the first
 /// record and lives with the entry (a list submitted again copies to the
 /// same place).
-pub fn written(address: u64, len: u64) -> ReadbackIndex {
+///
+/// None when every copy and written entry is taken (logged): the caller
+/// records no readback and forces the range up whole instead.
+pub fn written(address: u64, len: u64) -> Option<ReadbackIndex> {
     let mut t = table();
     put_copy(&mut t, Entry { rb: Readback { address, len, kind: ReadbackKind::Written }, from: None })
 }
@@ -120,13 +123,15 @@ pub(crate) fn staging_of(index: ReadbackIndex, alloc: impl FnOnce() -> Option<u6
 /// A copy entry for a title copy's destination `[dst, dst + len)`. It lives
 /// as long as the translation that made it ([`release`]): a list submitted
 /// again lands it again, from the same staging.
-pub(crate) fn copy_entry(dst: u64, len: u64, from: From) -> ReadbackIndex {
+pub(crate) fn copy_entry(dst: u64, len: u64, from: From) -> Option<ReadbackIndex> {
     let mut t = table();
     put_copy(&mut t, Entry { rb: Readback { address: dst, len, kind: ReadbackKind::CopyDest }, from: Some(from) })
 }
 
-/// A free slot above the fixed entries for `e`.
-fn put_copy(t: &mut Table, e: Entry) -> ReadbackIndex {
+/// A free slot above the fixed entries for `e`; None if every one is live
+/// (a live entry is never overwritten: its translation would free the newer
+/// entry's staging while that is in flight).
+fn put_copy(t: &mut Table, e: Entry) -> Option<ReadbackIndex> {
     let slots = (u16::MAX - FIXED) as usize;
     if t.copies.len() < slots {
         t.copies.resize(slots, None);
@@ -139,11 +144,13 @@ fn put_copy(t: &mut Table, e: Entry) -> ReadbackIndex {
         i = (i + 1) % slots;
     }
     if t.copies[i].is_some() {
-        tracing::error!("readback list: copy entries used up (translations not released)");
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::error!("readback list: copy entries used up (translations not released): ranges go up whole instead"));
+        return None;
     }
     t.copies[i] = Some(e);
     t.next = (i + 1) % slots;
-    ReadbackIndex(FIXED + i as u16)
+    Some(ReadbackIndex(FIXED + i as u16))
 }
 
 /// The translation that made copy or written entry `index` is gone (its

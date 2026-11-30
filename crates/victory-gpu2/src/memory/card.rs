@@ -484,7 +484,9 @@ impl Card {
             (Some((dm, _)), Some((sm, _))) => {
                 // The destination's readback staging first: nothing is
                 // recorded if there is none.
-                let index = super::readback::written(dst, len);
+                let Some(index) = super::readback::written(dst, len) else {
+                    return Err("readback list full".into());
+                };
                 if super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(len)).is_none() {
                     super::readback::release(index);
                     tracing::error!(len, "readback staging full: a card-side copy is refused");
@@ -516,9 +518,18 @@ impl Card {
                 // SAFETY: ranges inside both buffers.
                 unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, sm, len) };
                 after_copy(list, &self.mirror)?;
-                Ok(CopyRoute::Readback(super::readback::copy_entry(dst, len, super::readback::From::Staging(at))))
+                match super::readback::copy_entry(dst, len, super::readback::From::Staging(at)) {
+                    Some(i) => Ok(CopyRoute::Readback(i)),
+                    None => {
+                        // (The copy into staging is recorded but nothing lands it.)
+                        self.readback.lock().unwrap_or_else(|e| e.into_inner()).free(at, len);
+                        Err("readback list full".into())
+                    }
+                }
             }
-            (_, None) => Ok(CopyRoute::Cpu(super::readback::copy_entry(dst, len, super::readback::From::Title(src)))),
+            (_, None) => super::readback::copy_entry(dst, len, super::readback::From::Title(src))
+                .map(CopyRoute::Cpu)
+                .ok_or_else(|| "readback list full".into()),
         }
     }
 

@@ -352,7 +352,7 @@ fn same_value_rewrite(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) ->
     cycle(gpu, |_| Ok(()))?;
     card_writes(at as u64, TILE as u64);
     r.check("same_value_rewrite: card-written private memory is read back", must_read_back(at as u64, TILE as u64), "");
-    let entry = readback::written(at as u64, TILE as u64);
+    let entry = readback::written(at as u64, TILE as u64).ok_or("readback list full")?;
     cycle(gpu, |_| Ok(()))?;
     let (mut bad, mut first) = (0, String::new());
     let mut expect = want(0xA4, 0, DW);

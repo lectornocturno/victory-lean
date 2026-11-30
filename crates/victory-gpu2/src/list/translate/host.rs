@@ -69,6 +69,9 @@ enum C {
     RectsExpanded,
     RectsCardWritten,
     Quads,
+    NotTarget,
+    NotUploaded,
+    Panics,
     BufferTextureCopies,
     TargetViews,
     Written,
@@ -111,8 +114,8 @@ fn line() {
     tracing::info!(
         target: "translate",
         "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} \
-         unmirrored {} indirect {} rects {} (card-written {}) quads {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
-         | failed lists {} | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
+         unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
+         | failed lists {} panics {} | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
         d(C::Recordings),
         d(C::Pieces),
         d(C::Draws),
@@ -127,12 +130,15 @@ fn line() {
         d(C::Rects),
         d(C::RectsCardWritten),
         d(C::Quads),
+        d(C::NotTarget),
+        d(C::NotUploaded),
         d(C::BufferTextureCopies),
         d(C::TargetViews),
         d(C::Written),
         d(C::WrittenBytes) as f64 / 1e6,
         d(C::TableUavs),
         d(C::Failed),
+        c[C::Panics as usize],
         v[0],
         v[1],
         v[2],
@@ -200,6 +206,10 @@ impl TargetRecord {
         TargetRecord { described: (word(0) >> 32) as u32 != 0, resource: word(1), desc }
     }
 }
+
+/// Host resource flags: render target, depth.
+const ALLOW_TARGET: u32 = 0x1;
+const ALLOW_DEPTH: u32 = 0x2;
 
 /// The console's own topologies.
 const RECTANGLES: u32 = 19;
@@ -435,6 +445,12 @@ pub(crate) struct Recorder {
     written: Ranges,
     /// Writes of the draw being prepared (told once it is recorded).
     pending: Vec<(u64, u64)>,
+    /// Ranges told to `card_writes` (by draws, and by card-route copies of
+    /// the open piece): forced up whole if their readback never lands.
+    told: Vec<(u64, u64)>,
+    copied: Vec<(u64, u64)>,
+    /// The recording's translation was handed over ([`Sink::finish`]).
+    finished: bool,
     /// Readback entries of the open piece, in recording order (landings).
     piece: Vec<ReadbackIndex>,
     /// Every entry of the recording (released with it).
@@ -463,6 +479,9 @@ impl Recorder {
             bound: Vec::new(),
             written: Ranges::default(),
             pending: Vec::new(),
+            told: Vec::new(),
+            copied: Vec::new(),
+            finished: false,
             piece: Vec::new(),
             entries: Vec::new(),
             kept: Vec::new(),
@@ -592,6 +611,7 @@ impl Recorder {
     fn commit(&mut self) {
         for (address, len) in std::mem::take(&mut self.pending) {
             crate::memory::card_writes(address, len);
+            self.told.push((address, len));
             self.written.add(address, len);
         }
     }
@@ -626,7 +646,12 @@ impl Recorder {
         let mut strides = None;
         let mut missing = false;
         for &start in &self.t.heaps {
-            let Some((_, _, sampler)) = crate::descriptor::heap_of(start) else { continue };
+            // A heap the title set that shaders cannot read (or that is gone):
+            // its tables would index a heap of one slot.
+            let Some((_, _, sampler)) = crate::descriptor::heap_of(start) else {
+                missing = true;
+                continue;
+            };
             match crate::descriptor::host_heap(start as usize) {
                 Some((heap, _)) if sampler => sampler_heap = Some(heap),
                 Some((heap, s)) => {
@@ -646,6 +671,19 @@ impl Recorder {
             once!("translate: no host heap to bind: the draw is left out");
             return None;
         };
+        // Every table a stage reads must lie in a heap the list set (its
+        // offset is taken against that heap).
+        for stage in &p.stages {
+            for u in stage.translated().host.user_data.iter().filter(|u| u.root == RootType::Table) {
+                if let Root::Table(handle) = self.t.root(compute, u.slot)
+                    && !crate::descriptor::heap_of(*handle).is_some_and(|(start, _, _)| self.t.heaps.contains(&start))
+                {
+                    count(C::NoHeap, 1);
+                    once!("translate: a descriptor table outside the heaps the list set: the draw is left out");
+                    return None;
+                }
+            }
+        }
         let key = (view_heap.as_raw() as usize, sampler_heap.as_raw() as usize);
         if self.set.heaps != Some(key) {
             // SAFETY: an open list and shader-visible heaps, kept below.
@@ -884,8 +922,8 @@ impl Recorder {
         if !self.set.fixed {
             self.fixed(l);
         }
-        if !self.set.targets {
-            self.bind_targets(l);
+        if !self.set.targets && !self.bind_targets(l) {
+            return false;
         }
         // States: what a barrier or copy since moved comes back for the draw
         // (a lookup per bound target).
@@ -917,10 +955,10 @@ impl Recorder {
     }
 
     /// The title's targets onto host textures (views from the cache).
-    fn bind_targets(&mut self, l: &ID3D12GraphicsCommandList) {
+    fn bind_targets(&mut self, l: &ID3D12GraphicsCommandList) -> bool {
         let Some(cache) = targets() else {
             once!("translate: no target view heaps: draws go without targets");
-            return;
+            return false;
         };
         let records = self.t.targets.clone();
         let depth = self.t.depth;
@@ -942,6 +980,14 @@ impl Recorder {
             let d = target_desc(&r, &t, true);
             Some((t, d))
         });
+        // The host refuses a view of a texture made without the flag.
+        if found.iter().flatten().any(|(t, _)| t.host.flags & ALLOW_TARGET == 0)
+            || depth.as_ref().is_some_and(|(t, _)| t.host.flags & ALLOW_DEPTH == 0)
+        {
+            count(C::NotTarget, 1);
+            once!("translate: a target or depth view of a texture made without that use: the draw is left out");
+            return false;
+        }
         use crate::texture::state::host::{DEPTH_READ, DEPTH_WRITE, RENDER_TARGET};
         self.bound = found.iter().flatten().map(|(t, d)| (t.clone(), target_sub(d, false), RENDER_TARGET)).collect();
         if let Some((t, d)) = &depth {
@@ -969,6 +1015,7 @@ impl Recorder {
         };
         drop(c);
         self.set.targets = true;
+        true
     }
 
     /// The bound targets into target and depth states.
@@ -1002,8 +1049,11 @@ impl Recorder {
                     let after = b[3] as u32;
                     match crate::resource::describe(crate::resource::ResourceRef(resource as usize)).map(|d| d.kind) {
                         Some(crate::resource::ResourceKind::Texture) => {
+                            // (Filled textures rest in shader resource for our
+                            // lists; their copies move them themselves.)
                             if let Some(t) = self.texture(resource)
                                 && sub_ok(&t, sub)
+                                && !t.filled
                             {
                                 let state = crate::texture::desc::texture_state(after);
                                 self.need(&l, &t, if sub == u32::MAX { ALL } else { sub }, state);
@@ -1034,7 +1084,10 @@ impl Recorder {
                 let index = match route {
                     // (Card: the copy told the spine and recorded its own
                     // readback; its entry covers the destination.)
-                    crate::memory::card::CopyRoute::Card(i) => i,
+                    crate::memory::card::CopyRoute::Card(i) => {
+                        self.copied.push((dst, len));
+                        i
+                    }
                     crate::memory::card::CopyRoute::Readback(i) | crate::memory::card::CopyRoute::Cpu(i) => i,
                 };
                 self.piece.push(index);
@@ -1057,6 +1110,10 @@ impl Recorder {
             (Some((d, dl)), Some((s, sl))) => self.copy_buffer(d, s, dl.min(sl)),
             (None, None) => {
                 let (Some(d), Some(s)) = (self.texture(dst), self.texture(src)) else { return };
+                if !usable(&d) || !usable(&s) {
+                    count(C::NotUploaded, 1);
+                    return;
+                }
                 let Some(l) = self.list() else { return };
                 self.need(&l, &d, ALL, COPY_DEST);
                 self.need(&l, &s, ALL, COPY_SOURCE);
@@ -1085,6 +1142,10 @@ impl Recorder {
             return;
         }
         let (Some(d), Some(s)) = (self.texture(dst), self.texture(src)) else { return };
+        if !usable(&d) || !usable(&s) {
+            count(C::NotUploaded, 1);
+            return;
+        }
         if !sub_ok(&d, dst_sub) || !sub_ok(&s, src_sub) || (d.serial == s.serial && dst_sub == src_sub) {
             once!("translate: a texture copy naming a subresource the host texture lacks, or onto itself, is left out");
             return;
@@ -1122,6 +1183,10 @@ impl Recorder {
         };
         let rects = rects(w.get(8..).unwrap_or(&[]), n);
         let Some(t) = (record.resource != 0).then(|| self.texture(record.resource)).flatten() else { return };
+        if t.host.flags & ALLOW_TARGET == 0 {
+            count(C::NotTarget, 1);
+            return;
+        }
         let Some(cache) = targets() else { return };
         let Some(l) = self.list() else { return };
         let d = target_desc(&record, &t, false);
@@ -1140,6 +1205,10 @@ impl Recorder {
         let record = TargetRecord::parse(w.get(3..8).unwrap_or(&[]));
         let rects = rects(w.get(8..).unwrap_or(&[]), n);
         let Some(t) = (record.resource != 0).then(|| self.texture(record.resource)).flatten() else { return };
+        if t.host.flags & ALLOW_DEPTH == 0 {
+            count(C::NotTarget, 1);
+            return;
+        }
         let Some(cache) = targets() else { return };
         let Some(l) = self.list() else { return };
         let mut d = target_desc(&record, &t, true);
@@ -1167,7 +1236,7 @@ impl Recorder {
         let _ = (COPY_DEST, COPY_SOURCE);
         let word = |i: usize| w.get(i).copied().unwrap_or(0);
         let (Some(d), Some(s)) = (self.texture(word(0)), self.texture(word(2))) else { return };
-        if !sub_ok(&d, word(1) as u32) || !sub_ok(&s, word(3) as u32) {
+        if !sub_ok(&d, word(1) as u32) || !sub_ok(&s, word(3) as u32) || !usable(&d) || !usable(&s) {
             return;
         }
         let Some(l) = self.list() else { return };
@@ -1275,7 +1344,7 @@ impl Recorder {
             once!(pipeline = p.name, "translate: a dispatch counted in threads of a program whose group size is unknown is left out");
             return;
         }
-        let [x, y, z] = size.map_or([x, y, z], |s| [x.div_ceil(s[0]), y.div_ceil(s[1]), z.div_ceil(s[2])]);
+        let [x, y, z] = size.map_or([x, y, z], |s| [x.div_ceil(s[0].max(1)), y.div_ceil(s[1].max(1)), z.div_ceil(s[2].max(1))]);
         if x > 65_535 || y > 65_535 || z > 65_535 {
             once!(x, y, z, "translate: a dispatch of more groups than the host takes: cut to 65,535");
         }
@@ -1292,9 +1361,32 @@ impl Recorder {
         }
         let Ok(l6) = l.cast::<ID3D12GraphicsCommandList6>() else { return };
         // SAFETY: an open list with everything set (the host takes 65,535).
-        unsafe { l6.DispatchMesh(x.min(65_535), y.clamp(1, 65_535), z.clamp(1, 65_535)) };
+        // (The host takes 65,535 groups a dimension and 2^22 in all.)
+        let (x, y, z) = (x.clamp(1, 65_535), y.clamp(1, 65_535), z.clamp(1, 65_535));
+        let x = x.min(((1u64 << 22) / (u64::from(y) * u64::from(z))).max(1) as u32);
+        let y = if u64::from(x) * u64::from(y) * u64::from(z) > 1 << 22 { ((1u64 << 22) / u64::from(z)).max(1) as u32 } else { y };
+        let z = if u64::from(x) * u64::from(y) * u64::from(z) > 1 << 22 { 1 } else { z };
+        unsafe { l6.DispatchMesh(x, y, z) };
         self.commit();
         count(C::Draws, 1);
+    }
+}
+
+impl Drop for Recorder {
+    /// A recording whose translation never finished (a panic on the worker):
+    /// its readback entries are released and every range it told the spine
+    /// goes up whole again (no readback of it will land).
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        for i in self.entries.drain(..) {
+            #[cfg(windows)]
+            crate::memory::readback::release(i);
+        }
+        for &(address, len) in self.told.iter().chain(&self.copied) {
+            crate::memory::force(address, len);
+        }
     }
 }
 
@@ -1322,11 +1414,16 @@ unsafe impl<T> Sync for Keep<T> {}
 /// translated). A written texture: `HostTexture::state`, which only uploads,
 /// presents and the bench move, and put back.
 fn rest_of(t: &HostTexture) -> u32 {
-    if t.filled {
-        crate::texture::desc::legal_for(t.host.flags, crate::texture::state::host::SHADER_RESOURCE)
-    } else {
-        t.state.load(Relaxed)
-    }
+    t.state.load(Relaxed)
+}
+
+/// Whether a list of ours may use `t` by its state now: a texture the card
+/// writes always; a filled one only once an upload has put it in shader
+/// resource (its `state` then; a texture never uploaded, or given up on,
+/// still rests where it was made, and its first upload, recorded by a later
+/// harvest, would move it under the list).
+fn usable(t: &HostTexture) -> bool {
+    !t.filled || t.state.load(Relaxed) == crate::texture::desc::legal_for(t.host.flags, crate::texture::state::host::SHADER_RESOURCE)
 }
 
 /// Whether `sub` names a subresource of `t` (both planes of a depth texture
@@ -1519,6 +1616,7 @@ impl Sink for Recorder {
     fn end_piece(&mut self) -> (Option<Arc<HostList>>, Vec<Landing>) {
         count(C::Pieces, 1);
         let written = self.written.take();
+        let copied = std::mem::take(&mut self.copied);
         let Some(o) = self.open.take() else {
             // Nothing was recorded: nothing written, nothing to read back
             // but the copies' own entries (CPU copies).
@@ -1537,7 +1635,10 @@ impl Sink for Recorder {
                     covered.push((address, len));
                     continue;
                 }
-                let index = crate::memory::readback::written(address, len);
+                let Some(index) = crate::memory::readback::written(address, len) else {
+                    crate::memory::force(address, len);
+                    continue;
+                };
                 self.entries.push(index);
                 match card.record_readback(&l, index) {
                     Ok(()) => {
@@ -1567,7 +1668,7 @@ impl Sink for Recorder {
                 // Its card copies never run: nothing of them may land, and
                 // what it would have written goes up whole again.
                 self.piece.clear();
-                for &(address, len) in &written {
+                for &(address, len) in written.iter().chain(&copied) {
                     crate::memory::force(address, len);
                 }
                 None
@@ -1580,9 +1681,15 @@ impl Sink for Recorder {
 
     fn finish(self: Box<Self>, t: &mut Translated) {
         let mut me = *self;
+        me.finished = true;
         t.readbacks.0.append(&mut me.entries);
         me.kept.extend(me.textures.drain().map(|(_, t)| Box::new(t) as Box<dyn std::any::Any + Send + Sync>));
         t.kept.0.append(&mut me.kept);
         line();
     }
+}
+
+/// A translation panicked (counted on the translate line).
+pub(crate) fn note_panic() {
+    count(C::Panics, 1);
 }

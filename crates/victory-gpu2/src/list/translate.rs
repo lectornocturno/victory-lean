@@ -81,7 +81,7 @@ fn start() {
                     }
                 };
                 settle();
-                let _ = next.translated.set(run(&next));
+                let _ = next.translated.set(guarded(&next));
                 BUSY.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 crate::line::translated();
             });
@@ -90,6 +90,23 @@ fn start() {
             }
         }
     });
+}
+
+/// [`run`], with a panic caught: the recording then runs nothing on the
+/// card, but its pieces keep their gates and landing (value writes, query
+/// results), so queues waiting on them are not stuck; the recorder's drop
+/// released its readback entries and forced what it told the spine.
+fn guarded(recorded: &Recorded) -> Translated {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(recorded))) {
+        Ok(t) => t,
+        Err(e) => {
+            let what = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default();
+            tracing::error!(list = recorded.list, number = recorded.number, %what, "translate: a translation panicked: the list runs nothing on the card (its landing stays)");
+            #[cfg(windows)]
+            host::note_panic();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cut(recorded, Box::new(NoHost)))).unwrap_or_default()
+        }
+    }
 }
 
 /// Before the first translation: what the translator is told of the host is
