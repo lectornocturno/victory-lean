@@ -319,7 +319,7 @@ fn record(epoch: u64, runs: &[(u64, u64)], textures: &[Arc<HostTexture>]) -> Res
         ready.push(t.serial);
     }
     for t in &gave_up {
-        t.give_up();
+        let _ = t.give_up();
         ready.push(t.serial);
     }
     if !ready.is_empty() {

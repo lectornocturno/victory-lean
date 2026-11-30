@@ -187,10 +187,13 @@ mod host {
         /// Its first upload cannot happen (memory the spine does not know,
         /// nothing that fits the ring, nothing that detiles): its views show
         /// it as it is rather than wait for ever. Counted ([`GAVE_UP`]).
-        pub(crate) fn give_up(&self) {
-            if !self.ever_uploaded.swap(true, Relaxed) {
+        /// Lifts the first-upload gate for good; whether this call lifted it.
+        pub(crate) fn give_up(&self) -> bool {
+            let first = !self.ever_uploaded.swap(true, Relaxed);
+            if first {
                 GAVE_UP.fetch_add(1, Relaxed);
             }
+            first
         }
 
         /// Whether its first upload is recorded (a filled texture).
@@ -230,7 +233,11 @@ mod host {
                 Some(token) => *t = Some((want, token)),
                 None => {
                     once_warn("a filled texture's memory is not title memory the spine knows: it is not uploaded");
-                    self.give_up();
+                    // Slots that waited for its first upload are made now
+                    // (they would wait for an upload that never comes).
+                    if self.give_up() {
+                        crate::descriptor::textures_ready(&[self.serial]);
+                    }
                 }
             }
         }
