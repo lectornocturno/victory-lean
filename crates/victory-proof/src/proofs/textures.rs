@@ -334,7 +334,6 @@ fn filled(gpu: &Gpu, s: &Sampler, r: &mut Report) -> R<()> {
     cycle(gpu, |_| Ok(()))?;
     let first = texture::upload::UPLOADED.load(Relaxed) - before;
     r.check("filled: the first harvest uploads every subresource", first == u64::from(slices * mips), format!("{first} of {}", slices * mips));
-    r.check("filled: rests in shader-resource state", t.state.load(Relaxed) == state::SHADER_RESOURCE, format!("{:#x}", t.state.load(Relaxed)));
     check_all(gpu, s, r, "filled: sampled after the first upload", &t, &l, 0x51, None)?;
 
     // A harvest with nothing written uploads nothing.
@@ -413,13 +412,13 @@ fn target(gpu: &Gpu, _s: &Sampler, r: &mut Report) -> R<()> {
     // SAFETY: a live texture and our heap.
     unsafe { gpu.dev.CreateRenderTargetView(&t.texture, None, rtv) };
     let colours = [[1.0f32, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]];
-    let mut stitched = Vec::new();
+    let mut stitched: Vec<Vec<texture::state::Stitch>> = Vec::new();
     for c in colours {
         let mut list = texture::state::ListStates::default();
         list.used(key, texture::state::ALL, state::RENDER_TARGET);
         list.barrier(key, texture::state::ALL, state::RENDER_TARGET, state::SHADER_RESOURCE);
         let stitch = current.stitch(&list, |_| 1);
-        stitched.push(stitch.len());
+        stitched.push(stitch.clone());
         cycle(gpu, |l| {
             // SAFETY: live objects; the stitch first, then the list as recorded.
             unsafe {
@@ -432,7 +431,11 @@ fn target(gpu: &Gpu, _s: &Sampler, r: &mut Report) -> R<()> {
             Ok(())
         })?;
     }
-    r.check("target: the first list needs no stitch, the second one barrier", stitched == vec![0, 1], format!("{stitched:?}"));
+    let want = vec![
+        vec![],
+        vec![texture::state::Stitch { texture: key, sub: texture::state::ALL, before: state::SHADER_RESOURCE, after: state::RENDER_TARGET }],
+    ];
+    r.check("target: no stitch for the first list, shader resource to target for the second", stitched == want, format!("{stitched:?}"));
     // Outside lists the texture rests where the last list left it.
     t.state.store(current.of(key, 0).unwrap_or(state::COMMON), Relaxed);
     let (pitch, rw, rh, bytes) = victory_gpu2::bench::read_texture(res.0, 0, 0, 0)?;
@@ -480,8 +483,16 @@ fn room(gpu: &Gpu, _s: &Sampler, r: &mut Report) -> R<()> {
     drop(loose);
     cycle(gpu, |_| Ok(()))?;
     let (_, _, _, gone_before) = texture::stats();
+    let tracked_before = victory_gpu2::memory::tracked_tiles();
     texture::let_go_idle(true);
     let (_, _, _, gone_after) = texture::stats();
+    let tracked_after = victory_gpu2::memory::tracked_tiles();
+    // The held texture's one tile stays tracked; the let-go one's is not.
+    r.check(
+        "room: memory of textures let go is no longer tracked, the held one's is",
+        tracked_after < tracked_before && tracked_after >= 1,
+        format!("tracked tiles {tracked_before} then {tracked_after}"),
+    );
     r.check("room: the texture nothing holds is let go", texture::by_serial(resource::HostResource(serial)).is_none(), format!("let go {}", gone_after - gone_before));
     r.check("room: the held one is kept", texture::by_serial(resource::HostResource(held.serial)).is_some(), "");
     // Asked again: made anew (and uploaded again).

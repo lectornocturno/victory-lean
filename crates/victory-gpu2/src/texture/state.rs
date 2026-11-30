@@ -67,10 +67,6 @@ impl States {
         }
     }
 
-    /// Whether `sub` (or, for [`ALL`], any subresource) has a state here.
-    fn knows(&self, sub: u32) -> bool {
-        if sub == ALL { self.all.is_some() || !self.apart.is_empty() } else { self.of(sub).is_some() }
-    }
 }
 
 /// What one list does to texture states (made at its translation).
@@ -84,29 +80,49 @@ impl ListStates {
     /// A barrier the title recorded: `sub` from `before` to `after`.
     pub fn barrier(&mut self, texture: Texture, sub: u32, before: u32, after: u32) {
         self.first(texture, sub, before);
+        // After a barrier on all, every subresource is in `after`.
         self.exit.entry(texture).or_default().set(sub, after);
     }
 
     /// A use of `sub` in `state` with no barrier before it in this list: the
-    /// list needs it in `state` at its start if nothing in it changed it yet.
+    /// list needs it in `state` at its start if nothing in it changed it yet,
+    /// and the use leaves it as it found it.
     pub fn used(&mut self, texture: Texture, sub: u32, state: u32) {
-        if self.exit.get(&texture).is_some_and(|s| s.knows(sub)) {
-            return;
-        }
         self.first(texture, sub, state);
-        // A use leaves the state as it found it.
-        self.exit.entry(texture).or_default().set(sub, state);
+        let x = self.exit.entry(texture).or_default();
+        if sub == ALL {
+            // Subresources this list changed keep their state; the others
+            // are in `state`.
+            if x.all.is_none() {
+                x.all = Some(state);
+            }
+        } else if x.of(sub).is_none() {
+            x.apart.insert(sub, state);
+        }
     }
 
+    /// The entry of `sub` (for [`ALL`]: of every subresource not met yet),
+    /// if nothing in this list met it before.
     fn first(&mut self, texture: Texture, sub: u32, state: u32) {
-        // Only the first word on a subresource sets its entry: a later one
-        // finds it changed by this list already (exit) or entered.
-        if self.exit.get(&texture).is_some_and(|s| s.knows(sub)) {
+        let changed = self.exit.get(&texture);
+        if sub == ALL {
+            // Subresources met before keep their entries; if the list already
+            // set all of them, none is left to enter.
+            if changed.is_some_and(|x| x.all.is_some()) {
+                return;
+            }
+            let e = self.entry.entry(texture).or_default();
+            if e.all.is_none() {
+                e.all = Some(state);
+            }
+            return;
+        }
+        if changed.is_some_and(|x| x.of(sub).is_some()) {
             return;
         }
         let e = self.entry.entry(texture).or_default();
-        if !e.knows(sub) {
-            e.set(sub, state);
+        if e.of(sub).is_none() {
+            e.apart.insert(sub, state);
         }
     }
 }
@@ -255,6 +271,29 @@ mod tests {
         l.barrier(5, 0, UNORDERED_ACCESS, COPY_SOURCE);
         assert_eq!(l.entry[&5].of(0), Some(COMMON));
         assert_eq!(l.exit[&5].of(0), Some(COPY_SOURCE));
+    }
+
+    #[test]
+    fn a_use_of_all_after_one_subresource_enters_the_others() {
+        // A mip pass: level 0 to target and back, then all of it read.
+        let mut l = ListStates::default();
+        l.barrier(4, 0, SHADER_RESOURCE, RENDER_TARGET);
+        l.barrier(4, 0, RENDER_TARGET, SHADER_RESOURCE);
+        l.used(4, ALL, SHADER_RESOURCE);
+        assert_eq!((l.entry[&4].of(0), l.entry[&4].of(3)), (Some(SHADER_RESOURCE), Some(SHADER_RESOURCE)));
+        assert_eq!((l.exit[&4].of(0), l.exit[&4].of(3)), (Some(SHADER_RESOURCE), Some(SHADER_RESOURCE)));
+        // An earlier list left all of it a target: every level is stitched.
+        let mut c = Current::default();
+        c.made(4, RENDER_TARGET);
+        let s = c.stitch(&l, |_| 4);
+        assert_eq!(s.len(), 4, "{s:?}");
+        assert!(s.iter().all(|x| x.before == RENDER_TARGET && x.after == SHADER_RESOURCE));
+        // A barrier on all after one on a level: the others enter in its "before".
+        let mut m = ListStates::default();
+        m.barrier(4, 1, SHADER_RESOURCE, COPY_SOURCE);
+        m.barrier(4, ALL, COPY_SOURCE, RENDER_TARGET);
+        assert_eq!((m.entry[&4].of(1), m.entry[&4].of(0)), (Some(SHADER_RESOURCE), Some(COPY_SOURCE)));
+        assert_eq!((m.exit[&4].of(1), m.exit[&4].of(2)), (Some(RENDER_TARGET), Some(RENDER_TARGET)));
     }
 
     #[test]

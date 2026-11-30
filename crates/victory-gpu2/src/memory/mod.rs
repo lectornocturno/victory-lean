@@ -535,15 +535,24 @@ pub fn bind_soon(address: u64, len: u64) {
 
 /// Tracks the title memory of `[address, address + len)` (a texture's): the
 /// harvest hands its dirty runs to the subscribers without mirroring it
-/// (`harvest::Spine::track`). Counted; undone by [`untrack`]. False if no
-/// part of it is title memory the directory knows.
-pub fn track(address: u64, len: u64) -> bool {
-    spine().track(address, len)
+/// (`harvest::Spine::track`). `None` if no part of it is title memory the
+/// directory knows; else the token [`untrack`] takes back.
+pub fn track(address: u64, len: u64) -> Option<Tracked> {
+    spine().track(address, len).map(Tracked)
 }
 
-/// Undoes one [`track`] of the same range.
-pub fn untrack(address: u64, len: u64) {
-    spine().untrack(address, len);
+/// What one [`track`] counted (its mirror tiles).
+#[derive(Debug)]
+pub struct Tracked(Vec<u64>);
+
+/// Undoes one [`track`].
+pub fn untrack(t: Tracked) {
+    spine().untrack(&t.0);
+}
+
+/// Mirror tiles tracked now (any number of asks each).
+pub fn tracked_tiles() -> usize {
+    spine().tracked_tiles()
 }
 
 /// Forces the tiles of `[address, address + len)` dirty at the next harvest

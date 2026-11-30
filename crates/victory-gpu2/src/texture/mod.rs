@@ -115,7 +115,9 @@ mod host {
         /// Card bytes the host gives it (its twins included).
         pub bytes: u64,
         /// The host state it rests in outside lists (uploads, presents and the
-        /// bench move it and put it back; from 2.8 the line's stitch keeps it).
+        /// bench move it and put it back). shortcut: lists change the states of
+        /// written textures and nothing keeps this up with them yet: the line's
+        /// stitch (`state::Current`) must keep it from 2.8.
         pub state: AtomicU32,
         pub twin: Option<Twin>,
         pub(crate) key: Key,
@@ -126,8 +128,8 @@ mod host {
         /// The first level asked for (views show it and the smaller ones; the
         /// memory of the larger ones may be another texture's).
         pub(crate) first: AtomicU32,
-        /// The title range tracked for it, if any.
-        tracked: Mutex<Option<(u64, u64)>>,
+        /// The title range tracked for it and the spine's token, if any.
+        tracked: Mutex<Option<((u64, u64), crate::memory::Tracked)>>,
         /// Filled: its console layout (plane 0), subresource spans, and host
         /// copy footprints (plane 0, by subresource index).
         pub(crate) layout: Option<victory_formats::texture::Layout>,
@@ -167,40 +169,51 @@ mod host {
 
         /// Subresources of plane 0 (mips × array slices, or mips for 3D).
         pub fn subresources(&self) -> u32 {
-            let mips = u32::from(self.host.mip_levels).max(1);
+            let mips = self.mips();
             let slices = if self.host.dimension == 4 { 1 } else { u32::from(self.host.depth_or_array_size).max(1) };
             mips * slices
         }
 
-        /// Tracks the title memory a filled texture shows from level `first`
-        /// on (untracking what it tracked before): its tiles are dirty at the
-        /// next harvest, so the subresources there are uploaded.
-        fn track_from(&self, first: u32) {
+        /// Tracks the title memory a filled texture shows from its first
+        /// shown level on (untracking what it tracked before): its tiles are
+        /// dirty at the next harvest, so the subresources there are uploaded.
+        /// The level is read under the lock, so two callers that lowered it at
+        /// once leave the larger range tracked.
+        fn track_shown(&self) {
             let Some(layout) = self.layout.as_ref() else { return };
-            let len = layout.bytes_from(first);
             let mut t = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
-            let want = (self.address, len);
-            if *t == Some(want) {
+            let first = self.first.load(Relaxed).min(layout.desc.mips.saturating_sub(1));
+            let want = (self.address, layout.bytes_from(first));
+            if t.as_ref().is_some_and(|(r, _)| *r == want) {
                 return;
             }
-            if let Some((a, l)) = t.take() {
-                crate::memory::untrack(a, l);
+            if let Some((_, token)) = t.take() {
+                crate::memory::untrack(token);
             }
-            if crate::memory::track(want.0, want.1) {
-                *t = Some(want);
-            } else {
-                once_warn("a filled texture's memory is not title memory the spine knows: it is not uploaded");
+            match crate::memory::track(want.0, want.1) {
+                Some(token) => *t = Some((want, token)),
+                None => once_warn("a filled texture's memory is not title memory the spine knows: it is not uploaded"),
             }
+        }
+
+        /// Mip levels of its host copy (the full chain resolved).
+        fn mips(&self) -> u32 {
+            // SAFETY: a live texture.
+            u32::from(unsafe { self.texture.GetDesc() }.MipLevels).max(1)
         }
     }
 
     impl Drop for HostTexture {
         fn drop(&mut self) {
-            if let Some((a, l)) = self.tracked.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                crate::memory::untrack(a, l);
+            if let Some((_, token)) = self.tracked.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                crate::memory::untrack(token);
             }
-            budget::sub(Counter::TextureCardBytes, self.bytes);
-            LIVE.fetch_sub(1, Relaxed);
+            // Only a registered one was counted (one that lost a race to
+            // make the same key has serial 0).
+            if self.serial != 0 {
+                budget::sub(Counter::TextureCardBytes, self.bytes);
+                LIVE.fetch_sub(1, Relaxed);
+            }
         }
     }
 
@@ -429,7 +442,11 @@ mod host {
             once_warn("a filled texture has no console layout here: it is not uploaded");
             return (None, Vec::new(), Vec::new());
         };
+        // shortcut: plane 0 only (a filled texture with a stencil plane is not
+        // expected: stencil formats are depth formats, which the card writes).
         let layout = t.planes[0].layout.clone();
+        // shortcut: no addressing for the XOR swizzle modes here (render
+        // targets use them); a filled texture in one is not uploaded.
         if !layout.addressable() {
             once_warn("a filled texture's console layout has no addressing here (XOR modes): it is not uploaded");
             return (None, Vec::new(), Vec::new());
@@ -462,6 +479,11 @@ mod host {
     /// `first` on: made now if there is none (a filled texture is then
     /// tracked and uploaded before the next batch). For views (2.6) and lists
     /// (2.8); never the submit thread.
+    ///
+    /// shortcut: a view placed in another format over the memory of a texture
+    /// the card writes gets a host texture of its own, filled from title
+    /// memory the card never wrote (the old core's `alias_of` showed the
+    /// written texture through it): castable views, 2.9.
     pub fn at(address: u64, desc_words: &[u32; 14], first: u32) -> Option<Arc<HostTexture>> {
         let title = desc::from_words(desc_words);
         if title.dimension == sizes::BUFFER || address == 0 {
@@ -471,7 +493,7 @@ mod host {
         if t.filled {
             let was = t.first.fetch_min(first, Relaxed);
             if first < was {
-                t.track_from(first.min(t.layout.as_ref().map_or(0, |l| l.desc.mips.saturating_sub(1))));
+                t.track_shown();
                 if was != u32::MAX {
                     // Larger levels now shown: what they hold goes up.
                     t.uploaded.store(false, Relaxed);
@@ -657,7 +679,7 @@ mod host {
     }
 
     fn index(t: &HostTexture, level: u32, slice: u32, plane: u32) -> u32 {
-        let mips = u32::from(t.host.mip_levels).max(1);
+        let mips = t.mips();
         let slices = if t.host.dimension == 4 { 1 } else { u32::from(t.host.depth_or_array_size).max(1) };
         level + slice * mips + plane * mips * slices
     }

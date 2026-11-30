@@ -213,8 +213,16 @@ pub(crate) fn of<'a>(r: ResourceRef) -> Option<&'a Resource> {
     if r.0 == 0 || r.0 % 8 != 0 {
         return None;
     }
-    // SAFETY: a title resource pointer; its first word is its table. The
-    // title passes resources it holds.
+    // Its first word is its table, read without faulting (a pointer that is
+    // not a resource reads as something else, or as zeros).
+    #[cfg(windows)]
+    let table = {
+        let mut w = [0u8; 8];
+        crate::memory::read_title(r.0 as u64, &mut w);
+        usize::from_ne_bytes(w)
+    };
+    // SAFETY: (tests) the caller's pointer is readable.
+    #[cfg(not(windows))]
     let table = unsafe { *(r.0 as *const usize) };
     (table == RESOURCE.0.as_ptr() as usize).then(|| resource(r.0 as This))
 }

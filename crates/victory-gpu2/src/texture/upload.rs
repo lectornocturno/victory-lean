@@ -18,10 +18,10 @@
 //! A texture whose subresources do not fit the ring now has its tiles forced
 //! dirty again: it goes up at the next harvest.
 //!
-//! Nothing here runs without the card side (`memory::card`): in the game
-//! that is made with the line's host lists (2.8); until then textures are
-//! made and tracked but nothing is uploaded (the harvest has no card work to
-//! send either).
+//! shortcut: nothing here runs without the card side (`memory::card`): in
+//! the game that is made with the line's host lists (2.8); until then
+//! textures are made and tracked but nothing is uploaded (the harvest has no
+//! card work to send either).
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
@@ -47,6 +47,9 @@ struct Slot {
     list: ID3D12GraphicsCommandList,
     /// The harvest whose copies it holds (0: free).
     epoch: u64,
+    /// The textures it copies into, held until it has landed (nothing may let
+    /// one go while the card still writes it).
+    held: Vec<Arc<HostTexture>>,
 }
 
 struct Uploads {
@@ -100,8 +103,9 @@ fn uploads<R>(f: impl FnOnce(&mut Uploads) -> R) -> Result<R, String> {
 }
 
 impl Uploads {
-    /// A list for harvest `epoch` (one whose last use landed, or a new one).
-    fn slot(&mut self, epoch: u64) -> Result<ID3D12GraphicsCommandList, String> {
+    /// A list for harvest `epoch` (one whose last use landed, or a new one),
+    /// holding `held` until it lands.
+    fn slot(&mut self, epoch: u64, held: Vec<Arc<HostTexture>>) -> Result<ID3D12GraphicsCommandList, String> {
         let landed = self.landed;
         let i = match self.slots.iter().position(|s| s.epoch == 0 || s.epoch <= landed) {
             Some(i) => i,
@@ -112,7 +116,7 @@ impl Uploads {
                     let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
                     let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)?;
                     list.Close()?;
-                    windows::core::Result::Ok(Slot { alloc, list, epoch: 0 })
+                    windows::core::Result::Ok(Slot { alloc, list, epoch: 0, held: Vec::new() })
                 })();
                 self.slots.push(made.map_err(|e| e.to_string())?);
                 self.slots.len() - 1
@@ -121,6 +125,7 @@ impl Uploads {
         };
         let s = &mut self.slots[i];
         s.epoch = epoch;
+        s.held = held;
         // SAFETY: its last use has landed (or it is new).
         unsafe {
             s.alloc.Reset().map_err(|e| e.to_string())?;
@@ -179,10 +184,17 @@ impl DirtySubscriber for super::UploadTrigger {
 
     fn landed(&self, epoch: HarvestEpoch) {
         let mut u = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gone = Vec::new();
         if let Some(u) = u.as_mut() {
             u.landed = u.landed.max(epoch.0);
             u.ring.landed(epoch.0);
+            for s in u.slots.iter_mut().filter(|s| s.epoch != 0 && s.epoch <= epoch.0) {
+                gone.append(&mut s.held);
+            }
         }
+        drop(u);
+        // Let go outside the lock (a last holder untracks, which takes the spine's).
+        drop(gone);
     }
 }
 
@@ -214,6 +226,11 @@ fn record(epoch: u64, runs: &[(u64, u64)], textures: &[Arc<HostTexture>]) -> Res
                 let Some(&(fp, rows)) = t.footprints.get(s.index as usize) else { continue };
                 let pitch = u64::from(fp.Footprint.RowPitch);
                 let size = pitch * u64::from(rows) * u64::from(fp.Footprint.Depth.max(1));
+                if size > RING_BYTES / 2 {
+                    // Never fits: said, not tried again at every harvest.
+                    tracing::warn!(size, mip = s.mip, slice = s.slice, "texture subresource larger than the upload ring: not uploaded");
+                    continue;
+                }
                 let Some(at) = u.alloc(size) else {
                     // No room now: the rest of this texture goes next time.
                     crate::memory::force(t.address + s.start, s.end - s.start);
@@ -236,7 +253,7 @@ fn record(epoch: u64, runs: &[(u64, u64)], textures: &[Arc<HostTexture>]) -> Res
         if planned.is_empty() {
             return Ok(None);
         }
-        let list = u.slot(epoch)?;
+        let list = u.slot(epoch, planned.iter().map(|(t, _)| t.clone()).collect())?;
         for (t, copies) in &planned {
             let rest = t.state.load(Relaxed);
             let dst = state::COPY_DEST;

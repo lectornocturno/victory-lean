@@ -23,6 +23,25 @@ impl Win {
     pub fn new() -> Win {
         Win { found: Vec::new() }
     }
+
+    /// `GetWriteWatch` with reset over one range; false if it fails.
+    fn watch_one(&mut self, at: usize, len: usize, out: &mut Vec<usize>) -> bool {
+        const WRITE_WATCH_FLAG_RESET: u32 = 1;
+        let mut count = len.div_ceil(4096);
+        if self.found.len() < count {
+            self.found.resize(count, 0);
+        }
+        let mut granularity = 0;
+        // SAFETY: the answer buffer holds `count` entries.
+        let failed = unsafe {
+            GetWriteWatch(WRITE_WATCH_FLAG_RESET, at as *const _, len, self.found.as_mut_ptr().cast(), &mut count, &mut granularity)
+        } != 0;
+        if failed {
+            return false;
+        }
+        out.extend_from_slice(&self.found[..count]);
+        true
+    }
 }
 
 /// Protection for the guards, through the native helper in pool memory.
@@ -45,21 +64,36 @@ impl Protect for Win {
 
 impl Os for Win {
     fn write_watch(&mut self, at: usize, len: usize, out: &mut Vec<usize>) -> bool {
-        const WRITE_WATCH_FLAG_RESET: u32 = 1;
-        let mut count = len / 4096;
-        if self.found.len() < count {
-            self.found.resize(count, 0);
+        if self.watch_one(at, len, out) {
+            return true;
         }
-        let mut granularity = 0;
-        // SAFETY: the answer buffer holds `count` entries.
-        let failed = unsafe {
-            GetWriteWatch(WRITE_WATCH_FLAG_RESET, at as *const _, len, self.found.as_mut_ptr().cast(), &mut count, &mut granularity)
-        } != 0;
-        if failed {
-            return false;
+        // The range may run past its allocation's end (a region holds whole
+        // 64 KiB tiles; an allocation need not be a multiple of them), or
+        // over pages not committed: one call for the whole range then fails.
+        // Each committed piece is asked alone; the rest is not memory the
+        // title can write. (Before this, such a range was taken whole at
+        // every harvest.)
+        let end = at.saturating_add(len);
+        let mut p = at;
+        let mut any = false;
+        while p < end {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            let n = unsafe { crate::native::VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
+            if n == 0 || info.RegionSize == 0 {
+                break;
+            }
+            let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+            if next <= p {
+                break;
+            }
+            if info.State == MEM_COMMIT && self.watch_one(p, next - p, out) {
+                any = true;
+            }
+            p = next;
         }
-        out.extend_from_slice(&self.found[..count]);
-        true
+        any
     }
 
     fn read(&mut self, at: usize, dst: &mut [u8], checked: bool) -> bool {

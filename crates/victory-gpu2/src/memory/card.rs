@@ -332,6 +332,9 @@ impl Card {
                     };
                     let Some(heap) = made.ok().and(heap) else {
                         tracing::warn!(tiles, "mirror: card heap not made");
+                        // The runs of this range met so far are bound: their
+                        // contents must go up too.
+                        done.push((at / TILE * TILE, end.div_ceil(TILE) * TILE));
                         break 'ranges;
                     };
                     h.list.push((heap, tiles));
