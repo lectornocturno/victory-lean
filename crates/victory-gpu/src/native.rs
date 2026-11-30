@@ -339,6 +339,28 @@ pub(crate) fn protect(from: usize, to: usize, readonly: bool) -> Option<bool> {
     Some(true)
 }
 
+/// Diagnostics (`crate::readtrap`): makes the native-view blocks `[from, to)`
+/// no-access (`None`) or gives them `Some(readonly)` back. Outside the pool:
+/// `None`; else whether it was done. Making them no-access leaves the
+/// table's read-only set as the guards left it (the trap gives that back).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn trap_protect(from: usize, to: usize, give: Option<bool>) -> Option<bool> {
+    if let Some(readonly) = give {
+        return protect(from, to, readonly);
+    }
+    if !on() || from >= to {
+        return None;
+    }
+    let t = table_mut();
+    if t.reservation(from).is_none() && t.reservation(to - 1).is_none() {
+        return None;
+    }
+    if !t.all_mapped(from, to) {
+        return Some(false);
+    }
+    Some((t.ops().protect)(from, to - from, 0) == 0)
+}
+
 /// A write faulted at `at` and the guards did not take it: if `at` is in a
 /// native view, read-only by our hand (the guards forgot the block at a
 /// remapping a moment before its protection followed), it is made writable
@@ -424,6 +446,28 @@ pub(crate) fn placeholder(block: usize) -> Option<bool> {
 /// As the host's: `old` must be writable.
 #[allow(non_snake_case)]
 pub(crate) unsafe fn VirtualProtect(
+    at: *const core::ffi::c_void,
+    len: usize,
+    prot: u32,
+    old: *mut u32,
+) -> windows_sys::core::BOOL {
+    // Diagnostics: view blocks the read trap holds no-access keep that
+    // protection; what is asked of them is what they get when opened.
+    #[cfg(feature = "diagnostics")]
+    if crate::readtrap::active()
+        && let Some(done) = crate::readtrap::view_protect(at as usize, len, prot, old)
+    {
+        return done;
+    }
+    // SAFETY: the caller's arguments.
+    unsafe { virtual_protect_host(at, len, prot, old) }
+}
+
+/// [`VirtualProtect`] without the read trap's look.
+///
+/// # Safety
+/// As the host's: `old` must be writable.
+pub(crate) unsafe fn virtual_protect_host(
     at: *const core::ffi::c_void,
     len: usize,
     prot: u32,

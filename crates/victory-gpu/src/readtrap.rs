@@ -9,7 +9,9 @@
 //! ([`card_wrote`]); once a landing is over ([`flush`]) its 4 KiB pages are
 //! made no-access, where that is safe: committed private (write-watched)
 //! memory that is plain read-write. Views (one physical page at several
-//! addresses, guarded by `crate::watch`) are left alone and counted. The
+//! addresses, guarded by `crate::watch`) are trapped by 64 KiB block, every
+//! address of the page at once (session 2.4, [`arm_views`]); a page shown in
+//! more than `watch::MANY_VIEWS` places is left alone and counted. The
 //! first touch of a trapped page faults into `crate::watch`'s vectored
 //! handler, which asks [`on_fault`] first: the page is made read-write again
 //! (the data there is what the card wrote, so the access goes on with it),
@@ -184,8 +186,17 @@ enum N {
     Dropped,
     /// Bytes landed (all kinds).
     Landed,
+    /// View pages (64 KiB) trapped, counted once a page (not per address);
+    /// their addresses made no-access; pages left alone (shown in too many
+    /// places, the kernel writing one of its addresses, or no address
+    /// could be closed); view pages opened by a fault; by a release.
+    ViewArmed,
+    ViewAddresses,
+    ViewSkipped,
+    ViewOpened,
+    ViewReleased,
 }
-const COUNTERS: usize = 14;
+const COUNTERS: usize = 19;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 fn add(n: N, v: u64) {
@@ -304,7 +315,9 @@ pub(crate) fn flush() {
                 || crate::native::in_pool(at, to - at)
                 || info.Type != MEM_PRIVATE
             {
-                add(N::SkipView, (to - at) as u64);
+                if !arm_views(at, to, kind, &kernel, owners) {
+                    add(N::SkipView, (to - at) as u64);
+                }
             } else if info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE {
                 for page in at / KP..to / KP {
                     TRAPPED.set(page);
@@ -330,6 +343,231 @@ pub(crate) fn flush() {
             at = to;
         }
     }
+}
+
+// ---- View memory (session 2.4) ----
+//
+// One physical page shows at several title addresses (views). A card result
+// that lands in it is the same bytes at all of them, so all are made
+// no-access together, as one group, and the first touch at any of them
+// opens all. Unit: the 64 KiB block (views are mapped in it).
+//
+// The guards (`crate::watch`) make view blocks read-only and give them
+// write access back, always through `crate::native::VirtualProtect`, which
+// asks [`view_protect`] first: a trapped block keeps its no-access, and what
+// the guards ask becomes what it gets when opened ("wanted"). So guards and
+// trap never disagree about a block. All of it under `VIEWS`, which is
+// taken in the fault handler: whoever holds it touches no title memory
+// (protection calls, the native table, which is a leaf, and its own maps).
+// Order: guards' lock, then `VIEWS`, then the native table.
+
+const VB: usize = 64 << 10;
+
+/// View blocks no-access by the trap now (by block number).
+static VTRAPPED: Bits = Bits::new();
+
+struct ViewTrap {
+    /// Trapped block: the protection it gets when opened, and its group.
+    blocks: HashMap<usize, (u32, u64)>,
+    /// Group: the blocks (every address of one physical page) armed together.
+    groups: HashMap<u64, Vec<usize>>,
+    next: u64,
+}
+
+static VIEWS: Mutex<Option<ViewTrap>> = Mutex::new(None);
+
+fn views_lock() -> std::sync::MutexGuard<'static, Option<ViewTrap>> {
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Sets `[at, at + VB)` to `prot` (no-access, read-only or read-write) past
+/// the trap's look; whether done.
+fn set_view(at: usize, prot: u32) -> bool {
+    let give = match prot {
+        PAGE_NOACCESS => None,
+        PAGE_READONLY => Some(true),
+        _ => Some(false),
+    };
+    if let Some(done) = crate::native::trap_protect(at, at + VB, give) {
+        return done;
+    }
+    let mut old = 0;
+    // SAFETY: a title view block; only its protection changes.
+    unsafe { crate::native::virtual_protect_host(at as *const _, VB, prot, &mut old) != 0 }
+}
+
+/// Under the arming lock, from [`flush`]: card results landed in view memory
+/// `[start, end)`; its blocks are trapped at every address that shows them.
+/// Whether anything was (else the caller counts the bytes skipped).
+fn arm_views(
+    start: usize,
+    end: usize,
+    kind: Kind,
+    kernel: &[(usize, usize)],
+    owners: &mut HashMap<usize, Kind>,
+) -> bool {
+    let mut any = false;
+    for block in start / VB..end.div_ceil(VB) {
+        if VTRAPPED.test(block) {
+            any = true;
+            continue;
+        }
+        // Every address of the page (the views table's lock, let go before ours).
+        let mut group = crate::inplace::pages_of(block * VB);
+        if group.is_empty() {
+            group.push(block * VB);
+        }
+        if group.len() > crate::watch::MANY_VIEWS
+            || group.iter().any(|&a| kernel.iter().any(|&(k0, k1)| k0 < a + VB && a < k1))
+        {
+            add(N::ViewSkipped, 1);
+            continue;
+        }
+        let mut guard = views_lock();
+        let t = guard.get_or_insert_with(|| ViewTrap { blocks: HashMap::new(), groups: HashMap::new(), next: 0 });
+        let id = t.next;
+        t.next += 1;
+        let mut armed = Vec::new();
+        for &a in &group {
+            let b = a / VB;
+            if t.blocks.contains_key(&b) {
+                continue;
+            }
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            if unsafe { crate::native::VirtualQuery(a as *const _, &mut info, size_of_val(&info)) } == 0
+                || info.State != MEM_COMMIT
+                || !matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
+            {
+                continue;
+            }
+            // (The bit ahead of the protection: a fault in between waits for `VIEWS`.)
+            VTRAPPED.set(b);
+            if set_view(b * VB, PAGE_NOACCESS) {
+                t.blocks.insert(b, (info.Protect, id));
+                armed.push(b);
+                if owners.len() < 1 << 22 {
+                    for p in b * VB / KP..(b + 1) * VB / KP {
+                        owners.insert(p, kind);
+                    }
+                }
+            } else {
+                VTRAPPED.clear(b);
+            }
+        }
+        if armed.is_empty() {
+            add(N::ViewSkipped, 1);
+            continue;
+        }
+        add(N::ViewArmed, 1);
+        add(N::ViewAddresses, armed.len() as u64);
+        t.groups.insert(id, armed);
+        any = true;
+    }
+    any
+}
+
+/// Opens trapped view block `block` and every other address of its page.
+/// `Some(true)`: opened here; `Some(false)`: not trapped any more (opened
+/// by another thread); `None`: giving a block back failed (the fault is not
+/// ours to take).
+fn open_view(block: usize) -> Option<bool> {
+    let mut guard = views_lock();
+    let Some(t) = guard.as_mut() else {
+        return Some(false);
+    };
+    let Some(&(_, id)) = t.blocks.get(&block) else {
+        return Some(false);
+    };
+    let mut ok = true;
+    for b in t.groups.remove(&id).unwrap_or_default() {
+        if let Some((wanted, _)) = t.blocks.remove(&b) {
+            ok &= set_view(b * VB, wanted);
+            VTRAPPED.clear(b);
+        }
+    }
+    ok.then_some(true)
+}
+
+/// The title unmaps `[at, at + len)`: its view blocks leave the trap (their
+/// protection goes with the mapping). The page's other addresses stay
+/// trapped.
+fn forget_views(at: usize, len: usize) {
+    let mut blocks = Vec::new();
+    VTRAPPED.each(at / VB, at.saturating_add(len).div_ceil(VB), |b| blocks.push(b));
+    if blocks.is_empty() {
+        return;
+    }
+    let mut guard = views_lock();
+    let Some(t) = guard.as_mut() else {
+        return;
+    };
+    for b in blocks {
+        if let Some((_, id)) = t.blocks.remove(&b) {
+            if let Some(g) = t.groups.get_mut(&id) {
+                g.retain(|&x| x != b);
+            }
+            add(N::Forgotten, 1);
+        }
+        VTRAPPED.clear(b);
+    }
+}
+
+/// From `crate::native::VirtualProtect`, while the trap is on: if
+/// `[at, at + len)` holds trapped view blocks, they keep no-access and take
+/// `prot` as what they get when opened; the rest is changed as asked. `old`
+/// is the first block's (as wanted, if trapped). `None`: no trapped block
+/// there, the caller goes on.
+pub(crate) fn view_protect(at: usize, len: usize, prot: u32, old: *mut u32) -> Option<i32> {
+    if len == 0 {
+        return None;
+    }
+    let (first, last) = (at / VB, at.saturating_add(len).div_ceil(VB));
+    let mut any = false;
+    VTRAPPED.each(first, last, |_| any = true);
+    if !any {
+        return None;
+    }
+    let mut guard = views_lock();
+    let Some(t) = guard.as_mut() else {
+        return None;
+    };
+    if !(first..last).any(|b| t.blocks.contains_key(&b)) {
+        return None;
+    }
+    let mut ok = true;
+    let mut first_old: Option<u32> = None;
+    let mut run: Option<usize> = None;
+    let flush_run = |from: usize, to: usize, first_old: &mut Option<u32>, ok: &mut bool| {
+        // (Clipped to the caller's range at its ends.)
+        let (a, b) = ((from * VB).max(at), (to * VB).min(at.saturating_add(len)));
+        let mut o = 0;
+        // SAFETY: the caller's memory, as it asked.
+        *ok &= unsafe { crate::native::virtual_protect_host(a as *const _, b - a, prot, &mut o) } != 0;
+        first_old.get_or_insert(o);
+    };
+    for b in first..last {
+        if let Some(entry) = t.blocks.get_mut(&b) {
+            if let Some(from) = run.take() {
+                flush_run(from, b, &mut first_old, &mut ok);
+            }
+            first_old.get_or_insert(entry.0);
+            if matches!(prot, PAGE_READONLY | PAGE_READWRITE) {
+                entry.0 = prot;
+            }
+        } else if run.is_none() {
+            run = Some(b);
+        }
+    }
+    if let Some(from) = run {
+        flush_run(from, last, &mut first_old, &mut ok);
+    }
+    if !old.is_null() {
+        // SAFETY: the caller's out pointer.
+        unsafe { *old = first_old.unwrap_or(PAGE_READWRITE) };
+    }
+    Some(i32::from(ok))
 }
 
 /// What [`open`] found.
@@ -378,6 +616,18 @@ fn open_page(page: usize) -> Opening {
 pub(crate) fn on_fault(at: usize, write: bool, rip: usize, ours: bool) -> bool {
     if !ON.load(Ordering::Relaxed) {
         return false;
+    }
+    if VTRAPPED.test(at / VB) {
+        return match open_view(at / VB) {
+            Some(true) => {
+                add(N::ViewOpened, 1);
+                log_event(at, rip, write, ours);
+                true
+            }
+            // Opened by another thread meanwhile: the access goes again.
+            Some(false) => true,
+            None => false,
+        };
     }
     let page = at / KP;
     if TRAPPED.test(page) {
@@ -442,6 +692,13 @@ pub(crate) fn release(at: usize, len: usize) {
             add(N::Released, 1);
         }
     }
+    let mut blocks = Vec::new();
+    VTRAPPED.each(at / VB, at.saturating_add(len).div_ceil(VB), |b| blocks.push(b));
+    for b in blocks {
+        if open_view(b) == Some(true) {
+            add(N::ViewReleased, 1);
+        }
+    }
 }
 
 /// The title frees or remaps `[at, at + len)`: its trap bits go (the
@@ -467,6 +724,7 @@ pub(crate) fn forget(at: usize, len: usize) {
     for p in ever {
         EVER.clear(p);
     }
+    forget_views(at, len);
 }
 
 /// Whether the trap is on (no environment read).
@@ -678,7 +936,12 @@ pub(crate) fn line(frames: f64) {
     let c: Vec<u64> = COUNT.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
     let w = std::mem::take(&mut report.who);
     tracing::info!(
-        "readtrap: armed_pg={:.1} arm_calls={:.1} landed_mb={:.3} skip_view_mb={:.3} skip_other_mb={:.3} arm_failed_mb={:.3} opened={:.1} waited={} late={} orphan={} open_failed={} released={:.1} forgotten={} dropped={} title_r={:.2} title_w={:.2} ours_r={:.2} ours_w={:.2} core_r={:.2} core_w={:.2} other_r={:.2} other_w={:.2}",
+        "readtrap: view_armed={:.2} view_addr={:.2} view_skipped={:.2} view_opened={:.2} view_released={:.2} armed_pg={:.1} arm_calls={:.1} landed_mb={:.3} skip_view_mb={:.3} skip_other_mb={:.3} arm_failed_mb={:.3} opened={:.1} waited={} late={} orphan={} open_failed={} released={:.1} forgotten={} dropped={} title_r={:.2} title_w={:.2} ours_r={:.2} ours_w={:.2} core_r={:.2} core_w={:.2} other_r={:.2} other_w={:.2}",
+        c[N::ViewArmed as usize] as f64 / frames,
+        c[N::ViewAddresses as usize] as f64 / frames,
+        c[N::ViewSkipped as usize] as f64 / frames,
+        c[N::ViewOpened as usize] as f64 / frames,
+        c[N::ViewReleased as usize] as f64 / frames,
         c[N::Armed as usize] as f64 / frames,
         c[N::ArmCalls as usize] as f64 / frames,
         c[N::Landed as usize] as f64 / frames / 1e6,
