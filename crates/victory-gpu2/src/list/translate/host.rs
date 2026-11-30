@@ -81,7 +81,7 @@ enum C {
     Outside,
     /// Draws and dispatches prepared with a one-slot fallback heap bound.
     FallbackHeap,
-    /// Draws made with a topology value the host does not know (not changed).
+    /// Draws with a topology value the host does not know (left out).
     UnknownTopology,
     Failed,
 }
@@ -231,9 +231,16 @@ impl TargetRecord {
 const ALLOW_TARGET: u32 = 0x1;
 const ALLOW_DEPTH: u32 = 0x2;
 
-/// The console's own topologies.
-const RECTANGLES: u32 = 19;
-const QUADS: u32 = 32;
+/// The console's own draw topologies (`IASetPrimitiveTopology`; the old
+/// core's `draw.rs`). Not the pipeline topology TYPES of the same names
+/// (rectangles 19, quads 32: `pipeline/host.rs`): 2.8c found translation
+/// testing draws against those, so every rectangle list (17) went to the
+/// host as an unknown topology (vkd3d-proton: "Unhandled primitive topology
+/// 0x11") on a pipeline made for triangles, the card hang's lead.
+const RECTANGLES: u32 = 17;
+const LINE_LOOP: u32 = 18;
+const QUADS: u32 = 19;
+const QUAD_STRIP: u32 = 20;
 /// `DispatchX` counted in threads.
 const THREAD_DIMENSIONS: u32 = 0x20;
 
@@ -999,21 +1006,22 @@ impl Recorder {
                 once!(pipeline = p.name, "translate: an indexed rectangle list without the rectangle stage is left out (counted)");
                 return false;
             }
-            QUADS => {
+            LINE_LOOP | QUADS | QUAD_STRIP => {
                 count(C::Quads, 1);
-                once!("translate: a quad list is left out (counted)");
+                once!(topology = self.t.topology, "translate: a console topology with no host form (line loop, quads, quad strip) is left out (counted on `quads`)");
                 return false;
             }
             // Not set (D3D12's default is undefined): triangles.
             u32::MAX => 4,
+            // D3D's: points, lines, strips, fans, the adjacency ones, patches.
+            t @ (1..=6 | 10..=13 | 33..=64) => t,
             t => {
-                // (Counted, not changed: a value that is no D3D primitive
-                // topology: points to fans, the adjacency ones, patches.)
-                if !matches!(t, 1..=6 | 10..=13 | 33..=64) {
-                    count(C::UnknownTopology, 1);
-                    once!(topology = t, "translate: a draw with a topology the host does not know (counted, sent as it is)");
-                }
-                t
+                // A value the host does not know is never sent (the host
+                // layer would draw something else on a pipeline made for
+                // another kind: 2.8c).
+                count(C::UnknownTopology, 1);
+                once!(topology = t, "translate: a draw with a topology the host does not know is left out (counted)");
+                return false;
             }
         };
         if self.set.topology != Some(topology) {
