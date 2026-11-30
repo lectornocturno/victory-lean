@@ -311,6 +311,11 @@ fn bind_for(view: &View) {
         plan::Plan::Buffer { address, bytes, .. } => (address, bytes),
         _ => return,
     };
+    // A view over a descriptor heap's own memory: a reader of the heap's
+    // bytes on the card (counted; none is known).
+    if heap::over_heap(address, bytes) {
+        heap::VIEWS_OVER_HEAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if crate::memory::locate_clipped(address, bytes).is_none() {
         crate::memory::make_resident(address, bytes);
     }
@@ -396,7 +401,7 @@ fn line() {
     let (wall_p50, wall_p90, wall_n) = sync::walls();
     let heaps: Vec<String> = heap::visible_heaps()
         .iter()
-        .map(|h| format!("{} slots {} {} start_mod_64k {:#x}", if h.samplers() { "samplers" } else { "views" }, h.desc.count, h.region, h.start % crate::memory::TILE))
+        .map(|h| format!("{} slots {} {} start_mod_64k {:#x} {}", if h.samplers() { "samplers" } else { "views" }, h.desc.count, h.region, h.start % crate::memory::TILE, h.watch.name()))
         .collect();
     tracing::info!(
         target: "descriptor",
@@ -408,7 +413,7 @@ fn line() {
          none_wrong_kind {:.0} null_already {:.0} | thread ms a frame: compare_ms {:.3} make_ms {:.3}; compare_ns_a_record {:.1}; ns a make: \
          hit_ns {:.0} null_hit_ns {:.0} none_ns {:.0} constants_ns {:.0} buffers_ns {:.0} textures_ns {:.0} samplers_ns {:.0} refused_ns {:.0} | \
          view_calls {:.0} api_slot_writes {:.0} | pool_wakes_a_sync {:.2} jobs_a_sync {:.2} | sync_wall_p50_us {:.1} sync_wall_p90_us {:.1} (last second, {} syncs) | \
-         regions_epoch_moves {} ({:.2} a frame) locatable_epoch_moves {} unmirrored_hits {:.0} | gate_ms {:.3} | heaps: {}",
+         regions_epoch_moves {} ({:.2} a frame) locatable_epoch_moves {} unmirrored_hits {:.0} | gate_ms {:.3} | views_over_heap {} | heaps: {}",
         d(sync::SYNCS),
         d(sync::BY_API),
         d(sync::BY_BYTES),
@@ -463,6 +468,7 @@ fn line() {
         more.locatable_epoch - m0.locatable_epoch,
         (more.unmirrored_hits - m0.unmirrored_hits) as f64 / frames,
         (more.gate_ns - m0.gate_ns) as f64 / 1e6 / frames,
+        heap::VIEWS_OVER_HEAP.load(Relaxed),
         heaps.join("; "),
     );
 }

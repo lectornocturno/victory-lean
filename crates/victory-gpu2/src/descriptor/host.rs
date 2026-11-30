@@ -363,6 +363,10 @@ impl HostHeap {
         // A record seen before: one look-up, and one copy (a view, made once
         // in the cache: the slot then shows a mirror view or a sampler, keeps
         // no object, and is neither unmirrored nor a texture) or its null.
+        // shortcut: a key found here (or known unmirrored, below) is not
+        // looked up in the view table again: a view whose resource was
+        // released since keeps its cached result in slots copied later,
+        // until a region leaves or something becomes locatable (ledger).
         if keyed
             && let Some(fast) = &self.fast
             && let Some((cached, stride)) = fast.find(device, key, self.cpu(index))

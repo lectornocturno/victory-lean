@@ -808,6 +808,13 @@ pub fn track(address: u64, len: u64) -> Option<Tracked> {
 #[derive(Debug)]
 pub struct Tracked(Vec<u64>);
 
+impl Tracked {
+    /// How many tiles it counted.
+    pub fn tiles(&self) -> usize {
+        self.0.len()
+    }
+}
+
 /// Undoes one [`track`].
 pub fn untrack(t: Tracked) {
     spine().untrack(&t.0);
@@ -816,6 +823,12 @@ pub fn untrack(t: Tracked) {
 /// Mirror tiles tracked now (any number of asks each).
 pub fn tracked_tiles() -> usize {
     spine().tracked_tiles()
+}
+
+/// Whether the tile of title address `address` is tracked ([`track`]).
+pub(crate) fn is_tracked(address: u64) -> bool {
+    let s = spine();
+    s.dir.mirror_of(address / TILE * TILE).is_some_and(|m| s.dir.is_tracked(m / TILE))
 }
 
 /// Forces the tiles of `[address, address + len)` dirty at the next harvest
