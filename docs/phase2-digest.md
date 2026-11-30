@@ -774,7 +774,7 @@ New `VICTORY_CENSUS` fields (`crates/victory-gpu/src/census.rs`, diagnostics onl
   in ~3 s with every 2.5 path switched off (`VICTORY_S25_OFF=textures,present`, run `s25c-off-both`), against 30 fps for
   2.3's build on the same day (`s25c-s23-control`). 2.4 never booted the game on the new core. The harvest worker now wakes
   the line (`memory::worker`).
-- `victory-hle` did not build with `core-new` alone (2.4's read-trap opener named the old core ungated).
+- `victory-hle` did not build with `core-new` alone (2.4's read-trap opener named the old core ungated); fixed the same way on `main` meanwhile by another session (9d8832d).
 - Review by a fresh agent (before the second harness run): textures let go while an upload list was in flight,
   tracked counts keyed by title tile but bits by mirror tile, the state model losing entries for "all subresources"
   after one subresource, a race shrinking the tracked range, binds not forced after a heap failure, an oversized
