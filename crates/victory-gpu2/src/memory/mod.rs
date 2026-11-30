@@ -419,7 +419,7 @@ pub(crate) fn watch() {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static TOLD: AtomicU64 = AtomicU64::new(u64::MAX);
     let (n, since) = (STAGE.load(Relaxed), STAGE_SINCE.load(Relaxed));
-    if n != 0 && crate::line::now_ns() / 1_000_000 - since > 2000 && TOLD.swap(since, Relaxed) != since {
+    if n != 0 && (crate::line::now_ns() / 1_000_000).saturating_sub(since) > 2000 && TOLD.swap(since, Relaxed) != since {
         crate::budget::add(crate::budget::Counter::StuckWaits, 1);
         tracing::warn!(stage = n, "memory: a harvest has stood at one stage for over 2 s (1 remap lock, 2 spine, 3 sync list, 4 readback list, 10+ subscriber)");
     }

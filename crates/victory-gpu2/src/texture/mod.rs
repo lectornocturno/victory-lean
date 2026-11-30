@@ -653,9 +653,22 @@ mod host {
     /// sent so far have landed; the slots that showed them are written null by
     /// [`flush_pending`].
     pub fn sweep(now: bool) {
+        sweep_with(now, idle_ms(), true);
+    }
+
+    /// The harness's sweep: the policy with no idle floor and no rate limit
+    /// (every filled texture nothing else holds is idle), then the slots
+    /// written null and the textures retired ([`flush_pending`]), so what
+    /// was let go is no longer tracked when it returns.
+    pub fn sweep_idle_now() {
+        sweep_with(true, 0, false);
+        flush_pending();
+    }
+
+    fn sweep_with(now: bool, idle: u64, limited: bool) {
         let t = now_ms();
         let gone: Vec<Arc<HostTexture>> = registry(|r| {
-            if t.saturating_sub(r.swept) < if now { 100 } else { 500 } {
+            if limited && t.saturating_sub(r.swept) < if now { 100 } else { 500 } {
                 return Vec::new();
             }
             r.swept = t;
@@ -682,7 +695,7 @@ mod host {
                     ids.push(*k);
                 }
             }
-            let chosen: HashSet<u32> = super::policy::choose(&entries, used, t, budget(), idle_ms()).into_iter().map(|i| i as u32).collect();
+            let chosen: HashSet<u32> = super::policy::choose(&entries, used, t, budget(), idle).into_iter().map(|i| i as u32).collect();
             for (k, h) in &r.by_key {
                 if chosen.contains(&h.serial) && Arc::strong_count(h) == 1 {
                     ids.push(*k);

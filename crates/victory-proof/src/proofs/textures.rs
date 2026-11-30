@@ -484,7 +484,7 @@ fn room(gpu: &Gpu, _s: &Sampler, r: &mut Report) -> R<()> {
     cycle(gpu, |_| Ok(()))?;
     let (_, _, _, gone_before) = texture::stats();
     let tracked_before = victory_gpu2::memory::tracked_tiles();
-    texture::sweep(true);
+    texture::sweep_idle_now();
     let (_, _, _, gone_after) = texture::stats();
     let tracked_after = victory_gpu2::memory::tracked_tiles();
     // The held texture's one tile stays tracked; the let-go one's is not.

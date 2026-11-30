@@ -110,7 +110,14 @@ unsafe impl Sync for HostHeap {}
 static RETIRED: Mutex<Vec<(u64, super::texture::Kept)>> = Mutex::new(Vec::new());
 
 pub(crate) fn retire(t: super::texture::Kept) {
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::line::order::sent() + 1, t));
+    let sent = crate::line::order::sent();
+    // Nothing sent on the line yet (the harness, the bench's own queue runs
+    // to completion): no batch can show it, it goes now.
+    if sent == 0 {
+        drop(t);
+        return;
+    }
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((sent + 1, t));
 }
 
 /// What a slot shows of a texture.
