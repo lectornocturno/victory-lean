@@ -424,6 +424,12 @@ pub(crate) enum FetchWhy {
 /// card or the physical lock. Whether the tile is not sealed any more.
 #[cfg(windows)]
 pub(crate) fn fetch(tile: u64, why: FetchWhy) -> bool {
+    fetch_keeping(tile, why, None)
+}
+
+/// [`fetch`], leaving title memory in `keep` as it is (a DMA's bytes).
+#[cfg(windows)]
+fn fetch_keeping(tile: u64, why: FetchWhy, keep: Option<(u64, u64)>) -> bool {
     use instr::{N, add};
     // One at a time: a second thread that touched the same tile finds it
     // fetched when it gets here.
@@ -452,7 +458,7 @@ pub(crate) fn fetch(tile: u64, why: FetchWhy) -> bool {
         }
     };
     let ns = started.elapsed().as_nanos() as u64;
-    let done = s.fetch_apply(tile, &bytes, v, &mut win::Win::new(), |at, b| {
+    let done = s.fetch_keeping(tile, &bytes, v, keep, &mut win::Win::new(), |at, b| {
         // SAFETY: the tile's title memory, opened by `fetch_apply` for this store.
         unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), at as *mut u8, b.len()) }
     });
@@ -2332,7 +2338,15 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     // forget_sent: the addresses show nothing from now on; a later view there
     // is other memory ("last sent" taken again when it goes up whole).
     s.forget_sent(at as u64, len as u64, Src::Unmapping);
-    s.physical().unmapping(at, len);
+    #[cfg(windows)]
+    {
+        let reopen = s.physical().unmapping(at, len);
+        for a in reopen {
+            physical::Protect::protect(&mut protect(), a, TILE as usize, false);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = s.physical().unmapping(at, len);
 }
 
 /// A view is about to be split (the unmapping and the new views follow).
@@ -2385,11 +2399,22 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// see (`pages`: a DMA into physical pages).
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     let _ = pages;
-    // Written already (a DMA that does not fault): the title's bytes win
-    // over a sealed tile's card results (2.8d review), no fetch.
+    // Written already (a DMA that does not fault): a sealed tile is
+    // fetched with the written bytes kept, which then go up as a title
+    // store (2.8d review: neither the DMA's bytes nor the card's are lost).
     #[cfg(windows)]
-    for t in spine().sealed_in(at as u64, len as u64) {
-        spine().unseal_overwritten(t, &mut win::Win::new());
+    {
+        let s = spine();
+        let tiles = s.sealed_in(at as u64, len as u64);
+        if !tiles.is_empty() && s.held_by_this_thread() {
+            instr::add(instr::N::SealedOurs, tiles.len() as u64);
+        } else {
+            for t in tiles {
+                if fetch_keeping(t, FetchWhy::Kernel, Some((at as u64, len as u64))) {
+                    instr::add(instr::N::SealedOverwritten, 1);
+                }
+            }
+        }
     }
     #[cfg(windows)]
     spine().physical().written(at, len, &mut protect());

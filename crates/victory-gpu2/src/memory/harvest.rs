@@ -1516,19 +1516,21 @@ impl Spine {
             // The card lock per tile, and never while waiting for ring room
             // (a landing needs it, and only landings free ring room): a card
             // tile that finds the ring full goes up at the next harvest.
+            // A page sealed for another tile, shown here (a bind or a force
+            // since the worker's look before this harvest, card-written here
+            // too or not): its bytes are not in title memory. Put back: the
+            // next harvest's worker fetches that tile first
+            // (`sealed_behind_forced`; counted `sealed_put_back`).
+            if SEALED.load(std::sync::atomic::Ordering::Relaxed) != 0
+                && self.physical_at(At::HarvestTile).sealed_tile_at(tile as usize).is_some_and(|a| a as u64 != tile)
+            {
+                instr::add(instr::N::SealedPutBack, 1);
+                put_back.push((tile, mask));
+                continue;
+            }
             let mut card = self.card.lock(At::HarvestTile);
             if !card.contains_key(&tile) {
                 drop(card);
-                // A page sealed for another tile, shown here (a bind or a
-                // force since the worker's look before this harvest): its
-                // bytes are not in title memory. Put back: the next harvest
-                // fetches that tile first (`sealed_behind_forced`).
-                if SEALED.load(std::sync::atomic::Ordering::Relaxed) != 0
-                    && self.physical_at(At::HarvestTile).sealed_tile_at(tile as usize).is_some_and(|a| a as u64 != tile)
-                {
-                    put_back.push((tile, mask));
-                    continue;
-                }
                 if !self.copy_parts(tile, mirror, mask, checked.contains(&tile), os, memory, &mut plan, &mut alloc, &mut room) {
                     put_back.push((tile, mask));
                 }

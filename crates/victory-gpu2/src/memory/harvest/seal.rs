@@ -277,40 +277,6 @@ impl Spine {
         out
     }
 
-    /// Something wrote the tile's title memory that the mirror does not
-    /// have (a DMA that does not fault): the title's bytes win. A sealed
-    /// tile is opened with no fetch and goes up whole at the next harvest
-    /// (card results there not yet in title memory are lost: counted).
-    pub(crate) fn unseal_overwritten(&self, tile: u64, os: &mut impl Os) {
-        let mut c = self.card.lock(At::Fetch);
-        let Some(ct) = c.get_mut(&tile) else { return };
-        if ct.label != Label::Sealed {
-            return;
-        }
-        let mut p = self.physical_at(At::Fetch);
-        let opened = match p.page_at(tile as usize) {
-            Some(page) => {
-                let ok = p.unseal_open(page, os).is_some();
-                if ok {
-                    p.fetched(page);
-                }
-                ok
-            }
-            None => os.unseal_private(tile as usize, TILE as usize),
-        };
-        if !opened {
-            instr::add(instr::N::FetchFailed, 1);
-            return;
-        }
-        drop(p);
-        Self::unseal_gone(ct);
-        ct.sent = None;
-        ct.undo.clear();
-        ct.place.forget();
-        drop(c);
-        instr::add(instr::N::SealedOverwritten, 1);
-        self.force(tile, TILE, Src::Written);
-    }
 
     /// A fetch's second half: `bytes` is the mirror tile of sealed title
     /// tile `tile` as the card held it after every harvest up to `v` (the
@@ -320,7 +286,23 @@ impl Spine {
     /// read-write) and shared from now on. `store` writes title memory (it
     /// is open when called). Nothing happens if the tile is not sealed any
     /// more.
-    pub(crate) fn fetch_apply(&self, tile: u64, bytes: &[u8], v: u64, os: &mut impl Os, mut store: impl FnMut(u64, &[u8])) -> Fetched {
+    pub(crate) fn fetch_apply(&self, tile: u64, bytes: &[u8], v: u64, os: &mut impl Os, store: impl FnMut(u64, &[u8])) -> Fetched {
+        self.fetch_keeping(tile, bytes, v, None, os, store)
+    }
+
+    /// [`fetch_apply`](Self::fetch_apply), leaving title memory in `keep`
+    /// (title addresses: what a DMA that does not fault wrote while the tile
+    /// was sealed) as it is; it goes up as a title store (the tile is
+    /// forced, diffed against "last sent").
+    pub(crate) fn fetch_keeping(
+        &self,
+        tile: u64,
+        bytes: &[u8],
+        v: u64,
+        keep: Option<(u64, u64)>,
+        os: &mut impl Os,
+        mut store: impl FnMut(u64, &[u8]),
+    ) -> Fetched {
         assert_eq!(bytes.len() as u64, TILE);
         let mut c = self.card.lock(At::Fetch);
         let Some(ct) = c.get_mut(&tile) else { return Fetched::default() };
@@ -343,6 +325,14 @@ impl Spine {
         for u in ct.undo.iter().filter(|u| u.epoch > v) {
             for (f, old) in u.runs() {
                 later[f..f + old.len()].fill(true);
+            }
+        }
+        // (Kept bytes are the title's: neither stored nor taken into "last
+        // sent", so the forced diff below sends them.)
+        if let Some((a, n)) = keep {
+            let (f, t) = (a.max(tile), a.saturating_add(n).min(tile + TILE));
+            if f < t {
+                later[(f - tile) as usize..(t - tile) as usize].fill(true);
             }
         }
         let sent = ct.sent.get_or_insert_with(|| vec![0; TILE as usize].into_boxed_slice());
@@ -368,6 +358,11 @@ impl Spine {
         ct.label = Label::Shared;
         ct.fetched = v;
         SEALED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        drop(p);
+        drop(c);
+        if keep.is_some() {
+            self.force(tile, TILE, Src::Written);
+        }
         out
     }
 
@@ -522,9 +517,34 @@ mod tests {
         // A bind at the other address: forced there, the worker fetches T first.
         s.dir.bind_mark(1, 1);
         s.force(T + TILE, TILE, Src::BindNew);
+        // (Card-written there too: the guard comes before the card tile's own path.)
+        s.card_writes(T + TILE, TILE);
         assert_eq!(s.sealed_behind_forced(), vec![T]);
         // A harvest before that fetch puts the tile back (a read would panic).
         let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
         assert!(nothing(&p) && s.is_forced(T + TILE));
+    }
+
+    #[test]
+    fn a_dma_into_a_sealed_tile_keeps_its_bytes_and_the_cards() {
+        let (s, mut os, ring, mut mem, mut card) = sealed_card_tile(Mode { scatter: true, compare: false });
+        assert!(s.label(&[(T, TILE)], &mut os, &|_| false).is_empty());
+        card.mirror[0..4].copy_from_slice(&[5; 4]);
+        // A DMA writes 100..104 behind the protection (no fault), then the hook fetches keeping them.
+        os.mem.entry(T).or_insert_with(|| vec![0; TILE as usize])[100..104].copy_from_slice(&[7; 4]);
+        let m = s.sealed_at(T).unwrap() as usize;
+        let bytes = card.mirror[m..m + TILE as usize].to_vec();
+        let mut stores: Vec<(u64, Vec<u8>)> = Vec::new();
+        let f = s.fetch_keeping(T, &bytes, 1, Some((T + 100, 4)), &mut os, |a, b| stores.push((a, b.to_vec())));
+        assert!(f.done && f.stored == TILE - 4);
+        for (a, b) in stores {
+            os.write(a, &b);
+        }
+        assert_eq!(os.mem[&T][0..4], [5; 4], "the card's bytes");
+        assert_eq!(os.mem[&T][100..104], [7; 4], "the DMA's bytes");
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        card.apply(&mem, &p);
+        assert_eq!(card.mirror[100..104], [7; 4], "and they go up");
+        assert_eq!(card.mirror[0..4], [5; 4]);
     }
 }

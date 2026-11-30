@@ -343,11 +343,14 @@ pub(crate) enum N {
     /// Of `sealed`: view pages shown at other addresses too (no mirror tile
     /// there), sealed at all of them.
     SealedAliased,
-    /// Sealed tiles a non-faulting write (a DMA) overwrote: opened with no
-    /// fetch, sent up whole; card results there not yet fetched are lost.
+    /// Sealed tiles a non-faulting write (a DMA) wrote into: fetched with
+    /// the written bytes kept (the title's).
     SealedOverwritten,
+    /// Tiles a harvest put back because their page is sealed for another
+    /// tile (fetched by the worker before the next harvest).
+    SealedPutBack,
 }
-const COUNT: usize = N::SealedOverwritten as usize + 1;
+const COUNT: usize = N::SealedPutBack as usize + 1;
 
 const NAMES: [&str; COUNT] = [
     "asks",
@@ -442,6 +445,7 @@ const NAMES: [&str; COUNT] = [
     "sealed_ours",
     "sealed_aliased",
     "sealed_overwritten",
+    "sealed_put_back",
 ];
 
 /// Adds what a harvest's readback ranges cover to the line's counters.
