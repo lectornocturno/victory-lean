@@ -27,6 +27,16 @@
 //! the card changed it (a counter reset, a memset) then differs from "last
 //! sent" and goes up (digest section 17).
 //!
+//! With the scatter pass on ([`Spine::set_scatter`], `VICTORY_SCATTER`), a
+//! card tile's runs of at most [`SCATTER_RUN`] bytes do not become copies:
+//! they become masked dword records ([`super::scatter`]), gathered per 1 GiB
+//! mirror window and put into the ring as one piece a window
+//! ([`Plan::scatter`]); the sync list applies them with one dispatch a window
+//! after its copies. Longer runs and first whole sends stay copies. "Last
+//! sent" and the undo log follow every run alike. A tile goes whole or not
+//! at all: the ring room for its records is reserved and its long runs'
+//! pieces taken before anything of it is committed.
+//!
 //! Every reset and guard comes before the read, so a write during the harvest
 //! is seen by the next one. Copies to one tile never overlap within a
 //! harvest, so the sync list can run them in any order.
@@ -67,10 +77,27 @@ pub(crate) struct SyncCopy {
     pub len: u64,
 }
 
+/// The records of one mirror window in a plan: `count` records of 8 bytes
+/// from ring byte `ring`, for the window at mirror offset `window`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScatterPiece {
+    pub window: u64,
+    pub ring: u64,
+    pub count: u32,
+}
+
+/// Runs of a card tile of at most this many bytes travel as scatter records
+/// when the pass is on.
+pub(crate) const SCATTER_RUN: usize = 256;
+
 /// A finished harvest's plan.
 #[derive(Debug, Default)]
 pub(crate) struct Plan {
     pub copies: Vec<SyncCopy>,
+    /// Scatter records, one piece of the ring per 1 GiB mirror window that
+    /// has any (applied after the copies: a record may share a dword with a
+    /// copy).
+    pub scatter: Vec<ScatterPiece>,
     pub runs: Vec<PageRun>,
     pub bytes: u64,
     /// Tiles looked at; of them diffed against "last sent".
@@ -91,6 +118,13 @@ pub(crate) struct Plan {
     pub counts: instr::PlanCounts,
 }
 
+impl Plan {
+    /// Scatter records in the plan.
+    pub fn records(&self) -> u64 {
+        self.scatter.iter().map(|p| u64::from(p.count)).sum()
+    }
+}
+
 /// The upload ring's space: a byte range handed out in order and given back
 /// when the batch that read it has landed.
 pub(crate) struct Ring {
@@ -101,22 +135,71 @@ pub(crate) struct Ring {
     /// Per harvest: its epoch and the bytes it took (in order).
     taken: std::collections::VecDeque<(u64, u64)>,
     current: u64,
+    /// Bytes promised to pieces placed later ([`reserve`](Self::reserve)).
+    reserved: u64,
+    /// Tests: the next [`place`](Self::place) finds no room.
+    #[cfg(test)]
+    pub(crate) refuse_place: bool,
 }
 
 impl Ring {
     pub fn new(size: u64) -> Ring {
-        Ring { size, head: 0, used: 0, taken: Default::default(), current: 0 }
+        Ring {
+            size,
+            head: 0,
+            used: 0,
+            taken: Default::default(),
+            current: 0,
+            reserved: 0,
+            #[cfg(test)]
+            refuse_place: false,
+        }
     }
 
     /// `len` bytes (16-aligned): the offset. None: no room now. A piece
-    /// never wraps; the end left over before a wrap counts as taken.
+    /// never wraps; the end left over before a wrap counts as taken. Room
+    /// promised by [`reserve`](Self::reserve) is left alone.
     pub fn alloc(&mut self, len: u64) -> Option<u64> {
+        self.take(len, 2 * self.reserved)
+    }
+
+    /// Promises `len` bytes (a multiple of 16) to pieces [`place`](Self::place)d
+    /// later in this harvest; false: no room. Twice the promised bytes are
+    /// kept free: a piece never wraps, and the end skipped before a wrap is
+    /// shorter than the piece that did not fit there, so every promised piece
+    /// finds room whatever was handed out between.
+    pub fn reserve(&mut self, len: u64) -> bool {
+        debug_assert!(len.is_multiple_of(16));
+        if self.used + 2 * (self.reserved + len) > self.size {
+            return false;
+        }
+        self.reserved += len;
+        true
+    }
+
+    /// Takes back a promise that will not be placed.
+    pub fn unreserve(&mut self, len: u64) {
+        self.reserved -= len;
+    }
+
+    /// Places a piece of `len` promised bytes: the offset. (None cannot
+    /// happen while callers place what they reserved; they still handle it.)
+    pub fn place(&mut self, len: u64) -> Option<u64> {
+        self.reserved -= len;
+        #[cfg(test)]
+        if std::mem::take(&mut self.refuse_place) {
+            return None;
+        }
+        self.take(len, 2 * self.reserved)
+    }
+
+    fn take(&mut self, len: u64, keep: u64) -> Option<u64> {
         let len = len.next_multiple_of(16);
         let mut skip = 0;
         if self.head + len > self.size {
             skip = self.size - self.head;
         }
-        if self.used + skip + len > self.size {
+        if self.used + skip + len + keep > self.size {
             return None;
         }
         let at = (self.head + skip) % self.size;
@@ -128,6 +211,8 @@ impl Ring {
 
     /// The harvest of `epoch` is over: what it took is given back at [`landed`](Self::landed).
     pub fn close(&mut self, epoch: u64) {
+        debug_assert_eq!(self.reserved, 0, "a promise was neither placed nor taken back");
+        self.reserved = 0;
         self.taken.push_back((epoch, std::mem::take(&mut self.current)));
     }
 
@@ -245,6 +330,14 @@ pub(crate) struct Spine {
     /// spine any other way, as the spine proof's mixed page does, is joined
     /// over before its result lands).
     pub(crate) join_gaps: bool,
+    /// Whether short runs of card tiles travel as scatter records
+    /// ([`set_scatter`](Self::set_scatter): the card side turns it on once
+    /// its pass is made, `VICTORY_SCATTER`; off: every run is a copy).
+    scatter: std::sync::atomic::AtomicBool,
+    /// The record buffers of the harvest (one harvest at a time; kept
+    /// between harvests so that millions of records a second allocate
+    /// nothing).
+    scatter_bufs: Mutex<ScatterBufs>,
     /// Held to read by a harvest's reads of title memory, to write by a free
     /// (`title_memory_freeing`): nothing is freed under a read.
     pub freeing: RwLock<()>,
@@ -260,10 +353,18 @@ impl Spine {
             tracked: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(super::narrow::InFlight::default()),
             join_gaps: std::env::var("VICTORY_SYNC_JOIN").is_ok_and(|v| v == "1"),
+            scatter: std::sync::atomic::AtomicBool::new(false),
+            scatter_bufs: Mutex::new(ScatterBufs::default()),
             landed_after: std::sync::atomic::AtomicU64::new(0),
             seq: std::sync::atomic::AtomicU64::new(0),
             freeing: RwLock::new(()),
         }
+    }
+
+    /// Turns the scatter pass's records on or off for the harvests to come
+    /// (only on while whoever records the sync list can apply records).
+    pub fn set_scatter(&self, on: bool) {
+        self.scatter.store(on, std::sync::atomic::Ordering::Release);
     }
 
     pub fn physical(&self) -> std::sync::MutexGuard<'_, Physical> {
@@ -520,11 +621,14 @@ impl Spine {
                     let mut then = sent.to_vec();
                     let mut later = vec![false; len];
                     for u in undo.iter().rev() {
-                        let (f, t) = (u.at as usize, u.at as usize + u.old.len());
-                        let (f2, t2) = (f.max(off), t.min(off + len));
-                        if f2 < t2 {
-                            then[f2 - off..t2 - off].copy_from_slice(&u.old[f2 - f..t2 - f]);
-                            later[f2 - off..t2 - off].fill(true);
+                        // (A visit's runs do not overlap: their order within it does not matter.)
+                        for (f, old) in u.runs() {
+                            let t = f + old.len();
+                            let (f2, t2) = (f.max(off), t.min(off + len));
+                            if f2 < t2 {
+                                then[f2 - off..t2 - off].copy_from_slice(&old[f2 - f..t2 - f]);
+                                later[f2 - off..t2 - off].fill(true);
+                            }
                         }
                     }
                     for (x, y) in differing(now, &then) {
@@ -565,16 +669,7 @@ impl Spine {
     pub fn put_back(&self, plan: &Plan) {
         let mut c = self.card.lock().unwrap_or_else(|e| e.into_inner());
         for &t in &plan.touched {
-            if let Some(ct) = c.get_mut(&t) {
-                while ct.undo.last().is_some_and(|u| u.epoch == plan.epoch) {
-                    let u = ct.undo.pop().expect("checked");
-                    match (&mut ct.sent, u.whole) {
-                        (_, true) => ct.sent = None,
-                        (Some(sent), false) => sent[u.at as usize..u.at as usize + u.old.len()].copy_from_slice(&u.old),
-                        (None, false) => {}
-                    }
-                }
-            }
+            undo_epoch(&mut c, t, plan.epoch);
         }
         drop(c);
         for &t in &plan.touched {
@@ -834,6 +929,9 @@ impl Spine {
         }
         let mut scratch = vec![0u8; TILE as usize];
         let mut put_back: Vec<(u64, u16)> = Vec::new();
+        let scatter_on = self.scatter.load(std::sync::atomic::Ordering::Acquire);
+        let mut bufs = self.scatter_bufs.lock().unwrap_or_else(|e| e.into_inner());
+        let ScatterBufs { windows, active, long } = &mut *bufs;
         let mut alloc = |len: u64, plan: &mut Plan, room: &mut dyn FnMut() -> bool| -> Option<u64> {
             loop {
                 if let Some(at) = ring.lock().unwrap_or_else(|e| e.into_inner()).alloc(len) {
@@ -849,6 +947,8 @@ impl Spine {
             let Some(mirror) = self.bound_mirror(tile) else { continue };
             plan.tiles += 1;
             let copies_before = plan.copies.len();
+            // (A card tile with records in this plan and no copy.)
+            let mut records_only = false;
             // The card lock per tile, and never while waiting for ring room
             // (a landing needs it, and only landings free ring room): a card
             // tile that finds the ring full goes up at the next harvest.
@@ -902,18 +1002,95 @@ impl Spine {
                     if self.join_gaps && !busy.contains(&tile) {
                         runs = join(&runs, mask);
                     }
-                    for (a, b) in runs {
-                        let len = (b - a) as u64;
-                        let Some(at) = alloc(len, &mut plan, &mut || false) else {
-                            put_back.push((tile, mask));
-                            break;
+                    if runs.is_empty() {
+                        // Nothing differs.
+                    } else if scatter_on {
+                        // Short runs as records of the tile's window, long
+                        // ones as copies; the tile whole or not at all.
+                        let w = (super::scatter::window_of(mirror).0 / super::scatter::WINDOW) as usize;
+                        if windows.len() <= w {
+                            windows.resize_with(w + 1, WindowBuf::default);
+                        }
+                        let win = &mut windows[w];
+                        let start = win.records.len();
+                        super::scatter::tile_records(
+                            mirror,
+                            runs.iter().filter(|&&(a, b)| b - a <= SCATTER_RUN).map(|&(a, b)| (a as u32, &scratch[a..b])),
+                            &mut win.records,
+                        );
+                        // Room first: the records' (promised; their piece is
+                        // placed when the window's count is known) and the
+                        // long runs' pieces. Never waited for (see above).
+                        let need = (win.records.len() as u64 * super::scatter::RECORD_BYTES).next_multiple_of(16) - win.reserved;
+                        long.clear();
+                        let fits = {
+                            let mut r = ring.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut ok = r.reserve(need);
+                            if ok {
+                                for &(a, b) in runs.iter().filter(|&&(a, b)| b - a > SCATTER_RUN) {
+                                    match r.alloc((b - a) as u64) {
+                                        Some(at) => long.push(at),
+                                        None => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !ok {
+                                    // shortcut: pieces taken for its long
+                                    // runs so far stay taken until this
+                                    // harvest lands (ledger).
+                                    r.unreserve(need);
+                                }
+                            }
+                            ok
                         };
-                        memory.bytes(at, len).copy_from_slice(&scratch[a..b]);
-                        undo.push(Undo { epoch, at: a as u32, old: sent[a..b].into(), whole: false });
-                        sent[a..b].copy_from_slice(&scratch[a..b]);
-                        plan.copies.push(SyncCopy { ring: at, mirror: mirror + a as u64, len });
-                        plan.counts.diffed_copies[origin] += 1;
-                        plan.counts.card_copy(a, b, &mut last_dword);
+                        if fits {
+                            win.reserved += need;
+                            let mut visit = Undo::new(epoch, &runs);
+                            let mut pieces = long.iter();
+                            for &(a, b) in &runs {
+                                visit.push(a, &sent[a..b]);
+                                sent[a..b].copy_from_slice(&scratch[a..b]);
+                                plan.counts.diffed_copies[origin] += 1;
+                                plan.counts.card_copy(a, b, &mut last_dword);
+                                if b - a > SCATTER_RUN {
+                                    let (at, len) = (*pieces.next().expect("a piece for every long run"), (b - a) as u64);
+                                    memory.bytes(at, len).copy_from_slice(&scratch[a..b]);
+                                    plan.copies.push(SyncCopy { ring: at, mirror: mirror + a as u64, len });
+                                    plan.bytes += len;
+                                }
+                            }
+                            undo.push(visit);
+                            if win.records.len() > start {
+                                if win.tiles.is_empty() {
+                                    active.push(w);
+                                }
+                                win.tiles.push((tile, mirror));
+                                records_only = true;
+                            }
+                        } else {
+                            win.records.truncate(start);
+                            put_back.push((tile, mask));
+                        }
+                    } else {
+                        let mut visit = Undo::new(epoch, &runs);
+                        for (a, b) in runs {
+                            let len = (b - a) as u64;
+                            let Some(at) = alloc(len, &mut plan, &mut || false) else {
+                                put_back.push((tile, mask));
+                                break;
+                            };
+                            memory.bytes(at, len).copy_from_slice(&scratch[a..b]);
+                            visit.push(a, &sent[a..b]);
+                            sent[a..b].copy_from_slice(&scratch[a..b]);
+                            plan.copies.push(SyncCopy { ring: at, mirror: mirror + a as u64, len });
+                            plan.counts.diffed_copies[origin] += 1;
+                            plan.counts.card_copy(a, b, &mut last_dword);
+                        }
+                        if !visit.old.is_empty() {
+                            undo.push(visit);
+                        }
                     }
                 }
                 Some(ct @ CardTile { sent: None, .. }) => {
@@ -933,15 +1110,55 @@ impl Spine {
                     plan.counts.card_copy(0, TILE as usize, &mut None);
                     ct.sent = Some(scratch.clone().into_boxed_slice());
                     ct.undo.retain(|u| u.epoch > landed_after);
-                    ct.undo.push(Undo { epoch, at: 0, old: Box::new([]), whole: true });
+                    ct.undo.push(Undo::whole(epoch));
                 }
                 None => {}
             }
             drop(card);
-            if plan.copies.len() > copies_before {
+            if plan.copies.len() > copies_before || records_only {
                 plan.touched.push(tile);
             }
         }
+        // The records, one piece of the ring a window (the room was promised
+        // tile by tile).
+        for w in active.drain(..) {
+            let win = &mut windows[w];
+            let bytes = win.records.len() as u64 * super::scatter::RECORD_BYTES;
+            let placed = ring.lock().unwrap_or_else(|e| e.into_inner()).place(std::mem::take(&mut win.reserved));
+            match placed {
+                Some(at) => {
+                    memory.bytes(at, bytes).copy_from_slice(super::scatter::as_bytes(&win.records));
+                    plan.scatter.push(ScatterPiece { window: w as u64 * super::scatter::WINDOW, ring: at, count: win.records.len() as u32 });
+                    plan.bytes += bytes;
+                }
+                None => {
+                    // No room for the window's records after all: every tile
+                    // with records in it is put back as a lost plan's tiles
+                    // are, its long runs' copies with it (a tile goes whole
+                    // or not at all).
+                    tracing::error!(window = w, tiles = win.tiles.len(), "harvest: no ring room for a window's promised scatter records; its tiles go up at the next harvest");
+                    let mirrors: std::collections::HashSet<u64> = win.tiles.iter().map(|&(_, m)| m).collect();
+                    let mut lost = 0;
+                    plan.copies.retain(|c| {
+                        let gone = mirrors.contains(&(c.mirror / TILE * TILE));
+                        lost += u64::from(gone) * c.len;
+                        !gone
+                    });
+                    plan.bytes -= lost;
+                    let mut card = self.card.lock().unwrap_or_else(|e| e.into_inner());
+                    for &(t, _) in &win.tiles {
+                        undo_epoch(&mut card, t, epoch);
+                        put_back.push((t, WHOLE));
+                    }
+                    drop(card);
+                    let titles: std::collections::HashSet<u64> = win.tiles.iter().map(|&(t, _)| t).collect();
+                    plan.touched.retain(|t| !titles.contains(t));
+                }
+            }
+            win.records.clear();
+            win.tiles.clear();
+        }
+        drop(bufs);
         if !put_back.is_empty() {
             let mut f = self.forced.lock().unwrap_or_else(|e| e.into_inner());
             for &(t, _) in &put_back {
@@ -985,6 +1202,44 @@ impl Spine {
         }
         true
     }
+}
+
+/// Undoes what harvest `epoch` changed in the "last sent" of card tile
+/// `tile` (from its undo log), as if the harvest had not visited it.
+fn undo_epoch(card: &mut HashMap<u64, CardTile>, tile: u64, epoch: u64) {
+    let Some(ct) = card.get_mut(&tile) else { return };
+    while ct.undo.last().is_some_and(|u| u.epoch == epoch) {
+        let u = ct.undo.pop().expect("checked");
+        match (&mut ct.sent, u.whole) {
+            (_, true) => ct.sent = None,
+            (Some(sent), false) => {
+                for (at, old) in u.runs() {
+                    sent[at..at + old.len()].copy_from_slice(old);
+                }
+            }
+            (None, false) => {}
+        }
+    }
+}
+
+/// The harvest's scatter records, by mirror window.
+#[derive(Default)]
+struct ScatterBufs {
+    /// By window number (mirror offset / 1 GiB).
+    windows: Vec<WindowBuf>,
+    /// The windows with records in this harvest.
+    active: Vec<usize>,
+    /// Ring pieces of the long runs of the tile being visited.
+    long: Vec<u64>,
+}
+
+#[derive(Default)]
+struct WindowBuf {
+    records: Vec<super::scatter::Record>,
+    /// Ring bytes promised for the records so far.
+    reserved: u64,
+    /// The tiles whose records these are (title tile, mirror tile).
+    tiles: Vec<(u64, u64)>,
 }
 
 /// The runs of set bits of a 16-part mask: (first part, past the last).
@@ -1137,13 +1392,50 @@ pub(crate) struct ReadbackCounts {
 /// The windows of [`ReadbackCounts::dirty_within`], in harvests.
 pub(crate) const DIRTY_WINDOWS: [u32; 3] = [60, RECENT, 1500];
 
-/// A harvest (`epoch`) changed "last sent" at `at`: the bytes before. `whole`:
-/// the tile went up whole with no "last sent" before.
+/// A harvest (`epoch`) changed "last sent" in one visit of the tile: the
+/// bytes before, of every run it sent, in one allocation. `whole`: the tile
+/// went up whole with no "last sent" before (no runs).
 struct Undo {
     epoch: u64,
-    at: u32,
-    old: Box<[u8]>,
     whole: bool,
+    /// Run after run: its offset in the tile and its length less one (two
+    /// little-endian `u16`s), then the bytes "last sent" held there.
+    old: Vec<u8>,
+}
+
+impl Undo {
+    /// An empty entry with room for `runs` (offset, end) of one tile.
+    fn new(epoch: u64, runs: &[(usize, usize)]) -> Undo {
+        let bytes: usize = runs.iter().map(|&(a, b)| 4 + b - a).sum();
+        Undo { epoch, whole: false, old: Vec::with_capacity(bytes) }
+    }
+
+    fn whole(epoch: u64) -> Undo {
+        Undo { epoch, whole: true, old: Vec::new() }
+    }
+
+    /// Notes that the run at `at` held `old` (1 to 65,536 bytes of one tile).
+    fn push(&mut self, at: usize, old: &[u8]) {
+        debug_assert!(!old.is_empty() && at + old.len() <= TILE as usize);
+        self.old.extend_from_slice(&(at as u16).to_le_bytes());
+        self.old.extend_from_slice(&((old.len() - 1) as u16).to_le_bytes());
+        self.old.extend_from_slice(old);
+    }
+
+    /// The runs: offset in the tile and the bytes before.
+    fn runs(&self) -> impl Iterator<Item = (usize, &[u8])> {
+        let mut rest = &self.old[..];
+        std::iter::from_fn(move || {
+            if rest.is_empty() {
+                return None;
+            }
+            let at = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
+            let len = usize::from(u16::from_le_bytes([rest[2], rest[3]])) + 1;
+            let old = &rest[4..4 + len];
+            rest = &rest[4 + len..];
+            Some((at, old))
+        })
+    }
 }
 
 /// Byte runs where `now` differs from `sent` (exact: an equal byte is never
@@ -1243,17 +1535,92 @@ pub(crate) mod tests {
         }
     }
 
-    /// The mirror as bytes, with the plan applied as the sync list would.
+    /// The mirror as bytes, with the plan applied as the sync list would:
+    /// the copies, then the scatter records (each loads its dword, replaces
+    /// the bytes its mask names and stores it, as the shader does).
     pub(crate) fn apply(mirror: &mut [u8], ring: &[u8], plan: &Plan) {
         for c in &plan.copies {
             mirror[c.mirror as usize..(c.mirror + c.len) as usize]
                 .copy_from_slice(&ring[c.ring as usize..(c.ring + c.len) as usize]);
         }
+        for (at, mask, data) in records_of(ring, plan) {
+            let at = at as usize;
+            let old = u32::from_le_bytes(mirror[at..at + 4].try_into().unwrap());
+            mirror[at..at + 4].copy_from_slice(&super::super::scatter::merge(old, mask, data).to_le_bytes());
+        }
+    }
+
+    /// The plan's scatter records as the card reads them from the ring:
+    /// (mirror byte of the dword, byte mask, data). One record a dword.
+    fn records_of(ring: &[u8], plan: &Plan) -> Vec<(u64, u8, u32)> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for p in &plan.scatter {
+            assert!(p.window.is_multiple_of(super::super::scatter::WINDOW) && p.ring.is_multiple_of(16) && p.count != 0);
+            for k in 0..u64::from(p.count) {
+                let r = &ring[(p.ring + 8 * k) as usize..][..8];
+                let (key, data) = (u32::from_le_bytes(r[..4].try_into().unwrap()), u32::from_le_bytes(r[4..].try_into().unwrap()));
+                let at = p.window + u64::from(key & 0x0FFF_FFFF) * 4;
+                assert!(key >> 28 != 0, "a record with no byte");
+                assert!(seen.insert(at), "two records for the dword at mirror {at:#x}");
+                out.push((at, (key >> 28) as u8, data));
+            }
+        }
+        out
+    }
+
+    /// A mirror of any size, kept by tile (for windows past the first).
+    #[derive(Default)]
+    struct Sparse(HashMap<u64, Vec<u8>>);
+
+    impl Sparse {
+        fn byte(&mut self, at: u64) -> &mut u8 {
+            &mut self.0.entry(at / TILE).or_insert_with(|| vec![0; TILE as usize])[(at % TILE) as usize]
+        }
+
+        fn get(&mut self, at: u64, len: u64) -> Vec<u8> {
+            (at..at + len).map(|a| *self.byte(a)).collect()
+        }
+
+        fn set(&mut self, at: u64, bytes: &[u8]) {
+            for (i, b) in bytes.iter().enumerate() {
+                *self.byte(at + i as u64) = *b;
+            }
+        }
+
+        /// [`apply`], for this mirror.
+        fn apply(&mut self, ring: &[u8], plan: &Plan) {
+            for c in &plan.copies {
+                self.set(c.mirror, &ring[c.ring as usize..(c.ring + c.len) as usize]);
+            }
+            for (at, mask, data) in records_of(ring, plan) {
+                let old = u32::from_le_bytes(self.get(at, 4).try_into().unwrap());
+                self.set(at, &super::super::scatter::merge(old, mask, data).to_le_bytes());
+            }
+        }
     }
 
     fn setup() -> (Spine, FakeOs, Mutex<Ring>, Vec<u8>) {
+        setup_in(false)
+    }
+
+    /// [`setup`], with the scatter pass's records on or off.
+    fn setup_in(scatter: bool) -> (Spine, FakeOs, Mutex<Ring>, Vec<u8>) {
         let s = Spine::new(64 * TILE);
+        s.set_scatter(scatter);
         (s, FakeOs::default(), Mutex::new(Ring::new(32 * TILE)), vec![0; 32 * TILE as usize])
+    }
+
+    /// Whether a plan sends nothing, by copy or by record.
+    fn nothing(p: &Plan) -> bool {
+        p.copies.is_empty() && p.scatter.is_empty()
+    }
+
+    /// Runs a test with every run a copy, then with short runs as scatter
+    /// records.
+    fn both_modes(test: fn(bool)) {
+        test(false);
+        test(true);
     }
 
     /// 2.8b, the bind switch: by default a bind forces every tile of its
@@ -1482,7 +1849,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_mixed_page_keeps_the_cards_bytes() {
-        let (s, mut os, ring, mut mem) = setup();
+        both_modes(a_mixed_page_keeps_the_cards_bytes_in);
+    }
+
+    fn a_mixed_page_keeps_the_cards_bytes_in(scatter: bool) {
+        let (s, mut os, ring, mut mem) = setup_in(scatter);
         let mut mirror = vec![0u8; 64 * TILE as usize];
         s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
         s.dir.bind_mark(0, 1);
@@ -1507,7 +1878,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_same_value_rewrite_reaches_the_mirror() {
-        let (s, mut os, ring, mut mem) = setup();
+        both_modes(a_same_value_rewrite_reaches_the_mirror_in);
+    }
+
+    fn a_same_value_rewrite_reaches_the_mirror_in(scatter: bool) {
+        let (s, mut os, ring, mut mem) = setup_in(scatter);
         let mut mirror = vec![0u8; 64 * TILE as usize];
         s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
         s.dir.bind_mark(0, 1);
@@ -1520,7 +1895,7 @@ pub(crate) mod tests {
         let stored = s.land(0x100_0000, &back, 1, |a, b| os.write(a, b));
         assert_eq!(stored, 1, "only the card's byte is stored");
         let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
-        assert!(p.copies.is_empty(), "the landing's store goes nowhere");
+        assert!(nothing(&p), "the landing's store goes nowhere");
         // The title resets it to 0.
         os.write(0x100_0000, &[0; 4]);
         let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
@@ -1530,7 +1905,11 @@ pub(crate) mod tests {
 
     #[test]
     fn the_landing_keeps_title_stores_to_bytes_the_card_did_not_change() {
-        let (s, mut os, ring, mut mem) = setup();
+        both_modes(the_landing_keeps_title_stores_to_bytes_the_card_did_not_change_in);
+    }
+
+    fn the_landing_keeps_title_stores_to_bytes_the_card_did_not_change_in(scatter: bool) {
+        let (s, mut os, ring, mut mem) = setup_in(scatter);
         let mut mirror = vec![0u8; 64 * TILE as usize];
         s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
         s.dir.bind_mark(0, 1);
@@ -1552,7 +1931,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_landing_leaves_what_a_later_harvest_sent() {
-        let (s, mut os, ring, mut mem) = setup();
+        both_modes(a_landing_leaves_what_a_later_harvest_sent_in);
+    }
+
+    fn a_landing_leaves_what_a_later_harvest_sent_in(scatter: bool) {
+        let (s, mut os, ring, mut mem) = setup_in(scatter);
         let mut mirror = vec![0u8; 64 * TILE as usize];
         s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
         s.dir.bind_mark(0, 1);
@@ -1572,7 +1955,7 @@ pub(crate) mod tests {
         assert_eq!(os.mem[&0x100_0000][100..104], [7; 4], "the title's store is kept");
         assert_eq!(os.mem[&0x100_0000][8..12], [9; 4]);
         let p = s.harvest(3, &mut os, &ring, &mut mem, || false);
-        assert!(p.copies.is_empty(), "last sent agrees with the mirror");
+        assert!(nothing(&p), "last sent agrees with the mirror");
         assert_eq!(mirror[100..104], [7; 4]);
         // And a later same-value store still goes up.
         os.write(0x100_0000 + 8, &[0; 4]);
@@ -1583,7 +1966,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_byte_both_wrote_in_one_batch_ends_as_the_titles_everywhere() {
-        let (s, mut os, ring, mut mem) = setup();
+        both_modes(a_byte_both_wrote_in_one_batch_ends_as_the_titles_everywhere_in);
+    }
+
+    fn a_byte_both_wrote_in_one_batch_ends_as_the_titles_everywhere_in(scatter: bool) {
+        let (s, mut os, ring, mut mem) = setup_in(scatter);
         let mut mirror = vec![0u8; 64 * TILE as usize];
         s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
         s.dir.bind_mark(0, 1);
@@ -1598,7 +1985,7 @@ pub(crate) mod tests {
         apply(&mut mirror, &mem, &p);
         assert_eq!(s.land(0x100_0000, &back, 1, |a, b| os.write(a, b)), 0);
         assert_eq!((os.mem[&0x100_0000][20], mirror[20]), (7, 7), "title and mirror agree");
-        assert!(s.harvest(3, &mut os, &ring, &mut mem, || false).copies.is_empty());
+        assert!(nothing(&s.harvest(3, &mut os, &ring, &mut mem, || false)));
     }
 
     #[test]
@@ -1618,7 +2005,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_put_back_undoes_its_own_last_sent_and_resends_exactly() {
-        let (s, mut os, ring, mut mem) = setup();
+        both_modes(a_put_back_undoes_its_own_last_sent_and_resends_exactly_in);
+    }
+
+    fn a_put_back_undoes_its_own_last_sent_and_resends_exactly_in(scatter: bool) {
+        let (s, mut os, ring, mut mem) = setup_in(scatter);
         let mut mirror = vec![0u8; 64 * TILE as usize];
         s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
         s.dir.bind_mark(0, 1);
@@ -1633,12 +2024,13 @@ pub(crate) mod tests {
         let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
         s.put_back(&p);
         let p = s.harvest(3, &mut os, &ring, &mut mem, || false);
-        assert_eq!(p.copies.len(), 1, "exactly the title's byte again, not the tile whole");
+        assert_eq!(p.copies.len() as u64 + p.records(), 1, "exactly the title's byte again, not the tile whole");
+        assert_eq!((p.copies.len(), p.records()), if scatter { (0, 1) } else { (1, 0) });
         apply(&mut mirror, &mem, &p);
         s.land(0x100_0000, &back, 1, |a, b| os.write(a, b));
         assert_eq!((mirror[10], mirror[30]), (5, 9), "the card's byte survives in the mirror");
         assert_eq!((os.mem[&0x100_0000][10], os.mem[&0x100_0000][30]), (5, 9));
-        assert!(s.harvest(4, &mut os, &ring, &mut mem, || false).copies.is_empty());
+        assert!(nothing(&s.harvest(4, &mut os, &ring, &mut mem, || false)));
     }
 
     #[test]
@@ -1709,7 +2101,12 @@ pub(crate) mod tests {
 
     #[test]
     fn a_full_ring_puts_the_rest_back() {
+        both_modes(a_full_ring_puts_the_rest_back_in);
+    }
+
+    fn a_full_ring_puts_the_rest_back_in(scatter: bool) {
         let s = Spine::new(64 * TILE);
+        s.set_scatter(scatter);
         let (mut os, ring, mut mem) = (FakeOs::default(), Mutex::new(Ring::new(5 * PAGE)), vec![0; 5 * PAGE as usize]);
         s.dir.add(0x100_0000, 4 * TILE, RegionKind::Watched).unwrap();
         s.dir.bind_mark(0, 4);
@@ -1878,6 +2275,419 @@ pub(crate) mod tests {
         now[4096 + 500] = 1;
         assert_eq!(changed(&now, &sent, WHOLE), vec![(8, 10), (40, 41), (4095, 4097), (4596, 4597)]);
         assert_eq!(changed(&now, &sent, 0b10), vec![(4096, 4097), (4596, 4597)]);
+    }
+
+    /// A harvest of a card tile in both modes: the same bytes reach the mirror.
+    fn card_tile(scatter: bool) -> (Spine, FakeOs, Mutex<Ring>, Vec<u8>, Vec<u8>, u64) {
+        let (s, mut os, ring, mut mem) = setup_in(scatter);
+        let mut mirror = vec![0u8; 64 * TILE as usize];
+        let at = 0x100_0000u64;
+        s.dir.add(at, TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 1);
+        s.card_writes(at, TILE);
+        os.write(at, &[0x11; 8192]);
+        let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        assert_eq!((p.copies.len(), p.records()), (1, 0), "the first whole send is a copy");
+        apply(&mut mirror, &mem, &p);
+        (s, os, ring, mem, mirror, at)
+    }
+
+    /// The mixed dword: the card changed bytes 0-1 of a dword (in the
+    /// mirror, not landed), the title bytes 2-3 of it: both survive.
+    #[test]
+    fn a_mixed_dword_keeps_the_cards_bytes() {
+        both_modes(|scatter| {
+            let (s, mut os, ring, mut mem, mut mirror, at) = card_tile(scatter);
+            mirror[100..102].copy_from_slice(&[0xC1, 0xC2]);
+            os.write(at + 102, &[0x71, 0x72]);
+            let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+            if scatter {
+                assert!(p.copies.is_empty());
+                assert_eq!(records_of(&mem, &p), vec![(100, 0b1100, 0x7271_0000)]);
+            } else {
+                assert_eq!(p.copies.iter().map(|c| (c.mirror, c.len)).collect::<Vec<_>>(), vec![(102, 2)]);
+            }
+            apply(&mut mirror, &mem, &p);
+            assert_eq!(mirror[96..108], [0x11, 0x11, 0x11, 0x11, 0xC1, 0xC2, 0x71, 0x72, 0x11, 0x11, 0x11, 0x11]);
+        });
+    }
+
+    /// A run across dwords and across a 4 KiB part: exactly its bytes, with
+    /// the card's bytes on either side of it kept.
+    #[test]
+    fn a_run_across_a_dword_and_a_part_is_exact() {
+        both_modes(|scatter| {
+            let (s, mut os, ring, mut mem, mut mirror, at) = card_tile(scatter);
+            mirror[4092] = 0xC1;
+            mirror[4099] = 0xC2;
+            os.write(at + 4093, &[1, 2, 3, 4, 5, 6]);
+            let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+            if scatter {
+                assert!(p.copies.is_empty());
+                assert_eq!(records_of(&mem, &p), vec![(4092, 0b1110, 0x0302_0100), (4096, 0b0111, 0x0006_0504)]);
+            } else {
+                assert_eq!(p.copies.iter().map(|c| (c.mirror, c.len)).collect::<Vec<_>>(), vec![(4093, 6)]);
+            }
+            apply(&mut mirror, &mem, &p);
+            assert_eq!(mirror[4088..4104], [0x11, 0x11, 0x11, 0x11, 0xC1, 1, 2, 3, 4, 5, 6, 0xC2, 0x11, 0x11, 0x11, 0x11]);
+            assert!(nothing(&s.harvest(3, &mut os, &ring, &mut mem, || false)));
+        });
+    }
+
+    /// A run of over 256 bytes stays a copy; a short run in the dword where
+    /// it ends is a record applied after it; the card's byte between them
+    /// is kept.
+    #[test]
+    fn a_long_run_and_a_short_run_share_a_dword() {
+        both_modes(|scatter| {
+            let (s, mut os, ring, mut mem, mut mirror, at) = card_tile(scatter);
+            // The long run is bytes 1000..1301, the short one 1302..1304; byte 1301 is the card's.
+            mirror[1301] = 0xC1;
+            os.write(at + 1000, &[0x22; 301]);
+            os.write(at + 1302, &[0x33, 0x34]);
+            // And 256 bytes exactly: the longest run that is records.
+            os.write(at + 2000, &[0x44; 256]);
+            let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+            let copies: Vec<(u64, u64)> = p.copies.iter().map(|c| (c.mirror, c.len)).collect();
+            if scatter {
+                assert_eq!(copies, vec![(1000, 301)]);
+                let r = records_of(&mem, &p);
+                assert_eq!(r[0], (1300, 0b1100, 0x3433_0000));
+                assert_eq!(r.len(), 1 + 64);
+            } else {
+                assert_eq!(copies, vec![(1000, 301), (1302, 2), (2000, 256)]);
+            }
+            assert_eq!(p.counts.runs, [1, 0, 0, 1, 1], "runs are counted alike in both modes");
+            apply(&mut mirror, &mem, &p);
+            let mut want = vec![0x11u8; 4096];
+            want[1000..1301].fill(0x22);
+            want[1301] = 0xC1;
+            want[1302..1304].copy_from_slice(&[0x33, 0x34]);
+            want[2000..2256].fill(0x44);
+            assert!(mirror[..4096] == want[..]);
+            // The landing of the card's byte, then a put-back of a later harvest: all as with copies.
+            os.write(at + 1000, &[0x55; 301]);
+            os.write(at + 1302, &[0x56]);
+            let lost = s.harvest(3, &mut os, &ring, &mut mem, || false);
+            s.put_back(&lost);
+            let p = s.harvest(4, &mut os, &ring, &mut mem, || false);
+            assert_eq!((p.copies.len() as u64, p.records()), if scatter { (1, 1) } else { (2, 0) }, "the same runs again");
+            apply(&mut mirror, &mem, &p);
+            want[1000..1301].fill(0x55);
+            want[1302] = 0x56;
+            assert!(mirror[..4096] == want[..]);
+        });
+    }
+
+    /// Two regions a window apart: tiles `a` (mirror 0) and `b` (mirror
+    /// 1 GiB), `tiles` tiles each, bound, card-written, first sends applied.
+    #[allow(clippy::type_complexity)]
+    fn two_windows(scatter: bool, tiles: u64) -> (Spine, FakeOs, Mutex<Ring>, Vec<u8>, Sparse, u64, u64) {
+        const G: u64 = 1 << 30;
+        let s = Spine::new(4 * G);
+        s.set_scatter(scatter);
+        let (mut os, ring, mut mem) = (FakeOs::default(), Mutex::new(Ring::new(64 * TILE)), vec![0; 64 * TILE as usize]);
+        let (a, filler, b) = (0x100_0000u64, 0x10_0000_0000u64, 0x20_0000_0000u64);
+        s.dir.add(a, tiles * TILE, RegionKind::Watched).unwrap();
+        s.dir.add(filler, G - tiles * TILE, RegionKind::Watched).unwrap();
+        s.dir.add(b, tiles * TILE, RegionKind::Watched).unwrap();
+        assert_eq!((s.dir.mirror_of(a), s.dir.mirror_of(b)), (Some(0), Some(G)));
+        s.dir.bind_mark(0, tiles);
+        s.dir.bind_mark(G / TILE, tiles);
+        for t in [a, b] {
+            s.card_writes(t, tiles * TILE);
+            for k in 0..tiles {
+                os.write(t + k * TILE, &[0x11; 64]);
+            }
+        }
+        let mut mirror = Sparse::default();
+        let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        assert_eq!(p.copies.len() as u64, 2 * tiles);
+        mirror.apply(&mem, &p);
+        ring.lock().unwrap().landed(1);
+        (s, os, ring, mem, mirror, a, b)
+    }
+
+    /// Tiles in two 1 GiB windows of the mirror: one piece of records each,
+    /// indexed from its window.
+    #[test]
+    fn records_of_two_windows_go_as_two_pieces() {
+        const G: u64 = 1 << 30;
+        let (s, mut os, ring, mut mem, mut mirror, a, b) = two_windows(true, 2);
+        mirror.set(G + TILE + 8, &[0xC1]);
+        os.write(a + 4, &[1, 2, 3, 4]);
+        os.write(b + 5, &[7]);
+        os.write(b + TILE + 9, &[8, 9]);
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert!(p.copies.is_empty());
+        let mut pieces: Vec<(u64, u32)> = p.scatter.iter().map(|x| (x.window, x.count)).collect();
+        pieces.sort_unstable();
+        assert_eq!(pieces, vec![(0, 1), (G, 2)]);
+        let mut r = records_of(&mem, &p);
+        r.sort_unstable();
+        assert_eq!(r, vec![(4, 15, 0x0403_0201), (G + 4, 0b0010, 0x0700), (G + TILE + 8, 0b0110, 0x0009_0800)]);
+        mirror.apply(&mem, &p);
+        assert_eq!(mirror.get(4, 4), [1, 2, 3, 4]);
+        assert_eq!(mirror.get(G + 4, 4), [0x11, 7, 0x11, 0x11]);
+        assert_eq!(mirror.get(G + TILE + 8, 4), [0xC1, 8, 9, 0x11]);
+        // The buffers are kept and emptied: the next harvest sends only its own.
+        os.write(b + 6, &[5]);
+        let p = s.harvest(3, &mut os, &ring, &mut mem, || false);
+        assert_eq!(records_of(&mem, &p), vec![(G + 4, 0b0100, 0x0005_0000)]);
+    }
+
+    /// No ring room for the records of a tile: that tile is put back whole
+    /// (its long run's copy too, "last sent" untouched), tiles before it go,
+    /// and the next harvest sends exactly its runs.
+    #[test]
+    fn a_tile_whose_records_find_no_room_is_put_back_whole() {
+        const G: u64 = 1 << 30;
+        let (s, mut os, _, _, mut mirror, a, b) = two_windows(true, 2);
+        // Every tile: a long run (300 bytes) and 40 one-byte runs; the card's bytes between them.
+        let tiles = [a, a + TILE, b, b + TILE];
+        let write = |os: &mut FakeOs, v: u8| {
+            for t in tiles {
+                os.write(t + 1000, &[v; 300]);
+                for k in 0..40 {
+                    os.write(t + 4096 + 8 * k, &[v]);
+                }
+            }
+        };
+        for m in [0, TILE, G, G + TILE] {
+            mirror.set(m + 4097, &[0xC1; 7]);
+        }
+        write(&mut os, 0x22);
+        // Room for two tiles' long runs (304 bytes each) and, twice over, their 320 bytes of
+        // records; the third tile's records are refused.
+        let (ring, mut mem) = (Mutex::new(Ring::new(2 * 304 + 2 * 640 + 16)), vec![0; 4096]);
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert_eq!(p.copies.iter().map(|c| c.mirror).collect::<Vec<_>>(), vec![1000, TILE + 1000]);
+        assert_eq!(p.scatter, vec![ScatterPiece { window: 0, ring: p.scatter[0].ring, count: 80 }]);
+        assert_eq!(p.touched, vec![a, a + TILE]);
+        assert_eq!(p.counts.ring_full, 2);
+        assert_eq!([a, a + TILE, b, b + TILE].map(|t| s.is_forced(t)), [false, false, true, true]);
+        mirror.apply(&mem, &p);
+        assert_eq!(mirror.get(G + 1000, 4), [0; 4], "nothing of a tile put back was sent");
+        // The next harvest (room now) sends exactly the two tiles' runs.
+        let (ring, mut mem) = (Mutex::new(Ring::new(TILE)), vec![0; TILE as usize]);
+        let p = s.harvest(3, &mut os, &ring, &mut mem, || false);
+        assert_eq!(p.copies.iter().map(|c| (c.mirror, c.len)).collect::<Vec<_>>(), vec![(G + 1000, 300), (G + TILE + 1000, 300)]);
+        assert_eq!(p.scatter.iter().map(|x| (x.window, x.count)).collect::<Vec<_>>(), vec![(G, 80)]);
+        mirror.apply(&mem, &p);
+        for m in [0, TILE, G, G + TILE] {
+            assert_eq!(mirror.get(m + 1000, 300), [0x22; 300]);
+            assert_eq!(mirror.get(m + 4096, 16), [0x22, 0xC1, 0xC1, 0xC1, 0xC1, 0xC1, 0xC1, 0xC1, 0x22, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        assert!(nothing(&s.harvest(4, &mut os, &ring, &mut mem, || false)));
+    }
+
+    /// The ring has no room for one window's records when they are placed:
+    /// exactly that window's tiles are put back as a lost plan's are (their
+    /// "last sent" of this harvest undone, forced, their long runs' copies
+    /// taken out of the plan), the other window's go, and the next harvest
+    /// sends exactly the same runs again.
+    #[test]
+    fn a_window_whose_records_find_no_room_puts_exactly_its_tiles_back() {
+        const G: u64 = 1 << 30;
+        let (s, mut os, ring, mut mem, mut mirror, a, b) = two_windows(true, 2);
+        // The card's bytes (not landed) beside the title's in every tile.
+        for m in [0, TILE, G, G + TILE] {
+            mirror.set(m + 21, &[0xC1]);
+            mirror.set(m + 999, &[0xC2]);
+        }
+        for t in [a, a + TILE, b, b + TILE] {
+            os.write(t + 20, &[0x21]);
+            os.write(t + 22, &[0x22, 0x23]);
+            os.write(t + 1000, &[0x33; 300]);
+        }
+        ring.lock().unwrap().refuse_place = true;
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        // The first window placed is refused: whichever it is, the other goes.
+        assert_eq!(p.scatter.len(), 1);
+        let (went, lost) = if p.scatter[0].window == 0 { ((a, 0), (b, G)) } else { ((b, G), (a, 0)) };
+        assert_eq!(p.scatter[0].count, 2, "one dword a tile");
+        assert_eq!(p.copies.iter().map(|c| (c.mirror, c.len)).collect::<Vec<_>>(), vec![(went.1 + 1000, 300), (went.1 + TILE + 1000, 300)]);
+        assert_eq!(p.touched, vec![went.0, went.0 + TILE]);
+        assert_eq!(p.counts.ring_full, 2);
+        assert!(s.is_forced(lost.0) && s.is_forced(lost.0 + TILE) && !s.is_forced(went.0) && !s.is_forced(went.0 + TILE));
+        mirror.apply(&mem, &p);
+        assert_eq!(mirror.get(lost.1 + 20, 4), [0x11, 0xC1, 0x11, 0x11], "nothing of the lost window's tiles was sent");
+        assert_eq!(mirror.get(lost.1 + 1000, 2), [0, 0]);
+        // The title writes one more byte there; the next harvest sends the same runs and it.
+        os.write(lost.0 + 40, &[0x44]);
+        let p = s.harvest(3, &mut os, &ring, &mut mem, || false);
+        assert_eq!(p.copies.iter().map(|c| (c.mirror, c.len)).collect::<Vec<_>>(), vec![(lost.1 + 1000, 300), (lost.1 + TILE + 1000, 300)]);
+        let mut r = records_of(&mem, &p);
+        r.sort_unstable();
+        assert_eq!(
+            r,
+            vec![
+                (lost.1 + 20, 0b1101, 0x2322_0021),
+                (lost.1 + 40, 0b0001, 0x44),
+                (lost.1 + TILE + 20, 0b1101, 0x2322_0021),
+            ],
+            "exact runs again, not the tiles whole"
+        );
+        mirror.apply(&mem, &p);
+        for m in [0, TILE, G, G + TILE] {
+            assert_eq!(mirror.get(m + 20, 4), [0x21, 0xC1, 0x22, 0x23]);
+            assert_eq!(mirror.get(m + 999, 2), [0xC2, 0x33]);
+            assert_eq!(mirror.get(m + 1000, 300), [0x33; 300]);
+        }
+        assert!(nothing(&s.harvest(4, &mut os, &ring, &mut mem, || false)));
+    }
+
+    /// Many rounds of title stores (short and long runs), card stores to
+    /// other bytes of the same dwords and tiles (in the mirror only), lost
+    /// plans and full rings, in both modes: the mirror ends as the title's
+    /// bytes with the card's kept, byte for byte.
+    #[test]
+    fn random_rounds_end_with_an_exact_mirror() {
+        both_modes(|scatter| {
+            const G: u64 = 1 << 30;
+            const TILES: u64 = 3;
+            let (s, mut os, _, _, mut mirror, a, b) = two_windows(scatter, TILES);
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(scatter);
+            let mut next = move |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            // The card's bytes: the first two of every 16 (the title never stores there).
+            let cards = |off: u64| off % 16 < 2;
+            let place = |k: u64| if k < TILES { (a + k * TILE, k * TILE) } else { (b + (k - TILES) * TILE, G + (k - TILES) * TILE) };
+            let mut card_model: HashMap<u64, u8> = HashMap::new();
+            let (mut sent_records, mut put_backs, mut ring_fulls) = (0, 0, 0);
+            for round in 2..150u64 {
+                for _ in 0..next(4) {
+                    let (title, m) = place(next(2 * TILES));
+                    for _ in 0..1 + next(60) {
+                        let len = match next(40) {
+                            0 => 257 + next(600),
+                            1..=4 => 5 + next(60),
+                            _ => 1 + next(4),
+                        };
+                        let off = next(TILE - len);
+                        for o in off..off + len {
+                            if !cards(o) {
+                                os.write(title + o, &[next(256) as u8]);
+                            }
+                        }
+                    }
+                    for _ in 0..next(20) {
+                        let off = next(TILE / 16) * 16 + next(2);
+                        let v = next(256) as u8;
+                        mirror.set(m + off, &[v]);
+                        card_model.insert(m + off, v);
+                    }
+                }
+                // Some rounds with a ring too small for everything.
+                let size = if next(5) == 0 { 16 * (1 + next(200)) } else { 8 * TILE };
+                let (ring, mut mem) = (Mutex::new(Ring::new(size)), vec![0; size as usize]);
+                let p = s.harvest(round, &mut os, &ring, &mut mem, || false);
+                ring_fulls += p.counts.ring_full;
+                if next(6) == 0 {
+                    s.put_back(&p);
+                    put_backs += 1;
+                } else {
+                    sent_records += p.records();
+                    mirror.apply(&mem, &p);
+                }
+            }
+            // What is still put back goes up (a few harvests: a ring's room each).
+            for e in 1000..1010 {
+                let (ring, mut mem) = (Mutex::new(Ring::new(8 * TILE)), vec![0; 8 * TILE as usize]);
+                let p = s.harvest(e, &mut os, &ring, &mut mem, || false);
+                mirror.apply(&mem, &p);
+            }
+            let (ring, mut mem) = (Mutex::new(Ring::new(8 * TILE)), vec![0; 8 * TILE as usize]);
+            assert!(nothing(&s.harvest(1010, &mut os, &ring, &mut mem, || false)));
+            assert!(put_backs > 5 && ring_fulls > 5 && (sent_records > 1000) == scatter, "{put_backs} {ring_fulls} {sent_records}");
+            for k in 0..2 * TILES {
+                let (title, m) = place(k);
+                let got = mirror.get(m, TILE);
+                let mut want = os.mem[&title].clone();
+                for (o, w) in want.iter_mut().enumerate() {
+                    if let Some(&v) = card_model.get(&(m + o as u64)) {
+                        *w = v;
+                    }
+                }
+                assert!(got == want, "tile {k} (scatter {scatter}): first difference at {:?}", (0..TILE as usize).find(|&i| got[i] != want[i]));
+            }
+        });
+    }
+
+    /// A tile visit's undo bytes live in one allocation and come back run by run.
+    #[test]
+    fn an_undo_entry_holds_a_visits_runs() {
+        let runs = [(0usize, 1usize), (7, 300), (65_000, 65_536)];
+        let mut u = Undo::new(9, &runs);
+        let capacity = u.old.capacity();
+        for &(a, b) in &runs {
+            u.push(a, &vec![a as u8 + 1; b - a]);
+        }
+        assert_eq!(u.old.capacity(), capacity, "sized once");
+        let got: Vec<(usize, Vec<u8>)> = u.runs().map(|(at, old)| (at, old.to_vec())).collect();
+        assert_eq!(got, vec![(0, vec![1]), (7, vec![8; 293]), (65_000, vec![233; 536])]);
+        // A whole tile is one run.
+        let mut u = Undo::new(1, &[(0, TILE as usize)]);
+        u.push(0, &vec![5; TILE as usize]);
+        assert_eq!(u.runs().map(|(at, old)| (at, old.len())).collect::<Vec<_>>(), vec![(0, TILE as usize)]);
+        assert_eq!(Undo::whole(3).runs().count(), 0);
+    }
+
+    /// Promised room is there when its pieces are placed, whatever was
+    /// handed out between, and across the ring's end.
+    #[test]
+    fn promised_ring_room_is_always_placed() {
+        let mut seed = 0x1234_5678_9ABC_DEFFu64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut r = Ring::new(4096);
+        let mut refused = 0;
+        for epoch in 1..2000u64 {
+            let mut promised = Vec::new();
+            for _ in 0..next(6) {
+                let len = 16 * (1 + next(40));
+                if next(2) == 0 {
+                    if r.reserve(len) {
+                        promised.push(len);
+                    } else {
+                        refused += 1;
+                    }
+                } else {
+                    let _ = r.alloc(len - next(16));
+                }
+                // A promise grown, as a window's is tile by tile.
+                if let Some(p) = promised.last_mut()
+                    && next(3) == 0
+                    && r.reserve(32)
+                {
+                    *p += 32;
+                }
+            }
+            for len in promised {
+                let at = r.place(len).expect("promised room");
+                assert!(at + len <= 4096);
+            }
+            assert!(r.used() <= 4096);
+            r.close(epoch);
+            if next(3) != 0 {
+                r.landed(epoch - next(2));
+            }
+        }
+        assert!(refused > 50, "the ring was full at times: {refused}");
+        // A promise that cannot be kept twice over is refused; without one, the room is there.
+        let mut r = Ring::new(160);
+        assert!(!r.reserve(96) && r.reserve(80));
+        assert_eq!(r.alloc(16), None, "promised room is left alone");
+        r.unreserve(80);
+        assert_eq!(r.alloc(160), Some(0));
     }
 
     #[test]

@@ -505,6 +505,7 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             readbacks(c, epoch, out, taken);
             stage(2);
             let mut memory = c.ring_memory();
+            let spine_started = std::time::Instant::now();
             let plan = s.harvest(epoch, &mut os, &c.ring, &mut memory, || {
                 // The ring is full: wait for landings (on this worker, never
                 // the submit thread) if any are out, briefly; else the rest
@@ -523,15 +524,16 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                 // Said before the recording starts: a stall there shows its size.
                 tracing::warn!(
                     target: "memory",
-                    "memory: big plan epoch {epoch} copies {} bytes {} tiles {} diffed {} | {}",
+                    "memory: big plan epoch {epoch} copies {} scatter_records {} bytes {} tiles {} diffed {} | {}",
                     plan.copies.len(),
+                    plan.records(),
                     plan.bytes,
                     plan.tiles,
                     plan.diffed,
                     plan.counts.shown()
                 );
             }
-            match c.record_sync(epoch, &plan.copies) {
+            match c.record_sync(epoch, &plan.copies, &plan.scatter) {
                 Ok(Some(list)) => out.work.host.push(list),
                 Ok(None) => {}
                 Err(e) => {
@@ -541,8 +543,11 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                     s.put_back(&plan);
                 }
             }
+            crate::budget::add_since(crate::budget::Counter::HarvestNs, spine_started);
             crate::budget::add(crate::budget::Counter::PageCopyBytes, plan.bytes);
             crate::budget::add(crate::budget::Counter::SyncCopies, plan.copies.len() as u64);
+            crate::budget::add(crate::budget::Counter::ScatterRecords, plan.records());
+            crate::budget::add(crate::budget::Counter::ScatterWindows, plan.scatter.len() as u64);
             out.work.bytes += plan.bytes;
             stats(&plan);
             out.runs = plan.runs;

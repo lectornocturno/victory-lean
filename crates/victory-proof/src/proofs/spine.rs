@@ -4,6 +4,12 @@
 //!
 //! Tests: `alias`, `remap`, `mixed_page`, `same_value_rewrite`, `copy_order`, `value_later_list`,
 //! `out_of_order`, `decommit`, `budget`.
+//!
+//! The sync mode is the game's switch (`VICTORY_SCATTER`, read by `card::init`): unset, a harvest's
+//! runs on card tiles are one copy each; `1` (table windows) or `root`, runs of at most 256 bytes go
+//! through the scatter pass. The proof says which ran, and with the pass on it checks that the
+//! card-tile cases really went through it (their title stores are short runs: the patterns of two
+//! tags differ in one byte a dword).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -43,6 +49,13 @@ pub fn run(gpu: &Gpu, _o: &Options) -> Report {
             return r;
         }
     };
+    let asked = Card::scatter_asked();
+    r.say(format!(
+        "info sync mode: {} (VICTORY_SCATTER={})",
+        card.sync_mode(),
+        std::env::var("VICTORY_SCATTER").unwrap_or_else(|_| "(not set)".into())
+    ));
+    r.check("mode: the scatter pass runs when VICTORY_SCATTER asks for it", !asked || card.sync_mode() != "copies", card.sync_mode());
     let tests: [(&str, fn(&Gpu, &Program, &Card, &mut Report) -> R<()>); 8] = [
         ("alias", alias),
         ("remap", remap),
@@ -54,8 +67,15 @@ pub fn run(gpu: &Gpu, _o: &Options) -> Report {
         ("decommit", decommit),
     ];
     for (name, f) in tests {
+        let records = total(Counter::ScatterRecords);
         if let Err(e) = f(gpu, &prog, card, &mut r) {
             r.check(name, false, e);
+        }
+        // The cases with title stores to card-written tiles (`copy_order` has none: its card tiles
+        // are written by card-side copies only).
+        if card.sync_mode() != "copies" && matches!(name, "mixed_page" | "same_value_rewrite" | "value_later_list") {
+            let n = total(Counter::ScatterRecords) - records;
+            r.check(&format!("{name}: its title stores went through the scatter pass"), n > 0, format!("{n} records"));
         }
         if let Some(e) = gpu.removed() {
             r.check(name, false, format!("device removed: {e}"));
@@ -567,4 +587,12 @@ fn budget(r: &mut Report) {
         CYCLES.load(Relaxed)
     ));
     r.check("budget: PageCopyBytes > 0", bytes > 0, format!("{bytes} bytes"));
+    r.say(format!(
+        "budget: sync copies {}, scatter records {} in {} dispatches, ScatterNs {:.2} ms, scatter_fallbacks {}",
+        total(Counter::SyncCopies),
+        total(Counter::ScatterRecords),
+        total(Counter::ScatterWindows),
+        total(Counter::ScatterNs) as f64 / 1e6,
+        total(Counter::ScatterFallbacks)
+    ));
 }
