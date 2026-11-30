@@ -210,3 +210,30 @@ The new core reuses the mechanism, not the code path. Read these to see what the
     the texture trigger subscribe to it, so the heap's dirty-page sync sits behind the last gate.
   - The readback list is fixed and named by index.
   - Each family's table and device slots live in the module that owns them.
+
+## 9. T1 narrow split: barriers are not where the split costs (2026-11-29)
+Session T1 (translator lane). Files: `/mnt/M.2/gta6/victory-lean/t1/` (scripts, replays in `out/`, `HANDOVER.md`).
+- **Result: no measurable change at the frame (M).** Capture C replay, addendum option set, shaders swapped with
+  `--shaders`: base 42.85 ms (5 runs, range 0.49), narrow split 42.80 (3 runs, range 0.32), −0.06 = inside the noise.
+  Detailed timing: the six heavy split shaders 2.60 → 2.54 ms (3 runs each way). Picture held (below).
+- **What went in (R):** `emit/split.rs` `lds_plan`: a group barrier before an LDS access only if a conflicting access
+  (a write against anything, a read against a write) may still be pending from another thread since the last group
+  barrier. "One thread" is proved only by a `thread id x == k` lane condition in a `[x,1,1]` group, from a block's
+  reach (any access) or a guard (writes only, which the lowering predicates). Applied only in blocks every thread runs
+  exactly once (barrier counts must change alike for every console wave). 52 programs of capture C change, all console
+  wave64 compute; barriers in the two 1024-thread shaders 418 → 18 and 428 → 16 (M, SPIR-V counts). Reviewed for
+  soundness by a fresh agent; 22 tests in `emit/split_tests.rs`.
+- **The barriers were cheap (M):** removing ~800 of them saved ~0.05 ms. The split's 2.6 ms (addendum, split knocked
+  out) sits elsewhere: the four costliest shaders' barriers are exchange barriers, not per-access ones, and their
+  translation has ~1.6x the instructions of the knocked-out one (addendum). Where exactly is not measured (I: thread
+  relabelling, exchanges through LDS, the wave-wide branch form, register use; the 1.14 ms shader runs at 128
+  registers against the console's 81).
+- **Tried and dropped (M):** the second barrier of exchanges that run once (own LDS dwords, no rewrite hazard), and
+  fusing back-to-back exchanges. No measurable time, and the replay picture changed in the same five or six places on
+  every run (base vs base 39.0-40.1 dB PSNR, this vs base ~36.4). Cause not found.
+- **The 35.9 KB of shared memory** (study B) is not declared by our translation: that shader declares 36 bytes
+  (R, SPIR-V). It is the driver's figure; nothing to shrink on our side.
+- **Picture check that works (M):** the replay is not bit-exact (every loop's picture differs, ~40 dB between base runs),
+  so compare against several base runs, per 8x8 screen region: a real change repeats in the same regions on every run.
+- **Native route (M):** `emit::translate` runs on Linux; a small out-of-tree probe (`t1/probe`) gives the same bytes as
+  the Wine `--retranslate` for all 1,498 programs of capture C, in seconds. Use it to iterate on translator changes.
