@@ -328,6 +328,9 @@ pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
             l.stored
         }
         Some(From::Title(src)) => {
+            // (A sealed destination is fetched by the source's read below
+            // only if they overlap: fetch it too, so the store is not refused.)
+            super::fetch_sealed(dst, len);
             let mut buf = vec![0u8; len as usize];
             super::read_title(src, &mut buf);
             super::trace::note(dst, len, super::trace::Kind::CopyCpu, true, after.0);

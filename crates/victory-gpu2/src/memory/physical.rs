@@ -318,22 +318,11 @@ impl Physical {
         os.protect(at, TILE as usize, false).then_some(at)
     }
 
-    /// The fetch stored a sealed page's bytes: it is guarded and clean
-    /// again (read-only at every address), so a write faults as usual.
-    pub fn fetched(&mut self, page: Page, os: &mut impl Protect) {
-        if !self.sealed.remove(&page) {
-            return;
-        }
-        let mut all = true;
-        for &a in self.aliases(page) {
-            all &= os.protect(a, TILE as usize, true);
-        }
-        if all {
-            self.guarded.insert(page);
-        } else {
-            for &a in self.aliases(page) {
-                os.protect(a, TILE as usize, false);
-            }
+    /// The fetch stored a sealed page's bytes: it stays open and is dirty,
+    /// so the next harvest guards it again and sends whatever a title store
+    /// made while it was open changed (the fetch's own bytes are "last sent").
+    pub fn fetched(&mut self, page: Page) {
+        if self.sealed.remove(&page) {
             self.dirty.insert(page);
         }
     }
@@ -511,10 +500,9 @@ mod tests {
         // The fetch: open, (store), guarded and clean again.
         assert_eq!(p.unseal_open((1, 0), &mut os), Some(0x100_0000));
         assert!(!os.noaccess.contains(&0x100_0000) && !os.readonly.contains(&0x100_0000));
-        p.fetched((1, 0), &mut os);
-        assert!(os.readonly.contains(&0x100_0000) && p.is_guarded((1, 0)) && !p.is_sealed((1, 0)));
-        assert_eq!(p.dirty_count(), 0);
-        assert!(p.write_fault(0x100_0000 + 8, &mut os), "a write after the fetch is an ordinary guard fault");
+        p.fetched((1, 0));
+        assert!(!os.readonly.contains(&0x100_0000) && !p.is_guarded((1, 0)) && !p.is_sealed((1, 0)));
+        assert_eq!(p.dirty_count(), 1, "open and dirty: the next harvest guards it");
         // Sealed again, then unmapped without a fetch: counted as lost.
         p.take_dirty(&mut os, |_| true);
         assert_eq!(p.seal((1, 0), &mut os), Ok(0x100_0000));

@@ -144,21 +144,28 @@ impl Spine {
             add(N::SealRecent, 1);
             return false;
         }
+        // Counted before the tile is protected (the fault handler looks at
+        // this first), taken back if it is not sealed.
+        SEALED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let undo = || {
+            SEALED.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            false
+        };
         let mut p = self.physical_at(At::Seal);
         if let Some(page) = p.page_at(tile as usize) {
             match p.seal(page, os) {
                 Ok(_) => {}
                 Err(super::super::physical::NoSeal::Alias) => {
                     add(N::SealAlias, 1);
-                    return false;
+                    return undo();
                 }
                 Err(super::super::physical::NoSeal::Busy) => {
                     add(N::SealViewBusy, 1);
-                    return false;
+                    return undo();
                 }
                 Err(super::super::physical::NoSeal::Failed) => {
                     add(N::SealFailed, 1);
-                    return false;
+                    return undo();
                 }
             }
         } else {
@@ -167,17 +174,16 @@ impl Spine {
                 PrivateSeal::Sealed => {}
                 PrivateSeal::Dirty => {
                     add(N::SealDirty, 1);
-                    return false;
+                    return undo();
                 }
                 PrivateSeal::Failed => {
                     add(N::SealFailed, 1);
-                    return false;
+                    return undo();
                 }
             }
         }
         ct.label = Label::Sealed;
         add(N::Sealed, 1);
-        SEALED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
 
@@ -192,6 +198,17 @@ impl Spine {
             return None;
         }
         self.dir.mirror_of(tile)
+    }
+
+    /// A sealed tile's mirror offset and its slot of the compare's
+    /// reference (if it has a live one): what a fetch copies. None: not
+    /// sealed (any more), or not mirrored.
+    pub(crate) fn sealed_place(&self, tile: u64) -> Option<(u64, Option<u32>)> {
+        let c = self.card.lock(At::Fetch);
+        let ct = c.get(&tile).filter(|ct| ct.label == Label::Sealed)?;
+        let slot = if self.compares() { ct.place.live() } else { None };
+        drop(c);
+        Some((self.dir.mirror_of(tile)?, slot))
     }
 
     /// Sealed tiles of `[at, at + len)` (title tile addresses).
@@ -254,7 +271,10 @@ impl Spine {
             i = j;
         }
         if let Some(page) = page {
-            p.fetched(page, os);
+            // Left open and dirty (not guarded clean): a title store made
+            // while the page was open for this store is harvested (2.8d
+            // review; one store before ours in that window is still lost).
+            p.fetched(page);
         }
         ct.label = Label::Shared;
         ct.fetched = v;

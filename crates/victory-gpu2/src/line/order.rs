@@ -605,8 +605,13 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
             let entries: Vec<u16> = l.iter().filter_map(|x| if let Landing::ReadbackOnce(i, _) = x { Some(i.0) } else { None }).collect();
             let refs: Vec<&super::HostList> = alone.iter().map(|x| x.as_ref()).collect();
             doing(1);
-            let at = card.send(&refs);
-            crate::memory::harvests_sent();
+            let at = {
+                // (No fetch of a sealed tile between the send and its note.)
+                let _send = crate::memory::send_order();
+                let at = card.send(&refs);
+                crate::memory::harvests_sent();
+                at
+            };
             doing(0);
             crate::list::translate::checks::sent(at, &entries);
             SENT.fetch_max(at, Relaxed);
@@ -678,8 +683,13 @@ impl State {
         // send the batch could land and its recording drop first.
         let wrote = written.iter().any(|w| !w.is_empty());
         crate::memory::narrow::handed(std::mem::take(written));
-        let at = card.send(&refs);
-        crate::memory::harvests_sent();
+        let at = {
+            // (No fetch of a sealed tile between the send and its note.)
+            let _send = crate::memory::send_order();
+            let at = card.send(&refs);
+            crate::memory::harvests_sent();
+            at
+        };
         doing(0);
         // A harvest after this batch reads its results back, whether or not
         // the title submits again (sent alone if no batch takes it).

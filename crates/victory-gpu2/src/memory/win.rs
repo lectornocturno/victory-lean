@@ -278,14 +278,14 @@ pub(crate) fn install() {
         // and goes on; an access of ours is refused (counted: a bug if not 0).
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             && r.NumberParameters >= 2
-            && super::harvest::SEALED.load(std::sync::atomic::Ordering::Relaxed) != 0
+            && super::labels_on()
             && let Some(spine) = super::spine_if_made()
         {
             let at = r.ExceptionInformation[1];
             // (A thread of ours holding the card or the physical lock cannot
             // ask: it falls through to what it did before.)
             if !spine.held_by_this_thread() {
-                if spine.sealed_at(at as u64).is_some() {
+                if super::harvest::SEALED.load(std::sync::atomic::Ordering::Acquire) != 0 && spine.sealed_at(at as u64).is_some() {
                     if let Some(exit) = ours {
                         super::instr::add(super::instr::N::SealedOurs, 1);
                         return fail(exit);

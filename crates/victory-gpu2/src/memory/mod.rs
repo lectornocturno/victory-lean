@@ -386,6 +386,17 @@ static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// ([`harvests_sent`]): a fetch reads it before its own copy goes.
 static SENT_THROUGH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Held by the line around a send and [`harvests_sent`], and by a fetch
+/// around its look at the tile and its own send (2.8d review: a harvest
+/// sent between a fetch's read of [`SENT_THROUGH`] and its copy would be on
+/// the card before the copy yet counted after it).
+pub(crate) static SEND: Mutex<()> = Mutex::new(());
+
+/// The line's hold of [`SEND`] around one send.
+pub fn send_order() -> std::sync::MutexGuard<'static, ()> {
+    SEND.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The line sent what it took (submit thread, right after
 /// `ExecuteCommandLists`: one atomic). Every harvest taken so far is on
 /// the host queue now (2.8d: a fetch of a sealed tile lands only what a
@@ -402,6 +413,8 @@ pub(crate) enum FetchWhy {
     Unmap,
     Kernel,
     Track,
+    /// A read of ours (`read_title`, a CPU copy at a landing).
+    Ours,
 }
 
 /// Fetches sealed title tile `tile` (2.8d, `harvest::seal`): the mirror tile
@@ -417,12 +430,21 @@ pub(crate) fn fetch(tile: u64, why: FetchWhy) -> bool {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let s = spine();
-    let Some(mirror) = s.sealed_at(tile) else { return true };
+    if s.sealed_at(tile).is_none() {
+        return true;
+    }
     let Some(c) = card::card() else { return false };
-    let v = SENT_THROUGH.load(std::sync::atomic::Ordering::Acquire);
+    let mut v = 0u64;
     let started = std::time::Instant::now();
-    let bytes = match c.fetch_tile(mirror) {
-        Ok(b) => b,
+    // Under `SEND` (taken by `fetch_tile`): the tile's place and `v` are read
+    // right before the copy goes, so every harvest at or below `v` is on the
+    // queue ahead of it and none above.
+    let bytes = match c.fetch_tile(&mut || {
+        v = SENT_THROUGH.load(std::sync::atomic::Ordering::Acquire);
+        s.sealed_place(tile)
+    }) {
+        Ok(Some(b)) => b,
+        Ok(None) => return s.sealed_at(tile).is_none(),
         Err(e) => {
             add(N::FetchFailed, 1);
             tracing::error!(error = e, "fetch of a sealed tile failed: it stays sealed");
@@ -442,7 +464,7 @@ pub(crate) fn fetch(tile: u64, why: FetchWhy) -> bool {
                 FetchWhy::Fault => N::FetchFault,
                 FetchWhy::Unmap => N::FetchUnmap,
                 FetchWhy::Kernel => N::FetchKernel,
-                FetchWhy::Track => N::FetchTrack,
+                FetchWhy::Track | FetchWhy::Ours => N::FetchTrack,
             },
             1,
         );
@@ -452,12 +474,26 @@ pub(crate) fn fetch(tile: u64, why: FetchWhy) -> bool {
     s.sealed_at(tile).is_none()
 }
 
+/// [`fetch_range`] for a store of ours that follows (a CPU copy's destination).
+pub(crate) fn fetch_sealed(at: u64, len: u64) {
+    fetch_range(at, len, FetchWhy::Ours);
+}
+
 /// Fetches every sealed tile of `[at, at + len)` (a hook before the title's
 /// memory there changes hands).
 fn fetch_range(at: u64, len: u64, why: FetchWhy) {
     #[cfg(windows)]
-    for t in spine().sealed_in(at, len) {
-        fetch(t, why);
+    {
+        let s = spine();
+        let tiles = s.sealed_in(at, len);
+        if !tiles.is_empty() && s.held_by_this_thread() {
+            // (Cannot fetch here; the access that follows is refused and counted.)
+            instr::add(instr::N::SealedOurs, tiles.len() as u64);
+            return;
+        }
+        for t in tiles {
+            fetch(t, why);
+        }
     }
     #[cfg(not(windows))]
     let _ = (at, len, why);
@@ -2008,7 +2044,10 @@ pub fn bind_soon(address: u64, len: u64) {
 pub fn track(address: u64, len: u64) -> Option<Tracked> {
     // Subscribers read title memory of tracked tiles: none may be sealed.
     fetch_range(address, len, FetchWhy::Track);
-    spine().track(address, len).map(Tracked)
+    let t = spine().track(address, len).map(Tracked);
+    // And after: a seal between the first fetch and the tracked bit.
+    fetch_range(address, len, FetchWhy::Track);
+    t
 }
 
 /// What one [`track`] counted (its mirror tiles).
@@ -2117,6 +2156,8 @@ pub fn free_upload(address: u64, bytes: u64) {
 #[cfg(windows)]
 pub(crate) fn read_title(at: u64, dst: &mut [u8]) {
     let _ = spine();
+    // Our reads of title memory see the card's bytes of a sealed tile.
+    fetch_range(at, dst.len() as u64, FetchWhy::Ours);
     safe::read(at as usize, dst);
 }
 
@@ -2239,6 +2280,16 @@ pub fn title_memory_freed(at: usize, len: usize) {
             _ => return,
         }
     };
+    // Sealed tiles the free does not take whole, or that show a view's page
+    // (which outlives the address), keep their bytes: fetched first.
+    if harvest::SEALED.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        let end = at as u64 + len;
+        for t in s.sealed_in(at as u64, len) {
+            if t < at as u64 || t + TILE > end || s.physical().page_at(t as usize).is_some() {
+                fetch_range(t, TILE, FetchWhy::Unmap);
+            }
+        }
+    }
     // forget_sent: the memory is gone; whatever comes at these addresses next
     // is other memory, and "last sent" of the old one says nothing about it.
     s.forget_sent(at as u64, len, Src::Freed);

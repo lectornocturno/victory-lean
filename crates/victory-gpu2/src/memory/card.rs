@@ -1382,11 +1382,8 @@ impl Card {
     /// waits for the card (a sync point of the title thread that touched a
     /// sealed tile, once a tile: counted by the caller). Behind everything
     /// sent on the host queue so far. Holds no spine lock.
-    pub(crate) fn fetch_tile(&self, mirror: u64) -> R<Vec<u8>> {
+    pub(crate) fn fetch_tile(&self, prepare: &mut dyn FnMut() -> Option<(u64, Option<u32>)>) -> R<Option<Vec<u8>>> {
         use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-        if !super::inside(mirror, TILE, self.capacity) {
-            return Err("fetch outside the mirror".into());
-        }
         let mut g = FETCH.lock().unwrap_or_else(|e| e.into_inner());
         if g.is_none() {
             // SAFETY: plain object creation on our device.
@@ -1409,35 +1406,64 @@ impl Card {
         unsafe { f.alloc.Reset() }.map_err(err)?;
         // SAFETY: as above.
         unsafe { f.list.Reset(&f.alloc, None) }.map_err(err)?;
-        before_copy(&f.list, &self.mirror)?;
-        // SAFETY: ranges inside both buffers (checked above).
-        unsafe { f.list.CopyBufferRegion(&f.staging, 0, &self.mirror, mirror, TILE) };
-        after_copy(&f.list, &self.mirror)?;
-        // SAFETY: an open list of ours.
-        unsafe { f.list.Close() }.map_err(err)?;
-        let l: ID3D12CommandList = f.list.cast().map_err(err)?;
-        f.value += 1;
-        // SAFETY: a closed list of this device on its queue; our fence.
-        unsafe {
-            self.queue.ExecuteCommandLists(&[Some(l)]);
-            self.queue.Signal(&f.fence, f.value).map_err(err)?;
-            f.fence.SetEventOnCompletion(f.value, f.event).map_err(err)?;
+        {
+            // The tile's place is read, and the copy sent, with no send of
+            // the line in between (`memory::SEND`).
+            let _send = super::SEND.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((mirror, slot)) = prepare() else {
+                // SAFETY: an open list of ours (nothing recorded).
+                unsafe { f.list.Close() }.map_err(err)?;
+                return Ok(None);
+            };
+            if !super::inside(mirror, TILE, self.capacity) {
+                // SAFETY: as above.
+                unsafe { f.list.Close() }.map_err(err)?;
+                return Err("fetch outside the mirror".into());
+            }
+            before_copy(&f.list, &self.mirror)?;
+            // SAFETY: ranges inside both buffers (checked above).
+            unsafe { f.list.CopyBufferRegion(&f.staging, 0, &self.mirror, mirror, TILE) };
+            // The compare's reference takes the same bytes: "last sent" will
+            // hold them, and `R` must equal what the next compare diffs from
+            // (2.8d review: `R` went stale across a fetch).
+            if let (Some(slot), Some(pass)) = (slot, self.compare.get()) {
+                let r = pass.reference();
+                before_copy(&f.list, r)?;
+                // SAFETY: a live slot of `R` (inside it) and the mirror tile.
+                unsafe { f.list.CopyBufferRegion(r, u64::from(slot) * TILE, &self.mirror, mirror, TILE) };
+                after_copy(&f.list, r)?;
+            }
+            after_copy(&f.list, &self.mirror)?;
+            // SAFETY: an open list of ours.
+            unsafe { f.list.Close() }.map_err(err)?;
+            let l: ID3D12CommandList = f.list.cast().map_err(err)?;
+            f.value += 1;
+            // SAFETY: a closed list of this device on its queue; our fence.
+            unsafe {
+                self.queue.ExecuteCommandLists(&[Some(l)]);
+                self.queue.Signal(&f.fence, f.value).map_err(err)?;
+                f.fence.SetEventOnCompletion(f.value, f.event).map_err(err)?;
+            }
         }
         let started = std::time::Instant::now();
         // SAFETY: a fence of ours.
         while unsafe { f.fence.GetCompletedValue() } < f.value {
             // SAFETY: our event.
             unsafe { WaitForSingleObject(f.event, 1000) };
-            if started.elapsed().as_secs() >= 10 {
-                static T: Rare = Rare::new();
-                if let Some(n) = T.now() {
-                    tracing::error!(waited_s = started.elapsed().as_secs(), times = n, "fetch of a sealed tile: the card has not reached it");
-                }
+            if started.elapsed().as_secs() >= 30 {
+                // A card that does not get there (a hang, a lost device): the
+                // tile stays sealed and the caller fails, rather than a
+                // title thread waiting for ever under its locks.
+                // SAFETY: a plain query.
+                let removed = unsafe { self.device.GetDeviceRemovedReason() };
+                // Its list may still be on the card: never reset or freed.
+                std::mem::forget(g.take());
+                return Err(format!("the card did not reach the fetch in 30 s (device: {removed:?})"));
             }
         }
         let mut out = vec![0u8; TILE as usize];
         // SAFETY: the mapped staging holds TILE bytes the card wrote (fence passed).
         unsafe { std::ptr::copy_nonoverlapping(f.ptr as *const u8, out.as_mut_ptr(), TILE as usize) };
-        Ok(out)
+        Ok(Some(out))
     }
 }
