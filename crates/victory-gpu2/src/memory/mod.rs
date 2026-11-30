@@ -1586,6 +1586,13 @@ pub fn readback_done(index: ReadbackIndex) {
 /// card tiles that found it full (each such tile is read back whole). None
 /// with the compare off. (The house proof fails on tiles not compared and
 /// says why.)
+/// Bytes of compared harvests' ranges read back whole since start because
+/// their tiles had no ready slot of the compare's reference (the proofs:
+/// with the compare on, a tile handed over must not take that road).
+pub fn compare_noref_bytes() -> u64 {
+    instr::total(instr::N::RbNorefBytes)
+}
+
 pub fn compare_state() -> Option<(u32, u32, u64)> {
     let s = spine();
     s.compare_slots().map(|(used, slots)| (used, slots, s.compare_no_room()))

@@ -435,6 +435,11 @@ pub(crate) fn on() -> bool {
 
 static TOTALS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 
+/// The total of `counter` since start.
+pub(crate) fn total(counter: N) -> u64 {
+    TOTALS[counter as usize].load(Relaxed)
+}
+
 /// Adds `n` to `counter` (one relaxed add).
 #[inline]
 pub(crate) fn add(counter: N, n: u64) {

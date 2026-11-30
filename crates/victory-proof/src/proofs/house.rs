@@ -431,6 +431,7 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
     let mut handed: HashSet<u64> = HashSet::new();
     let (mut handed_tiles, mut frames_not_compared) = (0u64, 0u32);
     let compared_before = total(Counter::CompareTiles);
+    let noref_before = victory_gpu2::memory::compare_noref_bytes();
     let started = Instant::now();
     for frame in 0..load.frames {
         let before = counters();
@@ -577,6 +578,9 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
         // overflow, is compared again at a later harvest: more compares, never fewer; the
         // three harvests above took what was still carried.)
         let compared = total(Counter::CompareTiles) - compared_before;
+        // Counts alone can hide a tile read back whole behind a tile compared again after a
+        // carry (2.8d review): no byte of a handed-over range may have gone the whole road.
+        let noref = victory_gpu2::memory::compare_noref_bytes() - noref_before;
         let (used, slots, no_room) = compare_state().unwrap_or((0, 0, 0));
         r.say(format!(
             "info reference: {used} of {slots} slots taken, {no_room} whole sends found it full (the load has {} tiles){}",
@@ -585,9 +589,9 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
         ));
         r.check(
             "compared: with VICTORY_COMPARE=1, every tile handed over is compared on the card (none silently read back whole)",
-            compares && compared >= handed_tiles && frames_not_compared == 0,
+            compares && compared >= handed_tiles && frames_not_compared == 0 && noref == 0,
             format!(
-                "{compared} tile compares for {handed_tiles} tiles handed over (a tile once a harvest that names it; a compare not recorded for want of staging room or of a list shows here too); {frames_not_compared} of {} frames with no compare; reference {used}/{slots} slots, {no_room} whole sends with no room; mode {}",
+                "{noref} bytes read back whole for want of a ready slot; {compared} tile compares for {handed_tiles} tiles handed over (a tile once a harvest that names it; a compare not recorded for want of staging room or of a list shows here too); {frames_not_compared} of {} frames with no compare; reference {used}/{slots} slots, {no_room} whole sends with no room; mode {}",
                 load.frames,
                 card.readback_mode()
             ),

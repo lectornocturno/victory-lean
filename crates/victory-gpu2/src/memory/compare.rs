@@ -101,6 +101,12 @@ pub const CAP_MAX: u32 = 131_072;
 pub const CAP_LIMIT: u32 = 1 << 20;
 /// Harvests the cap rule looks back over.
 pub const HISTORY: usize = 64;
+
+/// The most the history term of [`Caps::cap`] asks for (2.8b's ceiling
+/// before fix A): above it only what an overflow owes raises the cap, so one
+/// burst does not make the next [`HISTORY`] harvests copy a 20 MB out buffer
+/// each (review of the fix lane, 2.8d).
+pub const CAP_HISTORY_MAX: u32 = 16_384;
 /// Tiles of a window, and the bytes of its slot table (one `u32` a tile).
 pub const WINDOW_TILES: u64 = WINDOW / TILE;
 pub const TABLE_BYTES: u64 = WINDOW_TILES * 4;
@@ -401,7 +407,7 @@ impl Caps {
     pub fn cap(&mut self, blocks: u64) -> u32 {
         let largest = self.recent.iter().copied().max().unwrap_or(0);
         let owed = std::mem::take(&mut self.owed);
-        let want = largest.saturating_mul(2).max(owed).clamp(CAP_MIN, self.max);
+        let want = largest.saturating_mul(2).clamp(CAP_MIN, CAP_HISTORY_MAX).max(owed).min(self.max).max(CAP_MIN);
         blocks.min(u64::from(want)) as u32
     }
 
@@ -1182,21 +1188,29 @@ mod tests {
         c.saw(90);
         assert_eq!(c.cap(1_000_000), 1000);
         assert_eq!(c.cap(700), 700);
-        // A burst of the size the house showed fits (the spec's ceiling of 16,384 did not hold it).
+        // A burst of the size the house showed: the history term stops at
+        // CAP_HISTORY_MAX (one burst must not make the next 64 harvests copy
+        // a 20 MB out buffer each); only what an overflow owes goes above it.
         c.saw(41_000);
-        assert_eq!(c.cap(1_000_000), 82_000);
+        assert_eq!(c.cap(1_000_000), CAP_HISTORY_MAX);
         c.saw(100_000);
+        assert_eq!(c.cap(1_000_000), CAP_HISTORY_MAX);
+        c.owes(41_000);
+        assert_eq!(c.cap(1_000_000), 41_000, "the overflowed count, once");
+        c.owes(10_000_000);
         assert_eq!(c.cap(1_000_000), CAP_MAX, "never more than the out buffer holds");
         // The largest leaves the window after 64 more harvests.
         for _ in 0..HISTORY - 1 {
             c.saw(10);
         }
-        assert_eq!(c.cap(1_000_000), CAP_MAX);
+        assert_eq!(c.cap(1_000_000), CAP_HISTORY_MAX);
         c.saw(10);
         assert_eq!(c.cap(1_000_000), 64);
-        // A pass with a larger out buffer (the harness's).
+        // A pass with a larger out buffer (the harness's): the same history ceiling.
         let mut big = Caps::new(300_000);
         big.saw(120_000);
+        assert_eq!(big.cap(10_000_000), CAP_HISTORY_MAX);
+        big.owes(240_000);
         assert_eq!(big.cap(10_000_000), 240_000);
         // A ceiling under the floor is the floor.
         assert_eq!(Caps::new(1).cap(1_000_000), 64);
