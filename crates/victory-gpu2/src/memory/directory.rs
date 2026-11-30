@@ -345,6 +345,12 @@ impl Directory {
         let c = self.change.lock().unwrap_or_else(|e| e.into_inner());
         (c.orphaned, c.refused)
     }
+
+    /// The mirror cursor: the highest mirror offset handed out so far (the
+    /// used mirror is `[0, cursor)`).
+    pub fn cursor(&self) -> u64 {
+        self.change.lock().unwrap_or_else(|e| e.into_inner()).cursor
+    }
 }
 
 /// Bits `[from, to)` of a word.

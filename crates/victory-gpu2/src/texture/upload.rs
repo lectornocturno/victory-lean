@@ -175,7 +175,7 @@ impl DirtySubscriber for super::UploadTrigger {
                 tracing::error!(error = e, "texture uploads not recorded; their textures go up at the next harvest");
                 for t in &textures {
                     if let Some(l) = &t.layout {
-                        crate::memory::force(t.address, l.bytes_from(t.first.load(Relaxed)));
+                        crate::memory::force_from(crate::memory::instr::Src::TextureLost, t.address, l.bytes_from(t.first.load(Relaxed)));
                     }
                 }
             }
@@ -243,7 +243,7 @@ fn record(epoch: u64, runs: &[(u64, u64)], textures: &[Arc<HostTexture>]) -> Res
                 }
                 let Some(at) = u.alloc(size) else {
                     // No room now: the rest of this texture goes next time.
-                    crate::memory::force(t.address + s.start, s.end - s.start);
+                    crate::memory::force_from(crate::memory::instr::Src::TextureNoRoom, t.address + s.start, s.end - s.start);
                     continue;
                 };
                 let dst = u.bytes(at, size);

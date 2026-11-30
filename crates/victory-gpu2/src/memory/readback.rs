@@ -57,8 +57,11 @@ struct Table {
 }
 
 static TABLE: Mutex<Table> = Mutex::new(Table { fixed: Vec::new(), copies: Vec::new(), next: 0 });
-/// Bytes stored by landings, since the start (the log line).
+/// Bytes read back by landings (whole entry lengths), since the start (the
+/// log line).
 pub(crate) static BYTES: AtomicU64 = AtomicU64::new(0);
+/// Of them, bytes the landings stored into title memory (2.8b).
+pub(crate) static STORED: AtomicU64 = AtomicU64::new(0);
 
 fn table() -> std::sync::MutexGuard<'static, Table> {
     TABLE.lock().unwrap_or_else(|e| e.into_inner())
@@ -197,21 +200,25 @@ pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
     };
     let Some(e) = e else { return };
     let (dst, len) = (e.rb.address, e.rb.len);
-    match e.from {
+    let stored = match e.from {
         Some(From::Staging(at)) => {
             let Some(c) = super::card::card() else { return };
             let bytes = c.staging(at, len);
             // Only what the card changed against "last sent" is stored, and
             // "last sent" takes it (the mirror already holds these bytes).
-            super::spine().land(dst, bytes, after.0, super::write_title);
+            super::spine().land(dst, bytes, after.0, super::write_title)
         }
         Some(From::Title(src)) => {
             let mut buf = vec![0u8; len as usize];
             super::read_title(src, &mut buf);
             super::write_title(dst, &buf);
+            len
         }
         None => return,
-    }
+    };
     BYTES.fetch_add(len, Ordering::Relaxed);
+    STORED.fetch_add(stored, Ordering::Relaxed);
+    super::instr::add(super::instr::N::RbStoredBytes, stored);
     crate::budget::add(crate::budget::Counter::ReadbackBytes, len);
+    crate::budget::add(crate::budget::Counter::ReadbackStoredBytes, stored);
 }

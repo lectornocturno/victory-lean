@@ -32,8 +32,11 @@ const RING_BYTES: u64 = 256 << 20;
 /// Readback staging holds every live written entry (each range the card
 /// writes, per translation: digest section 17), not only the few fixed ones.
 const READBACK_BYTES: u64 = 256 << 20;
-/// Sync lists kept for reuse (each with its two timestamps).
+/// Sync and readback lists kept for reuse (each with its three timestamps:
+/// before its opening barrier, after it, at its end).
 const LISTS: usize = 256;
+/// Timestamps a list.
+const STAMPS: usize = 3;
 
 pub type R<T> = Result<T, String>;
 
@@ -54,6 +57,9 @@ struct Slot {
     /// The harvest whose copies it holds (0: free); timestamps to read.
     epoch: u64,
     timed: bool,
+    /// A readback list (mirror → staging), not a sync list: its card time
+    /// counts `ReadbackCardNs`, not `PageCopyNs`.
+    readback: bool,
 }
 
 /// The card side. One per core ([`card`]).
@@ -223,12 +229,12 @@ impl Card {
         // SAFETY: valid description; out pointer.
         unsafe {
             device.CreateQueryHeap(
-                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2 * LISTS as u32, NodeMask: 0 },
+                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: (STAMPS * LISTS) as u32, NodeMask: 0 },
                 &mut ts_heap,
             )
         }
         .map_err(err)?;
-        let ts_res = committed(device, D3D12_HEAP_TYPE_READBACK, 16 * LISTS as u64, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let ts_res = committed(device, D3D12_HEAP_TYPE_READBACK, (8 * STAMPS * LISTS) as u64, D3D12_RESOURCE_STATE_COPY_DEST)?;
         let ts_ptr = map(&ts_res)?;
         // SAFETY: a queue.
         let ts_frequency = unsafe { queue.GetTimestampFrequency() }.map_err(err)?.max(1);
@@ -291,6 +297,8 @@ impl Card {
         // Per heap: (mirror tile, count, heap tile) of each run.
         let mut calls: Vec<(ID3D12Heap, Vec<(u64, u64, u64)>)> = Vec::new();
         let mut done = Vec::new();
+        // The runs bound in this call, as title ranges (address, bytes).
+        let mut new: Vec<(u64, u64)> = Vec::new();
         let mut claimed = std::collections::HashSet::new();
         let mut bound = 0;
         'ranges: for &(at, len) in ranges {
@@ -351,6 +359,7 @@ impl Card {
                 let start = h.next;
                 h.next += count;
                 h.bound_bytes += count * TILE;
+                new.push((r.start + (first * TILE - r.mirror), count * TILE));
                 match calls.last_mut() {
                     Some((last, rs)) if *last == heap => rs.push((first, count, start)),
                     _ => calls.push((heap, vec![(first, count, start)])),
@@ -388,11 +397,10 @@ impl Card {
         }
         BIND_CALLS.fetch_add(calls.len() as u64, Ordering::Relaxed);
         drop(h);
-        // What the title holds there goes up at the next harvest.
-        for (a, b) in done {
-            spine.force(a, b - a);
-            spine.physical().all_dirty(a as usize, (b - a) as usize);
-        }
+        // What the title holds there goes up at the next harvest: every tile
+        // of the ranges, bound before or not (today), or only the tiles bound
+        // in this call (`VICTORY_BIND_FORCE_NEW=1`; 2.8b, off by default).
+        spine.bound_now(&done, &new, force_new_only());
         bound
     }
 
@@ -414,12 +422,15 @@ impl Card {
             unsafe { self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.map_err(err)?;
         // SAFETY: open after creation; closed until used.
         unsafe { list.Close() }.map_err(err)?;
-        slots.push(Slot { alloc, list, epoch, timed: false });
+        slots.push(Slot { alloc, list, epoch, timed: false, readback: false });
         Ok(slots.len() - 1)
     }
 
     /// Records harvest `epoch`'s copies (ring → mirror) as one host list,
     /// timed, with a barrier before and after. None when there is nothing.
+    /// Three timestamps: before the opening barrier, after it (the card has
+    /// drained the work before the list by then: the time between the two is
+    /// "drain", not ours), and after the closing barrier.
     pub(crate) fn record_sync(&self, epoch: u64, copies: &[SyncCopy]) -> R<Option<ID3D12GraphicsCommandList>> {
         if copies.is_empty() {
             return Ok(None);
@@ -433,9 +444,11 @@ impl Card {
         unsafe {
             alloc.Reset().map_err(err)?;
             list.Reset(&alloc, None).map_err(err)?;
-            list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * i as u32);
+            list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32);
         }
         before_copy(&list, &self.mirror)?;
+        // SAFETY: an open list; the heap holds the slot's stamps.
+        unsafe { list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 1) };
         for c in copies {
             // SAFETY: ranges inside both buffers.
             unsafe { list.CopyBufferRegion(&self.mirror, c.mirror, &self.ring_res, c.ring, c.len) };
@@ -443,8 +456,7 @@ impl Card {
         after_copy(&list, &self.mirror)?;
         // SAFETY: as above.
         unsafe {
-            list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * i as u32 + 1);
-            list.ResolveQueryData(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * i as u32, 2, &self.ts_res, 16 * i as u64);
+            self.stamp_end(&list, i);
             list.Close().map_err(err)?;
         }
         self.slots.lock().unwrap_or_else(|e| e.into_inner())[i].timed = true;
@@ -481,34 +493,80 @@ impl Card {
         unsafe {
             alloc.Reset().map_err(err)?;
             list.Reset(&alloc, None).map_err(err)?;
+            list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32);
         }
         before_copy(&list, &self.mirror)?;
+        // SAFETY: an open list; the heap holds the slot's stamps.
+        unsafe { list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 1) };
         for (at, m, len) in plan {
             // SAFETY: ranges inside both buffers.
             unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, m, len) };
         }
         after_copy(&list, &self.mirror)?;
         // SAFETY: recorded above.
-        unsafe { list.Close() }.map_err(err)?;
+        unsafe {
+            self.stamp_end(&list, i);
+            list.Close()
+        }
+        .map_err(err)?;
+        {
+            // Timed like a sync list (2.8b): read at the landing of `epoch`.
+            let mut s = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            s[i].timed = true;
+            s[i].readback = true;
+        }
         Ok((Some(list), ok))
     }
 
+    /// The last timestamp of list slot `i` and the resolve of its three.
+    ///
+    /// # Safety
+    /// `list` is the slot's open list.
+    unsafe fn stamp_end(&self, list: &ID3D12GraphicsCommandList, i: usize) {
+        // SAFETY: the caller's; the heap and the buffer hold the slot's stamps.
+        unsafe {
+            list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 2);
+            list.ResolveQueryData(
+                &self.ts_heap,
+                D3D12_QUERY_TYPE_TIMESTAMP,
+                (STAMPS * i) as u32,
+                STAMPS as u32,
+                &self.ts_res,
+                (8 * STAMPS * i) as u64,
+            );
+        }
+    }
+
     /// Batches up to harvest `epoch` have landed (the line, after their host
-    /// fence): ring space and sync lists come back, and their card time is
-    /// counted (`PageCopyNs`).
+    /// fence): ring space and the lists come back, and their card time is
+    /// counted: a sync list's copies `PageCopyNs`, a readback list's
+    /// `ReadbackCardNs`, both `CardNs` (our own passes); the time the card
+    /// took to reach the end of each one's opening barrier (the work before
+    /// it draining) `SyncDrainNs` / `ReadbackDrainNs`, in no budget.
     pub fn landed(&self, epoch: u64) {
+        use crate::budget::{Counter, add};
         self.landed.fetch_max(epoch, Ordering::AcqRel);
         self.ring.lock().unwrap_or_else(|e| e.into_inner()).landed(epoch);
-        let mut ns = 0u64;
+        // (sync, sync drain, readback, readback drain) in ticks.
+        let mut ticks = [0u64; 4];
         for (i, s) in self.slots.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().enumerate() {
             if s.timed && s.epoch <= epoch {
-                // SAFETY: mapped readback memory of 16 bytes a slot, written by the card before the fence.
-                let (a, b) = unsafe { (*((self.ts_ptr + 16 * i) as *const u64), *((self.ts_ptr + 16 * i + 8) as *const u64)) };
-                ns += b.saturating_sub(a).saturating_mul(1_000_000_000) / self.ts_frequency;
+                let at = self.ts_ptr + 8 * STAMPS * i;
+                // SAFETY: mapped readback memory of 24 bytes a slot, written by the card before the fence.
+                let (a, b, c) = unsafe { (*(at as *const u64), *((at + 8) as *const u64), *((at + 16) as *const u64)) };
+                let k = if s.readback { 2 } else { 0 };
+                ticks[k] += c.saturating_sub(b);
+                ticks[k + 1] += b.saturating_sub(a);
                 s.timed = false;
+                s.readback = false;
             }
         }
-        crate::budget::add(crate::budget::Counter::PageCopyNs, ns);
+        let ns = ticks.map(|t| t.saturating_mul(1_000_000_000) / self.ts_frequency);
+        add(Counter::PageCopyNs, ns[0]);
+        add(Counter::SyncDrainNs, ns[1]);
+        add(Counter::ReadbackCardNs, ns[2]);
+        add(Counter::ReadbackDrainNs, ns[3]);
+        add(Counter::CardNs, ns[0] + ns[2]);
     }
 
     /// A title buffer copy of `len` bytes, `src` → `dst` (title addresses),
@@ -553,7 +611,7 @@ impl Card {
                     // the entry goes, and the destination is not left marked
                     // card-written with no readback ("last sent" taken again).
                     super::readback::release(index);
-                    spine.forget_sent(dst, len);
+                    spine.forget_sent(dst, len, super::instr::Src::CopyFailed);
                     return Err(e);
                 }
                 Ok(CopyRoute::Card(index))
@@ -621,6 +679,20 @@ impl Card {
     pub(crate) fn device(&self) -> &ID3D12Device {
         &self.device
     }
+}
+
+/// Whether a bind forces only the tiles it newly bound
+/// (`VICTORY_BIND_FORCE_NEW=1`; default off: every tile of its ranges, as
+/// before 2.8b). Read once.
+fn force_new_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_BIND_FORCE_NEW").is_ok_and(|v| v == "1");
+        if on {
+            tracing::warn!("mirror: VICTORY_BIND_FORCE_NEW=1: a bind forces only the tiles it newly bound");
+        }
+        on
+    })
 }
 
 /// The mapped upload ring.

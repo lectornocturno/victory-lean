@@ -61,6 +61,7 @@ use std::sync::{Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGu
 pub mod card;
 mod directory;
 pub(crate) mod harvest;
+pub(crate) mod instr;
 pub mod narrow;
 mod physical;
 #[cfg(windows)]
@@ -74,6 +75,7 @@ mod win;
 
 use directory::RegionKind;
 use harvest::Spine;
+use instr::Src;
 
 /// The memory device slots: 74 `RegisterPagePoolX`, 75
 /// `UnregisterPagePoolX`. shortcut: stand-ins; a pool becomes a mirror
@@ -200,10 +202,11 @@ pub struct Readback {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ReadbackIndex(pub u16);
 
+static SPINE: OnceLock<Spine> = OnceLock::new();
+
 /// The spine (made at the first use; the mirror's size from
 /// `VICTORY_MIRROR_GIB`, default 128, at most 256: session 2.1).
 fn spine() -> &'static Spine {
-    static SPINE: OnceLock<Spine> = OnceLock::new();
     SPINE.get_or_init(|| {
         let gib = std::env::var("VICTORY_MIRROR_GIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(128).clamp(1, 256);
         // Reads of title memory fail through the handler: it is there first.
@@ -245,6 +248,7 @@ fn harvests() -> std::sync::MutexGuard<'static, Harvests> {
 /// Asks for the harvest of everything dirty up to now (the line, once a
 /// batch's fence and value gates are met). Returns at once; a worker does it.
 pub fn request_harvest() -> HarvestEpoch {
+    instr::add(instr::N::Asks, 1);
     let mut h = harvests();
     h.asked += 1;
     let epoch = h.asked;
@@ -406,6 +410,10 @@ fn worker() {
 /// subscriber i; and since when (ms since the start of the process's clock).
 static STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static STAGE_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The plan the harvest worker is recording (stage 3): its copies and bytes
+/// (for [`watch`]: a harvest that stands there shows its size).
+static PLAN_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLAN_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn stage(n: u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -421,8 +429,19 @@ pub(crate) fn watch() {
     let (n, since) = (STAGE.load(Relaxed), STAGE_SINCE.load(Relaxed));
     if n != 0 && (crate::line::now_ns() / 1_000_000).saturating_sub(since) > 2000 && TOLD.swap(since, Relaxed) != since {
         crate::budget::add(crate::budget::Counter::StuckWaits, 1);
-        tracing::warn!(stage = n, "memory: a harvest has stood at one stage for over 2 s (1 remap lock, 2 spine, 3 sync list, 4 readback list, 10+ subscriber)");
+        tracing::warn!(
+            stage = n,
+            plan_copies = PLAN_COPIES.load(Relaxed),
+            plan_bytes = PLAN_BYTES.load(Relaxed),
+            "memory: a harvest has stood at one stage for over 2 s (1 remap lock, 2 spine, 3 sync list, 4 readback list, 10+ subscriber; the plan is the last one that reached stage 3)"
+        );
     }
+    // The instruments' line (2.8b), on this thread once a second.
+    // (Never makes the spine: a line with no spine shows no gauges.)
+    instr::line(
+        || SPINE.get().map_or((0, 0), |s| (s.dir.cursor(), s.card_tiles())),
+        || SPINE.get().map_or_else(Vec::new, |s| s.card_windows()),
+    );
 }
 
 /// What a harvest's readback step took, for [`abandon`] if it panics: the
@@ -440,13 +459,13 @@ struct Taken {
 fn abandon(readbacks: &[(ReadbackIndex, HarvestEpoch)], taken: &Taken) {
     let s = spine();
     for &(a, len) in &taken.ranges {
-        s.resend(a, len);
+        s.resend(a, len, Src::Abandon);
     }
     #[cfg(windows)]
     {
         for &(i, _) in readbacks {
             if let Some(e) = readback::entry(i) {
-                s.resend(e.address, e.len);
+                s.resend(e.address, e.len, Src::Abandon);
             }
             readback_done(i);
         }
@@ -496,7 +515,21 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 true
             });
+            PLAN_COPIES.store(plan.copies.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            PLAN_BYTES.store(plan.bytes, std::sync::atomic::Ordering::Relaxed);
             stage(3);
+            if plan.copies.len() > instr::BIG_PLAN {
+                // Said before the recording starts: a stall there shows its size.
+                tracing::warn!(
+                    target: "memory",
+                    "memory: big plan epoch {epoch} copies {} bytes {} tiles {} diffed {} | {}",
+                    plan.copies.len(),
+                    plan.bytes,
+                    plan.tiles,
+                    plan.diffed,
+                    plan.counts.shown()
+                );
+            }
             match c.record_sync(epoch, &plan.copies) {
                 Ok(Some(list)) => out.work.host.push(list),
                 Ok(None) => {}
@@ -540,12 +573,14 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     if ranges.is_empty() {
         return;
     }
+    instr::add(instr::N::RbRanges, ranges.len() as u64);
     taken.ranges.clone_from(&ranges);
     let s = spine();
     let mut entries = Vec::new();
     let mut of = Vec::new();
     for &(a, len) in &ranges {
         if !must_read_back(a, len) {
+            instr::add(instr::N::RbUnknown, 1);
             continue;
         }
         match readback::written(a, len) {
@@ -553,8 +588,15 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                 taken.entries.push(i);
                 entries.push(i);
                 of.push((a, len));
+                instr::add(instr::N::RbEntries, 1);
+                instr::add(instr::N::RbEntryBytes, len);
             }
-            None => s.resend(a, len),
+            None => {
+                // (Counted: a written range with no readback.)
+                instr::add(instr::N::RbNoEntry, 1);
+                instr::add(instr::N::RbNoEntryBytes, len);
+                s.resend(a, len, Src::NoEntry);
+            }
         }
     }
     let (list, ok) = match c.record_readbacks(epoch, &entries) {
@@ -573,7 +615,9 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
         } else {
             taken.entries.retain(|&t| t != i);
             readback::release(i);
-            s.resend(a, len);
+            instr::add(instr::N::RbNotOk, 1);
+            instr::add(instr::N::RbNotOkBytes, len);
+            s.resend(a, len, Src::NotOk);
             covered.push((a, len));
         }
     }
@@ -582,6 +626,7 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
         &covered,
     ));
     if let Some(list) = list {
+        instr::add(instr::N::RbLists, 1);
         out.work.host.insert(0, list);
     }
 }
@@ -589,7 +634,12 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
 /// Card results over `[at, at + len)` will not be read back: the tiles go
 /// up whole from title memory at the next harvest (`Spine::resend`).
 pub fn resend(at: u64, len: u64) {
-    spine().resend(at, len);
+    spine().resend(at, len, Src::Resend);
+}
+
+/// [`resend`], counted for `why` (instruments).
+pub(crate) fn resend_from(why: Src, at: u64, len: u64) {
+    spine().resend(at, len, why);
 }
 
 /// A translation that writes `[at, at + len)` on the card came (`true`) or
@@ -627,13 +677,21 @@ fn stats(plan: &harvest::Plan) {
     SUM[4].fetch_add(plan.whole_views, Relaxed);
     SUM[5].fetch_add(plan.whole_forced, Relaxed);
     SUM[6].fetch_add(plan.all_parts, Relaxed);
+    // (2.8b: card tiles diffed by how they came, sent whole for want of
+    // "last sent", and tiles put back for want of ring room.)
+    static MORE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    MORE[0].fetch_add(plan.counts.diffed[0], Relaxed);
+    MORE[1].fetch_add(plan.counts.diffed[1], Relaxed);
+    MORE[2].fetch_add(plan.counts.diffed[2], Relaxed);
+    MORE[3].fetch_add(plan.counts.card_first, Relaxed);
+    MORE[4].fetch_add(plan.counts.ring_full, Relaxed);
     if N.fetch_add(1, Relaxed) % 300 == 299 {
         let s = spine();
         let (orphaned, refused) = s.dir.losses();
         let p = s.physical();
         tracing::info!(
             target: "memory",
-            "memory: harvests 300 tiles {} diffed {} copies {} | whole: unwatched {} views {} forced {} all_parts {} | card tiles {} | bound_mb {:.1} | orphaned_mb {:.1} refused {} | guards {} faults {} many {} | readback_mb {:.1}",
+            "memory: harvests 300 tiles {} diffed {} copies {} | whole: unwatched {} views {} forced {} all_parts {} | card tiles {} | bound_mb {:.1} | orphaned_mb {:.1} refused {} | guards {} faults {} many {} | readback_mb {:.1} readback_stored_mb {:.1} | card diffed: forced {} views {} watched {} first {} ring_full {} | cursor_mb {:.1}",
             SUM[0].swap(0, Relaxed),
             SUM[1].swap(0, Relaxed),
             SUM[2].swap(0, Relaxed),
@@ -649,6 +707,13 @@ fn stats(plan: &harvest::Plan) {
             p.faults,
             p.many,
             readback::BYTES.load(Relaxed) as f64 / 1e6,
+            readback::STORED.load(Relaxed) as f64 / 1e6,
+            MORE[0].swap(0, Relaxed),
+            MORE[1].swap(0, Relaxed),
+            MORE[2].swap(0, Relaxed),
+            MORE[3].swap(0, Relaxed),
+            MORE[4].swap(0, Relaxed),
+            s.dir.cursor() as f64 / 1e6,
         );
     }
 }
@@ -804,7 +869,12 @@ pub fn tracked_tiles() -> usize {
 /// (a subscriber that could not take what a harvest handed it: it comes
 /// again).
 pub fn force(address: u64, len: u64) {
-    force_clipped(address as usize, len as usize);
+    force_clipped(address as usize, len as usize, Src::Force);
+}
+
+/// [`force`], counted for `why` (instruments).
+pub(crate) fn force_from(why: Src, address: u64, len: u64) {
+    force_clipped(address as usize, len as usize, why);
 }
 
 /// The card writes `[address, address + len)` in a list being translated
@@ -902,18 +972,18 @@ impl Drop for KernelWrite {
     fn drop(&mut self) {
         let s = spine();
         s.physical().kernel_end(self.0, self.1);
-        force_clipped(self.0, self.1);
+        force_clipped(self.0, self.1, Src::KernelWrite);
     }
 }
 
 /// Forces the tiles of `[at, at + len)` that lie in live regions (a length
 /// may be the title's, saturated: `fread`'s size times count).
-fn force_clipped(at: usize, len: usize) {
+fn force_clipped(at: usize, len: usize, why: Src) {
     let s = spine();
     let (a, b) = (at as u64, (at as u64).saturating_add(len as u64));
     for r in s.dir.live_in(a, b) {
         let (x, y) = (a.max(r.start), b.min(r.end()));
-        s.force(x, y - x);
+        s.force(x, y - x, why);
     }
 }
 
@@ -938,7 +1008,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     match spine().dir.add(at as u64, len as u64, RegionKind::Watched) {
         // Taken back with its tiles bound (or committed anew): what the title
         // holds now goes up.
-        Ok(_) => force_clipped(at, len),
+        Ok(_) => force_clipped(at, len, Src::Allocated),
         Err(e) => tracing::debug!(?e, len, "mirror: allocation not mirrored"),
     }
 }
@@ -960,7 +1030,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
             _ => return,
         }
     };
-    s.forget_sent(at as u64, len);
+    s.forget_sent(at as u64, len, Src::Freed);
     s.dir.remove(at as u64, len);
 }
 
@@ -973,14 +1043,14 @@ pub fn title_memory_freeing(at: usize, len: usize) {
 /// them whole at the next harvest.
 pub fn title_memory_remapped(at: usize, len: usize) {
     let s = spine();
-    s.forget_sent(at as u64, len as u64);
-    force_clipped(at, len);
+    s.forget_sent(at as u64, len as u64, Src::Remapped);
+    force_clipped(at, len, Src::Remapped);
 }
 
 /// Title memory is about to be unmapped: it shows nothing from now on.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     let s = spine();
-    s.forget_sent(at as u64, len as u64);
+    s.forget_sent(at as u64, len as u64, Src::Unmapping);
     s.physical().unmapping(at, len);
 }
 
@@ -1023,7 +1093,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     let _ = pages;
     #[cfg(windows)]
     spine().physical().written(at, len, &mut protect());
-    force_clipped(at, len);
+    force_clipped(at, len, Src::Written);
 }
 
 /// The kernel is about to write title memory for the title: until the guard
@@ -1038,5 +1108,5 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
 pub fn writing(at: usize, len: usize) {
     #[cfg(windows)]
     spine().physical().written(at, len, &mut protect());
-    force_clipped(at, len);
+    force_clipped(at, len, Src::Writing);
 }

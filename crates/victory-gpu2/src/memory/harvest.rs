@@ -35,6 +35,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, RwLock};
 
 use super::directory::{Directory, RegionKind};
+use super::instr::{self, By, Src};
 use super::physical::{Physical, Protect};
 use super::{PAGE, PageRun, TILE};
 
@@ -86,6 +87,8 @@ pub(crate) struct Plan {
     pub touched: Vec<u64>,
     /// The harvest's epoch (its undo entries carry it).
     pub epoch: u64,
+    /// Instruments (2.8b): where its card tiles and copies came from.
+    pub counts: instr::PlanCounts,
 }
 
 /// The upload ring's space: a byte range handed out in order and given back
@@ -218,8 +221,9 @@ impl RingMemory for Vec<u8> {
 pub(crate) struct Spine {
     pub dir: Directory,
     pub physical: Mutex<Physical>,
-    /// Title tile addresses forced dirty (whole).
-    forced: Mutex<BTreeSet<u64>>,
+    /// Title tile addresses forced dirty (whole) → who forced them (bits of
+    /// [`Src`]; instruments only).
+    forced: Mutex<BTreeMap<u64, u32>>,
     /// Title tiles the card writes → the bytes last sent to the mirror
     /// (none yet: taken at the next harvest) and its undo log.
     card: Mutex<HashMap<u64, CardTile>>,
@@ -249,7 +253,7 @@ impl Spine {
         Spine {
             dir: Directory::new(capacity),
             physical: Mutex::new(Physical::default()),
-            forced: Mutex::new(BTreeSet::new()),
+            forced: Mutex::new(BTreeMap::new()),
             card: Mutex::new(HashMap::new()),
             tracked: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(super::narrow::InFlight::default()),
@@ -263,14 +267,57 @@ impl Spine {
         self.physical.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Tiles of `[at, at + len)` dirty whole at the next harvest.
-    pub fn force(&self, at: u64, len: u64) {
+    /// Tiles of `[at, at + len)` dirty whole at the next harvest (`why`:
+    /// who asks, counted).
+    pub fn force(&self, at: u64, len: u64, why: Src) {
         if len == 0 {
             return;
         }
         let mut f = self.forced.lock().unwrap_or_else(|e| e.into_inner());
-        for tile in at / TILE..at.saturating_add(len).div_ceil(TILE) {
-            f.insert(tile * TILE);
+        let tiles = at / TILE..at.saturating_add(len).div_ceil(TILE);
+        instr::by(By::Asked, why, tiles.end - tiles.start);
+        for tile in tiles {
+            *f.entry(tile * TILE).or_insert(0) |= why.bit();
+        }
+    }
+
+    /// `Card::bind_many` bound tiles: what the title holds there goes up at
+    /// the next harvest. `done`: the title ranges asked for, as whole tiles
+    /// `[a, b)`; `new`: the runs of them bound in this call (title address,
+    /// bytes, whole tiles). Today every tile of `done` is forced and its view
+    /// pages marked dirty, bound before or not; with `only_new`
+    /// (`VICTORY_BIND_FORCE_NEW=1`) only the tiles of `new` are. Counted
+    /// apart either way (`bind_new`, `bind_again`, `bind_again_skipped`).
+    pub fn bound_now(&self, done: &[(u64, u64)], new: &[(u64, u64)], only_new: bool) {
+        let fresh: std::collections::HashSet<u64> =
+            new.iter().flat_map(|&(at, len)| (at / TILE..(at + len).div_ceil(TILE)).map(|t| t * TILE)).collect();
+        for &(at, len) in new {
+            self.force(at, len, Src::BindNew);
+            if only_new {
+                self.physical().all_dirty(at as usize, len as usize);
+            }
+        }
+        for &(a, b) in done {
+            // The runs of the range that were bound before this call.
+            let mut t = a;
+            while t < b {
+                if fresh.contains(&t) {
+                    t += TILE;
+                    continue;
+                }
+                let s = t;
+                while t < b && !fresh.contains(&t) {
+                    t += TILE;
+                }
+                if only_new {
+                    instr::add(instr::N::BindAgainSkipped, (t - s) / TILE);
+                } else {
+                    self.force(s, t - s, Src::BindAgain);
+                }
+            }
+            if !only_new {
+                self.physical().all_dirty(a as usize, (b - a) as usize);
+            }
         }
     }
 
@@ -304,7 +351,7 @@ impl Spine {
             return None;
         }
         let (a, b) = (at / TILE * TILE, at.saturating_add(len).div_ceil(TILE) * TILE);
-        self.force(a, b - a);
+        self.force(a, b - a, Src::Track);
         self.physical().all_dirty(a as usize, (b - a) as usize);
         Some(tiles)
     }
@@ -345,7 +392,7 @@ impl Spine {
     /// Whether title tile `tile` is forced dirty (tests).
     #[cfg(test)]
     pub fn is_forced(&self, tile: u64) -> bool {
-        self.forced.lock().unwrap_or_else(|e| e.into_inner()).contains(&(tile / TILE * TILE))
+        self.forced.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(tile / TILE * TILE))
     }
 
     /// A write over `[at, at + len)` is in flight (`true`: from a live
@@ -374,26 +421,33 @@ impl Spine {
     /// Title memory `[at, at + len)` shows something else, or nothing: the
     /// "last sent" of its tiles goes (taken again at the next harvest, after
     /// the tile goes up whole).
-    pub fn forget_sent(&self, at: u64, len: u64) {
+    pub fn forget_sent(&self, at: u64, len: u64, why: Src) {
         let mut c = self.card.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_empty() {
             return;
         }
         let (first, last) = (at / TILE, at.saturating_add(len).div_ceil(TILE));
+        // (Counted: tiles that had a "last sent" to drop.)
+        let mut dropped = 0u64;
         if last - first > c.len() as u64 {
             for (t, s) in c.iter_mut() {
                 if (first..last).contains(&(t / TILE)) {
+                    dropped += u64::from(s.sent.is_some());
                     s.sent = None;
                     s.undo.clear();
                 }
             }
-            return;
-        }
-        for tile in first..last {
-            if let Some(s) = c.get_mut(&(tile * TILE)) {
-                s.sent = None;
-                s.undo.clear();
+        } else {
+            for tile in first..last {
+                if let Some(s) = c.get_mut(&(tile * TILE)) {
+                    dropped += u64::from(s.sent.is_some());
+                    s.sent = None;
+                    s.undo.clear();
+                }
             }
+        }
+        if dropped != 0 {
+            instr::by(By::Forgot, why, dropped);
         }
     }
 
@@ -403,9 +457,9 @@ impl Spine {
     /// (a diff would leave the card's bytes in the mirror and a stale "last
     /// sent"). The card's results there are lost; mirror, "last sent" and
     /// title memory agree again.
-    pub fn resend(&self, at: u64, len: u64) {
-        self.forget_sent(at, len);
-        self.force(at, len);
+    pub fn resend(&self, at: u64, len: u64, why: Src) {
+        self.forget_sent(at, len, why);
+        self.force(at, len, why);
     }
 
     /// The landing of card results `bytes` (read back from the mirror after
@@ -521,12 +575,19 @@ impl Spine {
         }
         drop(c);
         for &t in &plan.touched {
-            self.force(t, TILE);
+            self.force(t, TILE, Src::PutBack);
         }
     }
 
     pub fn card_tiles(&self) -> usize {
         self.card.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Card-written tiles per 1 GiB mirror window (instruments; tiles of
+    /// memory the directory no longer knows are left out).
+    pub fn card_windows(&self) -> Vec<(u64, u64)> {
+        let tiles: Vec<u64> = self.card.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+        instr::windows(tiles.into_iter().filter_map(|t| self.dir.mirror_of(t)))
     }
 
     /// The mirror place of title tile `tile` if it is bound.
@@ -620,27 +681,36 @@ impl Spine {
             p.take_dirty(os, |a| self.watched(a as u64))
         };
         let mut whole_views = 0u64;
+        // (Instruments: which tiles came from a view guard, which forced.)
+        let mut from_views: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for (_, addrs) in &views {
             for &a in addrs {
                 whole_views += 1;
                 tiles.insert(a as u64, WHOLE);
+                from_views.insert(a as u64);
             }
         }
         // 3. Forced (read with a look at what is there: a forced tile may
         // hold pages never committed).
         let mut checked: BTreeSet<u64> = BTreeSet::new();
         let mut whole_forced = 0u64;
-        for t in std::mem::take(&mut *self.forced.lock().unwrap_or_else(|e| e.into_inner())) {
+        let mut counts = instr::PlanCounts::default();
+        let mut forced_by: HashMap<u64, u32> = HashMap::new();
+        for (t, why) in std::mem::take(&mut *self.forced.lock().unwrap_or_else(|e| e.into_inner())) {
             if self.watched(t) {
                 whole_forced += 1;
                 tiles.insert(t, WHOLE);
                 checked.insert(t);
+                forced_by.insert(t, why);
+                for (k, n) in counts.forced_taken.iter_mut().enumerate() {
+                    *n += u64::from(why & (1 << k) != 0);
+                }
             }
         }
         // 4. Read into the ring. Card-written tiles with no "last sent" yet
         // take it now, written or not.
         let all_parts = tiles.values().filter(|&&m| m == WHOLE).count() as u64;
-        let mut plan = Plan { epoch, whole_unwatched, whole_views, whole_forced, all_parts, ..Plan::default() };
+        let mut plan = Plan { epoch, whole_unwatched, whole_views, whole_forced, all_parts, counts, ..Plan::default() };
         let landed_after = self.landed_after.load(std::sync::atomic::Ordering::Acquire);
         // Card tiles with a write in flight, as one snapshot: live
         // translations and readbacks taken (`in_flight`), and ranges handed
@@ -697,6 +767,19 @@ impl Spine {
             match card.get_mut(&tile) {
                 Some(CardTile { sent: Some(sent), undo }) => {
                     plan.diffed += 1;
+                    // (Instruments: how the tile came here.)
+                    let origin = match forced_by.get(&tile) {
+                        Some(&why) => {
+                            for (k, n) in plan.counts.forced_diffed.iter_mut().enumerate() {
+                                *n += u64::from(why & (1 << k) != 0);
+                            }
+                            0
+                        }
+                        None if from_views.contains(&tile) => 1,
+                        None => 2,
+                    };
+                    plan.counts.diffed[origin] += 1;
+                    let mut last_dword = None;
                     undo.retain(|u| u.epoch > landed_after);
                     // Only what differs from what the mirror was last sent.
                     for (p0, p1) in part_runs(mask) {
@@ -717,6 +800,8 @@ impl Spine {
                         undo.push(Undo { epoch, at: a as u32, old: sent[a..b].into(), whole: false });
                         sent[a..b].copy_from_slice(&scratch[a..b]);
                         plan.copies.push(SyncCopy { ring: at, mirror: mirror + a as u64, len });
+                        plan.counts.diffed_copies[origin] += 1;
+                        plan.counts.card_copy(a, b, &mut last_dword);
                     }
                 }
                 Some(ct @ CardTile { sent: None, .. }) => {
@@ -732,6 +817,8 @@ impl Spine {
                     };
                     memory.bytes(at, TILE).copy_from_slice(&scratch);
                     plan.copies.push(SyncCopy { ring: at, mirror, len: TILE });
+                    plan.counts.card_first += 1;
+                    plan.counts.card_copy(0, TILE as usize, &mut None);
                     ct.sent = Some(scratch.clone().into_boxed_slice());
                     ct.undo.retain(|u| u.epoch > landed_after);
                     ct.undo.push(Undo { epoch, at: 0, old: Box::new([]), whole: true });
@@ -745,9 +832,14 @@ impl Spine {
         }
         if !put_back.is_empty() {
             let mut f = self.forced.lock().unwrap_or_else(|e| e.into_inner());
-            f.extend(put_back.iter().map(|&(t, _)| t));
+            for &(t, _) in &put_back {
+                *f.entry(t).or_insert(0) |= Src::RingFull.bit();
+            }
+            plan.counts.ring_full = put_back.len() as u64;
+            instr::by(By::Asked, Src::RingFull, put_back.len() as u64);
         }
         ring.lock().unwrap_or_else(|e| e.into_inner()).close(epoch);
+        instr::plan(&plan.counts, plan.copies.len());
         // Tracked tiles that are not bound were never copied: they are
         // handed out here alone (for the subscribers).
         plan.runs = runs_of(tiles.iter().filter(|&(&t, &m)| m != 0 && self.watched(t)).map(|(&t, _)| t));
@@ -991,6 +1083,76 @@ pub(crate) mod tests {
     fn setup() -> (Spine, FakeOs, Mutex<Ring>, Vec<u8>) {
         let s = Spine::new(64 * TILE);
         (s, FakeOs::default(), Mutex::new(Ring::new(32 * TILE)), vec![0; 32 * TILE as usize])
+    }
+
+    /// 2.8b, the bind switch: by default a bind forces every tile of its
+    /// ranges, bound before or not; with `only_new` only those bound now.
+    #[test]
+    fn a_bind_forces_all_its_tiles_or_only_the_new_ones() {
+        let at = 0x100_0000u64;
+        for only_new in [false, true] {
+            let s = Spine::new(64 * TILE);
+            s.dir.add(at, 4 * TILE, RegionKind::Watched).unwrap();
+            // Tiles 0 and 3 were bound before; this call bound 1 and 2.
+            s.dir.bind_mark(0, 4);
+            s.bound_now(&[(at, at + 4 * TILE)], &[(at + TILE, 2 * TILE)], only_new);
+            let forced: Vec<bool> = (0..4).map(|k| s.is_forced(at + k * TILE)).collect();
+            assert_eq!(forced, if only_new { [false, true, true, false] } else { [true; 4] }, "only_new {only_new}");
+            // The harvest says who forced them.
+            let (mut os, ring, mut mem) = (FakeOs::default(), Mutex::new(Ring::new(32 * TILE)), vec![0; 32 * TILE as usize]);
+            let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+            assert_eq!(p.counts.forced_taken[Src::BindNew as usize], 2);
+            assert_eq!(p.counts.forced_taken[Src::BindAgain as usize], if only_new { 0 } else { 2 });
+            assert_eq!(p.whole_forced, if only_new { 2 } else { 4 });
+        }
+    }
+
+    /// 2.8b: a bind marks view pages dirty over the whole range by default,
+    /// over the new tiles only with the switch.
+    #[test]
+    fn a_bind_marks_view_pages_dirty_where_it_forces() {
+        let at = 0x100_0000u64;
+        for only_new in [false, true] {
+            let s = Spine::new(64 * TILE);
+            let mut os = FakeOs::default();
+            s.dir.add(at, 2 * TILE, RegionKind::Pool).unwrap();
+            s.dir.bind_mark(0, 2);
+            s.physical().view(at as usize, 2 * TILE as usize, 1, 0);
+            // (The views' first dirtiness is taken.)
+            s.physical().take_dirty(&mut os, |_| true);
+            s.bound_now(&[(at, at + 2 * TILE)], &[(at + TILE, TILE)], only_new);
+            let dirty: Vec<usize> = s.physical().take_dirty(&mut os, |_| true).into_iter().flat_map(|(_, a)| a).collect();
+            assert_eq!(dirty.contains(&(at as usize)), !only_new, "only_new {only_new}");
+            assert!(dirty.contains(&((at + TILE) as usize)));
+        }
+    }
+
+    /// 2.8b: the plan says how each diffed card tile came to the harvest
+    /// and how long its copies are.
+    #[test]
+    fn a_plan_counts_its_card_tiles_by_origin_and_its_runs() {
+        let (s, mut os, ring, mut mem) = setup();
+        let at = 0x100_0000u64;
+        s.dir.add(at, 2 * TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 2);
+        s.card_writes(at, 2 * TILE);
+        let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        assert_eq!((p.counts.card_first, p.counts.runs), (2, [0, 0, 0, 0, 2]), "both go up whole first");
+        // Tile 0: the title writes bytes 4..7 and 100..120 (write-watched).
+        // Tile 1: forced, with one byte changed.
+        os.write(at + 4, &[1, 2, 3]);
+        os.write(at + 100, &[5; 20]);
+        os.write(at + TILE + 9, &[7]);
+        s.force(at + TILE, 1, Src::Other);
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert_eq!(p.counts.diffed, [1, 0, 1], "one forced, one write-watched");
+        assert_eq!(p.counts.diffed_copies, [1, 0, 2]);
+        assert_eq!(p.counts.runs, [2, 0, 1, 0, 0]);
+        assert_eq!(p.counts.card_copy_bytes, 24);
+        // Dword 1; dwords 25..=29; dword 2 of the other tile.
+        assert_eq!((p.counts.scatter_dwords, p.counts.scatter_bytes), (1 + 5 + 1, 24));
+        assert_eq!(p.counts.forced_diffed[Src::Other as usize], 1);
+        assert_eq!(p.counts.ring_full, 0);
     }
 
     #[test]
@@ -1243,7 +1405,7 @@ pub(crate) mod tests {
         s.dir.bind_mark(0, 1);
         s.card_writes(0x100_0000, TILE);
         s.harvest(1, &mut os, &ring, &mut mem, || false);
-        s.forget_sent(0x100_0000, TILE);
+        s.forget_sent(0x100_0000, TILE, Src::Other);
         s.harvest(2, &mut os, &ring, &mut mem, || false);
         assert_eq!(s.land(0x100_0000, &[0; 16], 1, |_, _| {}), 16, "the limit: whole");
     }
@@ -1309,7 +1471,9 @@ pub(crate) mod tests {
         let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
         assert_eq!(p.bytes, 4 * PAGE, "two tiles of two parts fit, the third does not");
         let (ring, mut mem) = (Mutex::new(Ring::new(4 * TILE)), vec![0; 4 * TILE as usize]);
+        assert_eq!(p.counts.ring_full, 2, "counted");
         let q = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert_eq!(q.counts.forced_taken[Src::RingFull as usize], 2, "and said to be the ring's");
         assert_eq!(q.copies.len(), 2, "the two put back go up whole (forced)");
         assert_eq!(q.bytes, 2 * TILE);
     }
@@ -1328,7 +1492,7 @@ pub(crate) mod tests {
         s.harvest(1, &mut os, &ring, &mut mem, || false);
         s.card_writes(tile, TILE);
         s.harvest(2, &mut os, &ring, &mut mem, || false);
-        s.resend(tile + 100, 8);
+        s.resend(tile + 100, 8, Src::Other);
         let plan = s.harvest(3, &mut os, &ring, &mut mem, || false);
         assert_eq!(plan.copies.iter().map(|c| c.len).sum::<u64>(), TILE, "the whole tile");
     }
@@ -1361,8 +1525,8 @@ pub(crate) mod tests {
         s.dir.bind_mark(0, 1);
         s.card_writes(0x100_0000, TILE);
         s.harvest(1, &mut os, &ring, &mut mem, || false);
-        s.force(0x100_0000, 1);
-        s.forget_sent(0x100_0000, 1);
+        s.force(0x100_0000, 1, Src::Other);
+        s.forget_sent(0x100_0000, 1, Src::Other);
         let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
         assert_eq!(p.bytes, TILE);
         assert_eq!(p.diffed, 0);
