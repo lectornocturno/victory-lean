@@ -229,6 +229,10 @@ pub(crate) enum N {
     RbWholeSkippedBytes,
     RbWholeSkippedNoSentBytes,
     RbWholeSkippedWholeUndoBytes,
+    /// The card side's always-on guards: copies, scatter pieces and readback
+    /// entries left out because their range would pass the mirror, the ring
+    /// or the staging (must be 0; each one is an error line too).
+    GuardRefused,
     /// `Card::bind_many` with `VICTORY_BIND_FORCE_NEW=1`: tiles bound
     /// already that were not forced again.
     BindAgainSkipped,
@@ -310,6 +314,7 @@ const NAMES: [&str; COUNT] = [
     "rb_whole_skipped_bytes",
     "rb_whole_skipped_no_sent_bytes",
     "rb_whole_skipped_whole_undo_bytes",
+    "guard_refused",
     "bind_again_skipped",
     "decl_root",
     "decl_root_bytes",

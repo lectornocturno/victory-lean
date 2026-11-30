@@ -824,6 +824,30 @@ pub fn readback_list() -> Vec<Readback> {
     }
 }
 
+/// Whether `[at, at + len)` lies inside a buffer of `size` bytes (the
+/// always-on guards: a copy or a view that would pass its buffer is left
+/// out and counted, never sent).
+pub(crate) fn inside(at: u64, len: u64, size: u64) -> bool {
+    at.checked_add(len).is_some_and(|end| end <= size)
+}
+
+/// The mirror's size in bytes (the reserved buffer's).
+pub fn mirror_capacity() -> u64 {
+    spine().dir.capacity()
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::inside;
+
+    #[test]
+    fn a_range_is_inside_only_if_it_ends_within_the_buffer() {
+        assert!(inside(0, 16, 16) && inside(8, 8, 16) && inside(16, 0, 16));
+        assert!(!inside(8, 9, 16) && !inside(17, 0, 16));
+        assert!(!inside(u64::MAX - 3, 8, u64::MAX), "an end that wraps is outside");
+    }
+}
+
 /// The mirror range of `[address, address + len)`: one region, every tile
 /// bound. None means not mirrored, never "split it". No lock.
 pub fn locate(address: u64, len: u64) -> Option<MirrorRange> {

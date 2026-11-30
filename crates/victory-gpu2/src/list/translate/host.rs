@@ -77,6 +77,12 @@ enum C {
     Written,
     WrittenBytes,
     TableUavs,
+    /// A view whose mirror range would pass the mirror: left out (guard).
+    Outside,
+    /// Draws and dispatches prepared with a one-slot fallback heap bound.
+    FallbackHeap,
+    /// Draws made with a topology value the host does not know (not changed).
+    UnknownTopology,
     Failed,
 }
 const COUNTERS: usize = C::Failed as usize + 1;
@@ -115,7 +121,7 @@ fn line() {
         target: "translate",
         "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} \
          unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
-         | failed lists {} panics {} | readbacks sent alone {} | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
+         | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} | readbacks sent alone {} | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
         d(C::Recordings),
         d(C::Pieces),
         d(C::Draws),
@@ -139,6 +145,9 @@ fn line() {
         d(C::TableUavs),
         d(C::Failed),
         c[C::Panics as usize],
+        d(C::Outside),
+        d(C::FallbackHeap),
+        d(C::UnknownTopology),
         crate::line::order::ALONE.load(Relaxed),
         v[0],
         v[1],
@@ -625,6 +634,14 @@ impl Recorder {
         let len = want.min(crate::memory::region_rest(address)?);
         let r = crate::memory::locate(address, len)
             .or_else(|| crate::memory::make_resident(address, len).then(|| crate::memory::locate(address, len)).flatten())?;
+        // Guard (always on): a view that would pass the mirror is never
+        // handed to the host (every root CBV, SRV and UAV, vertex and index
+        // view comes through here). Left out as unmirrored, and counted.
+        if !crate::memory::inside(r.offset, r.len, crate::memory::mirror_capacity()) {
+            count(C::Outside, 1);
+            once!(offset = r.offset, len = r.len, "translate: a view outside the mirror is refused (guard; counted as outside)");
+            return None;
+        }
         Some((card.address(r.offset), r.len))
     }
 
@@ -726,6 +743,11 @@ impl Recorder {
             }
         }
         // A one-slot heap only where the title set none of that kind.
+        // (Counted: its one slot is as the runtime makes it, so a shader
+        // that indexes it reads an unwritten descriptor.)
+        if view_heap.is_none() || sampler_heap.is_none() {
+            count(C::FallbackHeap, 1);
+        }
         let view_heap = view_heap.or_else(|| fallback(false));
         let sampler_heap = sampler_heap.or_else(|| fallback(true));
         let (false, Some(view_heap), Some(sampler_heap)) = (missing, view_heap, sampler_heap) else {
@@ -980,7 +1002,15 @@ impl Recorder {
             }
             // Not set (D3D12's default is undefined): triangles.
             u32::MAX => 4,
-            t => t,
+            t => {
+                // (Counted, not changed: a value that is no D3D primitive
+                // topology: points to fans, the adjacency ones, patches.)
+                if !matches!(t, 1..=6 | 10..=13 | 33..=64) {
+                    count(C::UnknownTopology, 1);
+                    once!(topology = t, "translate: a draw with a topology the host does not know (counted, sent as it is)");
+                }
+                t
+            }
         };
         if self.set.topology != Some(topology) {
             // SAFETY: an open list.

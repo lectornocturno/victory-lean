@@ -78,6 +78,8 @@ pub struct Card {
     queue: ID3D12CommandQueue,
     pub(crate) mirror: ID3D12Resource,
     mirror_va: u64,
+    /// The mirror's size (the guards: nothing is recorded past it).
+    capacity: u64,
     heaps: Mutex<Heaps>,
     /// `Heaps::bound_bytes`, readable with no lock (the log lines: one of
     /// them holds the physical lock, which a bind takes under the heaps').
@@ -329,6 +331,7 @@ impl Card {
             queue: queue.clone(),
             mirror,
             mirror_va,
+            capacity,
             heaps: Mutex::new(Heaps { list: Vec::new(), next: 0, bound_bytes: 0 }),
             bound: AtomicU64::new(0),
             room,
@@ -397,6 +400,16 @@ impl Card {
     /// whatever its size, and one piece does not need all of it free at once.
     pub(crate) fn readback_piece(&self) -> u64 {
         (self.rb_bytes / 4 / TILE * TILE).max(TILE)
+    }
+
+    /// An always-on guard refused `what` over `[at, at + len)`: it would pass
+    /// its buffer. Counted (`guard_refused`) and said (at most once a second).
+    fn refused(&self, what: &'static str, at: u64, len: u64) {
+        super::instr::add(super::instr::N::GuardRefused, 1);
+        static T: Rare = Rare::new();
+        if let Some(n) = T.now() {
+            tracing::error!(what, at, len, mirror = self.capacity, ring = RING_BYTES, staging = self.rb_bytes, times = n, "mirror: a range outside its buffer is left out (guard)");
+        }
     }
 
     /// The lists of harvest `epoch` are never sent (it panicked, or nobody
@@ -597,7 +610,12 @@ impl Card {
         // SAFETY: an open list; the heap holds the slot's stamps.
         unsafe { list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 1) };
         for c in copies {
-            // SAFETY: ranges inside both buffers.
+            // (Guard: a copy that would pass the mirror or the ring is left out.)
+            if !super::inside(c.mirror, c.len, self.capacity) || !super::inside(c.ring, c.len, RING_BYTES) {
+                self.refused("sync copy", c.mirror, c.len);
+                continue;
+            }
+            // SAFETY: ranges inside both buffers (checked above).
             unsafe { list.CopyBufferRegion(&self.mirror, c.mirror, &self.ring_res, c.ring, c.len) };
         }
         match pass {
@@ -612,6 +630,11 @@ impl Card {
                 // SAFETY: as above.
                 unsafe { list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 2) };
                 for p in pieces {
+                    // (Guard: records read past the ring, or a window past the mirror.)
+                    if !super::inside(p.ring, u64::from(p.count) * scatter::RECORD_BYTES, RING_BYTES) || p.window >= self.capacity {
+                        self.refused("scatter piece", p.window, u64::from(p.count) * scatter::RECORD_BYTES);
+                        continue;
+                    }
                     let target = if *root { scatter::Target::RootWindow(p.window) } else { scatter::Target::Window(p.window) };
                     pass.record_to(&list, target, self.ring_address(p.ring), p.count);
                 }
@@ -666,12 +689,23 @@ impl Card {
         for (k, &index) in entries.iter().enumerate() {
             let Some(e) = super::readback::entry(index) else { continue };
             let Some((m, _)) = super::spine().dir.locate(e.address, e.len) else { continue };
+            // (Guard: a mirror range past the mirror cannot be read: lost.)
+            if !super::inside(m, e.len, self.capacity) {
+                self.refused("readback source", m, e.len);
+                continue;
+            }
             let Some(at) =
                 super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(e.len))
             else {
                 got[k] = Copied::NoRoom;
                 continue;
             };
+            // (Guard: staging past the staging buffer: not copied, carried.)
+            if !super::inside(at, e.len, self.rb_bytes) {
+                self.refused("readback staging", at, e.len);
+                got[k] = Copied::NoRoom;
+                continue;
+            }
             plan.push((at, m, e.len));
             got[k] = Copied::Yes;
         }
@@ -778,6 +812,13 @@ impl Card {
             // after translation), ahead of the copy.
             s = spine.dir.locate(src, len);
         }
+        // (Guard: a copy that would pass the mirror is refused, loudly.)
+        for (m, _) in d.iter().chain(s.iter()) {
+            if !super::inside(*m, len, self.capacity) {
+                self.refused("title copy", *m, len);
+                return Err("a title copy outside the mirror".into());
+            }
+        }
         match (d, s) {
             (Some((dm, _)), Some((sm, _))) => {
                 // The destination's readback staging first: nothing is
@@ -785,6 +826,8 @@ impl Card {
                 let Some(index) = super::readback::written(dst, len) else {
                     return Err("readback list full".into());
                 };
+                // (No room: the copy is refused before anything is told to
+                // the spine. Nothing is forced and no "last sent" is dropped.)
                 if super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(len)).is_none() {
                     super::readback::release(index);
                     static T: Rare = Rare::new();
@@ -822,6 +865,10 @@ impl Card {
                 // Staging of its own for as long as the translation lives (a
                 // list submitted again copies to the same place each time).
                 let at = self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(len).ok_or("readback staging full")?;
+                if !super::inside(at, len, self.rb_bytes) {
+                    self.refused("title copy staging", at, len);
+                    return Err("a title copy outside the staging".into());
+                }
                 before_copy(list, &self.mirror)?;
                 // SAFETY: ranges inside both buffers.
                 unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, sm, len) };
@@ -856,8 +903,12 @@ impl Card {
             }
             return Err("readback staging full".into());
         };
+        if !super::inside(m, e.len, self.capacity) || !super::inside(at, e.len, self.rb_bytes) {
+            self.refused("readback", m, e.len);
+            return Err("a readback outside its buffers".into());
+        }
         before_copy(list, &self.mirror)?;
-        // SAFETY: ranges inside both buffers.
+        // SAFETY: ranges inside both buffers (checked above).
         unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, m, e.len) };
         after_copy(list, &self.mirror)?;
         Ok(())
