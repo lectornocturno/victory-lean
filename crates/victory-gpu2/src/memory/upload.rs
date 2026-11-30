@@ -22,8 +22,9 @@ use std::sync::Mutex;
 pub(crate) const CHUNK: usize = 16 << 10;
 /// An arena's size: the most one allocation can take.
 pub(crate) const ARENA: usize = 64 << 20;
-/// Arenas at most (4 GiB of upload memory): past it allocation fails (the
-/// caller counts it), it never reuses memory in use.
+/// Arenas at most (4 GiB of upload memory; two threads making one at once
+/// may pass it by one): past it allocation fails (the caller counts it), it
+/// never reuses memory in use.
 const MAX_ARENAS: usize = 64;
 const PER_ARENA: usize = ARENA / CHUNK;
 
@@ -132,24 +133,20 @@ fn reserve(len: usize) -> Option<usize> {
     (at != 0).then_some(at)
 }
 
-/// A new arena: a mirror region, bound if the card side is there (else
-/// bound by [`bind_arena`] once it is).
+/// A new arena (made outside the chunk lock: reserving, the directory and
+/// binding are slow): a mirror region, or nothing if the directory refuses
+/// it (its memory is released: the card could never see it).
 #[cfg(windows)]
-fn new_arena(chunks: &mut Chunks) -> bool {
-    if chunks.arenas() >= MAX_ARENAS {
-        return false;
+fn new_arena() -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    let base = reserve(ARENA)?;
+    if let Err(e) = super::spine().dir.add(base as u64, ARENA as u64, super::directory::RegionKind::Watched) {
+        tracing::error!(?e, "upload arena: the mirror directory refused it (released)");
+        // SAFETY: our own reservation, used by nobody yet.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        return None;
     }
-    let Some(base) = reserve(ARENA) else { return false };
-    let spine = super::spine();
-    if spine.dir.add(base as u64, ARENA as u64, super::directory::RegionKind::Watched).is_ok()
-        && let Some(c) = super::card::card()
-    {
-        c.bind(base as u64, ARENA as u64);
-    }
-    chunks.add(base);
-    crate::gauges::UPLOAD_ARENAS.set(chunks.arenas() as u64);
-    tracing::info!(bytes = ARENA, arenas = chunks.arenas(), "upload arena (lists' uploads, reached by address)");
-    true
+    Some(base)
 }
 
 /// `bytes` of upload memory at `align` (whole chunks): its address, until
@@ -161,28 +158,44 @@ pub(crate) fn allocate(bytes: u64, align: u64) -> Option<u64> {
         return None;
     }
     let n = chunks_for(bytes);
-    let mut chunks = CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
-    let at = match chunks.take(n, align) {
-        Some(at) => at,
-        None => {
-            if !new_arena(&mut chunks) {
-                return None;
-            }
-            chunks.take(n, align)?
-        }
+    let taken = |chunks: &mut Chunks, at: usize| {
+        crate::gauges::UPLOAD_CHUNKS.set(chunks.used() as u64);
+        crate::gauges::UPLOAD_CHUNKS_PEAK.max(chunks.used() as u64);
+        Some(at as u64)
     };
-    crate::gauges::UPLOAD_CHUNKS.set(chunks.used() as u64);
-    crate::gauges::UPLOAD_CHUNKS_PEAK.max(chunks.used() as u64);
-    Some(at as u64)
+    {
+        let mut chunks = CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = chunks.take(n, align) {
+            return taken(&mut chunks, at);
+        }
+        if chunks.arenas() >= MAX_ARENAS {
+            return None;
+        }
+    }
+    let base = new_arena()?;
+    let at = {
+        let mut chunks = CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+        chunks.add(base);
+        crate::gauges::UPLOAD_ARENAS.set(chunks.arenas() as u64);
+        tracing::info!(bytes = ARENA, arenas = chunks.arenas(), "upload arena (lists' uploads, reached by address)");
+        let at = chunks.take(n, align)?;
+        taken(&mut chunks, at)
+    };
+    // Bound after it is in the list: a card made meanwhile binds it in
+    // `bind_arena` if not here (binding twice binds nothing new).
+    if let Some(c) = super::card::card() {
+        c.bind(base as u64, ARENA as u64);
+    }
+    at
 }
 
 /// The card side was made after the arenas: they are bound now.
 #[cfg(windows)]
 pub(crate) fn bind_arena() {
-    let chunks = CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+    let bases: Vec<usize> = CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).arenas.iter().map(|a| a.0).collect();
     if let Some(c) = super::card::card() {
-        for (base, _) in &chunks.arenas {
-            c.bind(*base as u64, ARENA as u64);
+        for base in bases {
+            c.bind(base as u64, ARENA as u64);
         }
     }
 }

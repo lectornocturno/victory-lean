@@ -133,10 +133,10 @@ pub struct Recorded {
     pub held: record::Held,
     /// Filled once by a translation worker.
     pub translated: OnceLock<Translated>,
-    /// Its `AllocateUploadX` memory, given back when the recording goes:
-    /// after the list's next reset (or release) and the landing of every
-    /// batch that sent it (2.8c).
-    pub uploads: record::Uploads,
+    /// Its allocator's `AllocateUploadX` memory, held with the recording
+    /// (given back once its allocator was reset and every recording made
+    /// from it is gone: after the landing of every batch that sent them; 2.8c).
+    pub uploads: record::SharedUploads,
 }
 
 impl Recorded {
@@ -208,6 +208,20 @@ pub struct Piece {
 #[repr(C)]
 struct Allocator {
     prefix: AllocatorPrefix,
+    /// Upload memory handed out since its last reset (2.8c).
+    uploads: std::sync::Mutex<record::SharedUploads>,
+}
+
+/// The upload memory of `allocator` (one of ours) now.
+fn allocator_uploads(allocator: This) -> record::SharedUploads {
+    // SAFETY: the title passes one of our allocators (checked non-null).
+    let a = unsafe { &*allocator.cast::<Allocator>() };
+    a.uploads.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// A list's recording begins on `allocator`: its uploads come from it.
+pub(super) fn use_allocator(this: This, allocator: This) {
+    front(this).uploads = allocator_uploads(allocator);
 }
 
 #[repr(C)]
@@ -245,7 +259,7 @@ fn close(this: This) {
         calls: f.calls,
         held: std::mem::take(&mut f.held),
         translated: OnceLock::new(),
-        uploads: std::mem::take(&mut f.uploads),
+        uploads: f.uploads.clone(),
     });
     f.closed = Some(recorded.clone());
     translate::translate(recorded);
@@ -266,7 +280,7 @@ pub(crate) fn submitted(this: This) -> Option<Arc<Recorded>> {
 }
 
 extern "system" fn create_allocator(_: This, kind: u32, iid: *const Iid, out: *mut This) -> HRESULT {
-    let allocator = Box::new(Allocator { prefix: AllocatorPrefix { object: Object::new(&ALLOCATOR), kind } });
+    let allocator = Box::new(Allocator { prefix: AllocatorPrefix { object: Object::new(&ALLOCATOR), kind }, uploads: Default::default() });
     object::hand_out(K_ALLOCATOR, allocator, iid, &ALLOCATOR_IIDS, out)
 }
 
@@ -316,6 +330,7 @@ fn new_list(kind: u32, allocator: This, pipeline: This, iid: *const Iid, out: *m
     let mut list = Box::new(List { prefix: ListPrefix::new(table, kind), front: UnsafeCell::new(record::Front::default()) });
     crate::pipeline::bound(pipeline);
     list.front.get_mut().begin(pipeline);
+    list.front.get_mut().uploads = allocator_uploads(allocator);
     object::hand_out(K_LIST, list, iid, &LIST_IIDS, out)
 }
 
@@ -325,8 +340,15 @@ extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) 
 extern "system" fn allocator_release(this: This) -> u32 {
     object::release_boxed::<Allocator>(this)
 }
-/// Recordings own their words; an allocator holds nothing to free.
-extern "system" fn allocator_reset(_: This) -> HRESULT {
+/// Recordings own their words. The allocator lets go of its upload memory:
+/// it goes back once every recording made from it is gone too (after the
+/// card has finished with them; 2.8c).
+extern "system" fn allocator_reset(this: This) -> HRESULT {
+    if !this.is_null() {
+        // SAFETY: one of our allocators.
+        let a = unsafe { &*this.cast::<Allocator>() };
+        *a.uploads.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    }
     S_OK
 }
 extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -345,12 +367,39 @@ mod tests {
     use crate::object::slot;
 
     fn make_list() -> This {
+        make_list_on().0
+    }
+
+    /// A list and its allocator.
+    fn make_list_on() -> (This, This) {
         let null = std::ptr::null();
         let mut allocator = null;
         assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
         let mut list = null;
         assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
-        list
+        (list, allocator)
+    }
+
+    /// Upload memory is the allocator's: a recording holds it past a reset
+    /// of its list and of its allocator, and a recording after the
+    /// allocator's reset gets fresh memory (2.8c).
+    #[test]
+    fn uploads_live_with_the_allocator_and_its_recordings() {
+        let (list, allocator) = make_list_on();
+        let close = slot::<extern "system" fn(This) -> HRESULT>(list, 0x48);
+        let reset = slot::<extern "system" fn(This, This, This) -> HRESULT>(list, 0x50);
+        close(list);
+        let first = submitted(list).expect("closed");
+        assert_eq!(reset(list, allocator, std::ptr::null()), S_OK);
+        close(list);
+        let second = submitted(list).expect("closed");
+        assert!(Arc::ptr_eq(&first.uploads, &second.uploads), "same allocator, no allocator reset: same memory");
+        assert_eq!(allocator_reset(allocator), S_OK);
+        assert_eq!(reset(list, allocator, std::ptr::null()), S_OK);
+        close(list);
+        let third = submitted(list).expect("closed");
+        assert!(!Arc::ptr_eq(&second.uploads, &third.uploads), "after the allocator's reset: fresh memory");
+        assert_eq!(Arc::strong_count(&first.uploads), 2, "held by the two recordings only, no longer by the allocator");
     }
 
     /// The title's inline commands see a put limit of 0 and call the table.
@@ -366,7 +415,7 @@ mod tests {
     /// A closed list keeps its recording for every submission until reset.
     #[test]
     fn a_submitted_list_runs_its_recording_until_reset() {
-        let list = make_list();
+        let (list, allocator) = make_list_on();
         assert!(submitted(list).is_none(), "open");
         // Another test may switch layouts meanwhile: the list's table decides.
         // SAFETY: one of our lists; its first field is the table.
@@ -381,7 +430,7 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &again));
         assert_eq!(first.calls, 2);
         let reset = slot::<extern "system" fn(This, This, This) -> HRESULT>(list, 0x50);
-        assert_eq!(reset(list, list, std::ptr::null()), S_OK);
+        assert_eq!(reset(list, allocator, std::ptr::null()), S_OK);
         assert!(submitted(list).is_none());
     }
 }

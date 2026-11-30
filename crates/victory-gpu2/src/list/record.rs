@@ -32,18 +32,23 @@ pub(crate) struct Front {
     /// release a pipeline once its list is recorded): `RESET` and
     /// `SET_PIPELINE` name theirs by index here (2.8).
     pub(super) held: Held,
-    /// `AllocateUploadX` memory of the open recording: moved into the
-    /// recording at close (2.8c).
-    pub(super) uploads: Uploads,
+    /// `AllocateUploadX` memory: its allocator's (D3D12: valid until the
+    /// allocator is reset), shared with every recording made from it (2.8c).
+    pub(super) uploads: SharedUploads,
 }
 
-/// Upload memory a recording owns (`AllocateUploadX`, D3D12: the list's
-/// until it is reset): runs of whole chunks from `memory::allocate_upload`,
-/// handed out in order. Given back when dropped, which for a closed
-/// recording is when the list was reset or released AND every batch that
-/// sent it has landed (the line and the landing hold the recording until
-/// then): the card has finished with it. 2.8c: one wrapping arena wrote
-/// over the uploads of lists recorded once and submitted every frame.
+/// One allocator's upload memory between its resets: held by the allocator
+/// and by every recording made from it, given back when the last goes.
+pub type SharedUploads = Arc<std::sync::Mutex<Uploads>>;
+
+/// Upload memory of one allocator between resets (`AllocateUploadX`; D3D12:
+/// valid until its allocator is reset): runs of whole chunks from
+/// `memory::allocate_upload`, handed out in order. Given back when dropped:
+/// when the allocator was reset or released AND every recording made from
+/// it is gone, which for a recording sent to the card is after every batch
+/// that sent it has landed (the line and the landing hold the recording
+/// until then). 2.8c: one wrapping arena wrote over the uploads of lists
+/// recorded once and submitted every frame.
 #[derive(Debug, Default)]
 pub struct Uploads {
     /// The runs: address, bytes.
@@ -131,8 +136,6 @@ impl Front {
         self.number += 1;
         self.closed = None;
         self.held = Held::default();
-        // Uploads of a recording reset before it was closed: never sent.
-        self.uploads = Uploads::default();
         let held = self.held.hold(pipeline);
         self.put(op::RESET, &[pipeline as u64, held]);
     }
@@ -510,8 +513,8 @@ extern "system" fn copy_texture_region_x(
 
 /// `AllocateUploadX(size, alignment)`: memory the title fills and the card
 /// reads when the list runs; the stream names it.
-/// From 2.4's upload arena (`memory::allocate_upload`); the stand-in arena
-/// only if that fails.
+/// From the list's allocator's upload memory ([`Uploads`]); null if there is
+/// none (counted, said), never memory something else may still use.
 pub(super) extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
     if this.is_null() || !front(this).open {
         return std::ptr::null_mut();
@@ -523,9 +526,12 @@ pub(super) extern "system" fn allocate_upload(this: This, size: u64, alignment: 
         UPLOAD_MAX_ALIGN.max(alignment);
         UPLOAD_MAX_BYTES.max(size);
     }
-    let Some(at) = front(this).uploads.allocate(size, alignment) else {
-        // No upload memory (an allocation over 16 MiB, or 4 GiB in use):
-        // null, as D3D12 fails, never memory something else still uses.
+    if size == 0 {
+        return std::ptr::null_mut();
+    }
+    let got = front(this).uploads.lock().unwrap_or_else(|e| e.into_inner()).allocate(size, alignment);
+    let Some(at) = got else {
+        // No upload memory (an allocation over 16 MiB, or 4 GiB in use).
         crate::gauges::UPLOAD_FAILED.add(1);
         static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
@@ -566,6 +572,7 @@ pub(super) extern "system" fn reset(this: This, allocator: This, pipeline: This)
     }
     crate::pipeline::bound(pipeline);
     front(this).begin(pipeline);
+    super::use_allocator(this, allocator);
     S_OK
 }
 pub(super) extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {

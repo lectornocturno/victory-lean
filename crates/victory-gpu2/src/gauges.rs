@@ -30,10 +30,9 @@ impl Gauge {
     }
 }
 
-/// `AllocateUploadX` (memory/upload.rs and the stand-in).
+/// `AllocateUploadX` (list/record.rs, memory/upload.rs).
 pub static UPLOAD_CALLS: Gauge = Gauge::new("upload_calls");
 pub static UPLOAD_BYTES: Gauge = Gauge::new("upload_bytes");
-pub static UPLOAD_PAD: Gauge = Gauge::new("upload_pad");
 pub static UPLOAD_ARENAS: Gauge = Gauge::new("upload_arenas");
 pub static UPLOAD_CHUNKS: Gauge = Gauge::new("upload_chunks");
 pub static UPLOAD_CHUNKS_PEAK: Gauge = Gauge::new("upload_chunks_peak");
@@ -41,7 +40,6 @@ pub static UPLOAD_BAD_FREES: Gauge = Gauge::new("upload_bad_frees");
 pub static UPLOAD_FAILED: Gauge = Gauge::new("upload_failed");
 pub static UPLOAD_MAX_ALIGN: Gauge = Gauge::new("upload_max_align");
 pub static UPLOAD_MAX_BYTES: Gauge = Gauge::new("upload_max_bytes");
-pub static UPLOAD_STANDIN: Gauge = Gauge::new("upload_standin");
 
 /// The mirror directory (memory/directory.rs): regions made (of 65,536),
 /// adds refused, and the mirror room bound (read at the line).
@@ -53,7 +51,6 @@ static ALL: &[&Gauge] = &[
     &MIRROR_REFUSED,
     &UPLOAD_CALLS,
     &UPLOAD_BYTES,
-    &UPLOAD_PAD,
     &UPLOAD_ARENAS,
     &UPLOAD_CHUNKS,
     &UPLOAD_CHUNKS_PEAK,
@@ -61,7 +58,6 @@ static ALL: &[&Gauge] = &[
     &UPLOAD_FAILED,
     &UPLOAD_MAX_ALIGN,
     &UPLOAD_MAX_BYTES,
-    &UPLOAD_STANDIN,
 ];
 
 /// The line: every gauge's value (totals since the start, positions now).
