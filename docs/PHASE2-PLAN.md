@@ -151,6 +151,9 @@ model (`N/texture/state.rs`) wired into lists and the stitch; harvests taken by 
 - Texture card memory against the old core on the same house run: 3.6 GB made at creation vs ~1.7 GB made at first use
   (2.5). Card memory is the tightest constraint (~1.2-1.6 GB of room for buffers, study C).
 - Submit thread: 1.3 ms a frame in 2.5 against < 1 ms (present copy, harvest asks).
+- Harvests a frame: the line asks ~245 a frame in the house (2.6); the plan assumed about one per batch. Every
+  per-harvest cost multiplies (descriptor sync, texture tracking: issue #7). Cut the rate in 2.8; the heaps proof's
+  speed cases are its check.
 - The landing blocked by the `UPLOADS` lock while textures detile (2.5); the serial harvest worker; guard re-arming
   faults on title threads per batch (2.4); a loud warning if constants fell back to raw (budget line).
 

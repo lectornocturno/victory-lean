@@ -63,6 +63,7 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 | `N/descriptor/texture.rs` `make` | With texture views on: an unordered view of a depth texture with no colour twin is null (counted, `texture::NOT_MADE`); texture slots 2.5 refuses (past the room) stay null until `descriptor::retexture`, which nothing calls yet | 2.8 (twins kept alike in lists), 2.11 (room) |
 | `N/descriptor/host.rs` `RETIRED`, `N/descriptor/heap.rs` `RETIRED` | Objects a slot lets go and released heaps are held 4 frames, not until the batches that could read them have landed | 2.8 (landing epochs) |
 | `N/descriptor/heap.rs` `create_heap` | In the game the heap is not bound into the mirror (no card side, see 2.4's first row), so records the title copies as bytes are not seen, and buffer and constant views are null (counted, `unmirrored`). The harness covers both | 2.8 (with `card::init`) |
+| `N/descriptor/sync.rs`, harness proof `heaps` (speed cases) | **Known failure (PM, 2026-11-30, issue #7):** the slot sync meets "< 1 ms a frame" at one harvest a frame only; at 20 harvests a frame and in the worst-case shapes it takes 1.1-7 ms (digest 19). The live line asks ~245 harvests a frame. Not a regression | 2.8 (fewer harvests a frame; 4 KiB dirty pages from the spine if needed), checked at speed check 1 |
 
 ## Carried over from the old core with the forked modules (behaviour unchanged)
 
