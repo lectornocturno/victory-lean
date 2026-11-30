@@ -47,14 +47,28 @@ pub(crate) static FENCE: Table<24> = {
     Table(f)
 };
 
+#[derive(Clone, Copy)]
+struct Waiter {
+    wanted: u64,
+    event: usize,
+    asked: u64,
+    told: bool,
+}
+
 #[repr(C)]
 struct Fence {
     prefix: FencePrefix,
-    /// Events to set once the value reaches theirs (handles as integers).
-    waiters: Mutex<Vec<(u64, usize)>>,
+    /// Events to set once the value reaches theirs (handles as integers),
+    /// when they were asked for ([`super::now_ns`]) and whether [`watch`]
+    /// reported them.
+    waiters: Mutex<Vec<Waiter>>,
     /// When landing last saw the card finish the work that set this fence
     /// ([`super::now_ns`]; 0: set by the CPU, not by the card).
     card_done: AtomicU64,
+    /// `GetCompletedValue` calls since [`watch`] last looked, and the value
+    /// then.
+    polls: AtomicU64,
+    polled_value: AtomicU64,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -76,6 +90,8 @@ pub(crate) extern "system" fn create(_: This, initial: u64, flags: u32, iid: *co
         prefix: FencePrefix { object: Object::new(&FENCE), value: AtomicU64::new(initial), flags },
         waiters: Mutex::new(Vec::new()),
         card_done: AtomicU64::new(0),
+        polls: AtomicU64::new(0),
+        polled_value: AtomicU64::new(initial),
     });
     let address = (&raw const f.prefix.value) as u64;
     let at = &raw const *f as usize;
@@ -106,6 +122,7 @@ pub(crate) fn completed(this: This) -> u64 {
     fence(this).prefix.value.load(Ordering::Acquire)
 }
 extern "system" fn completed_value(this: This) -> u64 {
+    fence(this).polls.fetch_add(1, Ordering::Relaxed);
     completed(this)
 }
 extern "system" fn creation_flags(this: This) -> u32 {
@@ -140,10 +157,10 @@ pub(crate) fn set(this: This, value: u64, card_done: u64) {
     let mut waiters = f.waiters.lock().unwrap_or_else(|e| e.into_inner());
     f.card_done.store(card_done, Ordering::Relaxed);
     f.prefix.value.store(value, Ordering::Release);
-    waiters.retain(|&(wanted, event)| {
-        let reached = wanted <= value;
+    waiters.retain(|w| {
+        let reached = w.wanted <= value;
         if reached {
-            set_event(event);
+            set_event(w.event);
         }
         !reached
     });
@@ -172,6 +189,36 @@ pub(crate) fn stored(address: u64, card_done: u64) {
     }
 }
 
+/// Reports events that have waited on a fence for over 2 s (once each);
+/// called every second (`line::watch`).
+pub(crate) fn watch() {
+    let now = super::now_ns();
+    let fences: Vec<usize> = by_address().as_ref().map(|m| m.values().copied().collect()).unwrap_or_default();
+    for at in fences {
+        let f = fence(at as This);
+        // Polled hard while its value stands still: a title thread may be
+        // spinning on it.
+        let polls = f.polls.swap(0, Ordering::Relaxed);
+        let value = f.prefix.value.load(Ordering::Acquire);
+        if polls > 10_000 && f.polled_value.swap(value, Ordering::Relaxed) == value {
+            tracing::warn!(fence = format_args!("{at:#x}"), polls, value, "a fence was polled over 10,000 times in a second without moving");
+        } else {
+            f.polled_value.store(value, Ordering::Relaxed);
+        }
+        let mut waiters = f.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        for w in waiters.iter_mut().filter(|w| !w.told && now - w.asked > STUCK.as_nanos() as u64) {
+            w.told = true;
+            budget::add(Counter::StuckWaits, 1);
+            tracing::warn!(
+                fence = format_args!("{at:#x}"),
+                wanted = w.wanted,
+                now = f.prefix.value.load(Ordering::Acquire),
+                "a title event has waited on a fence for over 2 s"
+            );
+        }
+    }
+}
+
 /// How long a blocking wait goes before it is reported as stuck.
 const STUCK: Duration = Duration::from_secs(2);
 
@@ -186,7 +233,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             return S_OK;
         }
         if !event.is_null() {
-            waiters.push((value, event as usize));
+            waiters.push(Waiter { wanted: value, event: event as usize, asked: super::now_ns(), told: false });
             return S_OK;
         }
     }

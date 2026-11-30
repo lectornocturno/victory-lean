@@ -215,9 +215,38 @@ const PRESENTS_AHEAD: usize = 1;
 /// [`PRESENTS_AHEAD`] unsent presents.
 pub(crate) fn present(queue: TitleQueue, job: PresentJob) {
     put(queue, Vec::new(), What::Present(job));
+    let since = Instant::now();
+    let mut told = false;
     let mut s = lock();
     while s.presents > PRESENTS_AHEAD {
-        s = LINE.moved.wait(s).unwrap_or_else(|e| e.into_inner());
+        s = LINE.moved.wait_timeout(s, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+        if !told && since.elapsed() > STUCK {
+            told = true;
+            budget::add(Counter::StuckWaits, 1);
+            tracing::warn!(frame = job.frame, line = %s.summary(), "the title has waited in PresentX for over 2 s");
+        }
+    }
+}
+
+/// What the submit thread is doing: 0 looking or idle, 1 sending, 2
+/// presenting; and since when ([`super::now_ns`]).
+static DOING: AtomicU64 = AtomicU64::new(0);
+static DOING_SINCE: AtomicU64 = AtomicU64::new(0);
+
+fn doing(what: u64) {
+    DOING_SINCE.store(super::now_ns(), Relaxed);
+    DOING.store(what, Relaxed);
+}
+
+/// Reports a submit thread inside a host call for over 2 s (once a call);
+/// called every second (`line::watch`).
+pub(crate) fn watch() {
+    static TOLD: AtomicU64 = AtomicU64::new(u64::MAX);
+    let (what, since) = (DOING.load(Relaxed), DOING_SINCE.load(Relaxed));
+    if what != 0 && super::now_ns() - since > STUCK.as_nanos() as u64 && TOLD.swap(since, Relaxed) != since {
+        budget::add(Counter::StuckWaits, 1);
+        let call = if what == 1 { "sending" } else { "presenting" };
+        tracing::warn!(call, "the submit thread has been in a host call for over 2 s");
     }
 }
 
@@ -342,6 +371,25 @@ impl State {
         }
     }
 
+    /// The line in a few words: each queue's entries and what its first one
+    /// stands at.
+    fn summary(&self) -> String {
+        let mut out = format!("presents {}", self.presents);
+        for (i, q) in self.queues.iter().enumerate() {
+            let Some(e) = q.entries.front() else { continue };
+            let what = match e.what {
+                What::Submit(_) => "submission",
+                What::Piece { .. } => "piece",
+                What::Signal(_) => "signal",
+                What::Present(_) => "present",
+                What::Wait => "wait",
+            };
+            let unmet: Vec<&Gate> = e.gates.iter().filter(|g| !self.met(g)).collect();
+            out += &format!("; queue {i}: {} entries, first a {what}, unmet {unmet:?}", q.entries.len());
+        }
+        out
+    }
+
     /// Notes what `landing` will store once it lands at host value `card`.
     fn pending(&mut self, landing: &[Landing], card: u64) {
         for l in landing {
@@ -426,7 +474,9 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
                         s.presents -= 1;
                         // The swap chain may block: not under the lock.
                         drop(s);
+                        doing(2);
                         let at = card.present(&job);
+                        doing(0);
                         s = lock();
                         s.queues[q].last_card = at;
                         LINE.moved.notify_all();
@@ -460,7 +510,9 @@ impl State {
             return;
         }
         let refs: Vec<&super::HostList> = lists.iter().collect();
+        doing(1);
         let at = card.send(&refs);
+        doing(0);
         self.signalled(at);
         for &q in queues.iter() {
             self.queues[q].last_card = at;

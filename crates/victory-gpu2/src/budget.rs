@@ -211,6 +211,7 @@ pub(crate) fn start() {
             let mut frames_before = crate::frame::current();
             loop {
                 std::thread::sleep(Duration::from_secs(1));
+                crate::line::watch();
                 let now = snapshot();
                 let frames = crate::frame::current();
                 let missing = crate::object::MISSING_CALLS.load(Relaxed);

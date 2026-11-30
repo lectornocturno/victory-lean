@@ -477,6 +477,16 @@ pub(crate) fn now_ns() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
 }
 
+/// Looks for waits that stand too long (title events on fences, the submit
+/// thread in a host call); the budget line's thread calls it every second.
+pub(crate) fn watch() {
+    fence::watch();
+    order::watch();
+    // Entries blocked on a fence are looked at again only when something
+    // moves; a look a second lets their stuck check run.
+    order::wake();
+}
+
 /// A recording was translated: the line may move.
 pub(crate) fn translated() {
     order::wake();
