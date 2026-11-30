@@ -18,8 +18,10 @@ if grep -q 'gta6-heavy\.slice' /proc/self/cgroup; then FENCE=(); else FENCE=("$H
 exec 9>>/mnt/M.2/gta6/.gpu-run.lock
 flock -x 9; echo "tbench pid $$" > /mnt/M.2/gta6/.gpu-run.lock; trap ': > /mnt/M.2/gta6/.gpu-run.lock' EXIT
 export DXVK_FILTER_DEVICE_NAME=4070 VKD3D_FILTER_DEVICE_NAME=4070
-export VICTORY_CACHE_DIR='Z:\mnt\M.2\gta6\victory-lean\p1\play\state\cache'
-export VICTORY_DATA_DIR='Z:\mnt\M.2\gta6\victory-lean\p1\play\state\data'
+# TPLAY_STATE: another state folder (cache/, data/), as for tplay.sh (a new-core play keeps its own library there).
+STATE=$(realpath "${TPLAY_STATE:-/mnt/M.2/gta6/victory-lean/p1/play/state}") || { echo "tbench.sh: no state folder ${TPLAY_STATE:-}" >&2; exit 2; }
+export VICTORY_CACHE_DIR="Z:$(echo "$STATE/cache" | tr / '\\')"
+export VICTORY_DATA_DIR="Z:$(echo "$STATE/data" | tr / '\\')"
 export VICTORY_GAME_DIR='Z:\mnt\M.2\gta6\game'
 export VKD3D_CONFIG=ignore_shared_fence,fault${VKD3D_EXTRA:+,$VKD3D_EXTRA}
 export WINEDEBUG=-all
@@ -27,7 +29,7 @@ export WINEDLLOVERRIDES='winedbg.exe=d;d3d12,d3d12core,dxgi,d3d11,d3d10core=n,b;
 export WINEDLLPATH=$EXE_DIR/helper VICTORY_LINUX_HELPER=1
 export WINEPREFIX=/mnt/M.2/gta6/wine/victory-replay-4070
 export __GL_SHADER_DISK_CACHE_PATH=/mnt/M.2/gta6/victory-linux/nv-cache __GL_SHADER_DISK_CACHE_SIZE=10737418240 __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
-cd /mnt/M.2/gta6/victory-lean/p1/play/state || exit 2
+cd "$STATE" || exit 2
 "${FENCE[@]}" timeout -k 10 ${TBENCH_TIMEOUT:-900} xvfb-run -a "$PROTON/wine" "$EXE_DIR/victory.exe" tbench "$@" 9>&-
 RC=$?
 "$PROTON/wineserver" -k 2>/dev/null
