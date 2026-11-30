@@ -418,6 +418,23 @@ pub fn card_writes(address: u64, len: u64) {
     spine().card_writes(address, len);
 }
 
+/// Whether card results written to `[address, address + len)` must be read
+/// back into title memory after the batch (2.8 asks it for each range a
+/// list writes, with [`card_writes`], and records a readback for it).
+///
+/// shortcut: true for all view memory (page pools). Session 2.2's read trap
+/// covered only private memory (~40 % of the card-result bytes) and 2.4's
+/// view trap could not be made safe in its timebox (digest section 12), so
+/// what the title's CPU reads of card results in views is unknown, and they
+/// stay on the readback side, as in the old core. Private memory: false
+/// (the title's CPU does not read card results there, beyond the fixed
+/// entries, [`readback::buffer`]).
+pub fn must_read_back(address: u64, len: u64) -> bool {
+    let s = spine();
+    let end = address.saturating_add(len);
+    s.dir.live_in(address, end).iter().any(|r| r.kind == RegionKind::Pool)
+}
+
 /// `AllocateUploadX` memory: `bytes` at `align`, outside title reservations
 /// and inside [4 GiB, 2^37) (translated shaders address 40 bits), mirrored.
 pub fn allocate_upload(bytes: u64, align: u64) -> Option<u64> {

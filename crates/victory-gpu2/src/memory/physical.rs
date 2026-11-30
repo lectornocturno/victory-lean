@@ -209,6 +209,12 @@ impl Physical {
             if addrs.is_empty() {
                 continue;
             }
+            let wanted: Vec<usize> = addrs.iter().copied().filter(|&a| want(a)).collect();
+            if wanted.is_empty() {
+                // No mirror tile holds it: not guarded (no faults for nothing),
+                // and not dirty (binding a tile marks its pages dirty again).
+                continue;
+            }
             let held = addrs.iter().any(|&a| self.kernel.iter().any(|&(k0, k1)| k0 < a + TILE as usize && a < k1));
             let guarded = if held || addrs.len() > MANY {
                 if addrs.len() > MANY {
@@ -233,10 +239,7 @@ impl Physical {
             } else {
                 again.push(page);
             }
-            let wanted: Vec<usize> = addrs.into_iter().filter(|&a| want(a)).collect();
-            if !wanted.is_empty() {
-                out.push((page, wanted));
-            }
+            out.push((page, wanted));
         }
         self.dirty.extend(again);
         out
@@ -364,6 +367,17 @@ mod tests {
         assert_eq!(p.page_at(0x100_0000 + T), None);
         assert_eq!(p.page_at(0x100_0000), Some((3, 0)));
         assert!(p.aliases((3, T as u64)).is_empty());
+    }
+
+    #[test]
+    fn a_page_no_mirror_tile_holds_is_left_alone() {
+        let (mut p, mut os) = (Physical::default(), Fake::default());
+        p.view(0x100_0000, T, 1, 0);
+        assert!(p.take_dirty(&mut os, |_| false).is_empty());
+        assert!(os.readonly.is_empty(), "not guarded");
+        assert_eq!(p.dirty_count(), 0);
+        p.all_dirty(0x100_0000, T);
+        assert_eq!(p.take_dirty(&mut os, |_| true).len(), 1, "a bind brings it back");
     }
 
     #[test]
