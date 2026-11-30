@@ -998,6 +998,8 @@ textures 3,622 MB, VRAM max 5,416 MB, victory-harvest 48 s: the same as main (`s
 - Four compute pipelines of the house never finish compiling on this driver (old core: "given up on" for the same four,
   run `s29-cen1`); each holds a worker for the rest of the run. The drain now gives up on them past the give-up time
   instead of waiting 40 s for progress.
+  Warm play with it (`s27-h8-c4`, build `lean-s27-new5`): 3,599 loaded, 0 compiled, 0 waiting, 140 s wall; the drain
+  still takes 58 s on a warm library (not looked into; the player only).
 
 ### Learned
 - A host refusal that returns at once (no compile) is vkd3d-proton's validation: run with `VKD3D_DEBUG=warn` and read
