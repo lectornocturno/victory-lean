@@ -71,6 +71,11 @@ use super::{HarvestEpoch, ReadbackIndex, TILE, Taken};
 /// Written ranges of batches sent since the last harvest took them.
 static HANDED: Mutex<Vec<Arc<Vec<(u64, u64)>>>> = Mutex::new(Vec::new());
 
+/// Whether the hand-over's lock is taken right now (a look by the watch).
+pub(crate) fn busy() -> bool {
+    super::held::busy(&HANDED)
+}
+
 /// The line sent pieces that wrote `ranges` (submit thread: `Arc` clones).
 pub fn handed(ranges: impl IntoIterator<Item = Arc<Vec<(u64, u64)>>>) {
     let mut h = HANDED.lock().unwrap_or_else(|e| e.into_inner());

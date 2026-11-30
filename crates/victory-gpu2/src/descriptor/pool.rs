@@ -122,7 +122,11 @@ impl Pool {
             }
             return;
         }
-        let _one = self.one.lock().unwrap_or_else(|e| e.into_inner());
+        // (The harvest worker says what it waits on: `memory::watch`.)
+        let _one = {
+            let _waiting = crate::memory::waiting_on_pool(false);
+            self.one.lock().unwrap_or_else(|e| e.into_inner())
+        };
         self.wakes.fetch_add(1, Ordering::Relaxed);
         let next = Arc::new(AtomicUsize::new(0));
         {
@@ -157,6 +161,7 @@ impl Pool {
             }
             std::hint::spin_loop();
         }
+        let _waiting = crate::memory::waiting_on_pool(true);
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.job = None;
         while s.active > 0 {

@@ -70,6 +70,12 @@ fn table() -> std::sync::RwLockReadGuard<'static, Table> {
     TABLE.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether the table is held to write, or a writer waits for it, right now
+/// (a look by the memory watch; nothing waits).
+pub(crate) fn table_busy() -> bool {
+    matches!(TABLE.try_read(), Err(std::sync::TryLockError::WouldBlock))
+}
+
 fn table_mut() -> std::sync::RwLockWriteGuard<'static, Table> {
     TABLE.write().unwrap_or_else(|e| e.into_inner())
 }

@@ -509,9 +509,12 @@ pub(crate) fn now_ns() -> u64 {
 /// Looks for waits that stand too long (title events on fences, the submit
 /// thread in a host call); the budget line's thread calls it every second.
 pub(crate) fn watch() {
+    // The memory watch first: it takes no lock it could wait for, and must
+    // speak even if a later look here ever stands (2.8b: two stalls went
+    // unsaid because this thread parked on a spine lock at its first look).
+    crate::memory::watch();
     fence::watch();
     order::watch();
-    crate::memory::watch();
     // Entries blocked on a fence are looked at again only when something
     // moves; a look a second lets their stuck check run.
     order::wake();

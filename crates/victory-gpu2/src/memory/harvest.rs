@@ -45,6 +45,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, RwLock};
 
 use super::directory::{Directory, RegionKind};
+use super::held::{At, Held, Watched};
 use super::instr::{self, By, Src};
 use super::physical::{Physical, Protect};
 use super::{PAGE, PageRun, TILE, TileParts};
@@ -324,13 +325,13 @@ impl RingMemory for Vec<u8> {
 /// card-written tiles. One per core (`super::spine`); tests make their own.
 pub(crate) struct Spine {
     pub dir: Directory,
-    pub physical: Mutex<Physical>,
+    pub physical: Watched<Physical>,
     /// Title tile addresses forced dirty (whole) → who forced them (bits of
     /// [`Src`]; instruments only).
     forced: Mutex<BTreeMap<u64, u32>>,
     /// Title tiles the card writes → the bytes last sent to the mirror
     /// (none yet: taken at the next harvest) and its undo log.
-    card: Mutex<HashMap<u64, CardTile>>,
+    card: Watched<HashMap<u64, CardTile>>,
     /// Every landing to come belongs to a batch sent after this harvest
     /// epoch (landings come in send order): undo entries up to it are let go.
     landed_after: std::sync::atomic::AtomicU64,
@@ -366,9 +367,9 @@ impl Spine {
     pub fn new(capacity: u64) -> Spine {
         Spine {
             dir: Directory::new(capacity),
-            physical: Mutex::new(Physical::default()),
+            physical: Watched::new(At::Physical, Physical::default()),
             forced: Mutex::new(BTreeMap::new()),
-            card: Mutex::new(HashMap::new()),
+            card: Watched::new(At::Card, HashMap::new()),
             tracked: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(super::narrow::InFlight::default()),
             join_gaps: std::env::var("VICTORY_SYNC_JOIN").is_ok_and(|v| v == "1"),
@@ -386,8 +387,53 @@ impl Spine {
         self.scatter.store(on, std::sync::atomic::Ordering::Release);
     }
 
-    pub fn physical(&self) -> std::sync::MutexGuard<'_, Physical> {
-        self.physical.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn physical(&self) -> Held<'_, Physical> {
+        self.physical_at(At::Notify)
+    }
+
+    /// [`physical`](Self::physical), taken at `at` (said by the watch while it is held).
+    pub(crate) fn physical_at(&self, at: At) -> Held<'_, Physical> {
+        self.physical.lock(at)
+    }
+
+    /// Who holds the card lock and the physical lock, and how many wait for
+    /// each (the watch; no lock taken).
+    pub(crate) fn lock_states(&self) -> [super::held::LockState; 2] {
+        [self.card.state(), self.physical.state()]
+    }
+
+    /// Whether the spine's other locks are taken right now, by name (a look
+    /// by the watch; nothing waits).
+    pub(crate) fn busy_locks(&self) -> Vec<(&'static str, bool)> {
+        use super::held::busy;
+        vec![
+            ("forced", busy(&self.forced)),
+            ("in_flight", busy(&self.in_flight)),
+            ("tracked", busy(&self.tracked)),
+            ("scatter_bufs", busy(&self.scatter_bufs)),
+            ("freeing(write)", matches!(self.freeing.try_read(), Err(std::sync::TryLockError::WouldBlock))),
+        ]
+    }
+
+    /// Runs `f` with the card lock and the physical lock held (tests of the
+    /// watch: a holder that does not come back).
+    #[cfg(test)]
+    pub(crate) fn with_card_and_physical_held<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _card = self.card.lock(At::Test);
+        let _physical = self.physical.lock(At::Test);
+        f()
+    }
+
+    /// Card tiles, if the card lock is free now (the watch's gauge: it never
+    /// waits for a lock a stalled harvest or landing holds).
+    pub fn card_tiles_now(&self) -> Option<usize> {
+        self.card.try_lock(At::Gauges).map(|c| c.len())
+    }
+
+    /// Whether the card lock or the physical lock has been held by one
+    /// taker for over `ms`.
+    pub(crate) fn held_over(&self, ms: u64) -> bool {
+        self.card.held_over(ms) || self.physical.held_over(ms)
     }
 
     /// Tiles of `[at, at + len)` dirty whole at the next harvest (`why`:
@@ -506,7 +552,7 @@ impl Spine {
         if len == 0 {
             return;
         }
-        let mut c = self.card.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self.card.lock(At::Declare);
         for tile in at / TILE..at.saturating_add(len).div_ceil(TILE) {
             c.entry(tile * TILE).or_default();
         }
@@ -527,7 +573,7 @@ impl Spine {
     /// The "last sent" of card tile `tile`, if it keeps one (tests).
     #[cfg(test)]
     pub fn last_sent(&self, tile: u64) -> Option<Vec<u8>> {
-        self.card.lock().unwrap_or_else(|e| e.into_inner()).get(&tile).and_then(|t| t.sent.as_ref().map(|s| s.to_vec()))
+        self.card.lock(At::Test).get(&tile).and_then(|t| t.sent.as_ref().map(|s| s.to_vec()))
     }
 
     /// A write over `[at, at + len)` is in flight (`true`: from a live
@@ -546,7 +592,7 @@ impl Spine {
         if len == 0 {
             return false;
         }
-        let c = self.card.lock().unwrap_or_else(|e| e.into_inner());
+        let c = self.card.lock(At::Declare);
         if c.is_empty() {
             return false;
         }
@@ -557,7 +603,7 @@ impl Spine {
     /// "last sent" of its tiles goes (taken again at the next harvest, after
     /// the tile goes up whole).
     pub fn forget_sent(&self, at: u64, len: u64, why: Src) {
-        let mut c = self.card.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self.card.lock(At::Forget);
         if c.is_empty() {
             return;
         }
@@ -655,7 +701,7 @@ impl Spine {
     pub fn land_traced(&self, kind: Landed, at: u64, bytes: &[u8], after: u64, mut store: impl FnMut(u64, &[u8], bool)) -> Landing {
         let mut out = Landing::default();
         self.landed_after.fetch_max(after, std::sync::atomic::Ordering::AcqRel);
-        let mut c = self.card.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self.card.lock(At::Land);
         let end = at + bytes.len() as u64;
         let mut a = at;
         while a < end {
@@ -740,7 +786,7 @@ impl Spine {
     /// from their undo logs, so the next harvest sends exactly those bytes
     /// again (no whole send over card results that have not landed yet).
     pub fn put_back(&self, plan: &Plan) {
-        let mut c = self.card.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self.card.lock(At::PutBack);
         for &t in &plan.touched {
             undo_epoch(&mut c, t, plan.epoch);
         }
@@ -751,13 +797,16 @@ impl Spine {
     }
 
     pub fn card_tiles(&self) -> usize {
-        self.card.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.card.lock(At::Gauges).len()
     }
 
     /// Card-written tiles per 1 GiB mirror window (instruments; tiles of
-    /// memory the directory no longer knows are left out).
+    /// memory the directory no longer knows are left out). Nothing when the
+    /// card lock is taken right now (the watch never waits for a lock).
     pub fn card_windows(&self) -> Vec<(u64, u64)> {
-        let tiles: Vec<u64> = self.card.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+        let Some(c) = self.card.try_lock(At::Gauges) else { return Vec::new() };
+        let tiles: Vec<u64> = c.keys().copied().collect();
+        drop(c);
         instr::windows(tiles.into_iter().filter_map(|t| self.dir.mirror_of(t)))
     }
 
@@ -778,11 +827,23 @@ impl Spine {
 
     /// The "both" set's sizes and the card tiles in view memory (instruments;
     /// once a second).
+    #[cfg(test)]
     pub fn both(&self) -> BothGauges {
+        self.both_at(false).expect("waited for")
+    }
+
+    /// [`both`](Self::both) if the card lock and the physical lock are free
+    /// now (the watch never waits for a lock a stalled harvest or landing
+    /// may hold).
+    pub fn both_now(&self) -> Option<BothGauges> {
+        self.both_at(true)
+    }
+
+    fn both_at(&self, only_now: bool) -> Option<BothGauges> {
         let now = self.seq.load(std::sync::atomic::Ordering::Relaxed) as u32;
         let mut g = BothGauges::default();
         let tiles: std::collections::HashSet<u64> = {
-            let c = self.card.lock().unwrap_or_else(|e| e.into_inner());
+            let c = if only_now { self.card.try_lock(At::Gauges)? } else { self.card.lock(At::Gauges) };
             for ct in c.values() {
                 for k in 0..PARTS as usize {
                     let (d, ch) = (ct.both.dirty[k], ct.both.changed[k]);
@@ -794,14 +855,14 @@ impl Spine {
             c.keys().copied().collect()
         };
         // (The card lock is let go first: a harvest takes the two in turn, never together.)
-        let p = self.physical();
+        let p = if only_now { self.physical.try_lock(At::Gauges)? } else { self.physical_at(At::Gauges) };
         for &t in &tiles {
             let (view, alias, alias_card) = self.view_kind(&p, t, |a| tiles.contains(&a));
             g.view_tiles += u64::from(view);
             g.view_alias_tiles += u64::from(alias);
             g.view_alias_card_tiles += u64::from(alias_card);
         }
-        g
+        Some(g)
     }
 
     /// What the readback ranges `(address, bytes)` of a harvest cover of the
@@ -812,7 +873,7 @@ impl Spine {
         // Card tiles the ranges touch, with the ranges' bytes on each.
         let mut on: Vec<(u64, u64)> = Vec::new();
         {
-            let c = self.card.lock().unwrap_or_else(|e| e.into_inner());
+            let c = self.card.lock(At::Gauges);
             for &(at, len) in ranges {
                 n.decl += len;
                 let end = at.saturating_add(len);
@@ -841,7 +902,7 @@ impl Spine {
             }
         }
         if !on.is_empty() {
-            let p = self.physical();
+            let p = self.physical_at(At::Gauges);
             for (tile, bytes) in on {
                 let (view, alias, _) = self.view_kind(&p, tile, |_| false);
                 n.view += u64::from(view) * bytes;
@@ -873,7 +934,10 @@ impl Spine {
         memory: &mut impl RingMemory,
         mut room: impl FnMut() -> bool,
     ) -> Plan {
-        let _reads = self.freeing.read().unwrap_or_else(|e| e.into_inner());
+        let _reads = {
+            let _waiting = super::held::waiting(At::Freeing);
+            self.freeing.read().unwrap_or_else(|e| e.into_inner())
+        };
         // (Instruments: this harvest's stamp for the "both" set.)
         let seq = (self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1) as u32;
         // Once `room` says no, the ring stays full for this harvest: every
@@ -929,7 +993,7 @@ impl Spine {
                     // at the house went up whole at every harvest: ~2,960
                     // tiles, 4-6 GB a frame.)
                     os.unwatched(at as usize, len as usize);
-                    let p = self.physical();
+                    let p = self.physical_at(At::HarvestUnwatched);
                     for k in 0..len / TILE {
                         let t = at + k * TILE;
                         if p.page_at(t as usize).is_some() {
@@ -944,7 +1008,7 @@ impl Spine {
         }
         // 2. View memory (guard, then read below).
         let views = {
-            let mut p = self.physical();
+            let mut p = self.physical_at(At::HarvestViews);
             p.take_dirty(os, |a| self.watched(a as u64))
         };
         let mut whole_views = 0u64;
@@ -997,7 +1061,7 @@ impl Spine {
             b
         };
         {
-            let card = self.card.lock().unwrap_or_else(|e| e.into_inner());
+            let card = self.card.lock(At::HarvestScan);
             for (&t, ct) in card.iter() {
                 if ct.sent.is_none() {
                     tiles.entry(t).or_insert(0);
@@ -1050,7 +1114,7 @@ impl Spine {
             // The card lock per tile, and never while waiting for ring room
             // (a landing needs it, and only landings free ring room): a card
             // tile that finds the ring full goes up at the next harvest.
-            let mut card = self.card.lock().unwrap_or_else(|e| e.into_inner());
+            let mut card = self.card.lock(At::HarvestTile);
             if !card.contains_key(&tile) {
                 drop(card);
                 if !self.copy_parts(tile, mirror, mask, checked.contains(&tile), os, memory, &mut plan, &mut alloc, &mut room) {
@@ -1255,7 +1319,7 @@ impl Spine {
                         !gone
                     });
                     plan.bytes -= lost + win.bytes;
-                    let mut card = self.card.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut card = self.card.lock(At::HarvestWindow);
                     for &(t, _) in &win.tiles {
                         undo_epoch(&mut card, t, epoch);
                         put_back.push((t, WHOLE));

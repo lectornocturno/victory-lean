@@ -930,6 +930,13 @@ impl Card {
         unsafe { std::slice::from_raw_parts((self.rb_ptr + at as usize) as *const u8, len as usize) }
     }
 
+    /// Whether the card side's locks are taken right now, by name (a look
+    /// by the watch; nothing waits).
+    pub(crate) fn busy_locks(&self) -> [(&'static str, bool); 4] {
+        use super::held::busy;
+        [("ring", busy(&self.ring)), ("staging", busy(&self.readback)), ("slots", busy(&self.slots)), ("heaps", busy(&self.heaps))]
+    }
+
     /// The upload ring's memory, for the harvest.
     pub(crate) fn ring_memory(&self) -> CardRing {
         CardRing { ptr: self.ring_ptr }
