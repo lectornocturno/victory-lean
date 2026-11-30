@@ -36,7 +36,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualProtect,
+    MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualProtect,
 };
 
 const KP: usize = 4096;
@@ -195,8 +195,10 @@ enum N {
     ViewSkipped,
     ViewOpened,
     ViewReleased,
+    /// Addresses of an opened group that could not be given back.
+    ViewOpenFailed,
 }
-const COUNTERS: usize = 19;
+const COUNTERS: usize = 20;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 fn add(n: N, v: u64) {
@@ -315,8 +317,12 @@ pub(crate) fn flush() {
                 || crate::native::in_pool(at, to - at)
                 || info.Type != MEM_PRIVATE
             {
-                if !arm_views(at, to, kind, &kernel, owners) {
-                    add(N::SkipView, (to - at) as u64);
+                // (Image memory and the like is no view: left alone.)
+                let view = info.Type == MEM_MAPPED
+                    || crate::native::is_native_view(info.AllocationBase as usize)
+                    || crate::native::in_pool(at, to - at);
+                if !view || !arm_views(at, to, kind, &kernel, owners) {
+                    add(if view { N::SkipView } else { N::SkipOther }, (to - at) as u64);
                 }
             } else if info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE {
                 for page in at / KP..to / KP {
@@ -423,6 +429,12 @@ fn arm_views(
             add(N::ViewSkipped, 1);
             continue;
         }
+        // No change of mapping under way (the views table may still list an
+        // address being unmapped): held while the group is armed.
+        let Some(_reading) = crate::watch::title_memory_reading_now() else {
+            add(N::ViewSkipped, 1);
+            continue;
+        };
         let mut guard = views_lock();
         let t = guard.get_or_insert_with(|| ViewTrap { blocks: HashMap::new(), groups: HashMap::new(), next: 0 });
         let id = t.next;
@@ -438,7 +450,11 @@ fn arm_views(
             // SAFETY: a valid out pointer of the right size.
             if unsafe { crate::native::VirtualQuery(a as *const _, &mut info, size_of_val(&info)) } == 0
                 || info.State != MEM_COMMIT
+                || info.Type != MEM_MAPPED
                 || !matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
+                // One protection over the whole block, given back whole.
+                || (info.BaseAddress as usize) > a
+                || (info.BaseAddress as usize).saturating_add(info.RegionSize) < a + VB
             {
                 continue;
             }
@@ -483,16 +499,22 @@ fn open_view(block: usize) -> Option<bool> {
     let mut ok = true;
     for b in t.groups.remove(&id).unwrap_or_default() {
         if let Some((wanted, _)) = t.blocks.remove(&b) {
-            ok &= set_view(b * VB, wanted);
+            let done = set_view(b * VB, wanted);
+            if !done {
+                // Another address that went meanwhile: counted, not the fault's.
+                add(N::ViewOpenFailed, 1);
+            }
+            if b == block {
+                ok = done;
+            }
             VTRAPPED.clear(b);
         }
     }
     ok.then_some(true)
 }
 
-/// The title unmaps `[at, at + len)`: its view blocks leave the trap (their
-/// protection goes with the mapping). The page's other addresses stay
-/// trapped.
+/// The title unmaps, frees or remaps `[at, at + len)`: its view blocks leave
+/// the trap, read-write again. The page's other addresses stay trapped.
 fn forget_views(at: usize, len: usize) {
     let mut blocks = Vec::new();
     VTRAPPED.each(at / VB, at.saturating_add(len).div_ceil(VB), |b| blocks.push(b));
@@ -508,6 +530,11 @@ fn forget_views(at: usize, len: usize) {
             if let Some(g) = t.groups.get_mut(&id) {
                 g.retain(|&x| x != b);
             }
+            // Read-write again: the mapping may stay, whole or in part (a
+            // native unmap keeps what it does not reserve; a free of a view
+            // fails), and the guards forget the block here too (unmapping)
+            // or open it (free). Failing on memory already gone is harmless.
+            set_view(b * VB, PAGE_READWRITE);
             add(N::Forgotten, 1);
         }
         VTRAPPED.clear(b);
@@ -780,6 +807,20 @@ pub fn open_for_emulation(at: usize, len: usize) -> bool {
     if !active() || len == 0 {
         return false;
     }
+    // A trapped view block (64 KiB, every address of its page).
+    if VTRAPPED.test(at / VB) {
+        let mut any = false;
+        let mut blocks = Vec::new();
+        VTRAPPED.each(at / VB, at.saturating_add(len).div_ceil(VB), |b| blocks.push(b));
+        for b in blocks {
+            if open_view(b) == Some(true) {
+                add(N::ViewOpened, 1);
+                log_event(b * VB, 0, true, false);
+                any = true;
+            }
+        }
+        return any;
+    }
     // Only when the first page is the trap's (not read-only for another reason).
     if !TRAPPED.test(at / KP) {
         return false;
@@ -936,12 +977,13 @@ pub(crate) fn line(frames: f64) {
     let c: Vec<u64> = COUNT.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
     let w = std::mem::take(&mut report.who);
     tracing::info!(
-        "readtrap: view_armed={:.2} view_addr={:.2} view_skipped={:.2} view_opened={:.2} view_released={:.2} armed_pg={:.1} arm_calls={:.1} landed_mb={:.3} skip_view_mb={:.3} skip_other_mb={:.3} arm_failed_mb={:.3} opened={:.1} waited={} late={} orphan={} open_failed={} released={:.1} forgotten={} dropped={} title_r={:.2} title_w={:.2} ours_r={:.2} ours_w={:.2} core_r={:.2} core_w={:.2} other_r={:.2} other_w={:.2}",
+        "readtrap: view_armed={:.2} view_addr={:.2} view_skipped={:.2} view_opened={:.2} view_released={:.2} view_open_failed={} armed_pg={:.1} arm_calls={:.1} landed_mb={:.3} skip_view_mb={:.3} skip_other_mb={:.3} arm_failed_mb={:.3} opened={:.1} waited={} late={} orphan={} open_failed={} released={:.1} forgotten={} dropped={} title_r={:.2} title_w={:.2} ours_r={:.2} ours_w={:.2} core_r={:.2} core_w={:.2} other_r={:.2} other_w={:.2}",
         c[N::ViewArmed as usize] as f64 / frames,
         c[N::ViewAddresses as usize] as f64 / frames,
         c[N::ViewSkipped as usize] as f64 / frames,
         c[N::ViewOpened as usize] as f64 / frames,
         c[N::ViewReleased as usize] as f64 / frames,
+        c[N::ViewOpenFailed as usize],
         c[N::Armed as usize] as f64 / frames,
         c[N::ArmCalls as usize] as f64 / frames,
         c[N::Landed as usize] as f64 / frames / 1e6,
