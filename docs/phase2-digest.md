@@ -710,3 +710,83 @@ New `VICTORY_CENSUS` fields (`crates/victory-gpu/src/census.rs`, diagnostics onl
   both write in one batch loses the card's bytes (2.4's mixed page).
 - (c) Leave it open and add a tight census first (above) if the size matters to the choice.
 - The memory module's outward functions are unchanged by this session (2.5, 2.6).
+
+## 18. Session 2.5: resources and textures (2026-11-29)
+
+### Exit evidence (M)
+- **Harness** (`scripts/p2/selftest.sh <run> --only textures`, `crates/victory-proof/src/proofs/textures.rs`, synthetic
+  textures, real stack), run `s25-tex2` on build `lean-s25b` (2e5ce59): **PASS**, 0 driver lines.
+  - *A title-filled texture sampled:* RGBA8 256x256, 9 levels, 2 slices, the console's 4 KiB S layout, in
+    write-watched memory: made on first ask (`texture::at`), all 18 subresources uploaded at the next harvest, then
+    **sampled by a compute shader** (point sampling at texel centres, a distinct pattern per level and slice): 18 of 18
+    right. A harvest with nothing written uploads 0. A CPU write into level 0 of slice 1 uploads 2 subresources (it and
+    the neighbour sharing its first 64 KiB tile, 327,680 bytes), and all 18 sample right after.
+  - The same through a section view (view guards instead of write watching): uploaded, rewritten through the view,
+    uploaded again (1), sampled right both times.
+  - *A render target round trip:* made at its resource's creation with its clear value and state; two lists recorded
+    alike, stitched by the state model (none for the first, shader resource → target for the second); read back blue
+    (4,096 of 4,096). A bench preload read back (4,096 of 4,096); `card_texture_stats` right.
+  - Twin: a D32 depth texture with unordered access is made typeless depth without unordered access, with an R32
+    typeless colour twin with unordered access. Room: textures nothing holds are let go and stop being tracked
+    (14 tracked tiles → 1), a held one stays, one asked for again is made anew.
+- Spine regression, `s25-spine2` (same build): PASS, 0 driver lines, 37.5 MB / 1.29 ms over 228 harvests as in 2.4.
+- Native tests: `cargo test -p victory-gpu2` 87 pass (descriptions, spans, state model and stitch, tracked tiles).
+- **Texture card memory against the old core's on the same house run:** not measured (the plan allows a ledger entry
+  until 2.9). `texture_card_mb` is on the budget line (below for the house boot).
+- **House boot on the new core** (build `lean-s25d-new`: 5b8692c plus the run-only "app default core-new" commit, never
+  merged), two headless runs of 150 s, `20261129-233437-s25d-new-house1` and `20261129-233820-s25d-new-house2`: both ran
+  to the end at **29.8 and 29.1 fps** (4,351 and 4,254 frames by t 146 s), no PresentX wait over 2 s, `stuck_waits` 0,
+  `missing_calls` 0, every invariant 0, Xid 0. `texture_card_mb` 3,621.5 at the end of both (host copies of the
+  textures the card writes; lists draw nothing yet, so presents copy an undrawn back buffer). RSS max 7.4-7.5 GB, VRAM
+  max 5.4-5.5 GB. **Submit thread 1.28-1.31 ms a frame at the end (max 3.5-4.4 ms on a line), against 0.27-0.29 in 2.3
+  and the < 1 ms target.** Not tuned (mandate item 5). Not measured where it goes. The new work on that thread is the
+  present's copy of the scene texture (2.3 cleared to black) and the harvest asks; for speed check 1.
+
+### What was built (R)
+- `resource.rs`: heaps and resources moved here from the stand-in (committed, placed, at an address; the device slots
+  25-29, 38, 76, 108, 127, 133). Textures the card writes (render target, depth, unordered access) get their host copy
+  at creation; buffers ask the bind worker for their mirror tiles (`memory::bind_soon`). `describe` answers.
+  `resource::make` creates as the title's device would, for the harness and bench.
+- `texture/`: **one host texture per (title address, description)** (filler words left out), whoever asks (a resource,
+  or a view placed in memory: `texture::at` is what 2.6 calls when it makes a view; `of_resource` for lists). A filled
+  texture is made on first ask, and its memory from its first shown level is **tracked** by the spine. The harvest
+  hands the dirty runs of tracked tiles to the upload trigger, which re-detiles only the subresources in dirty tiles
+  into its own 128 MiB ring and records one copy list per harvest, sent before the batch. Upload lists hold their
+  textures until they land. Room: a fixed 7 GiB (ledger), idle filled textures nothing holds go after 10 s.
+  `desc.rs` (pure): host descriptions (stand-in target formats asked of the host once per format, typeless depth and
+  sRGB as the old core), twins, state legalisation, subresource spans. `state.rs` (pure): per-list entry and exit states
+  from the title's barriers and the stitch at submission (2.8 wires it in).
+- `memory/`: tracked tiles (harvest steps 1-3 look at bound *or* tracked tiles; only bound ones are copied); counted per
+  mirror tile, with a token per ask. `Card::bind_many`: many ranges in one `UpdateTileMappings` call per card heap,
+  from the bind worker.
+- `bench.rs`: `preload_texture`, `read_texture`, `card_texture_stats` work (own queue, run to completion).
+- `host.rs`: presents copy the scene's host texture when it has the swap chain's shape, else stay black (ledger).
+- Budget line: `texture_upload_mb` (per frame) and `texture_card_mb` (now) at the end.
+
+### Found and fixed (M; older than 2.5)
+- **Write watching past an allocation's end.** A region holds whole 64 KiB tiles, a title allocation need not. One
+  `GetWriteWatch` for a range that runs past the allocation fails, and the harvest then took the whole range dirty at
+  **every** harvest (first harness run `s25-tex1`: 18 subresources uploaded with nothing written). Each committed piece
+  is now asked alone (`memory/win.rs`). In the game this would have resent the tail tiles of every such buffer at every
+  batch once binds are live (2.8).
+- **The line slept through finished harvests.** An entry at its harvest gate does not poll, and nothing woke the
+  submit thread when the harvest finished: it waited for the next title call. The new core's house boot ran at one frame
+  in ~3 s with every 2.5 path switched off (`VICTORY_S25_OFF=textures,present`, run `s25c-off-both`), against 30 fps for
+  2.3's build on the same day (`s25c-s23-control`). 2.4 never booted the game on the new core. The harvest worker now wakes
+  the line (`memory::worker`).
+- `victory-hle` did not build with `core-new` alone (2.4's read-trap opener named the old core ungated).
+- Review by a fresh agent (before the second harness run): textures let go while an upload list was in flight,
+  tracked counts keyed by title tile but bits by mirror tile, the state model losing entries for "all subresources"
+  after one subresource, a race shrinking the tracked range, binds not forced after a heap failure, an oversized
+  subresource retried for ever, a bench index wrong for full mip chains, and three harness checks that could not fail.
+  All fixed before `s25-tex2`, except the line's `landed` waiting behind a detile (`UPLOADS` lock held while detiling),
+  left for the speed check.
+
+### Learned
+- Placed and committed textures the card writes: 3.6 GB of host textures at the house within ~85 s of boot on this
+  build (`texture_card_mb`, run `s25b-new-house2`), 1.4 GB of it in the first 2 s. The old core made them at first use
+  (1.7 GB of render-target textures at the house, section 7). 2.9's comparison should look at this first: making at
+  creation may cost card memory the old core never spent.
+- The host refuses render target / typed UAV for B5G5R5A1 (86) and B4G4R4A4 (115): the stand-ins are used (logged once).
+- `GetWriteWatch` and harness sizes: harness allocations of whole tiles hide range-end bugs. The texture proof uses odd sizes.
+- Bench and harness texture access run on a queue of their own (`texture::run`), never the game's line.
