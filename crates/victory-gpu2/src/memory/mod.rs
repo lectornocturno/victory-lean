@@ -77,7 +77,6 @@ pub mod scatter;
 pub mod trace;
 #[cfg(windows)]
 mod safe;
-#[cfg(windows)]
 mod upload;
 #[cfg(windows)]
 mod win;
@@ -1873,8 +1872,13 @@ pub fn must_read_back(address: u64, len: u64) -> bool {
     !s.dir.live_in(address, end).is_empty()
 }
 
+/// What upload memory is handed out in: [`allocate_upload`] takes whole ones.
+pub const UPLOAD_CHUNK: u64 = upload::CHUNK as u64;
+
 /// `AllocateUploadX` memory: `bytes` at `align`, outside title reservations
 /// and inside [4 GiB, 2^37) (translated shaders address 40 bits), mirrored.
+/// Whole chunks ([`UPLOAD_CHUNK`]), the caller's until it gives them back
+/// with [`free_upload`] (2.8c: never reused before; no wrap).
 pub fn allocate_upload(bytes: u64, align: u64) -> Option<u64> {
     #[cfg(windows)]
     {

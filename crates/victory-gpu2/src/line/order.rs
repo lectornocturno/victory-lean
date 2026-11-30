@@ -862,7 +862,7 @@ mod tests {
     }
 
     fn translated(pieces: Vec<Piece>) -> Arc<Recorded> {
-        let r = Recorded { list: 1, number: 1, kind: 0, words: Vec::new(), calls: 0, held: Default::default(), translated: OnceLock::new() };
+        let r = Recorded { list: 1, number: 1, kind: 0, words: Vec::new(), calls: 0, held: Default::default(), translated: OnceLock::new(), uploads: Default::default() };
         let _ = r.translated.set(Translated { pieces, ..Translated::default() });
         Arc::new(r)
     }

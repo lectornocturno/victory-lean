@@ -133,6 +133,10 @@ pub struct Recorded {
     pub held: record::Held,
     /// Filled once by a translation worker.
     pub translated: OnceLock<Translated>,
+    /// Its `AllocateUploadX` memory, given back when the recording goes:
+    /// after the list's next reset (or release) and the landing of every
+    /// batch that sent it (2.8c).
+    pub uploads: record::Uploads,
 }
 
 impl Recorded {
@@ -241,6 +245,7 @@ fn close(this: This) {
         calls: f.calls,
         held: std::mem::take(&mut f.held),
         translated: OnceLock::new(),
+        uploads: std::mem::take(&mut f.uploads),
     });
     f.closed = Some(recorded.clone());
     translate::translate(recorded);

@@ -1,25 +1,108 @@
 //! Upload arenas: memory for `AllocateUploadX` (lists' small uploads the
 //! title's shaders reach by address). Translated shaders address 40 bits,
-//! so it lives in [4 GiB, 2^37), in one write-watched arena that wraps (the
-//! old core's placement, 2.3's wrapping stand-in). The arena is a mirror
-//! region of its own, bound once: what the title writes there goes up with
-//! the harvest like any title memory, and shaders read it in the mirror.
+//! so it lives in [4 GiB, 2^37), in write-watched arenas. Each arena is a
+//! mirror region of its own, bound once: what the title writes there goes up
+//! with the harvest like any title memory, and shaders read it in the mirror.
+//!
+//! Session 2.8c (the card hang): the arena used to be one 64 MiB ring that
+//! wrapped over itself, on the belief that the title never gives upload
+//! memory back. It does: `AllocateUploadX` memory belongs to the recording
+//! (D3D12: until the list is reset), and a recording runs at every
+//! submission until then. A list recorded once and submitted every frame
+//! keeps its uploads for good, so the ring wrapped over memory still in use.
+//! Now memory is handed out in chunks and given back by its owner
+//! ([`crate::list`]'s recording, which the line and the landing hold until
+//! the card has finished every batch that sent it). Nothing is reused before
+//! that; when no chunk is free a new arena is made.
 
+#[cfg(windows)]
 use std::sync::Mutex;
 
-/// The arena: 64 MiB, wrapping. The title writes ~11 KB a frame here
-/// (digest section 7) and never gives any back, so a piece is reused only
-/// after thousands of frames, long after the card read it.
-const ARENA: usize = 64 << 20;
+/// What memory is handed out in.
+pub(crate) const CHUNK: usize = 16 << 10;
+/// An arena's size: the most one allocation can take.
+pub(crate) const ARENA: usize = 64 << 20;
+/// Arenas at most (4 GiB of upload memory): past it allocation fails (the
+/// caller counts it), it never reuses memory in use.
+const MAX_ARENAS: usize = 64;
+const PER_ARENA: usize = ARENA / CHUNK;
 
-struct Arena {
-    base: usize,
-    next: usize,
+/// Which chunks of which arenas are handed out (portable: the native tests
+/// run it with made-up bases).
+#[derive(Default)]
+pub(crate) struct Chunks {
+    /// Per arena its base and, per chunk, whether it is handed out.
+    arenas: Vec<(usize, Vec<bool>)>,
+    used: usize,
 }
 
-static ARENA_AT: Mutex<Option<Arena>> = Mutex::new(None);
+impl Chunks {
+    /// Adds an arena at `base` (`ARENA` bytes).
+    pub(crate) fn add(&mut self, base: usize) {
+        self.arenas.push((base, vec![false; PER_ARENA]));
+    }
+
+    pub(crate) fn arenas(&self) -> usize {
+        self.arenas.len()
+    }
+
+    pub(crate) fn used(&self) -> usize {
+        self.used
+    }
+
+    /// `n` free chunks side by side whose start is a multiple of `align`
+    /// (a power of two): its address, marked handed out.
+    pub(crate) fn take(&mut self, n: usize, align: usize) -> Option<usize> {
+        if n == 0 || n > PER_ARENA {
+            return None;
+        }
+        for (base, taken) in &mut self.arenas {
+            let mut i = 0;
+            while i + n <= PER_ARENA {
+                let at = *base + i * CHUNK;
+                if at % align != 0 {
+                    i += 1;
+                    continue;
+                }
+                match taken[i..i + n].iter().rposition(|&t| t) {
+                    Some(last) => i += last + 1,
+                    None => {
+                        taken[i..i + n].iter_mut().for_each(|t| *t = true);
+                        self.used += n;
+                        return Some(at);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Gives back the `n` chunks at `at` from [`Self::take`]. False (and
+    /// nothing changed) if they are not all handed out chunks of one arena.
+    pub(crate) fn give(&mut self, at: usize, n: usize) -> bool {
+        let Some((base, taken)) = self.arenas.iter_mut().find(|(b, _)| (*b..*b + ARENA).contains(&at)) else {
+            return false;
+        };
+        let i = (at - *base) / CHUNK;
+        if (at - *base) % CHUNK != 0 || i + n > PER_ARENA || !taken[i..i + n].iter().all(|&t| t) {
+            return false;
+        }
+        taken[i..i + n].iter_mut().for_each(|t| *t = false);
+        self.used -= n;
+        true
+    }
+}
+
+/// Chunks for `bytes`.
+pub(crate) fn chunks_for(bytes: u64) -> usize {
+    (bytes as usize).div_ceil(CHUNK)
+}
+
+#[cfg(windows)]
+static CHUNKS: Mutex<Chunks> = Mutex::new(Chunks { arenas: Vec::new(), used: 0 });
 
 /// Fresh, zeroed, write-watched memory in [4 GiB, 2^37).
+#[cfg(windows)]
 fn reserve(len: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
@@ -49,55 +132,119 @@ fn reserve(len: usize) -> Option<usize> {
     (at != 0).then_some(at)
 }
 
-/// `bytes` of upload memory at `align`: its address. The arena is made at
-/// the first call (a mirror region, bound if the card side is there; else
+/// A new arena: a mirror region, bound if the card side is there (else
 /// bound by [`bind_arena`] once it is).
+#[cfg(windows)]
+fn new_arena(chunks: &mut Chunks) -> bool {
+    if chunks.arenas() >= MAX_ARENAS {
+        return false;
+    }
+    let Some(base) = reserve(ARENA) else { return false };
+    let spine = super::spine();
+    if spine.dir.add(base as u64, ARENA as u64, super::directory::RegionKind::Watched).is_ok()
+        && let Some(c) = super::card::card()
+    {
+        c.bind(base as u64, ARENA as u64);
+    }
+    chunks.add(base);
+    crate::gauges::UPLOAD_ARENAS.set(chunks.arenas() as u64);
+    tracing::info!(bytes = ARENA, arenas = chunks.arenas(), "upload arena (lists' uploads, reached by address)");
+    true
+}
+
+/// `bytes` of upload memory at `align` (whole chunks): its address, until
+/// [`free`] gives it back.
+#[cfg(windows)]
 pub(crate) fn allocate(bytes: u64, align: u64) -> Option<u64> {
-    let align = align.max(16).next_power_of_two() as usize;
-    let bytes = bytes as usize;
-    if bytes == 0 || bytes > ARENA / 4 {
+    let align = (align.max(16).next_power_of_two() as usize).max(CHUNK);
+    if bytes == 0 || bytes as usize > ARENA / 4 || align > ARENA / 4 {
         return None;
     }
-    let mut arena = ARENA_AT.lock().unwrap_or_else(|e| e.into_inner());
-    if arena.is_none() {
-        let base = reserve(ARENA)?;
-        let spine = super::spine();
-        if spine.dir.add(base as u64, ARENA as u64, super::directory::RegionKind::Watched).is_ok()
-            && let Some(c) = super::card::card()
-        {
-            c.bind(base as u64, ARENA as u64);
+    let n = chunks_for(bytes);
+    let mut chunks = CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+    let at = match chunks.take(n, align) {
+        Some(at) => at,
+        None => {
+            if !new_arena(&mut chunks) {
+                return None;
+            }
+            chunks.take(n, align)?
         }
-        tracing::info!(bytes = ARENA, "upload arena (lists' uploads, reached by address)");
-        *arena = Some(Arena { base, next: 0 });
-    }
-    let a = arena.as_mut().expect("made above");
-    let mut at = (a.base + a.next).next_multiple_of(align);
-    if at + bytes > a.base + ARENA {
-        at = a.base;
-        crate::gauges::UPLOAD_WRAPS.add(1);
-        tracing::warn!(frame = crate::frame::current(), wraps = crate::gauges::UPLOAD_WRAPS.get(), "upload arena wrapped");
-    }
-    {
-        use crate::gauges::*;
-        UPLOAD_CALLS.add(1);
-        UPLOAD_BYTES.add(bytes as u64);
-        UPLOAD_PAD.add((at - (a.base + a.next).min(at)) as u64);
-        UPLOAD_MAX_ALIGN.max(align as u64);
-        UPLOAD_MAX_BYTES.max(bytes as u64);
-    }
-    a.next = at + bytes - a.base;
-    crate::gauges::UPLOAD_NEXT.set(a.next as u64);
+    };
+    crate::gauges::UPLOAD_CHUNKS.set(chunks.used() as u64);
+    crate::gauges::UPLOAD_CHUNKS_PEAK.max(chunks.used() as u64);
     Some(at as u64)
 }
 
-/// The card side was made after the arena: the arena is bound now.
+/// The card side was made after the arenas: they are bound now.
+#[cfg(windows)]
 pub(crate) fn bind_arena() {
-    if let (Some(a), Some(c)) = (ARENA_AT.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), super::card::card()) {
-        c.bind(a.base as u64, ARENA as u64);
+    let chunks = CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = super::card::card() {
+        for (base, _) in &chunks.arenas {
+            c.bind(*base as u64, ARENA as u64);
+        }
     }
 }
 
-/// Upload memory is never given back (the arena wraps): nothing to do.
+/// Gives back `bytes` at `at` from [`allocate`]. Its owner calls it once the
+/// card has finished with it.
+#[cfg(windows)]
 pub(crate) fn free(at: u64, bytes: u64) {
-    let _ = (at, bytes);
+    let mut chunks = CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+    if !chunks.give(at as usize, chunks_for(bytes)) {
+        crate::gauges::UPLOAD_BAD_FREES.add(1);
+        tracing::error!(at, bytes, "upload memory given back that was not handed out (ignored)");
+        return;
+    }
+    crate::gauges::UPLOAD_CHUNKS.set(chunks.used() as u64);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const B: usize = 1 << 32;
+
+    #[test]
+    fn chunks_are_taken_side_by_side_and_given_back() {
+        let mut c = Chunks::default();
+        assert_eq!(c.take(1, CHUNK), None, "no arena");
+        c.add(B);
+        let a = c.take(1, CHUNK).unwrap();
+        let b = c.take(3, CHUNK).unwrap();
+        assert_eq!((a, b), (B, B + CHUNK));
+        assert_eq!(c.used(), 4);
+        assert!(c.give(a, 1));
+        assert!(!c.give(a, 1), "twice");
+        assert!(!c.give(b, 4), "more than was taken");
+        // A hole of one chunk does not hold two.
+        assert_eq!(c.take(2, CHUNK), Some(B + 4 * CHUNK));
+        assert_eq!(c.take(1, CHUNK), Some(B), "the hole is reused");
+    }
+
+    #[test]
+    fn nothing_handed_out_is_handed_out_again() {
+        let mut c = Chunks::default();
+        c.add(B);
+        let mut got = Vec::new();
+        while let Some(at) = c.take(1, CHUNK) {
+            got.push(at);
+        }
+        assert_eq!(got.len(), PER_ARENA);
+        assert_eq!(c.take(1, CHUNK), None, "full: refused, never wrapped");
+        c.add(B + ARENA);
+        assert_eq!(c.take(1, CHUNK), Some(B + ARENA));
+    }
+
+    #[test]
+    fn alignment_is_kept() {
+        let mut c = Chunks::default();
+        c.add(B);
+        c.take(1, CHUNK).unwrap();
+        let at = c.take(1, 1 << 20).unwrap();
+        assert_eq!(at % (1 << 20), 0);
+        assert!(at > B);
+        assert_eq!(c.take(PER_ARENA + 1, CHUNK), None);
+    }
 }

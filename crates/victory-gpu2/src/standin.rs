@@ -6,7 +6,6 @@
 //! | Here | Owner who replaces it |
 //! |---|---|
 //! | page pools registered, nothing more | 2.4 (`memory`) |
-//! | upload memory from one wrapping arena | 2.4 (`memory::allocate_upload`) |
 //!
 //! Each owner's `fill_device` runs after this one's ([`fill_device`] is
 //! chained first in `device::FUNCTIONS`), so a slot an owner writes wins
@@ -14,7 +13,7 @@
 //! stand-in and its ledger row.
 //!
 //! (Resources and heaps were here until session 2.5 moved them to
-//! `resource`; descriptors went to `descriptor` in 2.6, pipelines to `pipeline` in 2.7.) The stand-ins are forked from the old core
+//! `resource`; the upload arena went in 2.8c (`list::record::Uploads`); descriptors went to `descriptor` in 2.6, pipelines to `pipeline` in 2.7.) The stand-ins are forked from the old core
 //! with everything that touches the host cut
 //! away: what the title reads back (addresses, sizes, descriptions, slot
 //! bytes it copies) stays as the old core gives it.
@@ -59,54 +58,5 @@ extern "system" fn unregister_page_pool(_: This, handle: usize) -> HRESULT {
             S_OK
         }
         _ => E_INVALIDARG,
-    }
-}
-
-// ---------------------------------------------------------------- upload memory
-
-/// Bytes of the arena `AllocateUploadX` hands out of.
-const UPLOAD_ARENA: usize = 64 << 20;
-
-/// `AllocateUploadX`: `bytes` at `align` from one arena that wraps. The title
-/// writes ~11 KB a frame here (digest section 7), so the arena wraps after
-/// thousands of frames; lists execute nothing yet, so nothing reads it.
-pub(crate) fn upload(bytes: u64, align: u64) -> *mut u8 {
-    struct Arena {
-        base: usize,
-        next: usize,
-    }
-    // SAFETY: the base is only an address.
-    unsafe impl Send for Arena {}
-    static ARENA: Mutex<Option<Arena>> = Mutex::new(None);
-    let align = align.max(16).next_power_of_two() as usize;
-    let bytes = bytes as usize;
-    if bytes == 0 || bytes > UPLOAD_ARENA / 4 {
-        return std::ptr::null_mut();
-    }
-    let mut arena = ARENA.lock().unwrap_or_else(|e| e.into_inner());
-    let a = arena.get_or_insert_with(|| {
-        // Never freed: upload memory lives for the process.
-        let memory = Box::leak(vec![0u8; UPLOAD_ARENA + 65536].into_boxed_slice());
-        Arena { base: (memory.as_mut_ptr() as usize).next_multiple_of(65536), next: 0 }
-    });
-    let mut at = (a.base + a.next).next_multiple_of(align);
-    if at + bytes > a.base + UPLOAD_ARENA {
-        at = a.base;
-    }
-    a.next = at + bytes - a.base;
-    at as *mut u8
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-
-    #[test]
-    fn uploads_are_aligned_and_wrap() {
-        let a = upload(100, 256) as usize;
-        let b = upload(100, 256) as usize;
-        assert!(a.is_multiple_of(256) && b.is_multiple_of(256) && b > a);
-        assert!(upload(0, 16).is_null());
     }
 }

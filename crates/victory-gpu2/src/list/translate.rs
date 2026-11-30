@@ -302,7 +302,7 @@ mod tests {
     use super::*;
 
     fn recorded(f: Front) -> Recorded {
-        Recorded { list: 0, number: 1, kind: 0, words: f.words, calls: f.calls, held: Default::default(), translated: Default::default() }
+        Recorded { list: 0, number: 1, kind: 0, words: f.words, calls: f.calls, held: Default::default(), translated: Default::default(), uploads: Default::default() }
     }
 
     /// A sink that names one readback entry per piece and counts calls.

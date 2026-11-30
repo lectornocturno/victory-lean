@@ -32,6 +32,58 @@ pub(crate) struct Front {
     /// release a pipeline once its list is recorded): `RESET` and
     /// `SET_PIPELINE` name theirs by index here (2.8).
     pub(super) held: Held,
+    /// `AllocateUploadX` memory of the open recording: moved into the
+    /// recording at close (2.8c).
+    pub(super) uploads: Uploads,
+}
+
+/// Upload memory a recording owns (`AllocateUploadX`, D3D12: the list's
+/// until it is reset): runs of whole chunks from `memory::allocate_upload`,
+/// handed out in order. Given back when dropped, which for a closed
+/// recording is when the list was reset or released AND every batch that
+/// sent it has landed (the line and the landing hold the recording until
+/// then): the card has finished with it. 2.8c: one wrapping arena wrote
+/// over the uploads of lists recorded once and submitted every frame.
+#[derive(Debug, Default)]
+pub struct Uploads {
+    /// The runs: address, bytes.
+    runs: Vec<(u64, u64)>,
+    /// Where the next allocation may go in the last run, and its end.
+    at: u64,
+    end: u64,
+}
+
+impl Uploads {
+    /// `bytes` at `align`: its address (None: no upload memory).
+    pub(crate) fn allocate(&mut self, bytes: u64, align: u64) -> Option<u64> {
+        let align = align.max(16).checked_next_power_of_two()?;
+        if bytes == 0 {
+            return None;
+        }
+        let at = self.at.checked_next_multiple_of(align)?;
+        if self.end != 0 && at.checked_add(bytes)? <= self.end {
+            self.at = at + bytes;
+            return Some(at);
+        }
+        let len = bytes.checked_next_multiple_of(crate::memory::UPLOAD_CHUNK)?;
+        let run = crate::memory::allocate_upload(len, align)?;
+        self.runs.push((run, len));
+        (self.at, self.end) = (run + bytes, run + len);
+        Some(run)
+    }
+
+    /// Bytes held.
+    pub fn bytes(&self) -> u64 {
+        self.runs.iter().map(|r| r.1).sum()
+    }
+}
+
+impl Drop for Uploads {
+    fn drop(&mut self) {
+        for &(at, len) in &self.runs {
+            crate::memory::free_upload(at, len);
+        }
+    }
 }
 
 /// Pipelines a recording holds, by the index its words give
@@ -79,6 +131,8 @@ impl Front {
         self.number += 1;
         self.closed = None;
         self.held = Held::default();
+        // Uploads of a recording reset before it was closed: never sent.
+        self.uploads = Uploads::default();
         let held = self.held.hold(pipeline);
         self.put(op::RESET, &[pipeline as u64, held]);
     }
@@ -462,12 +516,24 @@ pub(super) extern "system" fn allocate_upload(this: This, size: u64, alignment: 
     if this.is_null() || !front(this).open {
         return std::ptr::null_mut();
     }
-    let at = crate::memory::allocate_upload(size, alignment)
-        .map(|a| a as *mut u8)
-        .unwrap_or_else(|| {
-            crate::gauges::UPLOAD_STANDIN.add(1);
-            crate::standin::upload(size, alignment)
-        });
+    {
+        use crate::gauges::*;
+        UPLOAD_CALLS.add(1);
+        UPLOAD_BYTES.add(size);
+        UPLOAD_MAX_ALIGN.max(alignment);
+        UPLOAD_MAX_BYTES.max(size);
+    }
+    let Some(at) = front(this).uploads.allocate(size, alignment) else {
+        // No upload memory (an allocation over 16 MiB, or 4 GiB in use):
+        // null, as D3D12 fails, never memory something else still uses.
+        crate::gauges::UPLOAD_FAILED.add(1);
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            tracing::error!(size, alignment, "AllocateUploadX: no upload memory, null returned (first 8 said, all counted)");
+        }
+        return std::ptr::null_mut();
+    };
+    let at = at as *mut u8;
     if !at.is_null() {
         front(this).put(op::UPLOAD, &[at as u64, size]);
     }

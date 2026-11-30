@@ -230,6 +230,7 @@ impl Directory {
         } else {
             if c.regions as usize >= MAX_REGIONS || c.cursor + len > self.capacity {
                 c.refused += 1;
+                crate::gauges::MIRROR_REFUSED.add(1);
                 return Err(AddError::Full);
             }
             let id = c.regions;
@@ -237,6 +238,7 @@ impl Directory {
             self.regions[id as usize].store(region, Ordering::Release);
             c.regions += 1;
             c.cursor += len;
+            crate::gauges::MIRROR_REGIONS.set(u64::from(c.regions));
             // A dormant region inside this range will not come back.
             let gone: Vec<(u64, u64)> = c.dormant.range((start, 0)..(end, 0)).map(|(k, _)| *k).collect();
             for k in gone {
