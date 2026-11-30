@@ -177,5 +177,7 @@ mod tests {
 /// before the title runs.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn register_read_trap() {
+    // (The old core's trap; a new-core build has none and keeps the loader's default.)
+    #[cfg(feature = "core-old")]
     victory_loader::set_trap_opener(victory_gpu::readtrap_open);
 }

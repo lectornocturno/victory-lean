@@ -13,6 +13,10 @@ Labels: **M** measured, **I** inferred, **R** read from code. All sections FINAL
   card-resident copies kept up to date by dirty page, made off the serial thread (V2 section 3).
 - **No translator efficiency project** (study B). The card-side work is residency and the narrower split (V2 section 5.3).
 - Resolution is a small margin, not a fallback (study A).
+- **Constants: off-spec CBVs, conditional on the stack** (after T2, section 16). Constant buffer views at the title's
+  16-byte offsets (size rounded up to 256), and root CBVs at its addresses, where a probe at device creation reads
+  them right on the running vkd3d-proton and driver; T2's raw views otherwise, with a warning
+  (`crates/victory-gpu2/src/constants.rs`).
 
 ## 1. Gate 0: the ceilings
 Report: `/mnt/M.2/gta6/victory-lean/p0/GATE0-REPORT.md`; addendum `GATE0-ADDENDUM.md` (translator costs).
@@ -622,3 +626,10 @@ the measured sets, and they change `ab5455fc`/`191ecaed`, the two shaders that c
 - **For the PM:** T2 as built costs 1.7 ms of the 3 ms card allowance on capture C and does not hold the picture. The
   held fallback (off-spec 16-byte CBVs, 2.1 M) avoids both but rests on vkd3d-proton and the driver. A next T2 step, if
   wanted, is to find why dword and row raw reads differ (a 2.1 harness case with these access shapes) before anything else.
+- **PM decision (2026-11-29, after this section): off-spec CBVs, conditional on vkd3d-proton and the driver.** In
+  (`victory-gpu2` `constants`): at host device creation a probe makes a CBV at +16 bytes in a table and a root CBV at +16,
+  reads rows 0 and 15 of each with a compute shader, and compares; it logs the adapter, the driver version DXGI reports
+  and the `d3d12.dll` loaded. Pass: off-spec CBVs, the translator as before (`set_raw_constants(false)`), root CBVs kept
+  (`root_layout` takes them). Fail, or `VICTORY_CONSTANTS=raw`: T2's raw views, with a warning. For 2.6: views at the
+  title address, size `constants::view_size` (up to 256). For 2.8: root CBVs bound at the title address. What it costs:
+  reads past the title's size up to the next 256 bytes see memory there, where the console reads 0 (I: none known).

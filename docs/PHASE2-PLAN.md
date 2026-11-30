@@ -68,6 +68,8 @@ Decided now (from the code review); items marked **[proof]** are settled by sess
   views at 16-byte offsets read correctly although D3D12 forbids them (2.1, M). That would make T2 unnecessary, but
   it can break silently with a driver or vkd3d-proton update. Held in reserve, used only if T2 costs card time and the
   PM agrees. (2) Parallel fills at the gate.
+  **Decided (PM, 2026-11-29, after T2 cost 1.7 ms and changed capture C's picture): off-spec CBVs where a probe at
+  device creation shows the running stack reads them right; T2's raw views otherwise** (digest sections 0 and 16).
 - **Textures:** state follows the title's own barriers plus a stitch at submission; uploads are triggered by dirty
   pages of live texture memory, not by draws walking tables. Card memory used by textures must not exceed the old
   core's on the same run.
