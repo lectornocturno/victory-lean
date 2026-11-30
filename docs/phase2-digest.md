@@ -437,3 +437,52 @@ Files: `/mnt/M.2/gta6/victory-lean/t1/m2/` (knob patch, variants), replays `t1/o
 - **What is left (M):** the approximate per-wave form (the split off) runs the two costliest at 0.19 / 0.10 ms, so
   ~0.45 ms more sits in the same two programs: the skips the selective form still has to leave out, and the code
   every lane then walks. The 1024-thread pair's exchange barriers are worth ~0.1 ms at most.
+
+## 13. Session 2.3: line, landing, present (2026-11-29)
+
+### Exit evidence (M)
+- Build `lean-s23-d` (branch head e2d2a81 plus the run-only "app default core-new" commit, never merged), headless house,
+  two runs: `20261129-214120-s23-d-house1`, `20261129-214358-s23-d-house2`. Both ran their 150 s to the end and
+  presented the whole time (title frame 4096 at about 138 s; budget line 30 frames a second from t 3 s on). Black
+  pictures, as lists execute nothing yet. Device loss none, Xid 0.
+- **No stuck wait:** `stuck_waits 0` on every budget line, and no stall-watch line (title events on fences, title
+  blocking waits, `PresentX` waits, line entries at their gates, the submit thread in a host call, hard-polled fences).
+- **Submit thread 0.27-0.29 ms a frame** (target < 1 ms). The other budgets read 0. All invariants read 0, including
+  `sync_points` and `submit_other_ms`. `missing_calls 0`: the title calls no method the new core lacks through 150 s
+  of house boot (the old core's two refused pipeline slots, 0x1c8 and 0x218, are refused here too).
+- Process: RSS max 7.5 GB, VRAM max 1.35 GB, CPU 2.8-2.9 cores (digest of both runs).
+- Old core: not touched by this session (only `crates/victory-gpu2` and docs changed), and it builds. Its bench was not rerun.
+
+### What was built (R)
+- **Line** (`N/line/order.rs`): one line of entries per title queue (submission, fence wait, signal, present). One
+  submit thread sends the first entry of each queue, in the order of the title's calls. Gates are met **by order**:
+  a fence or value gate also counts as met when something already sent will set it on landing, because the one host
+  queue runs in order. A signal with nothing of its queue on the card lands at once. Everything taken in one pass goes
+  out under one host fence signal. Presents bound the line: a `PresentX` returns once the present before it is sent.
+- **Landing** (`N/line/landing.rs`): host fence order, then values, timestamps, query results and fence sets as CPU
+  stores. A store into a fence's value sets that fence's events.
+- **Lists**: recorders only (`N/list/record.rs`, the old core's `thin` word stream forked, plus copies of enhanced
+  barrier groups, root signatures and queries). Recordings stay with the list until reset, so the resubmitted list runs
+  every time. The 2.3 translation (`N/list/skeleton.rs`, two workers) only cuts at value waits and lists landing.
+  2.8 replaces it.
+- **Host** (`N/host.rs`): device, one queue, fence, swap chain at the reported display size (2560x1440), and black
+  presents. The copy and compose paths (`N/compose.rs` forked) wait for 2.5's `texture::presentable`.
+- **Stand-ins** (`N/standin.rs`, all ledgered): resources, heaps, descriptor heaps, views, pipelines, page pools and an
+  upload arena. They let the title boot, and each owner's `fill_device` overrides them. The pure size code
+  (`N/resource/sizes.rs`: footprints, allocation info, the console texture layouts) is forked for real. It is 2.5's
+  from here.
+
+### Learned
+- **Query results exist on this title** (the plan said they do not): the census counts 36 Begin/EndQuery and 4
+  `ResolveQueryData` in two frames. The old core writes plausible values, and so does landing now.
+- **The title makes six queues** (four `CreateCommandQueueX`, two `CreateCommandQueue`), not five. The line takes any
+  number.
+- **Nothing on the present path may send the title's window a message.** The first four runs stalled at frame 32 and
+  were then killed by a title watchdog. The cause was a caption update (`SetWindowTextW`) on the title's window, whose
+  thread was waiting in `PresentX` for the submit thread. The stall watch found it.
+- **The title's watchdog** (`victory-image+0x2215c35`, a deliberate null write) fires when a title thread holds a
+  guarded scope too long. It is not ours alone: the old core trips it at boot in 4 of the last 52 house runs (3-16 s
+  in). A run that ends there with exit 5 is a stall, and the stall watch's lines say where.
+- Builds through the runner needed `TMPDIR` set (`env -u TMP -u TEMP TMPDIR=/mnt/M.2/gta6/victory-lean/s23/tmp`):
+  with all three empty in its shell, `blake3`'s assembly step failed (cc1as could not read its intermediate).
+- gamelab's digest does not parse the budget line yet (ledger, "outside the new core"). Read it from run.out.
