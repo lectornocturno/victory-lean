@@ -285,12 +285,14 @@ pub(crate) fn install() {
             // (A thread of ours holding the card or the physical lock cannot
             // ask: it falls through to what it did before.)
             if !spine.held_by_this_thread() {
-                if super::harvest::SEALED.load(std::sync::atomic::Ordering::Acquire) != 0 && spine.sealed_at(at as u64).is_some() {
+                if super::harvest::SEALED.load(std::sync::atomic::Ordering::Acquire) != 0
+                    && let Some(tile) = spine.sealed_tile_for(at as u64)
+                {
                     if let Some(exit) = ours {
                         super::instr::add(super::instr::N::SealedOurs, 1);
                         return fail(exit);
                     }
-                    if super::fetch(at as u64 / super::TILE * super::TILE, super::FetchWhy::Fault) {
+                    if super::fetch(tile, super::FetchWhy::Fault) {
                         return EXCEPTION_CONTINUE_EXECUTION;
                     }
                     return pass();

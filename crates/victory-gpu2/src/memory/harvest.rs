@@ -1216,7 +1216,7 @@ impl Spine {
     }
 
     /// Whether the harvest looks at title tile `tile`: bound or tracked.
-    fn watched(&self, tile: u64) -> bool {
+    pub(crate) fn watched(&self, tile: u64) -> bool {
         self.dir.mirror_of(tile).is_some_and(|m| self.dir.is_watched(m / TILE))
     }
 
@@ -2017,6 +2017,8 @@ struct CardTile {
     /// The newest harvest sent before its last fetch (0: never fetched):
     /// landings of older harvests' readbacks skip it.
     fetched: u64,
+    /// The harvest of its last seal attempt (0: none; [`seal`]).
+    tried: u32,
 }
 
 /// Per 4 KiB part of a card tile, the harvest (the spine's count of them,

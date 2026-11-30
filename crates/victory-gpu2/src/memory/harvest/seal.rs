@@ -48,6 +48,9 @@ pub(crate) enum Label {
     Listed,
 }
 
+/// Harvests before a tile that could not be sealed is asked again.
+const RETRY: u32 = 32;
+
 /// Sealed card tiles now (the memory line).
 pub(crate) static SEALED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -120,6 +123,13 @@ impl Spine {
     /// physical lock after it, the landing's order). Whether it is sealed.
     fn try_seal(&self, tile: u64, ct: &mut CardTile, os: &mut impl Os, listed: &dyn Fn(u64) -> bool, seq: u32) -> bool {
         use instr::{N, add};
+        // A tile that could not be sealed is asked again a frame or so
+        // later, not at every harvest (2.8d run m1-seal1: 80k tries a second,
+        // nearly all aliases).
+        if ct.tried != 0 && seq.wrapping_sub(ct.tried) < RETRY {
+            return false;
+        }
+        ct.tried = seq.max(1);
         add(N::SealTries, 1);
         if listed(tile) {
             ct.label = Label::Listed;
@@ -153,8 +163,8 @@ impl Spine {
         };
         let mut p = self.physical_at(At::Seal);
         if let Some(page) = p.page_at(tile as usize) {
-            match p.seal(page, os) {
-                Ok(_) => {}
+            match p.seal(page, tile as usize, os, |a| self.watched(a as u64)) {
+                Ok(n) => add(N::SealedAliased, u64::from(n > 1)),
                 Err(super::super::physical::NoSeal::Alias) => {
                     add(N::SealAlias, 1);
                     return undo();
@@ -209,6 +219,16 @@ impl Spine {
         let slot = if self.compares() { ct.place.live() } else { None };
         drop(c);
         Some((self.dir.mirror_of(tile)?, slot))
+    }
+
+    /// The sealed card tile a fault at `at` belongs to: the tile at `at`,
+    /// or the card tile of a sealed view page `at` also shows.
+    pub(crate) fn sealed_tile_for(&self, at: u64) -> Option<u64> {
+        if self.sealed_at(at).is_some() {
+            return Some(at / TILE * TILE);
+        }
+        let t = self.physical_at(At::Fetch).sealed_tile_at(at as usize)? as u64;
+        self.sealed_at(t).map(|_| t)
     }
 
     /// Sealed tiles of `[at, at + len)` (title tile addresses).

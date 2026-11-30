@@ -340,8 +340,11 @@ pub(crate) enum N {
     FetchNs,
     FetchFailed,
     SealedOurs,
+    /// Of `sealed`: view pages shown at other addresses too (no mirror tile
+    /// there), sealed at all of them.
+    SealedAliased,
 }
-const COUNT: usize = N::SealedOurs as usize + 1;
+const COUNT: usize = N::SealedAliased as usize + 1;
 
 const NAMES: [&str; COUNT] = [
     "asks",
@@ -434,6 +437,7 @@ const NAMES: [&str; COUNT] = [
     "fetch_ns",
     "fetch_failed",
     "sealed_ours",
+    "sealed_aliased",
 ];
 
 /// Adds what a harvest's readback ranges cover to the line's counters.

@@ -63,7 +63,7 @@ pub(crate) struct Physical {
     kernel: Vec<(usize, usize)>,
     /// Pages sealed (2.8d): a card-only tile's page, no-access at its one
     /// address. Never guarded or dirty at the same time.
-    sealed: HashSet<Page>,
+    sealed: HashMap<Page, usize>,
     /// Sealed pages that lost their address without a fetch (must stay 0).
     pub sealed_lost: u64,
     /// Write faults taken, pages guarded, pages too widely shown.
@@ -96,7 +96,7 @@ impl Physical {
         self.views.insert(at, (len, section, offset));
         for k in (0..len).step_by(TILE as usize) {
             let page = (section, offset + k as u64);
-            if self.sealed.remove(&page) {
+            if self.sealed.remove(&page).is_some() {
                 // (`title_memory_view` fetches a sealed page before it is shown again.)
                 self.sealed_lost += 1;
             }
@@ -134,7 +134,7 @@ impl Physical {
                         self.shown.remove(&page);
                         self.guarded.remove(&page);
                         self.dirty.remove(&page);
-                        if self.sealed.remove(&page) {
+                        if self.sealed.remove(&page).is_some() {
                             self.sealed_lost += 1;
                         }
                     }
@@ -233,7 +233,7 @@ impl Physical {
         let dirty: Vec<Page> = self.dirty.drain().collect();
         let mut again = Vec::new();
         for page in dirty {
-            if self.sealed.contains(&page) {
+            if self.sealed.contains_key(&page) {
                 // Sealed: the mirror holds everything there, and the page
                 // stays no-access (a mark from a bind or a forced range).
                 self.sealed_skipped += 1;
@@ -287,57 +287,74 @@ impl Physical {
         }
     }
 
-    /// Seals `page` (2.8d): shown at one address only, guarded and clean,
-    /// not the kernel's: it becomes no-access there.
-    pub fn seal(&mut self, page: Page, os: &mut impl Protect) -> Result<usize, NoSeal> {
-        let addrs = self.aliases(page);
-        if addrs.len() != 1 {
+    /// Seals `page` (2.8d) for its card tile at `tile`: of the addresses
+    /// that show it, `tile` is the only one `mirrored` says is a mirror tile
+    /// (other addresses are the title's alone: no card result has to reach
+    /// them through title memory), it is guarded and clean, and not the
+    /// kernel's. Every address that shows it becomes no-access. Returns how
+    /// many addresses show it.
+    pub fn seal(&mut self, page: Page, tile: usize, os: &mut impl Protect, mirrored: impl Fn(usize) -> bool) -> Result<usize, NoSeal> {
+        let addrs: Vec<usize> = self.aliases(page).to_vec();
+        if addrs.len() > MANY || addrs.iter().any(|&a| a != tile && mirrored(a)) || !addrs.contains(&tile) {
             return Err(NoSeal::Alias);
         }
-        let at = addrs[0];
-        if !self.guarded.contains(&page) || self.dirty.contains(&page) || self.kernel.iter().any(|&(k0, k1)| k0 < at + TILE as usize && at < k1) {
+        if !self.guarded.contains(&page)
+            || self.dirty.contains(&page)
+            || addrs.iter().any(|&at| self.kernel.iter().any(|&(k0, k1)| k0 < at + TILE as usize && at < k1))
+        {
             return Err(NoSeal::Busy);
         }
-        if !os.noaccess(at, TILE as usize) {
-            // (Still read-only: the guard stands.)
-            os.protect(at, TILE as usize, true);
+        let mut all = true;
+        for &a in &addrs {
+            all &= os.noaccess(a, TILE as usize);
+        }
+        if !all {
+            // (Read-only again everywhere: the guard stands.)
+            for &a in &addrs {
+                os.protect(a, TILE as usize, true);
+            }
             return Err(NoSeal::Failed);
         }
         self.guarded.remove(&page);
-        self.sealed.insert(page);
-        Ok(at)
+        self.sealed.insert(page, tile);
+        Ok(addrs.len())
     }
 
-    /// Opens a sealed page for the fetch's store (read-write at its
-    /// address); [`Self::fetched`] guards it again. None: not sealed.
+    /// The card tile of the sealed page shown at `at`, if it is one (the
+    /// fault handler: `at` may be any address that shows it).
+    pub fn sealed_tile_at(&self, at: usize) -> Option<usize> {
+        let page = self.page_at(at / TILE as usize * TILE as usize)?;
+        self.sealed.get(&page).copied()
+    }
+
+    /// Opens a sealed page for the fetch's store (read-write at every
+    /// address that shows it); [`Self::fetched`] leaves it dirty. None: not
+    /// sealed.
     pub fn unseal_open(&mut self, page: Page, os: &mut impl Protect) -> Option<usize> {
-        if !self.sealed.contains(&page) {
-            return None;
+        let tile = *self.sealed.get(&page)?;
+        let mut all = true;
+        for &a in self.aliases(page) {
+            all &= os.protect(a, TILE as usize, false);
         }
-        let at = *self.aliases(page).first()?;
-        os.protect(at, TILE as usize, false).then_some(at)
+        all.then_some(tile)
     }
 
     /// The fetch stored a sealed page's bytes: it stays open and is dirty,
     /// so the next harvest guards it again and sends whatever a title store
     /// made while it was open changed (the fetch's own bytes are "last sent").
     pub fn fetched(&mut self, page: Page) {
-        if self.sealed.remove(&page) {
+        if self.sealed.remove(&page).is_some() {
             self.dirty.insert(page);
         }
     }
 
     /// The address of sealed page `(section, offset)`, if it is one.
     pub fn page_at_section(&self, section: usize, offset: u64) -> Option<usize> {
-        let page = (section, offset / TILE * TILE);
-        if !self.sealed.contains(&page) {
-            return None;
-        }
-        self.aliases(page).first().copied()
+        self.sealed.get(&(section, offset / TILE * TILE)).copied()
     }
 
     pub fn is_sealed(&self, page: Page) -> bool {
-        self.sealed.contains(&page)
+        self.sealed.contains_key(&page)
     }
 
     /// Sealed pages now.
@@ -488,10 +505,19 @@ mod tests {
         p.view(0x100_0000, T, 1, 0);
         p.view(0x200_0000, T, 2, 0);
         p.view(0x300_0000, T, 2, 0);
-        assert_eq!(p.seal((1, 0), &mut os), Err(NoSeal::Busy), "dirty: never harvested");
+        let all = |_| true;
+        assert_eq!(p.seal((1, 0), 0x100_0000, &mut os, all), Err(NoSeal::Busy), "dirty: never harvested");
         p.take_dirty(&mut os, |_| true);
-        assert_eq!(p.seal((2, 0), &mut os), Err(NoSeal::Alias));
-        assert_eq!(p.seal((1, 0), &mut os), Ok(0x100_0000));
+        assert_eq!(p.seal((2, 0), 0x200_0000, &mut os, all), Err(NoSeal::Alias), "two mirror tiles show it");
+        // Shown at two addresses, one of them a mirror tile: sealed at both.
+        assert_eq!(p.seal((2, 0), 0x200_0000, &mut os, |a| a == 0x200_0000), Ok(2));
+        assert!(os.noaccess.contains(&0x200_0000) && os.noaccess.contains(&0x300_0000));
+        assert_eq!(p.sealed_tile_at(0x300_0000 + 5), Some(0x200_0000), "a fault at the other address finds the card tile");
+        assert_eq!(p.unseal_open((2, 0), &mut os), Some(0x200_0000));
+        assert!(!os.noaccess.contains(&0x300_0000), "opened at every address");
+        p.fetched((2, 0));
+        assert_eq!(p.take_dirty(&mut os, |_| true).len(), 1, "fetched: dirty, guarded again by the harvest");
+        assert_eq!(p.seal((1, 0), 0x100_0000, &mut os, all), Ok(1));
         assert!(os.noaccess.contains(&0x100_0000) && p.is_sealed((1, 0)) && !p.is_guarded((1, 0)));
         // A bind marks it dirty: the harvest leaves it sealed and no-access.
         p.all_dirty(0x100_0000, T);
@@ -505,7 +531,7 @@ mod tests {
         assert_eq!(p.dirty_count(), 1, "open and dirty: the next harvest guards it");
         // Sealed again, then unmapped without a fetch: counted as lost.
         p.take_dirty(&mut os, |_| true);
-        assert_eq!(p.seal((1, 0), &mut os), Ok(0x100_0000));
+        assert_eq!(p.seal((1, 0), 0x100_0000, &mut os, all), Ok(1));
         p.unmapping(0x100_0000, T);
         assert_eq!((p.sealed_lost, p.sealed_count()), (1, 0));
     }
