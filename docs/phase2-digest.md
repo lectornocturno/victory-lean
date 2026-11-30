@@ -1122,6 +1122,11 @@ half was run (below), and the new core's budget figures before the stall are rep
 - The new core had no frame capture: `VICTORY_CAPTURE` (diagnostics builds) now saves presents through the present
   hook. Every present then waits for the card, so it is for picture runs only.
 - `tbench.sh` takes `TPLAY_STATE`, like `tplay.sh`.
+- gamelab sets `VICTORY_CAPTURE` for every diag run, so on the new core every diag run's presents wait for the card
+  (frame p50 47 ms, submit 17.5 ms in `s28m-new-house1`): take speed figures from release builds only.
+- Gap joining broke the spine proof's mixed page (`s28-spine1`: 256 bytes of the card's result overwritten), because "in
+  flight" knows only translation's writes. Joining is now opt-in (`VICTORY_SYNC_JOIN=1`), so card tiles always send
+  exact runs, as in 2.4.
 
 ### Decisions taken overnight, for the PM to confirm
 - Translation and texture views both off by default.
