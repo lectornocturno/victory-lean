@@ -623,6 +623,28 @@ impl Recorder {
         }
     }
 
+    /// A title barrier on memory (2.8e): every earlier access of every
+    /// kind, then every later one. Title barriers name sync and access the
+    /// translation does not map one by one (copies, indirect arguments,
+    /// constant reads, value writes); a UAV barrier orders shader stages
+    /// only, so work the title ordered against a copy or a non-shader write
+    /// could start early. A global barrier, all to all, orders everything.
+    fn full_barrier(l: &ID3D12GraphicsCommandList) {
+        let Ok(l7) = l.cast::<ID3D12GraphicsCommandList7>() else {
+            Self::uav_barrier(l);
+            return;
+        };
+        let b = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        };
+        let g = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &b } };
+        // SAFETY: an open list; the barrier lives through the call.
+        unsafe { l7.Barrier(&[g]) };
+    }
+
     /// A barrier on every unordered access before it (buffers: the mirror).
     fn uav_barrier(l: &ID3D12GraphicsCommandList) {
         let b = D3D12_RESOURCE_BARRIER {
@@ -1190,7 +1212,7 @@ impl Recorder {
             }
         }
         if uav {
-            Self::uav_barrier(&l);
+            Self::full_barrier(&l);
         }
     }
 
@@ -1768,7 +1790,7 @@ impl Sink for Recorder {
             op::BARRIER => self.barrier(w),
             op::BARRIER_GROUPS | op::SYNC => {
                 if let Some(l) = self.list() {
-                    Self::uav_barrier(&l);
+                    Self::full_barrier(&l);
                 }
             }
             // Queries are answered at the landing; upload memory is mirrored.
