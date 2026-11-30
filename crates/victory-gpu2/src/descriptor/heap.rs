@@ -91,6 +91,8 @@ impl Slots {
 
     pub fn remove(&self, slot: u32) {
         if let Some(bits) = self.bits.get(slot as usize / 64)
+            // (Mostly not in: a load, not a locked operation, per slot made.)
+            && bits.load(Ordering::Acquire) & 1 << (slot % 64) != 0
             && bits.fetch_and(!(1 << (slot % 64)), Ordering::AcqRel) & 1 << (slot % 64) != 0
         {
             self.count.fetch_sub(1, Ordering::AcqRel);

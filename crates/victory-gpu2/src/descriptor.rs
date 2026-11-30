@@ -308,9 +308,9 @@ fn line() {
     /// The counters a line takes differences of (since the start).
     #[derive(Clone, Copy)]
     struct More {
-        fast: [u64; 2],
+        fast: [u64; 5],
         none: [u64; 4],
-        make_ns: [u64; 10],
+        make_ns: [u64; 11],
         view_calls: u64,
         api_slot_writes: u64,
         pool_wakes: u64,
@@ -352,7 +352,10 @@ fn line() {
     // (their slots summed), and the record-key cache's hits.
     let per_make = |ns: &[usize], n: f64| ns.iter().map(|&i| more.make_ns[i] - m0.make_ns[i]).sum::<u64>() as f64 / n.max(1.0);
     let kind_ns = |slots: &[usize]| per_make(slots, slots.iter().map(|&i| kinds[i] - k0[i]).sum::<u64>() as f64);
-    let fast_hits = (more.fast[0] - m0.fast[0]) as f64;
+    let fast_hits = (more.fast[fast::VIEW_HITS] - m0.fast[fast::VIEW_HITS]) as f64;
+    // (Nulls known by the record's key: the key cache's, and keys known unmirrored.)
+    let null_hits = [fast::NULL_HITS, fast::TEXTURE_HITS].iter().map(|&i| more.fast[i] - m0.fast[i]).sum::<u64>() as f64
+        + (more.unmirrored_hits - m0.unmirrored_hits) as f64;
     let looked = (done[sync::LOOKED] - d0[sync::LOOKED]).max(1) as f64;
     let (wall_p50, wall_p90, wall_n) = sync::walls();
     let heaps: Vec<String> = heap::visible_heaps()
@@ -364,9 +367,10 @@ fn line() {
         "descriptor: per frame (over {frames:.0}) syncs {:.1}, slots made by API {:.0}, by byte copies {:.0} (of {:.0} looked at), retried {:.0}; \
          sync {:.3} ms a frame, {:.1} us a sync | made: none {:.0} constants {:.0} constants off 256 {:.0} buffers {:.0} raw off 16 {:.0} \
          structured off stride {:.0} textures {:.0} samplers {:.0} refused {:.0} | typed off element {} | cache calls {:.0} copies {:.0} \
-         uncached {:.0} clears {:.1} | unmirrored now {} | fast_hits {:.0} fast_puts {:.0} | none_key0 {:.0} none_stale {:.0} \
+         uncached {:.0} clears {:.1} | unmirrored now {} | fast_hits {:.0} fast_puts {:.0} fast_null_hits {:.0} fast_texture_hits {:.0} \
+         fast_null_puts {:.0} | none_key0 {:.0} none_stale {:.0} \
          none_wrong_kind {:.0} null_already {:.0} | thread ms a frame: compare_ms {:.3} make_ms {:.3}; compare_ns_a_record {:.1}; ns a make: \
-         hit_ns {:.0} none_ns {:.0} constants_ns {:.0} buffers_ns {:.0} textures_ns {:.0} samplers_ns {:.0} refused_ns {:.0} | \
+         hit_ns {:.0} null_hit_ns {:.0} none_ns {:.0} constants_ns {:.0} buffers_ns {:.0} textures_ns {:.0} samplers_ns {:.0} refused_ns {:.0} | \
          view_calls {:.0} api_slot_writes {:.0} | pool_wakes_a_sync {:.2} | sync_wall_p50_us {:.1} sync_wall_p90_us {:.1} (last second, {} syncs) | \
          regions_epoch_moves {} ({:.2} a frame) locatable_epoch_moves {} unmirrored_hits {:.0} | heaps: {}",
         d(sync::SYNCS),
@@ -392,7 +396,10 @@ fn line() {
         c(3),
         view_faults().0,
         fast_hits / frames,
-        (more.fast[1] - m0.fast[1]) as f64 / frames,
+        (more.fast[fast::VIEW_PUTS] - m0.fast[fast::VIEW_PUTS]) as f64 / frames,
+        (more.fast[fast::NULL_HITS] - m0.fast[fast::NULL_HITS]) as f64 / frames,
+        (more.fast[fast::TEXTURE_HITS] - m0.fast[fast::TEXTURE_HITS]) as f64 / frames,
+        (more.fast[fast::NULL_PUTS] - m0.fast[fast::NULL_PUTS]) as f64 / frames,
         (more.none[host::NONE_KEY0] - m0.none[host::NONE_KEY0]) as f64 / frames,
         (more.none[host::NONE_STALE] - m0.none[host::NONE_STALE]) as f64 / frames,
         (more.none[host::NONE_WRONG_KIND] - m0.none[host::NONE_WRONG_KIND]) as f64 / frames,
@@ -401,6 +408,7 @@ fn line() {
         d(sync::MAKE_NS) / 1e6,
         (done[sync::COMPARE_NS] - d0[sync::COMPARE_NS]) as f64 / looked,
         per_make(&[host::HIT], fast_hits),
+        per_make(&[host::NULL_HIT], null_hits),
         kind_ns(&[0]),
         kind_ns(&[1, 2]),
         kind_ns(&[3, 4, 5]),

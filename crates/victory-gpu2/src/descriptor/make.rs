@@ -303,15 +303,24 @@ const _: () = assert!(
 
 // ---- The cache ----
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
     resource: usize,
     /// Kind (1 SRV, 2 UAV, 3 CBV, 4 sampler), then the description's words.
     words: [u32; 15],
+    /// `round::hash_words` of the two, computed once ([`key`]): the shard is
+    /// picked by it and the map takes it as it is.
+    hash: u64,
+}
+
+impl std::hash::Hash for Key {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
 }
 
 struct Shard {
-    map: HashMap<Key, (u32, Option<ID3D12Resource>), std::hash::BuildHasherDefault<Fx>>,
+    map: HashMap<Key, (u32, Option<ID3D12Resource>), std::hash::BuildHasherDefault<super::round::Carried>>,
     free: Vec<u32>,
     all: std::ops::Range<u32>,
 }
@@ -329,29 +338,6 @@ unsafe impl Send for Cache {}
 unsafe impl Sync for Cache {}
 
 const SHARDS: usize = 64;
-
-#[derive(Default)]
-struct Fx(u64);
-
-impl std::hash::Hasher for Fx {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for b in bytes {
-            self.write_u64(u64::from(*b));
-        }
-    }
-    fn write_u32(&mut self, n: u32) {
-        self.write_u64(u64::from(n));
-    }
-    fn write_usize(&mut self, n: usize) {
-        self.write_u64(n as u64);
-    }
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-    }
-}
 
 fn make_cache(device: &ID3D12Device, sampler: bool) -> Option<Cache> {
     let kind = if sampler { D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER } else { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV };
@@ -389,10 +375,7 @@ fn put(device: &ID3D12Device, sampler: bool, key: Key, resource: Option<&ID3D12R
         STATS[2].fetch_add(1, Relaxed);
         return make(at);
     };
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = std::hash::BuildHasherDefault::<Fx>::default().build_hasher();
-    std::hash::Hash::hash(&key, &mut h);
-    let mut shard = c.shards[(h.finish() >> 40) as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+    let mut shard = c.shards[(key.hash >> 40) as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
     let cpu = |slot: u32| Cpu { ptr: c.cpu + slot as usize * c.step };
     let slot = match shard.map.get(&key) {
         Some(&(slot, _)) => {
@@ -428,7 +411,8 @@ fn key(kind: u32, resource: Option<&ID3D12Resource>, words: &[u32]) -> Key {
     let mut w = [0u32; 15];
     w[0] = kind;
     w[1..=words.len()].copy_from_slice(words);
-    Key { resource: resource.map_or(0, |r| r.as_raw() as usize), words: w }
+    let resource = resource.map_or(0, |r| r.as_raw() as usize);
+    Key { resource, words: w, hash: super::round::hash_words(resource as u64, &w) }
 }
 
 /// The first `n` words of a description (its union member the dimension names).

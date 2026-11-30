@@ -979,7 +979,12 @@ pub fn title_memory_freed(at: usize, len: usize) {
         }
     };
     s.forget_sent(at as u64, len);
-    s.dir.remove(at as u64, len);
+    if !s.dir.remove(at as u64, len).is_empty() {
+        // And after the region left: a mirror place looked up between the
+        // bump above and the removal was stamped with the epoch of the
+        // bump, and must not be taken for one of after the removal.
+        REGIONS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// The title is about to free memory (nothing may read it from now on).

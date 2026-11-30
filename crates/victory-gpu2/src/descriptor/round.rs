@@ -111,6 +111,215 @@ pub(crate) fn shown(kind: NullKind, stride: u32) -> u64 {
     u64::from(kind.code()) << 32 | u64::from(stride)
 }
 
+/// Whether a slot that shows `shows` must be written to hold the null `kind`
+/// with strides word `stride`: its new shown-state, or `None` when it shows
+/// exactly that null and word already (no host write at all). A slot whose
+/// state is [`UNKNOWN`] is always written.
+pub(crate) fn null_write(shows: u64, kind: NullKind, stride: u32) -> Option<u64> {
+    let want = shown(kind, stride);
+    (shows != want).then_some(want)
+}
+
+/// One hash of a description: its resource and its words, two words a step
+/// (the description cache hashed 60 bytes one at a time, twice a make).
+pub(crate) fn hash_words(resource: u64, words: &[u32]) -> u64 {
+    const K: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+    let mut h = resource.wrapping_mul(K);
+    for pair in words.chunks(2) {
+        let n = u64::from(pair[0]) | u64::from(pair.get(1).copied().unwrap_or(0)) << 32;
+        h = (h.rotate_left(5) ^ n).wrapping_mul(K);
+    }
+    // (A product's low bits depend on low bits only, and the map picks its
+    // buckets by them: fold the high bits in.)
+    let h = (h ^ h >> 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^ h >> 29
+}
+
+/// A hasher for keys that carry their own hash (`write_u64` once).
+#[derive(Default)]
+pub(crate) struct Carried(u64);
+
+impl std::hash::Hasher for Carried {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(b);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+}
+
+/// What the key cache holds for a record key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cached {
+    /// A view (or sampler): the slot of the cache's own heap its descriptor
+    /// is in. Valid while no region left the mirror since it was made.
+    View(u32),
+    /// The record makes no view whatever the mirror holds (its view is gone,
+    /// is of the other heap kind, or is refused): this null.
+    Null(NullKind),
+    /// A texture view while texture views are off: this null, and the slot
+    /// is kept among those wanting a texture.
+    Texture(NullKind),
+}
+
+/// Host results by record key, in shards: one look-up in place of the
+/// record table's lock, the plan, the mirror look-up and the description's
+/// hash. The descriptor copy of a hit is made by the caller **under the
+/// shard's lock** ([`KeyTable::find`]): an entry's slot is not handed to
+/// another key while it is copied from.
+///
+/// Keyed by the heap kind too: a sampler record in a view heap (or a view
+/// record in a sampler heap) is no view there, and must never find the
+/// other kind's descriptor.
+pub(crate) struct KeyTable {
+    shards: Vec<std::sync::Mutex<KeyShard>>,
+}
+
+struct KeyShard {
+    /// (Record key, sampler heap) → (slot of the cache's heap, strides word).
+    views: std::collections::HashMap<(u64, bool), (u32, u32)>,
+    /// (Record key, sampler heap) → (null or texture null, strides word):
+    /// these do not depend on the mirror, and outlive region changes.
+    nulls: std::collections::HashMap<(u64, bool), (Cached, u32)>,
+    free: Vec<u32>,
+    all: std::ops::Range<u32>,
+    /// The regions epoch (`memory::REGIONS_EPOCH`) the views were made at.
+    epoch: u64,
+}
+
+const KEY_SHARDS: usize = 64;
+
+impl KeyTable {
+    /// A table over `slots` descriptor slots of the cache's own heap.
+    pub(crate) fn new(slots: u32) -> KeyTable {
+        let per = slots / KEY_SHARDS as u32;
+        KeyTable {
+            shards: (0..KEY_SHARDS as u32)
+                .map(|s| {
+                    std::sync::Mutex::new(KeyShard {
+                        views: Default::default(),
+                        nulls: Default::default(),
+                        free: (s * per..(s + 1) * per).rev().collect(),
+                        all: s * per..(s + 1) * per,
+                        epoch: 0,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// The shard of `key`, its views dropped if a region left since they
+    /// were made (`regions`: the regions epoch now).
+    fn shard(&self, key: u64, regions: u64) -> std::sync::MutexGuard<'_, KeyShard> {
+        let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut s = self.shards[(h >> 58) as usize % KEY_SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        if s.epoch < regions {
+            s.epoch = regions;
+            s.views.clear();
+            s.free = s.all.clone().rev().collect();
+        }
+        s
+    }
+
+    /// What is cached for `key` in a heap of this kind, handed to `copy`
+    /// (with its strides word) while the shard's lock is held.
+    pub(crate) fn find<R>(&self, key: u64, sampler: bool, regions: u64, copy: impl FnOnce(Cached, u32) -> R) -> Option<R> {
+        let s = self.shard(key, regions);
+        if let Some(&(slot, stride)) = s.views.get(&(key, sampler)) {
+            return Some(copy(Cached::View(slot), stride));
+        }
+        let &(cached, stride) = s.nulls.get(&(key, sampler))?;
+        Some(copy(cached, stride))
+    }
+
+    /// Makes the view of `key` once, in a slot of the cache's heap, and
+    /// copies it from there: `make(slot, fresh)` runs under the shard's lock
+    /// (`fresh`: the slot is new and must be made first; else the key was
+    /// put meanwhile and the slot is only copied from) and says whether the
+    /// entry is kept (a view was made). `regions`: the regions epoch read
+    /// **before** the mirror was looked up for it; an entry made before a
+    /// region left is not kept. `None`: no slot to make it in (the caller
+    /// makes it in place).
+    pub(crate) fn put_view<R>(&self, key: u64, sampler: bool, regions: u64, stride: u32, make: impl FnOnce(u32, bool) -> (bool, R)) -> Option<R> {
+        let mut s = self.shard(key, regions);
+        if let Some(&(slot, _)) = s.views.get(&(key, sampler)) {
+            return Some(make(slot, false).1);
+        }
+        if s.free.is_empty() {
+            // Full: the shard starts afresh (slots that copied from it hold
+            // their own descriptors).
+            s.views.clear();
+            s.free = s.all.clone().rev().collect();
+        }
+        let slot = s.free.pop()?;
+        let (keep, r) = make(slot, true);
+        // (A shard that moved on to a later epoch: the view was made of a
+        // mirror place looked up before a region left.)
+        if keep && s.epoch == regions {
+            s.views.insert((key, sampler), (slot, stride));
+        } else {
+            s.free.push(slot);
+        }
+        Some(r)
+    }
+
+    /// `key` makes no view in a heap of this kind, whatever the mirror holds.
+    pub(crate) fn put_null(&self, key: u64, sampler: bool, regions: u64, cached: Cached, stride: u32) {
+        debug_assert!(!matches!(cached, Cached::View(_)));
+        let mut s = self.shard(key, regions);
+        if s.nulls.len() >= s.all.len().max(1) {
+            s.nulls.clear();
+        }
+        s.nulls.insert((key, sampler), (cached, stride));
+    }
+}
+
+/// The records of a heap (`count` of them, `step` bytes each, the first at
+/// `start`) with a byte in any of the dirty `runs`: record index ranges
+/// `[first, end)`, in order, disjoint and not touching. Cut **by record
+/// index**: a record across a tile or page boundary is in exactly one range
+/// and is read from its first byte, wherever the heap starts.
+pub(crate) fn record_ranges(start: u64, step: u64, count: u32, runs: &[crate::memory::PageRun]) -> Vec<(u32, u32)> {
+    let end = start + step * u64::from(count);
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for r in runs {
+        let (a, b) = (r.address.max(start), (r.address.saturating_add(u64::from(r.tiles) * crate::memory::TILE)).min(end));
+        if a >= b {
+            continue;
+        }
+        out.push((((a - start) / step) as u32, (b - start).div_ceil(step).min(u64::from(count)) as u32));
+    }
+    out.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(out.len());
+    for (a, b) in out {
+        match merged.last_mut() {
+            Some((_, e)) if a <= *e => *e = (*e).max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    merged
+}
+
+/// `ranges` cut into pieces of at most `n` records, in order.
+pub(crate) fn pieces(ranges: &[(u32, u32)], n: u32) -> Vec<(u32, u32)> {
+    let n = n.max(1);
+    let mut out = Vec::new();
+    for &(a, b) in ranges {
+        let mut at = a;
+        while at < b {
+            let to = at.saturating_add(n).min(b);
+            out.push((at, to));
+            at = to;
+        }
+    }
+    out
+}
+
 /// Record keys whose memory was not in the mirror when their slot was made
 /// (the slot got the null of its kind), remembered until something becomes
 /// locatable (`memory::locatable_epoch`): a new copy of such a record is one
@@ -274,6 +483,163 @@ mod tests {
         assert_eq!(null_kind(&Plan::Texture { unordered: false, dimension: 9 }, false, false), Some(NullKind::TextureSrv(9)));
         assert_eq!(null_kind(&Plan::Texture { unordered: true, dimension: 8 }, false, false), Some(NullKind::TextureUav(8)));
         assert_eq!(null_kind(&Plan::Texture { unordered: true, dimension: 0 }, false, false), Some(NullKind::TextureUav(4)));
+    }
+
+    /// A host slot as the sync sees it: what it holds (a view's id, or a
+    /// null's shown-state) and what the sync believes it shows. Every write
+    /// that is not a typed null stores unknown, as `HostHeap` does.
+    struct Slot {
+        holds: u64,
+        shows: u64,
+        writes: u32,
+    }
+
+    impl Slot {
+        fn view(&mut self, id: u64) {
+            self.holds = id;
+            self.shows = UNKNOWN;
+            self.writes += 1;
+        }
+        fn null(&mut self, kind: NullKind, stride: u32) {
+            if let Some(s) = null_write(self.shows, kind, stride) {
+                self.holds = s;
+                self.shows = s;
+                self.writes += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn a_null_is_not_written_twice_and_always_after_anything_else() {
+        const VIEW: u64 = 1 << 60;
+        let mut s = Slot { holds: shown(NullKind::VIEW, 0), shows: shown(NullKind::VIEW, 0), writes: 0 };
+        // The heap starts null: data over a null slot writes nothing.
+        s.null(NullKind::VIEW, 0);
+        assert_eq!(s.writes, 0);
+        // The judges' case: a cached view, then an unmirrored record, then
+        // the same cached view again: the view is written again.
+        s.view(VIEW);
+        s.null(NullKind::BufferSrv, 4);
+        assert_eq!(s.holds, shown(NullKind::BufferSrv, 4));
+        s.view(VIEW);
+        assert_eq!((s.holds, s.writes), (VIEW, 3));
+        // A view, then data: the null is written (a view is "unknown").
+        s.null(NullKind::VIEW, 0);
+        assert_eq!((s.holds, s.writes), (shown(NullKind::VIEW, 0), 4));
+        // The same null again (table scratch cleared every frame): no write.
+        s.null(NullKind::VIEW, 0);
+        assert_eq!(s.writes, 4);
+        // Another null kind, or the same kind with another strides word: written.
+        s.null(NullKind::TextureSrv(9), 0);
+        s.null(NullKind::BufferSrv, 0);
+        s.null(NullKind::BufferSrv, 12);
+        assert_eq!((s.holds, s.writes), (shown(NullKind::BufferSrv, 12), 7));
+        // A write by anything else (an evicted texture's null, a make in
+        // place) is unknown: the next null is written whatever it is.
+        s.view(shown(NullKind::BufferSrv, 12));
+        s.null(NullKind::BufferSrv, 12);
+        assert_eq!(s.writes, 9);
+    }
+
+    #[test]
+    fn the_key_cache_is_keyed_by_heap_kind_and_keeps_nulls() {
+        let t = KeyTable::new(64 * 4);
+        let found = |key, sampler, regions| t.find(key, sampler, regions, |c, stride| (c, stride));
+        assert_eq!(found(5, false, 0), None);
+        // A sampler record (key 5): a sampler in a sampler heap, a null in a view heap.
+        let slot = t.put_view(5, true, 0, 0, |slot, fresh| (fresh, slot)).unwrap();
+        t.put_null(5, false, 0, Cached::Null(NullKind::VIEW), 0);
+        assert_eq!(found(5, true, 0), Some((Cached::View(slot), 0)));
+        assert_eq!(found(5, false, 0), Some((Cached::Null(NullKind::VIEW), 0)));
+        // A buffer view (key 6) in the view heap; nothing in the sampler heap.
+        let slot6 = t.put_view(6, false, 0, 12, |slot, _| (true, slot)).unwrap();
+        assert_eq!(found(6, false, 0), Some((Cached::View(slot6), 12)));
+        assert_eq!(found(6, true, 0), None);
+        // Put again meanwhile (two slots of one key in one round): the same slot, not made again.
+        assert_eq!(t.put_view(6, false, 0, 12, |slot, fresh| (true, (slot, fresh))), Some((slot6, false)));
+        // A make that gave no view (unmirrored) is not kept.
+        t.put_view(7, false, 0, 0, |_, _| (false, ())).unwrap();
+        assert_eq!(found(7, false, 0), None);
+        // A texture null (views off) with its own class.
+        t.put_null(8, false, 0, Cached::Texture(NullKind::TextureSrv(9)), 0);
+        assert_eq!(found(8, false, 0), Some((Cached::Texture(NullKind::TextureSrv(9)), 0)));
+        // A region leaves: views go (their mirror place may change), nulls stay.
+        assert_eq!(found(6, false, 1), None);
+        assert_eq!(found(5, false, 1), Some((Cached::Null(NullKind::VIEW), 0)));
+        assert_eq!(found(8, false, 1), Some((Cached::Texture(NullKind::TextureSrv(9)), 0)));
+        // A view whose mirror place was looked up before the region left
+        // (stamped with the epoch read then) is handed over but not kept.
+        assert!(t.put_view(6, false, 0, 12, |_, fresh| (true, fresh)).unwrap());
+        assert_eq!(found(6, false, 1), None);
+        assert!(t.put_view(6, false, 1, 12, |_, fresh| (true, fresh)).unwrap());
+        assert!(found(6, false, 1).is_some());
+    }
+
+    #[test]
+    fn a_full_key_shard_starts_afresh() {
+        let t = KeyTable::new(KEY_SHARDS as u32 * 2);
+        let mut slots = std::collections::HashSet::new();
+        for key in 1..2000u64 {
+            let slot = t.put_view(key, false, 0, 0, |slot, _| (true, slot)).unwrap();
+            assert!(slot < KEY_SHARDS as u32 * 2);
+            slots.insert(slot);
+            // What is found is what was put for this key, never another's slot.
+            assert_eq!(t.find(key, false, 0, |c, _| c), Some(Cached::View(slot)));
+            t.put_null(key << 20, false, 0, Cached::Null(NullKind::Cbv), 0);
+        }
+        assert!(t.shards.iter().all(|s| {
+            let s = s.lock().unwrap();
+            s.views.len() <= 2 && s.nulls.len() <= 2 && s.views.len() + s.free.len() == 2
+        }));
+        assert!(slots.len() > KEY_SHARDS);
+    }
+
+    #[test]
+    fn one_hash_of_all_the_words() {
+        let w: [u32; 15] = std::array::from_fn(|i| i as u32 * 7 + 1);
+        let h = hash_words(0x1234, &w);
+        assert_eq!(h, hash_words(0x1234, &w));
+        assert_ne!(h, hash_words(0x1235, &w));
+        // Every word counts, the odd last one too.
+        for i in 0..15 {
+            let mut v = w;
+            v[i] ^= 1 << (i % 32);
+            assert_ne!(h, hash_words(0x1234, &v), "word {i}");
+        }
+        // The low bits (the map's buckets) spread for keys that differ high up.
+        let low: std::collections::HashSet<u64> = (0..256u32).map(|i| hash_words(0, &[0, i << 24]) & 0xff).collect();
+        assert!(low.len() > 64, "{}", low.len());
+    }
+
+    #[test]
+    fn records_are_cut_by_index_and_a_straddler_has_one_owner() {
+        use crate::memory::PageRun;
+        let run = |address, tiles| PageRun { address, tiles };
+        // A heap that starts 8 bytes into a tile, 32-byte records: record
+        // 2047 lies across the first tile boundary (bytes 65,504 + 8 ..).
+        let start = 0x10_0000 + 8;
+        let count = 10_000;
+        // Both tiles dirty, as two runs: one range, the straddler once.
+        let both = record_ranges(start, 32, count, &[run(0x10_0000, 1), run(0x11_0000, 1)]);
+        assert_eq!(both, vec![(0, 4096)]);
+        // Only the second tile: the straddler is in it, from its first byte.
+        assert_eq!(record_ranges(start, 32, count, &[run(0x11_0000, 1)]), vec![(2047, 4096)]);
+        // Only the first: it ends with the straddler.
+        assert_eq!(record_ranges(start, 32, count, &[run(0x10_0000, 1)]), vec![(0, 2048)]);
+        // Runs out of order and apart; clipped to the heap and its count.
+        let far = record_ranges(start, 32, count, &[run(0x14_0000, 4), run(0x0f_0000, 2), run(0x12_0000, 1)]);
+        assert_eq!(far, vec![(0, 2048), (4095, 6144), (8191, 10_000)]);
+        // Sampler records step 16.
+        assert_eq!(record_ranges(0x20_0000, 16, 2048, &[run(0x20_0000, 1)]), vec![(0, 2048)]);
+        assert_eq!(record_ranges(0x20_0004, 16, 8192, &[run(0x21_0000, 1)]), vec![(4095, 8192)]);
+        // A run that does not touch the heap.
+        assert!(record_ranges(start, 32, count, &[run(0x90_0000, 3)]).is_empty());
+        // Pieces: every record once, in order, none longer than asked.
+        let p = pieces(&far, 1000);
+        assert!(p.iter().all(|&(a, b)| a < b && b - a <= 1000));
+        let all: Vec<u32> = p.iter().flat_map(|&(a, b)| a..b).collect();
+        let want: Vec<u32> = far.iter().flat_map(|&(a, b)| a..b).collect();
+        assert_eq!(all, want);
     }
 
     #[test]

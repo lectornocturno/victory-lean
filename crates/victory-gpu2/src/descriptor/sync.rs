@@ -16,11 +16,13 @@
 //!    (`record::key_of`) differs from the one its host slot was made from is
 //!    made again.
 //!
-//! A slot is always made from the record as it is when its lock is held
-//! (`HostHeap::make` reads it again), so a stale read here at worst makes a
-//! slot once too often. API-asked slots are made after the byte compare:
-//! a record the title wrote by API while the compare read the page is made
-//! from its new bytes last.
+//! A record copied as bytes is read **once**: the read of its dirty range,
+//! taken after the harvest's reset, serves the compare and the make
+//! (`HostHeap::make_key`), so a write after it dirtied the page again and is
+//! the next harvest's. Ranges are cut by record index, so each record has
+//! one owner. API-asked and retried slots are read under their slot's lock
+//! (`HostHeap::make`), after the byte compare: a record the title wrote by
+//! API while the compare read the page is made from its new bytes last.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -147,22 +149,15 @@ pub(crate) fn sync(runs: &[PageRun]) {
     crate::budget::add(crate::budget::Counter::HeapSyncNs, nanos);
 }
 
-/// The parts of `runs` inside `heap`'s records, as title byte ranges.
-fn dirty_in(heap: &TitleHeap, runs: &[PageRun]) -> Vec<(u64, u64)> {
+/// The records of `heap` with a byte in the dirty `runs`, as record index
+/// ranges cut by record index (`round::record_ranges`: a record across a
+/// tile boundary has one owner), in pieces of one job each.
+fn dirty_in(heap: &TitleHeap, runs: &[PageRun]) -> Vec<(u32, u32)> {
     if !heap.placed {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    for r in runs {
-        let (a, b) = (r.address.max(heap.start), (r.address + u64::from(r.tiles) * TILE).min(heap.end()));
-        let mut at = a;
-        while at < b {
-            let to = (at + COMPARE_BYTES).min(b);
-            out.push((at, to));
-            at = to;
-        }
-    }
-    out
+    let step = u64::from(heap.step);
+    super::round::pieces(&super::round::record_ranges(heap.start, step, heap.desc.count, runs), (COMPARE_BYTES / step) as u32)
 }
 
 std::thread_local! {
@@ -177,7 +172,7 @@ fn compare_and_make(
     device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
     heap: &TitleHeap,
     host: &super::host::HostHeap,
-    ranges: &[(u64, u64)],
+    ranges: &[(u32, u32)],
     asked: &[u32],
     raw_constants: bool,
 ) -> u64 {
@@ -188,15 +183,14 @@ fn compare_and_make(
     let (looked, made) = (AtomicU64::new(0), AtomicU64::new(0));
     pool().run(ranges.len(), &|n| {
         let t = Instant::now();
-        let (from, to) = ranges[n];
-        // Every record with a byte in the range (a record across two ranges is
-        // made once: the second finds its key made).
-        let first = (from - heap.start) / step;
-        let end = (to - heap.start).div_ceil(step).min(u64::from(host.count));
+        // Whole records, each in one range only (title slots past the host
+        // heap's cap have no host slot).
+        let (first, end) = (u64::from(ranges[n].0), u64::from(ranges[n].1.min(host.count)));
         if first >= end {
             return;
         }
-        let mut changed = Vec::new();
+        // (Slot, the key read from its record.)
+        let mut changed: Vec<(u32, u64)> = Vec::new();
         SCRATCH.with(|scratch| {
             let mut bytes = scratch.borrow_mut();
             let len = ((end - first) * step) as usize;
@@ -212,16 +206,23 @@ fn compare_and_make(
                 }
                 // A record whose key is unchanged is seen again: its texture
                 // is still wanted, and a slot nulled by eviction is remade.
-                if super::record::key_of([w(0), w(1), w(2)]) != host.made_key(index) || host.seen_again(index) {
-                    changed.push(index);
+                let key = super::record::key_of([w(0), w(1), w(2)]);
+                if key != host.made_key(index) || host.seen_again(index) {
+                    changed.push((index, key));
                 }
             }
         });
         let compared = Instant::now();
         let mut k = 0;
-        for index in changed {
-            k += u64::from(host.make(device, index, heap.handle(index), false, raw_constants));
+        // Made from the key just read: this one read of the range (taken
+        // after the harvest's reset) serves the compare and the make.
+        for (index, key) in changed {
+            k += u64::from(host.make_key(device, index, key, raw_constants));
         }
+        // The makes' stores into the host heap are streaming stores
+        // (vkd3d-proton's descriptor copy): out of this core's buffers
+        // before the job is counted done.
+        flush_stores();
         looked.fetch_add(end - first, Ordering::Relaxed);
         made.fetch_add(k, Ordering::Relaxed);
         DONE[COMPARE_NS].fetch_add((compared - t).as_nanos() as u64, Ordering::Relaxed);
@@ -229,6 +230,22 @@ fn compare_and_make(
     });
     DONE[LOOKED].fetch_add(looked.into_inner(), Ordering::Relaxed);
     made.into_inner()
+}
+
+/// Ends a job's streaming stores: vkd3d-proton copies a descriptor into a
+/// shader-visible heap with non-temporal stores and no barrier after them
+/// (it fences only when a list is closed or executed), so the last stores of
+/// a job could still sit in its core's write-combining buffers when the
+/// harvest is called done. Each thread that made slots fences before its job
+/// returns, so before the pool's caller is released. (The locked operations
+/// that followed every make before did this by accident.)
+#[inline]
+pub(crate) fn flush_stores() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a store fence; no memory is touched (SSE is always there on x86-64).
+    unsafe {
+        core::arch::x86_64::_mm_sfence()
+    };
 }
 
 /// Makes `slots` (each read again under its lock); how many were made.
@@ -246,6 +263,7 @@ fn make_all(
         for &index in &slots[n * PER_JOB..((n + 1) * PER_JOB).min(slots.len())] {
             k += u64::from(host.make(device, index, heap.handle(index), force, raw_constants));
         }
+        flush_stores();
         made.fetch_add(k, Ordering::Relaxed);
     });
     made.into_inner()
