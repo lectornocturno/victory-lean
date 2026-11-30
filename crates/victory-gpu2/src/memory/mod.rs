@@ -344,6 +344,11 @@ fn worker() {
             h.ready.remove(&f);
         }
         HARVESTS.1.notify_all();
+        drop(h);
+        // The line's submit thread sleeps on an entry blocked at its harvest
+        // gate (it polls only memory values): it must be woken, or it waits
+        // for the next title call (the house boot ran at one frame in 3 s).
+        crate::line::order::wake();
     }
 }
 
