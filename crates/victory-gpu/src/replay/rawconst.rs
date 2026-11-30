@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, bail};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use super::wire::{Blob, Cmd, Signature, slot};
 
