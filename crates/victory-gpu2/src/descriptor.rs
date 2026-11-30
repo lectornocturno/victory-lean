@@ -314,6 +314,7 @@ fn line() {
         view_calls: u64,
         api_slot_writes: u64,
         pool_wakes: u64,
+        jobs: u64,
         regions_epoch: u64,
         unmirrored_hits: u64,
         locatable_epoch: u64,
@@ -333,7 +334,8 @@ fn line() {
         make_ns: host::MAKE_NS.each_ref().map(|c| c.load(Relaxed)),
         view_calls: heap::VIEW_CALLS.load(Relaxed),
         api_slot_writes: heap::WRITTEN.load(Relaxed),
-        pool_wakes: pool::WAKES.load(Relaxed),
+        pool_wakes: pool::wakes(),
+        jobs: sync::JOBS.load(Relaxed),
         regions_epoch: crate::memory::REGIONS_EPOCH.load(Relaxed),
         unmirrored_hits: host::UNMIRRORED_HITS.load(Relaxed),
         locatable_epoch: crate::memory::locatable_epoch(),
@@ -371,7 +373,7 @@ fn line() {
          fast_null_puts {:.0} | none_key0 {:.0} none_stale {:.0} \
          none_wrong_kind {:.0} null_already {:.0} | thread ms a frame: compare_ms {:.3} make_ms {:.3}; compare_ns_a_record {:.1}; ns a make: \
          hit_ns {:.0} null_hit_ns {:.0} none_ns {:.0} constants_ns {:.0} buffers_ns {:.0} textures_ns {:.0} samplers_ns {:.0} refused_ns {:.0} | \
-         view_calls {:.0} api_slot_writes {:.0} | pool_wakes_a_sync {:.2} | sync_wall_p50_us {:.1} sync_wall_p90_us {:.1} (last second, {} syncs) | \
+         view_calls {:.0} api_slot_writes {:.0} | pool_wakes_a_sync {:.2} jobs_a_sync {:.2} | sync_wall_p50_us {:.1} sync_wall_p90_us {:.1} (last second, {} syncs) | \
          regions_epoch_moves {} ({:.2} a frame) locatable_epoch_moves {} unmirrored_hits {:.0} | heaps: {}",
         d(sync::SYNCS),
         d(sync::BY_API),
@@ -418,6 +420,7 @@ fn line() {
         (more.view_calls - m0.view_calls) as f64 / frames,
         (more.api_slot_writes - m0.api_slot_writes) as f64 / frames,
         (more.pool_wakes - m0.pool_wakes) as f64 / syncs,
+        (more.jobs - m0.jobs) as f64 / syncs,
         wall_p50 as f64 / 1e3,
         wall_p90 as f64 / 1e3,
         wall_n,

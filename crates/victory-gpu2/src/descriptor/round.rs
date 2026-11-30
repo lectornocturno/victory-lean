@@ -305,15 +305,25 @@ pub(crate) fn record_ranges(start: u64, step: u64, count: u32, runs: &[crate::me
     merged
 }
 
-/// `ranges` cut into pieces of at most `n` records, in order.
-pub(crate) fn pieces(ranges: &[(u32, u32)], n: u32) -> Vec<(u32, u32)> {
+/// `ranges` (record index ranges, in order) cut into **grains** of `n`
+/// records each (the last may hold fewer): the jobs of a round. A grain
+/// takes records across ranges, so many small dirty ranges make few jobs and
+/// one large range makes several; each grain's pieces are contiguous record
+/// ranges (one read each), and every record is in exactly one grain.
+pub(crate) fn grains(ranges: &[(u32, u32)], n: u32) -> Vec<Vec<(u32, u32)>> {
     let n = n.max(1);
-    let mut out = Vec::new();
+    let mut out: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut room = 0;
     for &(a, b) in ranges {
         let mut at = a;
         while at < b {
-            let to = at.saturating_add(n).min(b);
-            out.push((at, to));
+            if room == 0 {
+                out.push(Vec::new());
+                room = n;
+            }
+            let to = at.saturating_add(room).min(b);
+            out.last_mut().expect("pushed above").push((at, to));
+            room -= to - at;
             at = to;
         }
     }
@@ -634,12 +644,30 @@ mod tests {
         assert_eq!(record_ranges(0x20_0004, 16, 8192, &[run(0x21_0000, 1)]), vec![(4095, 8192)]);
         // A run that does not touch the heap.
         assert!(record_ranges(start, 32, count, &[run(0x90_0000, 3)]).is_empty());
-        // Pieces: every record once, in order, none longer than asked.
-        let p = pieces(&far, 1000);
-        assert!(p.iter().all(|&(a, b)| a < b && b - a <= 1000));
-        let all: Vec<u32> = p.iter().flat_map(|&(a, b)| a..b).collect();
-        let want: Vec<u32> = far.iter().flat_map(|&(a, b)| a..b).collect();
-        assert_eq!(all, want);
+    }
+
+    #[test]
+    fn grains_hold_n_records_across_ranges_and_every_record_once() {
+        let ranges = [(0u32, 2048u32), (4095, 6144), (8191, 10_000), (20_000, 20_003), (30_000, 30_001)];
+        let total: u32 = ranges.iter().map(|&(a, b)| b - a).sum();
+        let want: Vec<u32> = ranges.iter().flat_map(|&(a, b)| a..b).collect();
+        for n in [1u32, 7, 1000, 2048, 5000, 1 << 20] {
+            let g = grains(&ranges, n);
+            // Not one job a range, not one a tile: as many as the records need.
+            assert_eq!(g.len() as u32, total.div_ceil(n), "n {n}");
+            for (i, grain) in g.iter().enumerate() {
+                let records: u32 = grain.iter().map(|&(a, b)| b - a).sum();
+                assert!(grain.iter().all(|&(a, b)| a < b));
+                assert_eq!(records, if i + 1 < g.len() { n } else { total - n * (g.len() as u32 - 1) }, "n {n} grain {i}");
+            }
+            // Every record once, in order: one owner each.
+            let all: Vec<u32> = g.iter().flatten().flat_map(|&(a, b)| a..b).collect();
+            assert_eq!(all, want, "n {n}");
+        }
+        // Many small dirty ranges (one record changed in each of 300 tiles' worth): few jobs.
+        let small: Vec<(u32, u32)> = (0..300).map(|i| (i * 2048, i * 2048 + 3)).collect();
+        assert_eq!(grains(&small, 2048).len(), 1);
+        assert!(grains(&[], 2048).is_empty());
     }
 
     #[test]
