@@ -54,6 +54,7 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 | `N/memory/mod.rs` `title_memory_allocated` | The capture player's raw pools (`player_pool(raw)`) arrive as allocations without write watching, so their bound tiles go up whole at every harvest | 2.9 (bench hooks: tell them as pools; not done in 2.8: it changes spine and victory-hle behaviour that could not be tested overnight) |
 | `N/memory/harvest.rs` `Spine::land` | A card tile with no "last sent", or one a later harvest sent whole (a remap), lands whole: a title store made during the batch to other bytes of it is lost; a remap during an in-flight batch lands at the address (digest section 17) | 2.12 (a whole-tile undo copy and a per-tile generation, if 2.11's soak shows it) |
 | `N/memory/readback.rs` `buffer` | No fixed readback entry is named: the city's three 128 KiB shader-result buffers (digest section 10) must be named at their creation. 2.5 did not find what tells them apart at creation (no city run; the trap named them by address) | 2.10 (water readback, which they most likely are) |
+| `N/memory/scatter.rs` `Pass` | Two ways to reach a 1 GiB window are compiled and kept (the window's table view, a root view at its card address), and the pass is not called by the harvest yet: the `scatter` proof (`above_4g`, `above_8g`) decides which way holds above 4 GiB, then the other goes and the harvest is wired (digest section 22 step 4) | session 2.8b |
 
 ## Resources and textures (session 2.5)
 
