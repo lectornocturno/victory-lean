@@ -22,7 +22,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
-use super::harvest::{Ring, RingMemory, Staging, SyncCopy};
+use super::harvest::{Ring, RingMemory, ScatterPiece, Staging, SyncCopy};
+use super::scatter;
 use super::TILE;
 
 /// Tiles of a card heap (256 MiB), unless a bound range needs more.
@@ -32,11 +33,12 @@ const RING_BYTES: u64 = 256 << 20;
 /// Readback staging holds every live written entry (each range the card
 /// writes, per translation: digest section 17), not only the few fixed ones.
 const READBACK_BYTES: u64 = 256 << 20;
-/// Sync and readback lists kept for reuse (each with its three timestamps:
-/// before its opening barrier, after it, at its end).
+/// Sync and readback lists kept for reuse (each with its four timestamps:
+/// before its opening barrier, after it, after the barrier behind its copies
+/// (where a sync list's scatter pass begins), at its end).
 const LISTS: usize = 256;
 /// Timestamps a list.
-const STAMPS: usize = 3;
+const STAMPS: usize = 4;
 
 pub type R<T> = Result<T, String>;
 
@@ -82,6 +84,24 @@ pub struct Card {
     ts_ptr: usize,
     ts_frequency: u64,
     landed: AtomicU64,
+    /// The scatter pass when `VICTORY_SCATTER` asked for it and it could be
+    /// made ([`init`]); whether its windows are root views (`root`).
+    scatter: std::sync::OnceLock<(scatter::Pass, bool)>,
+}
+
+/// What `VICTORY_SCATTER` asks for: `None` copies only (unset, empty, `0`),
+/// `Some(false)` the scatter pass through the windows' table views (`1`),
+/// `Some(true)` through root views (`root`).
+fn scatter_asked() -> Option<bool> {
+    match std::env::var("VICTORY_SCATTER").as_deref() {
+        Ok("1") => Some(false),
+        Ok("root") => Some(true),
+        Ok("" | "0") | Err(_) => None,
+        Ok(other) => {
+            tracing::error!(value = other, "mirror: VICTORY_SCATTER is neither 0, 1 nor root: the scatter pass stays off");
+            None
+        }
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; the mapped pointers are written
@@ -111,8 +131,24 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
     // Views of the mirror can be made from now on (`card()` answers): what
     // was refused for want of a card side may be located (after the set).
     super::spine().dir.locatable_moved();
+    let c = CARD.get().expect("set just now");
+    // The scatter pass (2.8b), behind its switch: the harvest makes records
+    // only once the pass is there to apply them.
+    if let Some(root) = scatter_asked() {
+        match scatter::Pass::new(c) {
+            Ok(pass) => {
+                let _ = c.scatter.set((pass, root));
+                super::spine().set_scatter(true);
+                tracing::warn!(windows = if root { "root views" } else { "table views" }, "mirror: VICTORY_SCATTER: short runs of card tiles go up as scatter records");
+            }
+            Err(e) => {
+                crate::budget::add(crate::budget::Counter::ScatterFallbacks, 1);
+                tracing::error!(error = e, "mirror: the scatter pass could not be made: FALLING BACK to one copy a run (VICTORY_SCATTER has no effect)");
+            }
+        }
+    }
     super::upload::bind_arena();
-    Ok(CARD.get().expect("set just now"))
+    Ok(c)
 }
 
 fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS, layout: D3D12_TEXTURE_LAYOUT) -> D3D12_RESOURCE_DESC {
@@ -281,6 +317,7 @@ impl Card {
             ts_ptr,
             ts_frequency,
             landed: AtomicU64::new(0),
+            scatter: std::sync::OnceLock::new(),
         })
     }
 
@@ -300,6 +337,22 @@ impl Card {
         // SAFETY: a buffer.
         let base = unsafe { self.ring_res.GetGPUVirtualAddress() };
         base + at
+    }
+
+    /// How a harvest's runs on card tiles go up: `copies`, or the scatter
+    /// pass by `table` or `root` window views (`VICTORY_SCATTER`).
+    pub fn sync_mode(&self) -> &'static str {
+        match self.scatter.get() {
+            None => "copies",
+            Some((_, false)) => "scatter (table windows)",
+            Some((_, true)) => "scatter (root windows)",
+        }
+    }
+
+    /// Whether `VICTORY_SCATTER` asked for the scatter pass (the harness
+    /// checks that it then runs).
+    pub fn scatter_asked() -> bool {
+        scatter_asked().is_some()
     }
 
     /// Card bytes bound so far.
@@ -458,15 +511,26 @@ impl Card {
         Ok(slots.len() - 1)
     }
 
-    /// Records harvest `epoch`'s copies (ring → mirror) as one host list,
-    /// timed, with a barrier before and after. None when there is nothing.
-    /// Three timestamps: before the opening barrier, after it (the card has
-    /// drained the work before the list by then: the time between the two is
-    /// "drain", not ours), and after the closing barrier.
-    pub(crate) fn record_sync(&self, epoch: u64, copies: &[SyncCopy]) -> R<Option<ID3D12GraphicsCommandList>> {
-        if copies.is_empty() {
+    /// Records harvest `epoch`'s copies (ring → mirror) and scatter records
+    /// (`pieces`: one dispatch a window, reading its records from the ring)
+    /// as one host list, timed. None when there is nothing. Order: the
+    /// opening barrier, the copies, a barrier, the dispatches, the closing
+    /// barrier (a record may store into a dword a copy wrote; dispatches for
+    /// different windows share no dword). Four timestamps: before the
+    /// opening barrier, after it (the card has drained the work before the
+    /// list by then: the time between the two is "drain", not ours), after
+    /// the barrier behind the copies (the copies' end, the scatter's start),
+    /// and after the closing barrier.
+    pub(crate) fn record_sync(&self, epoch: u64, copies: &[SyncCopy], pieces: &[ScatterPiece]) -> R<Option<ID3D12GraphicsCommandList>> {
+        if copies.is_empty() && pieces.is_empty() {
             return Ok(None);
         }
+        let pass = match (pieces.is_empty(), self.scatter.get()) {
+            (true, _) => None,
+            (false, Some(p)) => Some(p),
+            // (The harvest makes records only once the pass is set.)
+            (false, None) => return Err("scatter records with no scatter pass".into()),
+        };
         let i = self.slot(epoch)?;
         let (alloc, list) = {
             let s = self.slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -485,7 +549,24 @@ impl Card {
             // SAFETY: ranges inside both buffers.
             unsafe { list.CopyBufferRegion(&self.mirror, c.mirror, &self.ring_res, c.ring, c.len) };
         }
-        after_copy(&list, &self.mirror)?;
+        match pass {
+            None => {
+                after_copy(&list, &self.mirror)?;
+                // SAFETY: an open list; the heap holds the slot's stamps.
+                unsafe { list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 2) };
+            }
+            Some((pass, root)) => {
+                // The copies, then the stores.
+                pass.after_copies(&list)?;
+                // SAFETY: as above.
+                unsafe { list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 2) };
+                for p in pieces {
+                    let target = if *root { scatter::Target::RootWindow(p.window) } else { scatter::Target::Window(p.window) };
+                    pass.record_to(&list, target, self.ring_address(p.ring), p.count);
+                }
+                pass.after(&list)?;
+            }
+        }
         // SAFETY: as above.
         unsafe {
             self.stamp_end(&list, i);
@@ -537,6 +618,7 @@ impl Card {
         after_copy(&list, &self.mirror)?;
         // SAFETY: recorded above.
         unsafe {
+            list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 2);
             self.stamp_end(&list, i);
             list.Close()
         }
@@ -550,14 +632,14 @@ impl Card {
         Ok((Some(list), ok))
     }
 
-    /// The last timestamp of list slot `i` and the resolve of its three.
+    /// The last timestamp of list slot `i` and the resolve of its four.
     ///
     /// # Safety
     /// `list` is the slot's open list.
     unsafe fn stamp_end(&self, list: &ID3D12GraphicsCommandList, i: usize) {
         // SAFETY: the caller's; the heap and the buffer hold the slot's stamps.
         unsafe {
-            list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 2);
+            list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 3);
             list.ResolveQueryData(
                 &self.ts_heap,
                 D3D12_QUERY_TYPE_TIMESTAMP,
@@ -571,24 +653,31 @@ impl Card {
 
     /// Batches up to harvest `epoch` have landed (the line, after their host
     /// fence): ring space and the lists come back, and their card time is
-    /// counted: a sync list's copies `PageCopyNs`, a readback list's
-    /// `ReadbackCardNs`, both `CardNs` (our own passes); the time the card
+    /// counted: a sync list's copies `PageCopyNs` and its scatter pass
+    /// `ScatterNs`, a readback list's `ReadbackCardNs`, all three `CardNs`
+    /// (our own passes); the time the card
     /// took to reach the end of each one's opening barrier (the work before
     /// it draining) `SyncDrainNs` / `ReadbackDrainNs`, in no budget.
     pub fn landed(&self, epoch: u64) {
         use crate::budget::{Counter, add};
         self.landed.fetch_max(epoch, Ordering::AcqRel);
         self.ring.lock().unwrap_or_else(|e| e.into_inner()).landed(epoch);
-        // (sync, sync drain, readback, readback drain) in ticks.
-        let mut ticks = [0u64; 4];
+        // (sync copies, sync drain, readback, readback drain, scatter) in ticks.
+        let mut ticks = [0u64; 5];
         for (i, s) in self.slots.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().enumerate() {
             if s.timed && s.epoch <= epoch {
                 let at = self.ts_ptr + 8 * STAMPS * i;
-                // SAFETY: mapped readback memory of 24 bytes a slot, written by the card before the fence.
-                let (a, b, c) = unsafe { (*(at as *const u64), *((at + 8) as *const u64), *((at + 16) as *const u64)) };
-                let k = if s.readback { 2 } else { 0 };
-                ticks[k] += c.saturating_sub(b);
-                ticks[k + 1] += b.saturating_sub(a);
+                // SAFETY: mapped readback memory of 32 bytes a slot, written by the card before the fence.
+                let (a, b, c, d) =
+                    unsafe { (*(at as *const u64), *((at + 8) as *const u64), *((at + 16) as *const u64), *((at + 24) as *const u64)) };
+                if s.readback {
+                    ticks[2] += d.saturating_sub(b);
+                    ticks[3] += b.saturating_sub(a);
+                } else {
+                    ticks[0] += c.saturating_sub(b);
+                    ticks[1] += b.saturating_sub(a);
+                    ticks[4] += d.saturating_sub(c);
+                }
                 s.timed = false;
                 s.readback = false;
             }
@@ -598,7 +687,8 @@ impl Card {
         add(Counter::SyncDrainNs, ns[1]);
         add(Counter::ReadbackCardNs, ns[2]);
         add(Counter::ReadbackDrainNs, ns[3]);
-        add(Counter::CardNs, ns[0] + ns[2]);
+        add(Counter::ScatterNs, ns[4]);
+        add(Counter::CardNs, ns[0] + ns[2] + ns[4]);
     }
 
     /// A title buffer copy of `len` bytes, `src` → `dst` (title addresses),

@@ -4,8 +4,10 @@
 //! Every counter is one relaxed atomic add where the work is. They are shown
 //! on one line a second (target `memory`, [`line`], from the budget line's
 //! thread through `memory::watch`): the totals of the last second, not per
-//! frame (`frames +N` is on the line to divide by), and two gauges
-//! (`cursor_mb`, `card_tiles`). A second with nothing counted has no line.
+//! frame (`frames +N` is on the line to divide by), and gauges (`cursor_mb`,
+//! `card_tiles`, and the group after the per-source ones: the "both" set's
+//! sizes `both_*_mb` and the card tiles in view memory `card_view_*`). A
+//! second with nothing counted has no line.
 //!
 //! ```text
 //! memory instr: frames +30 cursor_mb 5120.0 card_tiles 10500 | asks 31 ... | forced_asked: bind_new 0 ... |
@@ -20,6 +22,21 @@
 //! whole against "last sent"), each followed by every [`Src`] name and its
 //! count. `card_windows` (at most every 5 s) lists the 1 GiB mirror windows
 //! that hold card-written tiles as `window:tiles`.
+//!
+//! The "both" set (2.8b, to size a readback of only what the title wrote):
+//! per card tile, which 4 KiB parts the title ever dirtied (write watching,
+//! or a view guard: all 16 parts) and in which the diff ever found a changed
+//! byte, and the same within the last 300 harvests. `rb_decl_bytes` is the
+//! bytes of each harvest's readback ranges (unioned); `rb_dirty_ever_bytes`,
+//! `rb_changed_ever_bytes`, `rb_dirty_recent_bytes`, `rb_changed_recent_bytes`
+//! are the bytes of them in parts of each set; `rb_dirty_r60_bytes`,
+//! `rb_dirty_r300_bytes`, `rb_dirty_r1500_bytes` in parts dirty within the
+//! last 60, 300 and 1500 harvests; `rb_view_bytes` on card tiles in view
+//! memory, `rb_view_alias_bytes` on those whose physical page is shown at two
+//! or more bound tiles. Gauges: `both_dirty_ever_mb`, `both_changed_ever_mb`,
+//! `both_dirty_recent_mb`, `both_changed_recent_mb` (the sets' sizes),
+//! `card_view_tiles`, `card_view_alias_tiles`, `card_view_alias_card_tiles`
+//! (two or more of the bound aliases are card tiles).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -217,8 +234,23 @@ pub(crate) enum N {
     /// them, those whose write set is unknown (every view counted written).
     StoreStages,
     UnknownStages,
+    /// The "both" set, per harvest: bytes of its readback ranges; of them,
+    /// in parts of card tiles the title ever dirtied, ever changed, dirtied
+    /// within 300 harvests, changed within 300; dirtied within 60, 300, 1500;
+    /// on card tiles in view memory, and on those whose page has two or
+    /// more bound aliases.
+    RbDeclBytes,
+    RbDirtyEverBytes,
+    RbChangedEverBytes,
+    RbDirtyRecentBytes,
+    RbChangedRecentBytes,
+    RbDirtyR60Bytes,
+    RbDirtyR300Bytes,
+    RbDirtyR1500Bytes,
+    RbViewBytes,
+    RbViewAliasBytes,
 }
-const COUNT: usize = N::UnknownStages as usize + 1;
+const COUNT: usize = N::RbViewAliasBytes as usize + 1;
 
 const NAMES: [&str; COUNT] = [
     "asks",
@@ -267,7 +299,40 @@ const NAMES: [&str; COUNT] = [
     "set_piece_bytes",
     "store_stages",
     "unknown_stages",
+    "rb_decl_bytes",
+    "rb_dirty_ever_bytes",
+    "rb_changed_ever_bytes",
+    "rb_dirty_recent_bytes",
+    "rb_changed_recent_bytes",
+    "rb_dirty_r60_bytes",
+    "rb_dirty_r300_bytes",
+    "rb_dirty_r1500_bytes",
+    "rb_view_bytes",
+    "rb_view_alias_bytes",
 ];
+
+/// Adds what a harvest's readback ranges cover to the line's counters.
+pub(crate) fn readback(c: &super::harvest::ReadbackCounts) {
+    add(N::RbDeclBytes, c.decl);
+    add(N::RbDirtyEverBytes, c.dirty_ever);
+    add(N::RbChangedEverBytes, c.changed_ever);
+    add(N::RbDirtyRecentBytes, c.dirty_within[1]);
+    add(N::RbChangedRecentBytes, c.changed_recent);
+    add(N::RbDirtyR60Bytes, c.dirty_within[0]);
+    add(N::RbDirtyR300Bytes, c.dirty_within[1]);
+    add(N::RbDirtyR1500Bytes, c.dirty_within[2]);
+    add(N::RbViewBytes, c.view);
+    add(N::RbViewAliasBytes, c.view_alias);
+}
+
+/// The line's gauges: the mirror cursor, the card tiles, the "both" set and
+/// the card tiles in view memory.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Gauges {
+    pub cursor: u64,
+    pub card_tiles: usize,
+    pub both: super::harvest::BothGauges,
+}
 
 static TOTALS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 
@@ -388,13 +453,13 @@ fn snapshot() -> Snapshot {
 }
 
 /// The line for one interval; None when nothing was counted in it.
-fn shown(now: &Snapshot, before: &Snapshot, new_frames: u64, cursor: u64, card_tiles: usize, windows: Option<&[(u64, u64)]>) -> Option<String> {
+fn shown(now: &Snapshot, before: &Snapshot, new_frames: u64, gauges: &Gauges, windows: Option<&[(u64, u64)]>) -> Option<String> {
     use std::fmt::Write as _;
     let moved = (0..COUNT).any(|i| now.0[i] != before.0[i]) || (0..GROUPS).any(|g| now.1[g] != before.1[g]);
     if !moved {
         return None;
     }
-    let mut s = format!("memory instr: frames +{new_frames} cursor_mb {:.1} card_tiles {card_tiles} |", cursor as f64 / 1e6);
+    let mut s = format!("memory instr: frames +{new_frames} cursor_mb {:.1} card_tiles {} |", gauges.cursor as f64 / 1e6, gauges.card_tiles);
     for i in 0..COUNT {
         let _ = write!(s, " {} {}", NAMES[i], now.0[i].saturating_sub(before.0[i]));
     }
@@ -404,6 +469,18 @@ fn shown(now: &Snapshot, before: &Snapshot, new_frames: u64, cursor: u64, card_t
             let _ = write!(s, " {} {}", SRC_NAMES[k], now.1[g][k].saturating_sub(before.1[g][k]));
         }
     }
+    let b = &gauges.both;
+    let _ = write!(
+        s,
+        " | both_dirty_ever_mb {:.1} both_changed_ever_mb {:.1} both_dirty_recent_mb {:.1} both_changed_recent_mb {:.1} card_view_tiles {} card_view_alias_tiles {} card_view_alias_card_tiles {}",
+        b.sets[0] as f64 / 1e6,
+        b.sets[1] as f64 / 1e6,
+        b.sets[2] as f64 / 1e6,
+        b.sets[3] as f64 / 1e6,
+        b.view_tiles,
+        b.view_alias_tiles,
+        b.view_alias_card_tiles
+    );
     if let Some(w) = windows {
         s.push_str(" | card_windows");
         if w.is_empty() {
@@ -427,17 +504,18 @@ pub(crate) fn windows(mirror_offsets: impl Iterator<Item = u64>) -> Vec<(u64, u6
 }
 
 /// Logs the line (every second, from `memory::watch`). `gauges` gives the
-/// mirror cursor and the card tile count; `card_windows` the windows, asked
-/// at most every 5 s.
-pub(crate) fn line(gauges: impl FnOnce() -> (u64, usize), card_windows: impl FnOnce() -> Vec<(u64, u64)>) {
+/// gauges; `card_windows` the windows, asked at most every 5 s.
+pub(crate) fn line(gauges: impl FnOnce() -> Gauges, card_windows: impl FnOnce() -> Vec<(u64, u64)>) {
     static LAST: std::sync::Mutex<Option<(Snapshot, u64, u64)>> = std::sync::Mutex::new(None);
     let now = snapshot();
     let frames = crate::frame::current();
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let (before, frames_before, ticks) = last.take().unwrap_or((([0; COUNT], [[0; SOURCES]; GROUPS]), frames, 0));
-    let (cursor, card_tiles) = gauges();
+    let moved = now != before;
+    // (The gauges walk the card tiles: only for a line that will be shown.)
+    let g = if moved { gauges() } else { Gauges::default() };
     let w = (ticks % 5 == 4).then(card_windows);
-    if let Some(l) = shown(&now, &before, frames.saturating_sub(frames_before), cursor, card_tiles, w.as_deref()) {
+    if let Some(l) = shown(&now, &before, frames.saturating_sub(frames_before), &g, w.as_deref()) {
         tracing::info!(target: "memory", "{l}");
     }
     *last = Some((now, frames, ticks + 1));
@@ -486,17 +564,26 @@ mod tests {
     #[test]
     fn the_line_shows_every_counter_and_is_silent_when_nothing_moved() {
         let zero: Snapshot = ([0; COUNT], [[0; SOURCES]; GROUPS]);
-        assert!(shown(&zero, &zero, 3, 0, 0, None).is_none());
+        assert!(shown(&zero, &zero, 3, &Gauges::default(), None).is_none());
         let mut now = zero;
         now.0[N::Asks as usize] = 7;
         now.1[By::Taken as usize][Src::BindAgain as usize] = 200;
-        let l = shown(&now, &zero, 30, 5 << 30, 12, Some(&[(0, 3), (4, 9)])).unwrap();
+        let mut g = Gauges { cursor: 5 << 30, card_tiles: 12, ..Gauges::default() };
+        g.both.sets = [8_000_000, 4_000_000, 2_000_000, 1_000_000];
+        (g.both.view_tiles, g.both.view_alias_tiles, g.both.view_alias_card_tiles) = (9, 5, 2);
+        let l = shown(&now, &zero, 30, &g, Some(&[(0, 3), (4, 9)])).unwrap();
         for name in NAMES {
             assert!(l.contains(&format!(" {name} ")), "{name} missing from {l}");
         }
         assert!(l.starts_with("memory instr: frames +30 cursor_mb 5368.7 card_tiles 12 | asks 7 "), "{l}");
         assert!(l.contains("| forced_taken: bind_new 0 bind_again 200 track 0"), "{l}");
         assert!(l.ends_with("| card_windows 0:3 4:9"), "{l}");
+        assert!(
+            l.contains("| both_dirty_ever_mb 8.0 both_changed_ever_mb 4.0 both_dirty_recent_mb 2.0 both_changed_recent_mb 1.0 card_view_tiles 9 card_view_alias_tiles 5 card_view_alias_card_tiles 2 |"),
+            "{l}"
+        );
+        assert_eq!(NAMES[N::RbViewAliasBytes as usize], "rb_view_alias_bytes");
+        assert_eq!(NAMES[N::RbDeclBytes as usize], "rb_decl_bytes");
     }
 
     #[test]

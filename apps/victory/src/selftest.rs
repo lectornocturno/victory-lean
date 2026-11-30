@@ -8,7 +8,7 @@ use clap::Args;
 #[derive(Args)]
 pub struct Selftest {
     /// Proofs to run: views, constants, copies, mirror (default: all); session, spine, textures, heaps,
-    /// pipelines, scatter run only when named.
+    /// pipelines, scatter, house run only when named.
     #[arg(long, value_delimiter = ',')]
     only: Vec<String>,
     /// Mirror soak: rounds, a fresh mirror each.

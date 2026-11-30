@@ -19,8 +19,15 @@
 //! Dispatches for different windows need no barrier between them (their
 //! dwords differ). Timestamps around the pass are the caller's.
 //!
-//! Not called by the harvest yet: the `scatter` proof (`victory-proof`) is
-//! its gate (stores through a window above 4 GiB had never run).
+//! The harvest makes the records and the sync list applies them when
+//! `VICTORY_SCATTER` is set (`1`: the windows' table views; `root`: root
+//! views) and the pass could be made (`card::init`; else copies, said
+//! loudly). The harvest calls [`tile_records`] once a card tile visit with
+//! its runs of at most 256 bytes (`harvest::SCATTER_RUN`), gathers the
+//! records per window and puts each window's into the upload ring as one
+//! piece; `Card::record_sync` records the copies, [`Pass::after_copies`], one
+//! [`Pass::record_to`] a window and [`Pass::after`]. The `scatter` proof
+//! (`victory-proof`) was its gate (stores through windows above 4 GiB).
 
 use super::TILE;
 

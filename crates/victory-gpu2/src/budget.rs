@@ -26,10 +26,13 @@
 //! |---|---|---|
 //! | `SubmitNs` | budget | the submit thread, around order, gates, stitch, send (2.3) |
 //! | `TitleWaitNs` | budget | title waits on fences and memory values *beyond card completion* (2.3) |
-//! | `CardNs` | budget | timestamps around our own card work: the sync lists' and the readback lists' copies (2.8b; stitch and passes when they come) |
+//! | `CardNs` | budget | timestamps around our own card work: the sync lists' copies and scatter pass, the readback lists' copies (2.8b; stitch and passes when they come) |
 //! | `PageCopyBytes`, `PageCopyNs` | budget | the dirty harvest and sync list (2.4); the time is from after the list's opening barrier (2.8b) |
 //! | `ReadbackStoredBytes` | budget | bytes the readback landings really stored into title memory (2.8b) |
 //! | `ReadbackCardNs` | budget | timestamps around the readback lists' copies (2.8b) |
+//! | `ScatterNs`, `ScatterRecords`, `ScatterWindows` | budget | the scatter pass in the sync lists: card time from after the barrier behind the copies to the end of its closing barrier, records applied, dispatches (one a 1 GiB mirror window with records) (2.8b, `VICTORY_SCATTER`) |
+//! | `HarvestNs` | info | the harvest worker's time in the spine's harvest and the recording of its sync list (2.8b) |
+//! | `ScatterFallbacks` | total | the scatter pass was asked for and could not be made: copies are used (2.8b) |
 //! | `SyncDrainNs`, `ReadbackDrainNs` | info | card time from a sync / readback list's start to the end of its opening barrier: the earlier work draining, not ours (2.8b) |
 //! | `HeapSyncSlots`, `HeapSyncNs` | budget | the descriptor diff worker (2.6) |
 //! | `HeapGateNs` | budget | the harvest worker, from the start of the descriptor sync to its end: what a batch pays for it (2.8b) |
@@ -83,6 +86,11 @@ pub enum Counter {
     ReadbackStoredBytes,
     /// Card time of the readback lists' copies (after their opening barrier).
     ReadbackCardNs,
+    /// Card time of the scatter pass in the sync lists, the records it
+    /// applied and its dispatches (one a mirror window with records).
+    ScatterNs,
+    ScatterRecords,
+    ScatterWindows,
     // Invariants (since the start; must read 0).
     PerDrawObjects,
     DeferredSteps,
@@ -97,6 +105,12 @@ pub enum Counter {
     /// readback list. Not our passes: in no budget.
     SyncDrainNs,
     ReadbackDrainNs,
+    /// The harvest worker's time in the spine's harvest and the recording
+    /// of its sync list.
+    HarvestNs,
+    /// The scatter pass was asked for and could not be made (copies are
+    /// used instead).
+    ScatterFallbacks,
     /// Waits that stood over 2 s: a title thread on a fence, or an entry of
     /// the line at its gates (2.3's exit: none).
     StuckWaits,
@@ -143,6 +157,9 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::ReadbackBytes, "readback_mb", Kind::Budget, Unit::Mb),
     (Counter::ReadbackStoredBytes, "readback_stored_mb", Kind::Budget, Unit::Mb),
     (Counter::ReadbackCardNs, "readback_card_ms", Kind::Budget, Unit::Ns),
+    (Counter::ScatterNs, "scatter_ms", Kind::Budget, Unit::Ns),
+    (Counter::ScatterRecords, "scatter_records", Kind::Budget, Unit::N),
+    (Counter::ScatterWindows, "scatter_windows", Kind::Budget, Unit::N),
     (Counter::PerDrawObjects, "per_draw_objects", Kind::Invariant, Unit::N),
     (Counter::DeferredSteps, "deferred_steps", Kind::Invariant, Unit::N),
     (Counter::SubmitOtherNs, "submit_other_ms", Kind::Invariant, Unit::Ns),
@@ -152,6 +169,8 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::PaceWaitNs, "pace_wait_ms", Kind::Info, Unit::Ns),
     (Counter::SyncDrainNs, "sync_drain_ms", Kind::Info, Unit::Ns),
     (Counter::ReadbackDrainNs, "readback_drain_ms", Kind::Info, Unit::Ns),
+    (Counter::HarvestNs, "harvest_ms", Kind::Info, Unit::Ns),
+    (Counter::ScatterFallbacks, "scatter_fallbacks", Kind::Total, Unit::N),
     (Counter::StuckWaits, "stuck_waits", Kind::Total, Unit::N),
     (Counter::TextureCardBytes, "texture_card_mb", Kind::Total, Unit::Mb),
 ];

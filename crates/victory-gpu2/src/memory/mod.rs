@@ -440,7 +440,7 @@ pub(crate) fn watch() {
     // The instruments' line (2.8b), on this thread once a second.
     // (Never makes the spine: a line with no spine shows no gauges.)
     instr::line(
-        || SPINE.get().map_or((0, 0), |s| (s.dir.cursor(), s.card_tiles())),
+        || SPINE.get().map_or_else(instr::Gauges::default, |s| instr::Gauges { cursor: s.dir.cursor(), card_tiles: s.card_tiles(), both: s.both() }),
         || SPINE.get().map_or_else(Vec::new, |s| s.card_windows()),
     );
 }
@@ -505,6 +505,7 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             readbacks(c, epoch, out, taken);
             stage(2);
             let mut memory = c.ring_memory();
+            let spine_started = std::time::Instant::now();
             let plan = s.harvest(epoch, &mut os, &c.ring, &mut memory, || {
                 // The ring is full: wait for landings (on this worker, never
                 // the submit thread) if any are out, briefly; else the rest
@@ -523,15 +524,16 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                 // Said before the recording starts: a stall there shows its size.
                 tracing::warn!(
                     target: "memory",
-                    "memory: big plan epoch {epoch} copies {} bytes {} tiles {} diffed {} | {}",
+                    "memory: big plan epoch {epoch} copies {} scatter_records {} bytes {} tiles {} diffed {} | {}",
                     plan.copies.len(),
+                    plan.records(),
                     plan.bytes,
                     plan.tiles,
                     plan.diffed,
                     plan.counts.shown()
                 );
             }
-            match c.record_sync(epoch, &plan.copies) {
+            match c.record_sync(epoch, &plan.copies, &plan.scatter) {
                 Ok(Some(list)) => out.work.host.push(list),
                 Ok(None) => {}
                 Err(e) => {
@@ -541,8 +543,11 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                     s.put_back(&plan);
                 }
             }
+            crate::budget::add_since(crate::budget::Counter::HarvestNs, spine_started);
             crate::budget::add(crate::budget::Counter::PageCopyBytes, plan.bytes);
             crate::budget::add(crate::budget::Counter::SyncCopies, plan.copies.len() as u64);
+            crate::budget::add(crate::budget::Counter::ScatterRecords, plan.records());
+            crate::budget::add(crate::budget::Counter::ScatterWindows, plan.scatter.len() as u64);
             out.work.bytes += plan.bytes;
             stats(&plan);
             out.runs = plan.runs;
@@ -577,6 +582,8 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     instr::add(instr::N::RbRanges, ranges.len() as u64);
     taken.ranges.clone_from(&ranges);
     let s = spine();
+    // (Instruments, the "both" set: what the ranges cover. Counts only.)
+    instr::readback(&s.readback_counts(&ranges));
     let mut entries = Vec::new();
     let mut of = Vec::new();
     for &(a, len) in &ranges {
