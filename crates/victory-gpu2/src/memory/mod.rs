@@ -1565,7 +1565,17 @@ fn stats(plan: &harvest::Plan) {
     if N.fetch_add(1, Relaxed) % 300 == 299 {
         let s = spine();
         let (orphaned, refused) = s.dir.losses();
-        let p = s.physical();
+        // The physical lock is let go before the card lock is asked for
+        // (`card_tiles`): a landing holds the card lock while its store into
+        // title memory may fault on a guarded page, and the fault handler
+        // takes the physical lock. Holding one and asking the other here
+        // deadlocked the harvest worker against the landing (runs
+        // s28b-r6-on1 / -on2: the line stood at a harvest never done).
+        let (guards, faults, many) = {
+            let p = s.physical();
+            (p.guards, p.faults, p.many)
+        };
+        let card_tiles = s.card_tiles();
         tracing::info!(
             target: "memory",
             "memory: harvests 300 tiles {} diffed {} copies {} | whole: unwatched {} views {} forced {} all_parts {} | card tiles {} | bound_mb {:.1} | orphaned_mb {:.1} refused {} | guards {} faults {} many {} | readback_mb {:.1} readback_stored_mb {:.1} | card diffed: forced {} views {} watched {} first {} ring_full {} | cursor_mb {:.1}",
@@ -1576,13 +1586,13 @@ fn stats(plan: &harvest::Plan) {
             SUM[4].swap(0, Relaxed),
             SUM[5].swap(0, Relaxed),
             SUM[6].swap(0, Relaxed),
-            s.card_tiles(),
+            card_tiles,
             card::card().map_or(0, |c| c.bound_bytes()) as f64 / 1e6,
             orphaned as f64 / 1e6,
             refused,
-            p.guards,
-            p.faults,
-            p.many,
+            guards,
+            faults,
+            many,
             readback::BYTES.load(Relaxed) as f64 / 1e6,
             readback::STORED.load(Relaxed) as f64 / 1e6,
             MORE[0].swap(0, Relaxed),
