@@ -315,9 +315,10 @@ mod take_tests {
     use super::*;
 
     /// A harvest that panicked after taking ranges for readback: they go up
-    /// whole (forced), so their card results are not left stale.
+    /// whole at the next harvest (forced, with no "last sent": see
+    /// `Spine::resend`).
     #[test]
-    fn an_abandoned_harvest_forces_what_it_took() {
+    fn an_abandoned_harvest_resends_what_it_took() {
         let at = 0x7_7700_0000u64;
         assert!(!spine().is_forced(at));
         abandon(&[], &Taken { ranges: vec![(at + 8, 16), (at + 3 * TILE, 1)], entries: Vec::new() });
@@ -439,13 +440,13 @@ struct Taken {
 fn abandon(readbacks: &[(ReadbackIndex, HarvestEpoch)], taken: &Taken) {
     let s = spine();
     for &(a, len) in &taken.ranges {
-        s.force(a, len);
+        s.resend(a, len);
     }
     #[cfg(windows)]
     {
         for &(i, _) in readbacks {
             if let Some(e) = readback::entry(i) {
-                s.force(e.address, e.len);
+                s.resend(e.address, e.len);
             }
             readback_done(i);
         }
@@ -488,7 +489,8 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                 // The ring is full: wait for landings (on this worker, never
                 // the submit thread) if any are out, briefly; else the rest
                 // goes up at the next harvest.
-                if started.elapsed().as_millis() >= 50 || !c.ring.lock().unwrap_or_else(|e| e.into_inner()).in_flight() {
+                let taken = harvests().taken;
+                if started.elapsed().as_millis() >= 50 || !c.ring.lock().unwrap_or_else(|e| e.into_inner()).in_flight(taken) {
                     return false;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
@@ -552,7 +554,7 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                 entries.push(i);
                 of.push((a, len));
             }
-            None => s.force(a, len),
+            None => s.resend(a, len),
         }
     }
     let (list, ok) = match c.record_readbacks(epoch, &entries) {
@@ -571,7 +573,7 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
         } else {
             taken.entries.retain(|&t| t != i);
             readback::release(i);
-            s.force(a, len);
+            s.resend(a, len);
             covered.push((a, len));
         }
     }
@@ -582,6 +584,12 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     if let Some(list) = list {
         out.work.host.insert(0, list);
     }
+}
+
+/// Card results over `[at, at + len)` will not be read back: the tiles go
+/// up whole from title memory at the next harvest (`Spine::resend`).
+pub fn resend(at: u64, len: u64) {
+    spine().resend(at, len);
 }
 
 /// A translation that writes `[at, at + len)` on the card came (`true`) or

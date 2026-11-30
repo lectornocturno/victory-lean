@@ -1400,7 +1400,7 @@ impl Drop for Recorder {
             crate::memory::readback::release(i);
         }
         for &(address, len) in self.told.iter().chain(&self.copied) {
-            crate::memory::force(address, len);
+            crate::memory::resend(address, len);
         }
         for &(address, len) in &self.told {
             crate::memory::writes_alive(address, len, false);
@@ -1674,7 +1674,7 @@ impl Sink for Recorder {
                 // what it would have written goes up whole again.
                 self.piece.clear();
                 for &(address, len) in &written {
-                    crate::memory::force(address, len);
+                    crate::memory::resend(address, len);
                 }
                 self.set = Set::default();
                 return super::PieceEnd { host: None, landing: Vec::new(), written: Arc::default() };

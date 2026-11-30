@@ -143,9 +143,11 @@ impl Ring {
         self.used
     }
 
-    /// Whether earlier harvests' bytes are still out (waiting can free room).
-    pub fn in_flight(&self) -> bool {
-        !self.taken.is_empty()
+    /// Whether bytes of harvests the line took (up to epoch `taken`) are
+    /// still out: only their landing can free room (a harvest nobody took
+    /// yet frees nothing by waiting).
+    pub fn in_flight(&self, taken: u64) -> bool {
+        self.taken.front().is_some_and(|&(e, _)| e <= taken)
     }
 }
 
@@ -386,6 +388,17 @@ impl Spine {
                 s.undo.clear();
             }
         }
+    }
+
+    /// Card results over `[at, at + len)` will not be read back (their
+    /// readback was lost or never recorded): the tiles go up **whole** from
+    /// title memory at the next harvest, with no "last sent" to diff against
+    /// (a diff would leave the card's bytes in the mirror and a stale "last
+    /// sent"). The card's results there are lost; mirror, "last sent" and
+    /// title memory agree again.
+    pub fn resend(&self, at: u64, len: u64) {
+        self.forget_sent(at, len);
+        self.force(at, len);
     }
 
     /// The landing of card results `bytes` (read back from the mirror after
@@ -1294,6 +1307,25 @@ pub(crate) mod tests {
         assert_eq!(q.bytes, 2 * TILE);
     }
 
+    /// A range whose readback is lost goes up whole at the next harvest,
+    /// though title memory did not change there (a forced card tile alone
+    /// would be diffed against "last sent" and send nothing, leaving the
+    /// card's bytes in the mirror and "last sent" stale).
+    #[test]
+    fn a_lost_readback_sends_its_tiles_whole() {
+        let (s, mut os, ring, mut mem) = setup();
+        let tile = 0x100_0000u64;
+        s.dir.add(tile, TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 1);
+        os.write(tile, &[3u8; 64]);
+        s.harvest(1, &mut os, &ring, &mut mem, || false);
+        s.card_writes(tile, TILE);
+        s.harvest(2, &mut os, &ring, &mut mem, || false);
+        s.resend(tile + 100, 8);
+        let plan = s.harvest(3, &mut os, &ring, &mut mem, || false);
+        assert_eq!(plan.copies.iter().map(|c| c.len).sum::<u64>(), TILE, "the whole tile");
+    }
+
     /// A full ring is asked about once a harvest: after `room` says no,
     /// every other tile is put back without asking (a harvest of many tiles
     /// must not wait once per tile).
@@ -1377,9 +1409,10 @@ pub(crate) mod tests {
         os.write(tile + 10, &[1, 1]);
         os.write(tile + 100, &[2, 2]);
         let plan = s.harvest(3, &mut os, &ring, &mut mem, || false);
-        // (Ours, and any other test's: given back.)
+        // Ours taken back; anything else handed meanwhile is given back.
         let taken = super::super::narrow::take_handed();
         assert!(taken.iter().any(|r| r.contains(&(tile + 40, 8))));
+        super::super::narrow::handed(taken.into_iter().filter(|r| !r.contains(&(tile + 40, 8))));
         let spans: Vec<(u64, u64)> = plan.copies.iter().map(|c| (c.mirror % TILE, c.len)).collect();
         assert_eq!(spans, vec![(10, 2), (100, 2)], "exact runs while a handed range waits for its readback");
     }
