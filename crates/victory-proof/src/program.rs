@@ -91,6 +91,21 @@ pub fn copy(read: Read) -> NativeProgram {
     native(kind, GROUP, &w)
 }
 
+/// Copy by 16-byte loads: thread `i` reads bytes `16i..16i+16` (one `buffer_load_dwordx4`) and
+/// stores them at the same place of the UAV (one `buffer_store_dwordx4`).
+pub fn copy4() -> NativeProgram {
+    let mut w = prologue();
+    w.extend([
+        sop2(S_LSHL_B32, 4, 1, int(6)),     // s4 = group * 64
+        vop2(V_ADD_NC_U32, 1, 4, 0),        // v1 = s4 + v0
+        vop2(V_LSHLREV_B32, 2, int(4), 1), // v2 = v1 * 16
+    ]);
+    w.extend(mubuf(LOAD_DWORDX4, 4, Addr::Offen(2), 8, 0));
+    w.extend(mubuf(STORE_DWORDX4, 4, Addr::Offen(2), 12, 0));
+    w.push(S_ENDPGM);
+    native((ResourceType::Srv, 0), GROUP, &w)
+}
+
 /// Bytes one group of [`sum`] reads.
 pub const SUM_GROUP_BYTES: u64 = 4096;
 
@@ -152,6 +167,7 @@ mod tests {
             ("copy raw", copy(Read::Raw)),
             ("copy structured", copy(Read::Structured(12))),
             ("sum", sum()),
+            ("copy4", copy4()),
             ("constants srv", constants(ResourceType::Srv)),
             ("constants cbv", constants(ResourceType::Cbv)),
         ] {

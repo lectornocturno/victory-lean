@@ -41,6 +41,10 @@ pub struct Gpu {
     /// Lists submitted without a wait, kept alive until the next [`Gpu::wait`].
     pending: RefCell<Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>>,
     pub views: ID3D12DescriptorHeap,
+    /// A CPU-only heap: with [`Gpu::set_copied`] views are made there and copied into `views` with
+    /// `CopyDescriptorsSimple`, as a core that keeps descriptors as data would place them.
+    stage: ID3D12DescriptorHeap,
+    copied: Cell<bool>,
     view_size: usize,
     timestamps: ID3D12QueryHeap,
     pub ts_frequency: u64,
@@ -123,6 +127,14 @@ impl Gpu {
                     ..Default::default()
                 })
                 .map_err(err)?;
+            let stage = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: VIEWS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    ..Default::default()
+                })
+                .map_err(err)?;
             let view_size =
                 dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let mut timestamps: Option<ID3D12QueryHeap> = None;
@@ -144,6 +156,8 @@ impl Gpu {
                 value: Cell::new(0),
                 pending: RefCell::new(Vec::new()),
                 views,
+                stage,
+                copied: Cell::new(false),
                 view_size,
                 timestamps: timestamps.ok_or("no query heap")?,
                 ts_frequency,
@@ -350,11 +364,36 @@ impl Gpu {
         }
     }
 
-    fn cpu(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    /// Views made from now on: copied in from the CPU-only heap (`true`) or made in place.
+    pub fn set_copied(&self, copied: bool) {
+        self.copied.set(copied);
+    }
+
+    fn at(&self, heap: &ID3D12DescriptorHeap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         // SAFETY: plain query.
-        let mut h = unsafe { self.views.GetCPUDescriptorHandleForHeapStart() };
+        let mut h = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
         h.ptr += slot as usize * self.view_size;
         h
+    }
+
+    /// Where a view for `slot` is written now.
+    fn cpu(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.at(if self.copied.get() { &self.stage } else { &self.views }, slot)
+    }
+
+    /// After a view was written at `cpu(slot)`: copies it into the shader-visible heap if staged.
+    fn place(&self, slot: u32) {
+        if self.copied.get() {
+            // SAFETY: both slots are inside their heaps.
+            unsafe {
+                self.dev.CopyDescriptorsSimple(
+                    1,
+                    self.at(&self.views, slot),
+                    self.at(&self.stage, slot),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                )
+            };
+        }
     }
 
     /// A raw SRV of `bytes` from byte `offset` (passed as given: `FirstElement = offset / 4`).
@@ -393,6 +432,7 @@ impl Gpu {
         };
         // SAFETY: a valid description and a slot inside the heap.
         unsafe { self.dev.CreateShaderResourceView(res, Some(&desc), self.cpu(slot)) };
+        self.place(slot);
     }
 
     /// A raw UAV of `bytes` from byte `offset`.
@@ -411,6 +451,7 @@ impl Gpu {
         };
         // SAFETY: as above.
         unsafe { self.dev.CreateUnorderedAccessView(res, None, Some(&desc), self.cpu(slot)) };
+        self.place(slot);
     }
 
     /// A constant-buffer view at a card address (unchecked: the point is to see what the stack does).
@@ -422,6 +463,7 @@ impl Gpu {
                 self.cpu(slot),
             )
         };
+        self.place(slot);
     }
 
     /// Records a dispatch of `prog` with its table at view slot `table` (entries `table`, `table+1`).

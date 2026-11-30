@@ -1,116 +1,165 @@
 //! (c) Buffer views off their element: raw views not on 16 bytes, structured views not on a
 //! multiple of their stride.
 //!
-//! D3D12 states a raw view's start in dwords and a structured view's in records, so a raw view at
-//! byte 4 is expressible (whether the stack honours it is the question) and a structured view whose
-//! start is not a multiple of its stride from the buffer's start is not expressible at all. For the
-//! latter two ways out are tried: reading the records through a raw view (what a translator change
-//! would do: index × stride), and an alias window, a second reserved buffer whose tiles map the same
-//! heap tiles shifted by whole tiles, so that the start becomes a multiple of the stride in it.
+//! D3D12 states a raw view's start in dwords (and asks for 16-byte starts) and a structured view's in
+//! records, so a structured view whose start is not a multiple of its stride is not expressible.
+//! The translator reads indexed (structured) loads as raw loads at index × stride, so a raw view at
+//! the title's byte address serves both; this proof checks the stack honours raw views at any
+//! 4-byte start, for dword and 16-byte loads, made in place or copied in from a CPU-only heap, in a
+//! committed buffer and above 4 GiB of a reserved one. Also recorded: whether the host structured
+//! view's stride matters at all, and an alias window (a second reserved buffer mapping the same heap
+//! tiles shifted by whole tiles).
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::{compare, fill, pattern, probe};
 use crate::Report;
-use crate::gpu::{Bind, Gpu, TILE};
-use crate::program::{Read, copy};
+use crate::gpu::{Bind, Gpu, R, TILE};
+use crate::program::{Read, copy, copy4};
 
 const N: u32 = 1024;
 
 pub fn run(gpu: &Gpu, _o: &super::Options) -> Report {
     let mut r = Report::new("views");
-    if let Err(e) = body(gpu, &mut r) {
-        r.check("ran", false, e);
+    for (copied, t) in [(false, 0u32), (true, 60_000)] {
+        gpu.set_copied(copied);
+        if let Err(e) = body(gpu, &mut r, t, if copied { "copied" } else { "made" }) {
+            r.check("ran", false, e);
+        }
     }
+    gpu.set_copied(false);
     r
 }
 
-fn body(gpu: &Gpu, r: &mut Report) -> crate::gpu::R<()> {
+fn body(gpu: &Gpu, r: &mut Report, t: u32, how: &str) -> R<()> {
     let raw = gpu.program(&copy(Read::Raw))?;
+    let raw4 = gpu.program(&copy4())?;
     let words = 256 * 1024u32;
+    let size = u64::from(words) * 4;
     let data: Vec<u32> = (0..words).map(|i| pattern(0xB1, i)).collect();
-    let buf = gpu.card_buffer(u64::from(words) * 4)?;
+    let buf = gpu.card_buffer(size)?;
     fill(gpu, &buf, 0, &data)?;
 
-    // Raw SRVs at byte offsets on and off 16.
+    // Raw SRVs at byte offsets on and off 16: dword loads, then 16-byte loads.
     for off in [0u64, 4, 8, 12, 16, 20, 36, 4100] {
-        gpu.raw_srv(0, &buf, off, u64::from(N) * 4);
-        let got = probe(gpu, &raw, 0, N)?;
-        let want = &data[(off / 4) as usize..][..N as usize];
-        let (bad, what) = compare(&got, want);
-        r.check(&format!("raw SRV at byte {off}"), bad == 0, what);
+        gpu.raw_srv(t, &buf, off, u64::from(N) * 4);
+        let got = probe(gpu, &raw, t, N)?;
+        let (bad, what) = compare(&got, &data[(off / 4) as usize..][..N as usize]);
+        r.check(&format!("{how}: raw SRV at byte {off}, dword loads"), bad == 0, what);
+    }
+    for off in [0u64, 4, 8, 12, 20] {
+        gpu.raw_srv(t, &buf, off, u64::from(N) * 16);
+        let got = probe4(gpu, &raw4, t, N)?;
+        let (bad, what) = compare(&got, &data[(off / 4) as usize..][..(N * 4) as usize]);
+        r.check(&format!("{how}: raw SRV at byte {off}, 16-byte loads and stores"), bad == 0, what);
+    }
+    // Views ending at the buffer's last byte, starting on and off 16.
+    {
+        let end_view = size - u64::from(N) * 4;
+        for start in [end_view - 4, end_view, end_view + 4] {
+            let bytes = size - start;
+            gpu.raw_srv(t, &buf, start, bytes);
+            let n = (bytes / 4) as u32;
+            let got = probe(gpu, &raw, t, n)?;
+            let (bad, what) = compare(&got, &data[(start / 4) as usize..]);
+            r.check(&format!("{how}: raw SRV from byte {start} to the end ({bytes} bytes)"), bad == 0, what);
+        }
     }
 
     // A raw UAV at byte 4: stores land at 4.., byte 0..4 untouched.
     {
         let dst = gpu.card_buffer(64 * 1024)?;
         fill(gpu, &dst, 0, &vec![0xDEAD_BEEF; 16 * 1024])?;
-        gpu.raw_srv(0, &buf, 0, u64::from(N) * 4);
-        // probe() makes its own UAV at slot 1; make one at byte 4 of `dst` instead.
-        let out = probe_into(gpu, &raw, &dst, 4, N)?;
+        gpu.raw_srv(t, &buf, 0, u64::from(N) * 4);
+        let out = probe_into(gpu, &raw, t, &dst, 4, N)?;
         let mut want = vec![0xDEAD_BEEF];
         want.extend_from_slice(&data[..N as usize]);
         want.push(0xDEAD_BEEF);
         let (bad, what) = compare(&out, &want);
-        r.check("raw UAV at byte 4 (stores)", bad == 0, what);
+        r.check(&format!("{how}: raw UAV at byte 4 (stores)"), bad == 0, what);
     }
 
-    // Structured, stride 12: at byte 12 (a stride multiple, not on 16), expressible.
-    for (stride, first) in [(12u32, 1u64), (12, 3), (20, 1), (24, 2)] {
-        let prog = gpu.program(&copy(Read::Structured(stride)))?;
-        gpu.structured_srv(0, &buf, first, u64::from(N), stride);
-        let got = probe(gpu, &prog, 0, N)?;
-        let s = (stride / 4) as usize;
-        let base = first as usize * s;
-        let want: Vec<u32> = (0..N as usize).map(|i| data[base + i * s]).collect();
-        let (bad, what) = compare(&got, &want);
-        r.check(
-            &format!("structured stride {stride} at byte {} (record {first})", first * u64::from(stride)),
-            bad == 0,
-            what,
-        );
-    }
-
-    // Structured, not on its stride: records start at byte 8 of the buffer. Way 1: raw view at 8,
-    // records read at index × stride (the copy program reads dword i at 4i, so read stride-4 records,
-    // i.e. check the raw view reaches every record's first dword).
+    // Structured records not on their stride, through a raw view at their byte address (what the
+    // translator's index × stride reads need): stride 12 at byte 8.
     {
-        let stride = 12usize;
-        gpu.raw_srv(0, &buf, 8, (N as u64) * stride as u64);
-        let got = probe(gpu, &raw, 0, N * 3)?;
+        let prog = gpu.program(&copy(Read::Structured(12)))?;
+        gpu.raw_srv(t, &buf, 8, u64::from(N) * 12);
+        let got = probe(gpu, &prog, t, N)?;
         let want: Vec<u32> = (0..N as usize).map(|i| data[2 + i * 3]).collect();
-        let got: Vec<u32> = (0..N as usize).map(|i| got[i * 3]).collect();
         let (bad, what) = compare(&got, &want);
-        r.check("stride 12 at byte 8 through a raw view at 8 (index × stride)", bad == 0, what);
+        r.check(&format!("{how}: stride-12 records at byte 8, indexed loads through a raw view"), bad == 0, what);
+    }
+    // For the record: host structured views. Stride 12 at byte 12 (expressible), and the same byte
+    // start with a wrong host stride (16): does the host stride matter to a translated shader?
+    for (host_stride, first, label) in [(12u32, 1u64, "right"), (16, 3, "wrong")] {
+        let prog = gpu.program(&copy(Read::Structured(12)))?;
+        gpu.structured_srv(t, &buf, first, u64::from(N), host_stride);
+        let got = probe(gpu, &prog, t, N)?;
+        let base = (first * u64::from(host_stride) / 4) as usize;
+        let want: Vec<u32> = (0..N as usize).map(|i| data[base + i * 3]).collect();
+        let (bad, what) = compare(&got, &want);
+        r.say(format!(
+            "record: {how}: structured host view, {label} stride {host_stride}, records at byte {}: {}; {what}",
+            first * u64::from(host_stride),
+            if bad == 0 { "reads as raw at index × 12" } else { "differs" }
+        ));
     }
 
-    // Way 2: alias windows. The data sits in heap tile 0 at byte `at`; a reserved window maps heap
-    // tile 0 at its tile `j`, so the records start at window byte j·64K + at.
+    // Above 4 GiB of a large reserved buffer (the mirror's place for title memory).
+    {
+        let heap = gpu.card_heap(4 * TILE)?;
+        let big = gpu.reserved(64 << 30)?;
+        let at = 70_000u32; // 4.27 GiB
+        gpu.map_tiles(&big, &heap, &[Bind { at, heap_tile: 0, count: 4 }]);
+        let base = u64::from(at) * TILE;
+        fill(gpu, &big, base, &data[..(4 * TILE / 4) as usize])?;
+        for off in [4u64, 8, 16] {
+            gpu.raw_srv(t, &big, base + off, u64::from(N) * 16);
+            let got = probe(gpu, &raw, t, N)?;
+            let (bad, what) = compare(&got, &data[(off / 4) as usize..][..N as usize]);
+            r.check(&format!("{how}: reserved 64 GiB, raw SRV at 4.27 GiB + {off}, dword loads"), bad == 0, what);
+            let got = probe4(gpu, &raw4, t, N)?;
+            let (bad, what) = compare(&got, &data[(off / 4) as usize..][..(N * 4) as usize]);
+            r.check(&format!("{how}: reserved 64 GiB, raw SRV at 4.27 GiB + {off}, 16-byte loads"), bad == 0, what);
+        }
+    }
+
+    // For the record: alias windows (same reads as the raw way; only the view's start differs).
     let heap = gpu.card_heap(4 * TILE)?;
     let home = gpu.reserved(4 * TILE)?;
     gpu.map_tiles(&home, &heap, &[Bind { at: 0, heap_tile: 0, count: 4 }]);
     fill(gpu, &home, 0, &data[..(4 * TILE / 4) as usize])?;
-    for (stride, at) in [(12u64, 8u64), (20, 8), (24, 8), (12, 4), (32, 16)] {
+    for (stride, at) in [(12u64, 8u64), (20, 8), (32, 16)] {
         let Some(j) = (0..stride).find(|j| (j * TILE + at).is_multiple_of(stride)) else {
-            r.say(format!("alias window: stride {stride} at byte {at}: no tile shift works (gcd of 64K and the stride)"));
+            r.say(format!("record: alias window: stride {stride} at byte {at}: no tile shift works"));
             continue;
         };
         let window = gpu.reserved((j + 4) * TILE)?;
         gpu.map_tiles(&window, &heap, &[Bind { at: j as u32, heap_tile: 0, count: 4 }]);
         let prog = gpu.program(&copy(Read::Structured(stride as u32)))?;
         let first = (j * TILE + at) / stride;
-        gpu.structured_srv(0, &window, first, u64::from(N), stride as u32);
-        let got = probe(gpu, &prog, 0, N)?;
+        gpu.structured_srv(t, &window, first, u64::from(N), stride as u32);
+        let got = probe(gpu, &prog, t, N)?;
         let s = (stride / 4) as usize;
         let want: Vec<u32> = (0..N as usize).map(|i| data[(at / 4) as usize + i * s]).collect();
         let (bad, what) = compare(&got, &want);
-        r.check(
-            &format!("alias window: stride {stride} at byte {at} (shift {j} tiles, record {first})"),
-            bad == 0,
-            what,
-        );
+        r.say(format!("record: {how}: alias window stride {stride} at byte {at} (shift {j}): {what}"));
+        let _ = bad;
     }
     Ok(())
+}
+
+/// As [`probe`] for [`copy4`]: `n` threads, `4n` dwords back.
+fn probe4(gpu: &Gpu, prog: &crate::gpu::Program, t: u32, n: u32) -> R<Vec<u32>> {
+    // probe() runs n threads and returns n dwords; ask for 4n dwords of UAV with n threads.
+    let bytes = u64::from(n) * 16;
+    let out = gpu.card_buffer(bytes)?;
+    gpu.raw_uav(t + 1, &out, 0, bytes);
+    gpu.run(super::LIMIT, |l| {
+        gpu.dispatch(l, prog, t, n.div_ceil(crate::program::GROUP));
+        Ok(())
+    })?;
+    super::copy_out(gpu, &out, 0, (n * 4) as usize)
 }
 
 /// As [`probe`], with the UAV a raw view at byte `offset` of `dst`; returns `n + 2` dwords of `dst`
@@ -118,13 +167,14 @@ fn body(gpu: &Gpu, r: &mut Report) -> crate::gpu::R<()> {
 fn probe_into(
     gpu: &Gpu,
     prog: &crate::gpu::Program,
+    t: u32,
     dst: &ID3D12Resource,
     offset: u64,
     n: u32,
-) -> crate::gpu::R<Vec<u32>> {
-    gpu.raw_uav(1, dst, offset, u64::from(n) * 4);
+) -> R<Vec<u32>> {
+    gpu.raw_uav(t + 1, dst, offset, u64::from(n) * 4);
     gpu.run(super::LIMIT, |l| {
-        gpu.dispatch(l, prog, 0, n.div_ceil(crate::program::GROUP));
+        gpu.dispatch(l, prog, t, n.div_ceil(crate::program::GROUP));
         Ok(())
     })?;
     super::copy_out(gpu, dst, offset - 4, n as usize + 2)
