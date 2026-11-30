@@ -391,7 +391,20 @@ pub(crate) fn drain_for_player() {
         if waiting != last.0 {
             last = (waiting, Instant::now());
         } else if last.1.elapsed() > Duration::from_millis(GIVE_UP_AFTER * 2) {
-            tracing::warn!(waiting, "pipelines still queued with no progress; not waiting for them");
+            let now = super::now_ms();
+            let held: Vec<String> = IN_HAND
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(p, began)| format!("{:?} ({} s)", p.shaders, now.saturating_sub(*began) / 1000))
+                .collect();
+            let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            tracing::warn!(
+                waiting,
+                in_hand = ?held,
+                queued = ?(queue.screen.len(), queue.requested.len(), queue.early.len(), queue.slow.len(), queue.slow_now),
+                "pipelines still queued with no progress; not waiting for them (in hand: a worker began them and never ended)"
+            );
             break;
         }
         held = done.wait_timeout(held, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
@@ -546,6 +559,12 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
+/// What each worker has in hand, and since when (`super::now_ms`): one a
+/// worker began and never ended (its thread ended inside the driver's
+/// compiler, as vkd3d-proton's converter running out of stack did on the old
+/// core) stays here.
+static IN_HAND: Mutex<Vec<(Arc<Pending>, u64)>> = Mutex::new(Vec::new());
+
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
@@ -598,8 +617,11 @@ fn workers() -> bool {
                     }
                     loop {
                         let p = next(screens_only);
-                        p.began_ms.store(super::now_ms().max(1), Ordering::Relaxed);
+                        let began = super::now_ms().max(1);
+                        p.began_ms.store(began, Ordering::Relaxed);
+                        IN_HAND.lock().unwrap_or_else(|e| e.into_inner()).push((p.clone(), began));
                         p.make();
+                        IN_HAND.lock().unwrap_or_else(|e| e.into_inner()).retain(|(q, _)| !Arc::ptr_eq(q, &p));
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
