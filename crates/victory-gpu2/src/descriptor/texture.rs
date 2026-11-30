@@ -22,7 +22,7 @@ pub(crate) type Kept = Arc<HostTexture>;
 /// Texture views not made, since the start: no host copy (refused, past
 /// the room, or unknown resource), unordered views of depth textures with no
 /// colour twin.
-pub(crate) static NOT_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub(crate) static NOT_MADE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// The title format a view names, as the host texture has it: the console's
 /// 16-bit depth stands in as 24-bit (`texture::desc::pc_format`), and a
@@ -66,6 +66,13 @@ pub(crate) fn make(device: &ID3D12Device, view: &View, at: D3D12_CPU_DESCRIPTOR_
         NOT_MADE[0].fetch_add(1, Relaxed);
         return None;
     };
+    // A filled texture whose first upload is not recorded yet: the slot stays
+    // null until it is (`upload.rs` asks `retexture`), so no batch samples
+    // it in its copy state.
+    if t.filled && t.layout.is_some() && !t.ever_uploaded.load(Relaxed) {
+        NOT_MADE[2].fetch_add(1, Relaxed);
+        return None;
+    }
     if unordered {
         // A depth texture shaders write: they write its colour twin.
         let (resource, format) = match &t.twin {

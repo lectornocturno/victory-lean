@@ -237,11 +237,7 @@ impl HostHeap {
             // Asked for again with the same record. A slot showing a texture
             // tells the texture it is still wanted (what keeps it from the
             // budget policy); one nulled by eviction is made again.
-            if self.keeping.contains(index)
-                && let Some(t) = self.kept[index as usize % KEPT].lock().unwrap_or_else(|e| e.into_inner()).payload(index).and_then(|s| s.weak.upgrade())
-            {
-                t.touch_coarse();
-            }
+            self.seen_again(index);
             if !crate::texture::policy::needs_make(true, false, self.evicted.contains(index)) {
                 return false;
             }
@@ -323,6 +319,18 @@ impl HostHeap {
             k.store(key, Ordering::Release);
         }
         true
+    }
+
+    /// A slot whose record is unchanged was looked at again (asked for, or in
+    /// a dirty tile): its texture is still wanted. Whether the slot was
+    /// nulled by eviction (then it is made again).
+    pub fn seen_again(&self, index: u32) -> bool {
+        if self.keeping.contains(index)
+            && let Some(t) = self.kept[index as usize % KEPT].lock().unwrap_or_else(|e| e.into_inner()).payload(index).and_then(|s| s.weak.upgrade())
+        {
+            t.touch_coarse();
+        }
+        self.evicted.contains(index)
     }
 
     fn unmirrored_now(&self, index: u32) -> bool {

@@ -138,6 +138,10 @@ mod host {
         used: AtomicU64,
         /// Its first upload is recorded (a filled texture).
         pub(crate) uploaded: AtomicBool,
+        /// A first upload was recorded (never reset): a view of a filled
+        /// texture is made only after it, so a batch never samples a texture
+        /// still in its copy state.
+        pub(crate) ever_uploaded: AtomicBool,
         /// The first level asked for (views show it and the smaller ones; the
         /// memory of the larger ones may be another texture's).
         pub(crate) first: AtomicU32,
@@ -455,6 +459,7 @@ mod host {
             key,
             used: AtomicU64::new(now_ms()),
             uploaded: AtomicBool::new(false),
+            ever_uploaded: AtomicBool::new(false),
             first: AtomicU32::new(u32::MAX),
             tracked: Mutex::new(None),
             layout,
@@ -611,9 +616,12 @@ mod host {
         })
     }
 
-    /// Serials of textures let go whose slots are not yet written null (the
-    /// harvest worker does that: [`sweep`] may run inside a slot's lock).
-    static PENDING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    /// Textures let go whose slots are not yet written null (the harvest
+    /// worker does that: [`sweep`] may run inside a slot's lock). They are
+    /// **held here**, and retired (held until landing) only after their
+    /// slots are null: a batch sent before the nulls are written may still
+    /// show them.
+    static PENDING: Mutex<Vec<Arc<HostTexture>>> = Mutex::new(Vec::new());
     static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
     /// Lets go of host textures only the registry holds: filled ones by the
@@ -630,6 +638,13 @@ mod host {
                 return Vec::new();
             }
             r.swept = t;
+            // Bounded: keys of textures let go and keys the host refused.
+            if r.evicted.len() > 100_000 {
+                r.evicted.clear();
+            }
+            if r.refused.len() > 100_000 {
+                r.refused.clear();
+            }
             let released = super::IDLE.as_millis() as u64;
             // Only the registry holds them (a clone is made under this lock).
             let mut used = 0u64;
@@ -669,13 +684,8 @@ mod host {
             return;
         }
         LET_GO.fetch_add(gone.len() as u64, Relaxed);
-        PENDING.lock().unwrap_or_else(|e| e.into_inner()).extend(gone.iter().map(|h| h.serial));
+        PENDING.lock().unwrap_or_else(|e| e.into_inner()).extend(gone);
         PENDING_ANY.store(true, Relaxed);
-        // Held until landing (a list in flight may read them), released
-        // outside the registry's lock (untracking takes the spine's).
-        for h in gone {
-            crate::descriptor::retire_texture(h);
-        }
     }
 
     /// Writes null into the slots that showed the textures [`sweep`] let go
@@ -686,12 +696,20 @@ mod host {
         if !PENDING_ANY.swap(false, Relaxed) {
             return;
         }
-        let serials = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+        let gone = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+        let serials: Vec<u32> = gone.iter().map(|h| h.serial).collect();
         crate::descriptor::textures_gone(&serials);
+        // Now (the nulls are written): held until every batch sent so far,
+        // which may still show them, has landed. Released outside the
+        // registry's lock (untracking takes the spine's).
+        for h in gone {
+            crate::descriptor::retire_texture(h);
+        }
         static ASKED: AtomicU64 = AtomicU64::new(0);
         let refused = REFUSED.load(Relaxed);
         let used = budget::total(Counter::TextureCardBytes);
-        if refused > ASKED.load(Relaxed) && used < room().min(budget().max(1)) / 100 * 90 {
+        let line = if budget() == 0 { room() } else { room().min(budget()) };
+        if refused > ASKED.load(Relaxed) && used < line / 100 * 90 {
             ASKED.store(refused, Relaxed);
             crate::descriptor::retexture();
         }

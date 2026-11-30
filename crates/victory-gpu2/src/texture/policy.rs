@@ -6,7 +6,7 @@
 //! textures may use `budget - written`. Tiers follow the old core's
 //! `vram_keep` (`victory-gpu` `host.rs`): with room nothing but the long
 //! idle goes; near the line idle textures go, least recently used first,
-//! down to 85 % of it. A floor of 1 s keeps what a list or view just asked
+//! down to 85 % of it. A floor (5 s over the budget, longer nearer) keeps what a list or view just asked
 //! for.
 
 /// A host texture the policy may let go (its caller has checked that nothing
@@ -20,9 +20,9 @@ pub struct Entry {
 }
 
 /// Idle floors by tier, milliseconds.
-const NEAR_MS: u64 = 5_000;
-const HIGH_MS: u64 = 1_500;
-const OVER_MS: u64 = 1_000;
+const NEAR_MS: u64 = 15_000;
+const HIGH_MS: u64 = 10_000;
+const OVER_MS: u64 = 5_000;
 
 /// (idle a texture must have been for to go, bytes to free: `None` = every
 /// texture that idle) for `used` bytes against `budget` (0: no budget).
@@ -144,26 +144,26 @@ mod tests {
 
     #[test]
     fn stops_as_soon_as_enough_is_freed() {
-        // 4,500 of 5,000: 90 %: 250 MB to free; idle floor 5 s.
+        // 4,500 of 5,000: 90 %: 250 MB to free; idle floor 15 s.
         let entries = [e(1, 251, 100), e(2, 999, 200), e(3, 10, 300)];
-        assert_eq!(choose(&entries, 4500 * MB, 20_000, 5000 * MB, 600_000), vec![1]);
+        assert_eq!(choose(&entries, 4500 * MB, 30_000, 5000 * MB, 600_000), vec![1]);
         // One byte short of enough takes the next one too.
         let entries = [e(1, 249, 100), e(2, 999, 200)];
-        assert_eq!(choose(&entries, 4500 * MB, 20_000, 5000 * MB, 600_000), vec![1, 2]);
+        assert_eq!(choose(&entries, 4500 * MB, 30_000, 5000 * MB, 600_000), vec![1, 2]);
     }
 
     #[test]
     fn what_was_just_asked_for_stays_even_over_budget() {
         let entries = [e(1, 500, 9_500), e(2, 500, 9_001)];
         assert!(choose(&entries, 6000 * MB, 10_000, 5000 * MB, 600_000).is_empty());
-        // Just past the 1 s floor it can go.
-        assert_eq!(choose(&entries, 6000 * MB, 10_100, 5000 * MB, 600_000), vec![2]);
+        // Just past the 5 s floor it can go.
+        assert_eq!(choose(&entries, 6000 * MB, 14_100, 5000 * MB, 600_000), vec![2]);
     }
 
     #[test]
     fn idle_time_shortens_near_the_line_and_never_lengthens() {
-        assert_eq!(tier(1000 * MB, 900 * MB, 600_000), (5_000, Some(50 * MB)));
-        assert_eq!(tier(1000 * MB, 960 * MB, 2_000), (1_500, Some(960 * MB - 850 * MB)));
+        assert_eq!(tier(1000 * MB, 900 * MB, 600_000), (15_000, Some(50 * MB)));
+        assert_eq!(tier(1000 * MB, 960 * MB, 2_000), (2_000, Some(960 * MB - 850 * MB)));
         assert_eq!(tier(1000 * MB, 1200 * MB, 700), (700, Some(1200 * MB - 850 * MB)));
         assert_eq!(tier(1000 * MB, 100 * MB, 9_000), (9_000, None));
     }
@@ -228,5 +228,13 @@ mod tests {
         assert_eq!(listed, vec![3]);
         assert_eq!(book.evict(3, &gone), None);
         assert_eq!(book.serial_of(3), Some(8));
+    }
+
+    #[test]
+    fn nothing_asked_for_in_the_last_seconds_goes_even_at_the_line() {
+        // 97 %: floor 10 s. A texture shown only by a persistent descriptor,
+        // asked 7 s ago, stays; one asked 11 s ago goes.
+        let entries = [e(1, 400, 3_000), e(2, 400, 10_000)];
+        assert_eq!(choose(&entries, 4850 * MB, 17_000, 5000 * MB, 600_000), vec![1]);
     }
 }

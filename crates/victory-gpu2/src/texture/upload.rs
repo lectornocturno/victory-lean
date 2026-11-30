@@ -206,6 +206,7 @@ fn record(epoch: u64, runs: &[(u64, u64)], textures: &[Arc<HostTexture>]) -> Res
     let mut scratch: Vec<u8> = Vec::new();
     let mut planned: Vec<(Arc<HostTexture>, Vec<Copy>)> = Vec::new();
     let mut bytes = 0u64;
+    let mut first_upload = false;
     let list = uploads(|u| -> Result<Option<ID3D12GraphicsCommandList>, String> {
         for t in textures {
             let Some(layout) = t.layout.as_ref() else { continue };
@@ -285,10 +286,17 @@ fn record(epoch: u64, runs: &[(u64, u64)], textures: &[Arc<HostTexture>]) -> Res
             };
             t.state.store(state::SHADER_RESOURCE, Relaxed);
             t.uploaded.store(true, Relaxed);
+            first_upload |= !t.ever_uploaded.swap(true, Relaxed);
             UPLOADED.fetch_add(copies.len() as u64, Relaxed);
         }
         // SAFETY: recorded above.
         unsafe { list.Close() }.map_err(|e| e.to_string())?;
+        if first_upload {
+            // Slots waiting for these textures' first upload are made now:
+            // the diff worker runs after this trigger in the same harvest, so
+            // the batch that shows them goes after the upload.
+            crate::descriptor::retexture();
+        }
         Ok(Some(list))
     })??;
     Ok(list.map(|l| (l, bytes)))
