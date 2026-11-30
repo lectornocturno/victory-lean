@@ -921,6 +921,9 @@ end, no device loss, Xid 0, no stall, `missing_calls 0`, all invariants 0.
 ### For the PM
 **Decided (PM, 2026-11-30): merged with texture views off** (texture slots null views; `VICTORY_TEXTURE_VIEWS=1` turns
 them on) until the texture-view policy below is chosen.
+Live check of the merged state (`s26-new-house4`, headless house 150 s, M): 3,885 frames, p50 33 ms, ~30 fps at the end,
+textures 3,622 MB, VRAM max 5,416 MB, victory-harvest 48 s: the same as main (`s26-ctl-house1`). Descriptor sync
+0.42-0.44 ms a frame (1.7-1.8 us a sync, ~246 syncs and ~515 slots by API a frame), no stall, Xid 0, invariants 0.
 
 1. **Texture views make every texture's host copy (design question, plan risk 3).** A texture view asks 2.5 for the
    host copy and the slot holds it, so 2.5 cannot let it go: house textures 7.5 GB against 3.6 GB, the harvest
