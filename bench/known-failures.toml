@@ -16,7 +16,7 @@
 # Hard rule: reasons name no game data (no addresses, offsets, strings or
 # shader names); counts and check names are fine.
 
-# Not listed: plays of more than window frame 1 (`tbench --frames all`). An
-# entry for check "play" would also hide a failing frame-1 play, so there is
-# none; tbench plays window frame 1 unless given `--frames`. To be removed
-# once two-frame plays pass.
+# Nothing listed. Two-frame plays (`tbench --frames all`) pass since the
+# player writes a point's title-written descriptor slots ahead of the calls
+# that name them (2026-11-29, captures with heap page data: house8 on).
+# tbench still plays window frame 1 unless given `--frames`.
