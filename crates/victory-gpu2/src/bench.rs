@@ -65,8 +65,12 @@ pub fn view_faults() -> (u64, u64) {
     crate::descriptor::view_faults()
 }
 
-/// Waits until every pipeline being made is made. shortcut: none are (2.7).
-pub fn wait_for_every_pipeline() {}
+/// Every draw waits for its pipeline to be made (the player: frames do not
+/// depend on how fast pipelines compile), and the pipeline cache saved at
+/// the play's end waits for the workers to finish what is queued.
+pub fn wait_for_every_pipeline() {
+    crate::pipeline::wait_for_every_pipeline();
+}
 
 /// Puts a captured texture subresource onto the card copy of `resource`
 /// (rows of `row_bytes`, `rows` per depth slice, `depth` slices).

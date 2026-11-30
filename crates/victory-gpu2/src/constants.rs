@@ -93,7 +93,7 @@ pub(crate) fn decide(
 /// buffer at entry 0 and a raw UAV at entry 1; a root constant buffer's address is in `s[4:5]` (root
 /// parameter 1). It reads rows 0 and 15 of each constant buffer and stores them at bytes 0, 16 (table)
 /// and 32, 48 (root) of the UAV. Hand-built GFX10 words, no title data.
-pub(crate) fn probe_program() -> victory_shader::native::NativeProgram {
+pub fn probe_program() -> victory_shader::native::NativeProgram {
     use victory_shader::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
     let s_mov = |d: u32, s: u32| 0xBE80_0300 | d << 16 | s;
     let s_load_x4 = |d: u32, base: u32, at: u32| [0xF408_0000 | d << 6 | base >> 1, 0xFA00_0000 | at];
@@ -161,6 +161,23 @@ pub(crate) fn probe_shader() -> Result<victory_shader::emit::HostShader, String>
     })();
     victory_shader::emit::set_raw_constants(was);
     out.map_err(|e| format!("the probe does not translate: {e}"))
+}
+
+/// The harness (session 2.7): runs the probe's program ([`probe_program`]) as `pipeline`, a host
+/// pipeline made by `pipeline::from_native` on `device`, with the probe's data (a constant buffer
+/// view at +16 in a table and a root constant buffer at +16); Ok if what it stored is right.
+/// Needs the off-spec path (the program reads a root constant buffer).
+#[cfg(windows)]
+pub fn run_probe_as(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+    pipeline: &crate::pipeline::PipelineInfo,
+) -> Result<(), String> {
+    let stage = pipeline.stages.first().ok_or("a pipeline without stages")?;
+    let user = stage.user_data.map(|(p, _)| p);
+    let cbv = stage.root_cbvs.first().map(|&(_, p)| p).ok_or("the pipeline has no root constant buffer")?;
+    let got = probe::run_on(device, queue, &pipeline.root, &pipeline.pso, user, cbv, &stage.translated().host)?;
+    probe::check(got)
 }
 
 #[cfg(windows)]
@@ -232,7 +249,11 @@ mod probe {
 
     /// The probe: Ok if both constant buffers read right.
     pub(super) fn run(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<(), String> {
-        let got = read(device, queue)?;
+        check(read(device, queue)?)
+    }
+
+    /// Ok if `got` is what the program must store.
+    pub(super) fn check(got: [u32; 16]) -> Result<(), String> {
         let want = expected();
         let wrong: Vec<&str> = ["table row 0", "table row 15", "root row 0", "root row 15"]
             .into_iter()
@@ -250,9 +271,8 @@ mod probe {
         let user = layout.stages[0].user_data.map(|(p, _)| p);
         let cbv = layout.stages[0].cbvs.first().map(|&(_, p)| p).ok_or("the probe has no root constant buffer")?;
         let blob = root_layout::serialize(&layout, &[], true).map_err(e)?;
-        // SAFETY: D3D12 calls on objects made here, with valid descriptions; the mapped ranges are
-        // inside the buffers; the event and fence live through the wait.
-        unsafe {
+        // SAFETY: plain creation with valid descriptions.
+        let (root, pso) = unsafe {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, &blob).map_err(e)?;
             let pso: ID3D12PipelineState = device
                 .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -261,6 +281,26 @@ mod probe {
                     ..Default::default()
                 })
                 .map_err(e)?;
+            (root, pso)
+        };
+        run_on(device, queue, &root, &pso, user, cbv, &shader)
+    }
+
+    /// The probe's program run as `pso` under `root` (user data at parameter `user`, the root
+    /// constant buffer at `cbv`): what it stored.
+    pub(super) fn run_on(
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        user: Option<u32>,
+        cbv: u32,
+        shader: &victory_shader::emit::HostShader,
+    ) -> Result<[u32; 16], String> {
+        let e = |e: windows::core::Error| format!("the probe failed to run: {e}");
+        // SAFETY: D3D12 calls on objects made here, with valid descriptions; the mapped ranges are
+        // inside the buffers; the event and fence live through the wait.
+        unsafe {
 
             // The constants in card memory, as the mirror holds them.
             let upload = buffer(device, D3D12_HEAP_TYPE_UPLOAD, SIZE, false, D3D12_RESOURCE_STATE_GENERIC_READ).map_err(e)?;
@@ -312,12 +352,12 @@ mod probe {
             }
 
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(e)?;
-            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &pso).map_err(e)?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, pso).map_err(e)?;
             list.ResourceBarrier(&[transition(&source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyBufferRegion(&source, 0, &upload, 0, SIZE);
             list.ResourceBarrier(&[transition(&source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
-            list.SetComputeRootSignature(&root);
+            list.SetComputeRootSignature(root);
             if let Some(p) = user {
                 list.SetComputeRoot32BitConstants(p, ud.len() as u32, ud.as_ptr().cast(), 0);
             }

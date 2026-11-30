@@ -154,7 +154,7 @@ plain! {
     GRAPHICS_SRV graphics_srv (slot: u32, address: u64);
     COMPUTE_UAV compute_uav (slot: u32, address: u64);
     GRAPHICS_UAV graphics_uav (slot: u32, address: u64);
-    SET_PIPELINE set_pipeline (pipeline: This);
+    SET_PIPELINE set_pipeline_words (pipeline: This);
     DRAW draw (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
     DISPATCH dispatch (x: u32, y: u32, z: u32);
@@ -421,10 +421,19 @@ pub(super) extern "system" fn close(this: This) -> HRESULT {
     super::close(this);
     S_OK
 }
+/// `SetPipelineState`: written down, and the pipeline's first bind queues
+/// its host pipeline on the pipeline workers (`pipeline::bound`; one queue
+/// push per pipeline, nothing made here).
+extern "system" fn set_pipeline(this: This, pipeline: This) {
+    crate::pipeline::bound(pipeline);
+    set_pipeline_words(this, pipeline);
+}
+
 pub(super) extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    crate::pipeline::bound(pipeline);
     front(this).begin(pipeline);
     S_OK
 }

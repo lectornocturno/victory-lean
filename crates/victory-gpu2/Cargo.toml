@@ -13,6 +13,11 @@ anyhow.workspace = true
 victory-tcapture.workspace = true
 victory-formats.workspace = true
 victory-shader.workspace = true
+victory-pipeline.workspace = true
+blake3.workspace = true
+
+[build-dependencies]
+blake3.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -11,16 +11,14 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 
 | Where | What stands in | Removed by |
 |---|---|---|
-| The family tables of `N/descriptor.rs`, `N/pipeline.rs` and their `fill_device` | Every unwritten vtable slot is a stub that names itself (`object::missing`) and returns `E_NOTIMPL` (the title meets `N/standin.rs` instead, see below). Queue, fence, allocator and list slots the title does not call stay named stubs too. (Heaps and resources: written in 2.5; descriptor heaps and views: written in 2.6.) | 2.7 (pipelines), 2.11 (page pools) |
+| The family tables of `N/descriptor.rs`, `N/pipeline.rs` and their `fill_device` | Every unwritten vtable slot is a stub that names itself (`object::missing`) and returns `E_NOTIMPL` (the title meets `N/standin.rs` instead, see below). Queue, fence, allocator and list slots the title does not call stay named stubs too. (Heaps and resources: written in 2.5; descriptor heaps and views: written in 2.6; pipelines: written in 2.7.) | 2.11 (page pools) |
 | `N/memory/mod.rs` `fill_device` | Page pool slots 74/75 are 2.3's stand-ins (`N/standin.rs` registers them); a pool becomes a mirror region at its first view | 2.11 |
-| `N/bench.rs`, `N/pipeline.rs`, `N/shader_cache.rs` | No pipelines, so `info` knows none. No pipeline cache, no `known` (`victory warm` does nothing on the new core), and `precompile` refuses | 2.7 |
 | `N/lib.rs` | `#![allow(dead_code)]` for the scaffold's parts nothing calls yet | 2.12 |
 
 ## Shortcuts of session 2.3 (line, landing, present)
 
 | Where | What stands in | Removed by |
 |---|---|---|
-| `N/standin.rs` | Pipelines are title objects only: nothing is made on the host | 2.7 |
 | `N/standin.rs` | Page pools are registered and nothing more (`AllocateUploadX` now comes from `memory::allocate_upload`; the stand-in arena is its fallback only) | 2.11 |
 | `N/list/skeleton.rs`, `N/line/order.rs` (unfold), `N/host.rs` `send` | Translation only cuts recordings at value waits and lists their bottom-of-pipe writes. There are no host lists, so lists execute nothing | 2.8 |
 | `N/bench.rs` `take_presents` | The hook is kept, but presents are not read back | 2.8 |
@@ -65,18 +63,28 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 | `N/descriptor/heap.rs` `create_heap` | In the game the heap is not bound into the mirror (no card side, see 2.4's first row), so records the title copies as bytes are not seen, and buffer and constant views are null (counted, `unmirrored`). The harness covers both | 2.8 (with `card::init`) |
 | `N/descriptor/sync.rs`, harness proof `heaps` (speed cases) | **Known failure (PM, 2026-11-30, issue #7):** the slot sync meets "< 1 ms a frame" at one harvest a frame only; at 20 harvests a frame and in the worst-case shapes it takes 1.1-7 ms (digest 19). The live line asks ~245 harvests a frame. Not a regression | 2.8 (fewer harvests a frame; 4 KiB dirty pages from the spine if needed), checked at speed check 1 |
 
+## Pipelines (session 2.7)
+
+| Where | What stands in | Removed by |
+|---|---|---|
+| `N/shader_cache.rs` `precompile` | Translates before the view heap limit is set (2.6's `descriptor::start` sets it at title device creation, which a title run always passes first; `victory translate --warm` does not, so its entries are keyed apart and not served to runs) | whichever of 2.6 and 2.7 merges second |
+| `N/pipeline/make.rs` `workers` | The worker count does not shrink when host RAM is short (the old core asked its residency module) | 2.11 |
+| `N/pipeline/library.rs` `trim` | Nothing lets the library's mapped file go from memory (the old core's host sweep did), and its quiet time is fixed | 2.12 |
+| `N/pipeline.rs` | The ambient stand-in's shader roles are not classified (the old core did it at container creation) | 2.10 |
+
 ## Carried over from the old core with the forked modules (behaviour unchanged)
 
 | Where | Shortcut | Removed by |
 |---|---|---|
 | `N/device.rs` `NEWER` | Creation as `ID3D12Device11` is the only sign of the newer queue and list layouts | 2.12 (or keep, with the PM's word, if no title breaks it) |
 | `N/device.rs` feature query 3 | Every use of every format answered yes, not from the host device (as the old core does). 2.5 left it: an honest "no" changes what the title does, and that wants a run that compares | 2.12 |
-| `N/device.rs` `unknown_pipeline` | Device slots 0x1c8 and 0x218 fail, so the title goes without those pipelines (as on the old core). The new core does not log their descriptions | 2.7 |
+| `N/device.rs` `unknown_pipeline` | Device slots 0x1c8 and 0x218 fail, so the title goes without those pipelines (as on the old core). The first calls log the description's 16 words (2.7), not what its first word points at | 2.12 |
 | `N/dxgi.rs` | Memory sizes are the title's split. The display size and mode are fixed, not the host display's | 2.10 |
 | `N/frame.rs` | Event offsets are ignored (every event is at the tick) | 2.10 |
 | `N/primitive.rs` | The fourth vertex of rectangle lists is computed from vertex inputs | 2.8 |
 | `N/console.rs` | Series S memory amount is from the first release | 2.10 |
 | `N/resource/sizes.rs` `resource_attributes` (forked in 2.3) | The page size and memory type of committed resources' memory are guessed, not the console runtime's (2.5 has nothing to read the runtime's choice from) | 2.12 |
+| `N/pipeline.rs` (forked in 2.7) | Only vertex/mesh + pixel pipelines from streams and compute pipelines get host pipelines (tessellation, geometry stages and the plain graphics description keep their containers); `CreateComputePipelineStateX`'s console extensions are ignored | 2.12 |
 | `N/descriptor/heap.rs` `create_heap` (forked) | A heap placed in the title's memory is recognised by its size matching the count | 2.12 (or keep, with the PM's word, if no title breaks it) |
 | `N/descriptor/host.rs` `HostHeap::new` (forked) | Title view slots past the host's cap read the null slot: the title's view heap has 1,245,184 slots, the host's (NVIDIA) 1,000,000, the last one the null slot | 2.12, or the PM (see digest section on 2.6) |
 

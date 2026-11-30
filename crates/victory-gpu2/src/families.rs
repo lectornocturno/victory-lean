@@ -164,7 +164,7 @@ mod tests {
             (&list::LIST.0, K_LIST, OLD, true),
             (&list::NEWER_LIST.0, K_LIST, L_NEWER_LIST, true),
             (&descriptor::DESCRIPTOR_HEAP.0, K_DESCRIPTOR_HEAP, OLD, true),
-            (&pipeline::PIPELINE.0, K_PIPELINE, OLD, false),
+            (&pipeline::PIPELINE.0, K_PIPELINE, OLD, true),
         ];
         for (t, kind, l, written) in tables {
             assert!(t.len() <= MAX_SLOTS);

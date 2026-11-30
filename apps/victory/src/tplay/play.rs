@@ -2731,6 +2731,11 @@ pub(crate) fn play(o: Options) -> Result<bool> {
     if let Some(out) = &o.out {
         std::fs::write(out.join("play.txt"), &s)?;
     }
+    // The new core: let its pipeline workers finish what the play queued,
+    // log the pipelines line and save the library (the old core's runs keep
+    // their cache folder as it was).
+    #[cfg(feature = "core-new")]
+    victory_hle::gpu::pipeline::save_pipeline_cache();
     if p.pending.len() > 64 {
         bail!("{} calls without a return", p.pending.len());
     }

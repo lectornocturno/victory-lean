@@ -269,6 +269,7 @@ fn new_list(kind: u32, allocator: This, pipeline: This, iid: *const Iid, out: *m
     }
     let table = if crate::device::newer() { NEWER_LIST.0.as_ptr() } else { LIST.0.as_ptr() };
     let mut list = Box::new(List { prefix: ListPrefix::new(table, kind), front: UnsafeCell::new(record::Front::default()) });
+    crate::pipeline::bound(pipeline);
     list.front.get_mut().begin(pipeline);
     object::hand_out(K_LIST, list, iid, &LIST_IIDS, out)
 }

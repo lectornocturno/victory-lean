@@ -8,7 +8,8 @@
 # Exit: the play's status, 1 on a card loss ("card lost (DEVICE_LOST)" on stdout). Environment (e.g. test-only core switches) passes through to the play.
 # Frames: tplay's own default unless --frames all (or a..b) is given; raise TPLAY_TIMEOUT for plays of more frames.
 # Versioned in the repository (scripts/p1/); paths only, no title data.
-# Shader cache: a copy of cache-frozen-house1 in p1/play/state (never the masters).
+# Shader cache: a copy of cache-frozen-house1 in p1/play/state (never the masters). TPLAY_STATE: another state folder
+# (holding cache/ and data/; the new core's plays use their own so its pipeline library stays apart).
 set -u
 NAME=$1; CAP=$(realpath "$2"); shift 2
 OUTROOT=/mnt/M.2/gta6/victory-lean/p1/play/out; mkdir -p "$OUTROOT"
@@ -25,8 +26,9 @@ if [ "$BASE" = 0x140000000 ]; then echo "tplay.sh: $EXE_DIR/victory.exe is linke
 exec 9>>/mnt/M.2/gta6/.gpu-run.lock
 flock -x 9; echo "tplay-$NAME pid $$" > /mnt/M.2/gta6/.gpu-run.lock; trap ': > /mnt/M.2/gta6/.gpu-run.lock' EXIT
 export DXVK_FILTER_DEVICE_NAME=4070 VKD3D_FILTER_DEVICE_NAME=4070
-export VICTORY_CACHE_DIR='Z:\mnt\M.2\gta6\victory-lean\p1\play\state\cache'
-export VICTORY_DATA_DIR='Z:\mnt\M.2\gta6\victory-lean\p1\play\state\data'
+STATE=${TPLAY_STATE:-/mnt/M.2/gta6/victory-lean/p1/play/state}
+export VICTORY_CACHE_DIR="Z:$(echo "$STATE/cache" | tr / '\\')"
+export VICTORY_DATA_DIR="Z:$(echo "$STATE/data" | tr / '\\')"
 export VICTORY_GAME_DIR='Z:\mnt\M.2\gta6\game'
 export VKD3D_CONFIG=ignore_shared_fence,fault${VKD3D_EXTRA:+,$VKD3D_EXTRA}
 export WINEDEBUG=-all
@@ -42,7 +44,7 @@ if [[ " $* " != *" --out "* && " $* " != *" --dry "* ]]; then
   mkdir -p "$OUTROOT/$NAME"; ARGS+=(--out "Z:$(echo "$OUTROOT/$NAME" | tr / '\\')")
 fi
 # vkd3d-proton writes its pipeline cache into the working folder: never a source tree.
-cd /mnt/M.2/gta6/victory-lean/p1/play/state || exit 2
+cd "$STATE" || exit 2
 START=$(date +%s)
 "${FENCE[@]}" timeout -k 10 ${TPLAY_TIMEOUT:-240} xvfb-run -a "$PROTON/wine" "$EXE_DIR/victory.exe" tplay "$WCAP" "${ARGS[@]}" > "$OUT" 2>&1 9>&- &
 W=$!

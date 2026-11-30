@@ -5,7 +5,6 @@
 //!
 //! | Here | Owner who replaces it |
 //! |---|---|
-//! //! | pipelines as title objects only, nothing made on the host | 2.7 (`pipeline`) |
 //! | page pools registered, nothing more | 2.4 (`memory`) |
 //! | upload memory from one wrapping arena | 2.4 (`memory::allocate_upload`) |
 //!
@@ -15,24 +14,19 @@
 //! stand-in and its ledger row.
 //!
 //! (Resources and heaps were here until session 2.5 moved them to
-//! `resource`.) The stand-ins are forked from the old core (`descriptor.rs`,
-//! `pipeline.rs`) with everything that touches the host cut
+//! `resource`; descriptors went to `descriptor` in 2.6, pipelines to `pipeline` in 2.7.) The stand-ins are forked from the old core
+//! with everything that touches the host cut
 //! away: what the title reads back (addresses, sizes, descriptions, slot
 //! bytes it copies) stays as the old core gives it.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
 
-use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PAGEABLE_IIDS, PIPELINE, S_OK, Table, This, guid};
+use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
 /// The device slots the stand-ins fill. Chained **first** in
 /// `device::FUNCTIONS`, so the owning module's own `fill_device` overrides.
 pub(crate) const fn fill_device(mut f: [*const (); 160]) -> [*const (); 160] {
-    // Pipelines (2.7).
-    f[10] = create_pipeline as *const (); // 0x50 graphics
-    f[11] = create_pipeline as *const (); // 0x58 compute
-    f[62] = create_compute_x as *const (); // 0x1f0
-    f[86] = create_pipeline as *const (); // 0x2b0 stream
     // Page pools (2.4).
     f[74] = register_page_pool as *const (); // 0x250
     f[75] = unregister_page_pool as *const (); // 0x258
@@ -67,55 +61,6 @@ extern "system" fn unregister_page_pool(_: This, handle: usize) -> HRESULT {
         _ => E_INVALIDARG,
     }
 }
-
-// ---------------------------------------------------------------- pipelines
-
-const PIPELINE_IIDS: [Iid; 4] = [
-    guid(0x765a30f3, 0xf624, 0x4c6f, [0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45]),
-    PAGEABLE_IIDS[0],
-    PAGEABLE_IIDS[1],
-    PAGEABLE_IIDS[2],
-];
-
-/// Graphics, compute and stream creation alike: `(description, iid, out)`.
-/// The title gets a pipeline object whose 32-byte packet is zero.
-extern "system" fn create_pipeline(_: This, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
-    if desc.is_null() {
-        return E_INVALIDARG;
-    }
-    let pipeline = Box::new(crate::families::PipelinePrefix {
-        object: Object::new(&PIPELINE_FUNCTIONS),
-        packet: [0; 8],
-    });
-    object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
-}
-
-/// `CreateComputePipelineStateX(description, extension count, extensions,
-/// iid, out)`.
-extern "system" fn create_compute_x(
-    this: This,
-    desc: *const u8,
-    _extensions: u32,
-    _extended: *const u8,
-    iid: *const Iid,
-    out: *mut This,
-) -> HRESULT {
-    create_pipeline(this, desc, iid, out)
-}
-
-extern "system" fn pipeline_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    object::answer(PIPELINE, iid, object::is(iid, &PIPELINE_IIDS).then_some(this), out)
-}
-extern "system" fn pipeline_release(this: This) -> u32 {
-    object::release_boxed::<crate::families::PipelinePrefix>(this)
-}
-
-static PIPELINE_FUNCTIONS: Table<24> = {
-    let mut f = crate::families::child::<PIPELINE, { object::OLD }, 24>();
-    f[0] = pipeline_query as *const ();
-    f[2] = pipeline_release as *const ();
-    Table(f)
-};
 
 // ---------------------------------------------------------------- upload memory
 

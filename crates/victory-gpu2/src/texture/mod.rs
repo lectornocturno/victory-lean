@@ -84,6 +84,10 @@ pub const IDLE: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(windows)]
 pub use host::*;
 
+/// Whether the host refuses render target or typed unordered access for a
+/// format (pipelines take the same stand-ins as textures).
+#[cfg(windows)]
+pub(crate) use host::refused as host_refuses;
 #[cfg(windows)]
 mod host {
     use std::collections::{BTreeMap, HashMap, HashSet};
@@ -268,7 +272,7 @@ mod host {
 
     /// Whether the host refuses render target or typed unordered access for
     /// `format` (asked once per format).
-    fn refused(format: u32) -> bool {
+    pub(crate) fn refused(format: u32) -> bool {
         static ASKED: Mutex<Option<HashMap<u32, bool>>> = Mutex::new(None);
         let mut a = ASKED.lock().unwrap_or_else(|e| e.into_inner());
         *a.get_or_insert_with(HashMap::new).entry(format).or_insert_with(|| {

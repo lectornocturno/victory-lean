@@ -371,8 +371,9 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// methods can be written.
 /// shortcut: not implemented (as in the old core). Answering `S_OK` here
 /// without making the pipeline would hand the title whatever its stack held
-/// as an object. The new core does not dump the description (the old core
-/// read it through its host's guarded reader).
+/// as an object. The first calls log the description's first 16 words (the
+/// title's own structure on its stack); what its first word points at is
+/// not read (the old core read it through its host's guarded reader).
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
@@ -391,10 +392,23 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
             slot = format_args!("{:#x}", SLOT),
             calls,
             description = format_args!("{desc:?}"),
+            words = %words(desc),
             "a pipeline creation method that is not implemented: the title goes without this pipeline"
         );
     }
     E_NOTIMPL
+}
+
+/// The first 16 words of an unknown pipeline description, for the log.
+fn words(desc: *const u8) -> String {
+    if desc.is_null() || !(desc as usize).is_multiple_of(8) {
+        return "-".into();
+    }
+    // SAFETY: the title passes its description, a local of its own: its
+    // size is not known, but past its end lies more of the calling thread's
+    // stack, which is mapped (the calls are made from deep frames).
+    let w = unsafe { std::slice::from_raw_parts(desc.cast::<u64>(), 16) };
+    w.iter().map(|x| format!("{x:#x}")).collect::<Vec<_>>().join(" ")
 }
 
 /// The host device's state: the console's device is removed when the host's
