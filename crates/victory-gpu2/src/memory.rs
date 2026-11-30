@@ -21,9 +21,22 @@
 //! the sessions that use them):
 //! - [`locate`]: title address range → [`MirrorRange`] (lists 2.8 for vertex,
 //!   index and root views; descriptors 2.6 for buffer views; resources 2.5).
-//! - [`harvest`] → [`Harvest`] (the line 2.3 gates on it; textures 2.5 take
-//!   the runs that fall in live texture memory as their upload trigger).
-//! - [`Readback`] entries (the line's landing 2.3 runs them after the fence).
+//! - The harvest, **asynchronous**: the line asks for it with
+//!   [`request_harvest`] once a batch's fence and value gates are met (never
+//!   before: that is why it is last), workers do it, and the line only asks
+//!   [`harvested`] and takes the finished [`Harvest`] ([`take_harvest`]). No
+//!   harvest work runs on the submit thread.
+//! - **One owner of dirtiness.** 2.4 alone reads and resets write watching.
+//!   Others that need dirty pages subscribe ([`DirtySubscriber`],
+//!   [`subscribe`]): the descriptor diff worker (2.6) for heap pages, the
+//!   texture upload trigger (2.5) for live texture memory. The harvest workers
+//!   call the subscribers with the runs, and an epoch is
+//!   [`harvested`] only when every subscriber has added its card work to the
+//!   [`Harvest`]. So the heap's dirty-page sync is part of the last gate.
+//! - The readback list ([`readback_list`]): fixed at start-up (checked
+//!   against 2.2's read trap), named by index ([`ReadbackIndex`]) in the
+//!   landing. Nothing else is copied back. A copy-back of anything else
+//!   would count `budget::Counter::CopybackBytes` (an invariant, 0).
 //! - [`allocate_upload`]: `AllocateUploadX` memory (lists 2.8).
 //!
 //! Budget line: `PageCopyBytes`, `PageCopyNs` (harvest and sync list),
@@ -34,6 +47,12 @@
 //! it (`title_memory_remapping` against `title_memory_reading`).
 
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// The memory device slots: 74 `RegisterPagePoolX`, 75
+/// `UnregisterPagePoolX`. Today none: stand-ins.
+pub(crate) const fn fill_device(f: [*const (); 160]) -> [*const (); 160] {
+    f
+}
 
 /// The page size dirtiness is tracked in by the kernel (4 KiB) and the tile
 /// the mirror and the harvest work in (64 KiB, as `watch.rs` folds them).
@@ -53,8 +72,11 @@ pub struct PageRun {
 pub struct MirrorBuffer(pub u32);
 
 /// Where a title address range lives on the card: a range of one mirror
-/// buffer. A title range never spans two (the directory splits at buffer
-/// edges; a caller that gets `None` for a range asks for its parts).
+/// buffer. The mirror is laid out so that a title reservation never spans
+/// two mirror buffers (whatever shape 2.1 chose), so every range of one
+/// title buffer is one `MirrorRange`; [`locate`] answering `None` means the
+/// memory is not mirrored, never "split it" (no per-draw splitting or
+/// copying).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MirrorRange {
     pub buffer: MirrorBuffer,
@@ -62,24 +84,71 @@ pub struct MirrorRange {
     pub len: u64,
 }
 
-/// One batch's harvest: the dirty runs copied up by the sync list before
-/// the batch, its bytes, and the harvest's number (the line's gate waits
-/// for it).
-#[derive(Clone, Debug, Default)]
-pub struct Harvest {
-    pub epoch: u64,
-    pub runs: Vec<PageRun>,
+/// A harvest's number, in request order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HarvestEpoch(pub u64);
+
+/// Card work recorded off the submit thread, to run on the host queue
+/// before a batch (the harvest's sync copies, texture uploads, the heap's
+/// slot sync). Opaque host lists, made by the module that recorded them
+/// (the line only sends them, in order).
+#[derive(Debug, Default)]
+pub struct CardWork {
+    pub lists: Vec<crate::line::HostList>,
     pub bytes: u64,
 }
 
+/// One finished harvest: the dirty runs, and the card work that brings the
+/// card up to them (sync list, then every subscriber's work).
+#[derive(Debug, Default)]
+pub struct Harvest {
+    pub epoch: HarvestEpoch,
+    pub runs: Vec<PageRun>,
+    pub work: CardWork,
+}
+
+/// Who else needs a harvest's dirty runs (2.5's texture trigger, 2.6's heap
+/// diff). Called on a harvest worker, never on the submit thread; adds card
+/// work for the runs it cares about to `into`.
+pub trait DirtySubscriber: Send + Sync {
+    fn dirty(&self, epoch: HarvestEpoch, runs: &[PageRun], into: &mut CardWork);
+}
+
+static SUBSCRIBERS: std::sync::Mutex<Vec<&'static dyn DirtySubscriber>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds a subscriber (at device creation).
+pub fn subscribe(s: &'static dyn DirtySubscriber) {
+    SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner()).push(s);
+}
+
+/// Asks for the harvest of everything dirty up to now (the line, once a
+/// batch's fence and value gates are met). Returns at once. shortcut:
+/// nothing is tracked yet (2.4); every harvest is empty and done.
+pub fn request_harvest() -> HarvestEpoch {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    HarvestEpoch(NEXT.fetch_add(1, Relaxed))
+}
+
+/// Whether harvest `epoch` (and every subscriber's part of it) is done.
+pub fn harvested(epoch: HarvestEpoch) -> bool {
+    let _ = epoch;
+    true
+}
+
+/// The finished harvest `epoch` (once [`harvested`]), handed over once.
+pub fn take_harvest(epoch: HarvestEpoch) -> Option<Harvest> {
+    Some(Harvest { epoch, ..Harvest::default() })
+}
+
 /// What the title's CPU reads back of the card's writes: the only copy-back
-/// there is (frame tokens, query results, timestamps, readback buffers such
-/// as the water maps). Known list, checked at start-up (2.2's read trap).
+/// there is. Query results do not exist on this title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadbackKind {
+    /// Frame tokens and bottom-of-pipe values the CPU waits on.
     FrameToken,
-    QueryResult,
     Timestamp,
+    /// Readback buffers such as the water maps.
     Buffer,
 }
 
@@ -91,17 +160,22 @@ pub struct Readback {
     pub kind: ReadbackKind,
 }
 
+/// An entry's place in the readback list: the landing names entries by it,
+/// so nothing outside the list can be copied back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ReadbackIndex(pub u16);
+
+/// The readback list, fixed at start-up. shortcut: empty until 2.4 (2.2's
+/// read trap says what belongs in it).
+pub fn readback_list() -> &'static [Readback] {
+    &[]
+}
+
 /// The mirror range of `[address, address + len)`. shortcut: no mirror yet
 /// (2.4).
 pub fn locate(address: u64, len: u64) -> Option<MirrorRange> {
     let _ = (address, len);
     None
-}
-
-/// The dirty tiles since the last harvest, copied into the upload ring.
-/// shortcut: nothing is tracked yet (2.4); an empty harvest.
-pub fn harvest() -> Harvest {
-    Harvest::default()
 }
 
 /// `AllocateUploadX` memory: `bytes` at `align`, outside title reservations

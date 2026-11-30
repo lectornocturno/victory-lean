@@ -157,3 +157,56 @@ The new core reuses the mechanism, not the code path. Read these to see what the
   Descriptor state travels as decoded slots, other data raw.
 - The old core shows index-picked textures 4-8 frames after they are named (`VICTORY_BENCH_TEXTURES_NOW`, set by the player).
 - Buffer host copies in PC memory go stale and must not be flushed into a start image. Card-written texture copies must be.
+
+## 8. Session 2.0 (scaffold): census and what was learned (2026-11-29)
+### Exit evidence
+- Both cores build: `lean-s20-oldplayer` (old core, player base) and `lean-s20-new` (new core, from the run-only
+  branch `s20-corenew-run`, whose app defaults to `core-new`; never merged).
+- Old-core bench unchanged: `scripts/p1/tbench.sh` on `house8` against `p1/m3/last8`: play, reference.presents and
+  last.presents pass (floor 48.14 dB), 0 card losses (`/mnt/M.2/gta6/victory-lean/s20/bench-old`).
+- New core, headless house run `20261129-195814-s20-new-house`: the title creates the new core's device, then calls
+  two methods that are not written yet: `device.26 GetCustomHeapProperties` first, then `device.8 CreateCommandQueue`.
+  It ends 4 s in (exit 3, a crash report; no device loss, Xid 0). No budget line was printed: the process ended
+  within the line's first second.
+### Census of `p1/m3/house8` (M; `cargo run --release -p victory-tcapture --example census -- <capture>`, output
+`/mnt/M.2/gta6/victory-lean/s20/census-house8.txt`)
+- Whole file: 388,033 calls of 102 methods. 183,483 are journal calls outside the windows (42 methods), 106,707 are
+  pre-roll calls and 97,843 are window calls (2 frames, 65 methods).
+- Journal (start-up and streaming): `CreatePipelineState` 81.5 k, `CreatePlacedShaderResourceViewX` 29.3 k,
+  `UnknownPipeline1c8` 25.5 k (fails on both cores), `CreateConstantBufferView` 14.2 k, `CreateResourceAtAddressX`
+  10.4 k, `CopyDescriptorsSimple` 9.7 k, `CreateComputePipelineStateX` 2.7 k, `UnknownPipeline218` 2.7 k,
+  `CopyPageMappingsBatchX` 1.7 k, `CreateCommandListX` 625, `CreateCommandAllocator` 450. Five each of
+  `CreateFence`, `CreateQueryHeap` and `CreateCommandSignature`; four of `CreateCommandQueueX`.
+- Per frame in the windows (two frames): `CreatePlacedShaderResourceViewX` 17.8 k, `SetGraphicsRootDescriptorTable`
+  15.5 k, `CreateConstantBufferView` 8.8 k, `ExecuteIndirect` 8.0 k, `CopyDescriptorsSimple` 7.5 k,
+  `SetGraphicsRoot32BitConstants` 6.4 k, `SetGraphicsRootShaderResourceView` 6.4 k, `SetPipelineState` 5.5 k,
+  `SetComputeRootDescriptorTable` 4.8 k, `SetGraphicsRootSignature` 3.2 k, `SetComputeRoot32BitConstants` 2.6 k,
+  `Dispatch` 2.2 k, `Barrier` (enhanced) 1.2 k, `SetComputeRootUnorderedAccessView` 1.0 k, `Map`/`Unmap` 744 each,
+  `DispatchMesh` 674. Draws are few (`DrawInstanced` 239, `DrawIndexedInstanced` 48): the frame is
+  `ExecuteIndirect`, dispatches and mesh dispatches. The full ranking is also in `house8/window-1.txt`.
+- View writes dominate the per-frame call count: about 34 k view creations and copies across the two frames. 2.6's
+  "off the submit thread" target is about this traffic.
+- **The resubmitted list.** 249 lists are submitted in the windows. Exactly one is submitted more than once without a
+  reset. It goes in both frames, alone in its `ExecuteCommandListsX`, first on the same queue. It has **no** recorded
+  call in the capture: it was recorded before the capture began (list calls are only recorded inside windows), so
+  **its contents cannot be read from house8.** A capture whose window opens at the title's first frame would show
+  them.
+- **The old core runs that list empty from its second submission on** (R): `list.rs` `detach` replaces the list's
+  host list with a fresh, closed, empty one at each submission. Only `reset` records into it again, and the title
+  never resets this list. Nothing logs or counts it. Any value writes or signals in it reach the card once. The new
+  core runs it every time (`line`, `list` docs). This is a behaviour difference to watch at first frame (2.8): if
+  pictures differ there, check this list first.
+### Learned
+- The device's `GetCustomHeapProperties` (slot 26) is called before any queue exists. It returns a structure through a
+  hidden pointer, so a stand-in leaves that structure unwritten. The rule in `families.rs` (fill value-returning
+  slots before handing out the object) applies to the device too. 2.3 or 2.5 should fill it first.
+- gamelab's `build-victory.sh` cannot pass cargo features. Until it can (ledger, "outside the new core"), a
+  new-core run needs a tree whose app defaults to `core-new`.
+- The old core does not build for the Linux host (`cargo check -p victory-gpu` fails natively; this predates 2.0).
+  The new core, the shared capture crate and their tests do build natively (`cargo test -p victory-gpu2`), so 2.x
+  unit tests can run without Wine.
+- The independent review moved the interfaces before anything builds on them:
+  - The harvest is asynchronous (request, then done) and has a single owner of write watching. The heap diff and
+    the texture trigger subscribe to it, so the heap's dirty-page sync sits behind the last gate.
+  - The readback list is fixed and named by index.
+  - Each family's table and device slots live in the module that owns them.

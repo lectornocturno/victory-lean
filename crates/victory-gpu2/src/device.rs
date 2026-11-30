@@ -152,10 +152,21 @@ pub extern "system" fn create(
         return S_FALSE;
     }
     crate::budget::start();
+    subscribe_once();
     if *iid == LEVEL_IIDS[8] {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     object::answer(object::DEVICE, iid, Some(device()), out)
+}
+
+/// The harvest's subscribers (`memory::DirtySubscriber`): the texture upload
+/// trigger and the descriptor diff worker. Once, at device creation.
+fn subscribe_once() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        crate::memory::subscribe(&crate::texture::UploadTrigger);
+        crate::memory::subscribe(&crate::descriptor::DiffWorker);
+    });
 }
 
 /// Set when the title creates the device as `ID3D12Device11`. Its lists and
@@ -398,15 +409,18 @@ extern "system" fn removed_reason(_: This) -> HRESULT {
 /// Every slot exists so that a call to one we have not written logs it.
 pub(crate) static FUNCTIONS: Table<160> = {
     let mut f = object::d3d12_object(object::missing_table::<{ object::DEVICE }, 160>());
+    // Each part fills its own slots (see `families`), so sessions do not
+    // edit the same lines.
+    f = crate::line::fill_device(f); // 8, 36, 48
+    f = crate::list::fill_device(f); // 9, 12, 73
+    f = crate::memory::fill_device(f); // 74, 75
+    f = crate::resource::fill_device(f); // 25-29, 38, 76, 108, 127, 133
+    f = crate::descriptor::fill_device(f); // 14, 15, 17-24, 61, 70, 71
+    f = crate::pipeline::fill_device(f); // 10, 11, 62, 86
     f[0] = query_interface as *const (); // 0x00
     f[7] = node_count as *const (); // 0x38
-    // 8 CreateCommandQueue, 9 CreateCommandAllocator, 12 CreateCommandList,
-    // 36 CreateFence, 48 CreateCommandQueueX, 73 CreateCommandListX: 2.3 (line).
-    // 10, 11, 62, 86 pipeline creation: 2.7 (pipelines).
     f[13] = check_feature_support as *const (); // 0x68
-    // 14, 15, 17-24, 61, 70, 71 descriptor heaps and views: 2.6 (descriptors).
     f[16] = root::create as *const (); // 0x80
-    // 25-29, 38, 74-76, 108, 127, 133 resources, heaps, page pools: 2.4, 2.5.
     f[37] = removed_reason as *const (); // 0x128
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148

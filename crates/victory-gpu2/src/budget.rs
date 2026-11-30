@@ -13,8 +13,9 @@
 //! ```
 //!
 //! (one line in the log; wrapped here). Budgets are per frame over the last
-//! second (the interval's total divided by the frames presented in it, or
-//! the total itself when none was); invariants are totals since the start
+//! second (the interval's total divided by the frames begun in it, as
+//! frame pacing counts them (`frame::current`), or the total itself when
+//! none was); invariants are totals since the start
 //! and must read 0 at every session's exit.
 //!
 //! Who counts what (the session that owns the code adds to its counters;

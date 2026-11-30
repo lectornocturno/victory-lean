@@ -30,7 +30,8 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 default = ["core-old"]
 # The graphics core (victory-hle's switch): the old one by default, or the
 # new one (Phase 2): `--no-default-features --features core-new` (with both,
-# the new one is used).
+# the new one is used). Choose the core here, not on victory-hle directly:
+# the app's own gates (the old core's `replay`) follow these features.
 core-old = ["victory-hle/core-old"]
 core-new = ["victory-hle/core-new"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

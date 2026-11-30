@@ -7,21 +7,27 @@
 //! newer list two more before `ExecuteIndirect` (old `s >= 59` at `s + 2`)
 //! and three of its own (142, 146, 148).
 //!
-//! Every slot starts as a stand-in that names itself (`object::missing`);
-//! the session that writes a family fills its slots here (or moves the table
-//! to its module and points to it from here), in **both** layouts. The
-//! device's table is `device::FUNCTIONS`; the DXGI tables are in `dxgi`.
+//! Every slot starts as a stand-in that names itself (`object::missing`).
+//! Each family's table lives in the module that owns it, and so do that
+//! module's device slots (a `fill_device` the device table chains), so no
+//! two sessions edit the same lines:
 //!
-//! | Family | Table(s) | Session |
-//! |---|---|---|
-//! | queue | [`QUEUE`], [`NEWER_QUEUE`] | 2.3 |
-//! | fence | [`FENCE`] | 2.3 |
-//! | allocator | [`ALLOCATOR`] | 2.3 |
-//! | list | [`LIST`], [`NEWER_LIST`] | 2.3 (recording), 2.8 |
-//! | heap, resource | [`HEAP`], [`RESOURCE`] | 2.4, 2.5 |
-//! | descriptor heap | [`DESCRIPTOR_HEAP`] | 2.6 |
-//! | pipeline | [`PIPELINE`] | 2.7 |
-//! | root signature, query heap, command signature | `root`, `query`, `signature` | forked (2.0) |
+//! | Family | Table(s) | Device slots | Session |
+//! |---|---|---|---|
+//! | queue, fence | `line::{QUEUE, NEWER_QUEUE, FENCE}` | `line::fill_device` | 2.3 |
+//! | allocator, list | `list::{ALLOCATOR, LIST, NEWER_LIST}` | `list::fill_device` | 2.3 (recording), 2.8 |
+//! | page pools | none | `memory::fill_device` | 2.4 |
+//! | heap, resource | `resource::{HEAP, RESOURCE}` | `resource::fill_device` | 2.5 |
+//! | descriptor heap | `descriptor::DESCRIPTOR_HEAP` | `descriptor::fill_device` | 2.6 |
+//! | pipeline | `pipeline::PIPELINE` | `pipeline::fill_device` | 2.7 |
+//! | root signature, query heap, command signature | `root`, `query`, `signature` | in `device` | forked (2.0); root changes are T2's and 2.7's |
+//! | device, DXGI | `device::FUNCTIONS`, `dxgi` | | 2.0 |
+//!
+//! Slot 0 (`QueryInterface`) is a stand-in in every table until its family
+//! is written. **Before handing out an object, fill every slot that returns
+//! a value rather than an `HRESULT`** (fence 8 and 12, resource 11,
+//! descriptor heap 8-10, list 8): a stand-in answers `E_NOTIMPL`, which the
+//! title would take as a value or an address.
 //!
 //! The layouts below are the prefixes the title reads; a family's own
 //! fields follow its prefix (`#[repr(C)]`, prefix first). Their offsets are
@@ -30,30 +36,15 @@
 
 use std::sync::atomic::AtomicU64;
 
-use crate::object::{
-    self, ALLOCATOR as K_ALLOCATOR, DESCRIPTOR_HEAP as K_DESCRIPTOR_HEAP, FENCE as K_FENCE, HEAP as K_HEAP,
-    LIST as K_LIST, NEWER_LIST as L_NEWER_LIST, NEWER_QUEUE as L_NEWER_QUEUE, OLD, Object,
-    PIPELINE as K_PIPELINE, QUEUE as K_QUEUE, RESOURCE as K_RESOURCE, Table,
-};
+use crate::object::{self, Object};
 
 /// A device child's table in layout `L`: stand-ins, the object methods
 /// (private data, name) and `GetDevice` (slot 7).
-const fn child<const KIND: usize, const L: u8, const N: usize>() -> [*const (); N] {
+pub(crate) const fn child<const KIND: usize, const L: u8, const N: usize>() -> [*const (); N] {
     let mut f = object::d3d12_object(object::missing_table_in::<KIND, L, N>());
     f[7] = object::parent_device as *const ();
     f
 }
-
-pub(crate) static HEAP: Table<24> = Table(child::<K_HEAP, OLD, 24>());
-pub(crate) static RESOURCE: Table<32> = Table(child::<K_RESOURCE, OLD, 32>());
-pub(crate) static FENCE: Table<24> = Table(child::<K_FENCE, OLD, 24>());
-pub(crate) static QUEUE: Table<36> = Table(child::<K_QUEUE, OLD, 36>());
-pub(crate) static NEWER_QUEUE: Table<36> = Table(child::<K_QUEUE, L_NEWER_QUEUE, 36>());
-pub(crate) static ALLOCATOR: Table<24> = Table(child::<K_ALLOCATOR, OLD, 24>());
-pub(crate) static LIST: Table<160> = Table(child::<K_LIST, OLD, 160>());
-pub(crate) static NEWER_LIST: Table<160> = Table(child::<K_LIST, L_NEWER_LIST, 160>());
-pub(crate) static DESCRIPTOR_HEAP: Table<24> = Table(child::<K_DESCRIPTOR_HEAP, OLD, 24>());
-pub(crate) static PIPELINE: Table<24> = Table(child::<K_PIPELINE, OLD, 24>());
 
 /// A newer layout's slot for an old queue slot.
 pub(crate) const fn newer_queue_slot(s: usize) -> usize {
@@ -151,23 +142,28 @@ pub(crate) struct AllocatorPrefix {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::{MAX_SLOTS, is_missing};
+    use crate::object::{
+        ALLOCATOR as K_ALLOCATOR, DESCRIPTOR_HEAP as K_DESCRIPTOR_HEAP, FENCE as K_FENCE, HEAP as K_HEAP,
+        LIST as K_LIST, MAX_SLOTS, NEWER_LIST as L_NEWER_LIST, NEWER_QUEUE as L_NEWER_QUEUE, OLD,
+        PIPELINE as K_PIPELINE, QUEUE as K_QUEUE, RESOURCE as K_RESOURCE, is_missing,
+    };
+    use crate::{descriptor, line, list, pipeline, resource};
 
     /// Every slot of every table is filled: a stand-in that names its own
     /// slot in the table's own layout, or a written method.
     #[test]
     fn every_slot_is_filled_in_its_layout() {
         let tables: [(&[*const ()], usize, u8); 10] = [
-            (&HEAP.0, K_HEAP, OLD),
-            (&RESOURCE.0, K_RESOURCE, OLD),
-            (&FENCE.0, K_FENCE, OLD),
-            (&QUEUE.0, K_QUEUE, OLD),
-            (&NEWER_QUEUE.0, K_QUEUE, L_NEWER_QUEUE),
-            (&ALLOCATOR.0, K_ALLOCATOR, OLD),
-            (&LIST.0, K_LIST, OLD),
-            (&NEWER_LIST.0, K_LIST, L_NEWER_LIST),
-            (&DESCRIPTOR_HEAP.0, K_DESCRIPTOR_HEAP, OLD),
-            (&PIPELINE.0, K_PIPELINE, OLD),
+            (&resource::HEAP.0, K_HEAP, OLD),
+            (&resource::RESOURCE.0, K_RESOURCE, OLD),
+            (&line::FENCE.0, K_FENCE, OLD),
+            (&line::QUEUE.0, K_QUEUE, OLD),
+            (&line::NEWER_QUEUE.0, K_QUEUE, L_NEWER_QUEUE),
+            (&list::ALLOCATOR.0, K_ALLOCATOR, OLD),
+            (&list::LIST.0, K_LIST, OLD),
+            (&list::NEWER_LIST.0, K_LIST, L_NEWER_LIST),
+            (&descriptor::DESCRIPTOR_HEAP.0, K_DESCRIPTOR_HEAP, OLD),
+            (&pipeline::PIPELINE.0, K_PIPELINE, OLD),
         ];
         for (t, kind, l) in tables {
             assert!(t.len() <= MAX_SLOTS);

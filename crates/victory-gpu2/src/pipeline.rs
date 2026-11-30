@@ -4,12 +4,45 @@
 //! `NativeProgram`. Pipelines are made at creation or on workers, never per
 //! draw. Outward: the pipeline cache and `known` (`victory warm`).
 
+//! **Owns** the pipeline table ([`PIPELINE`]) and the device slots of
+//! [`fill_device`]. Root signatures (`root`) were forked in 2.0; their
+//! changes for constants as raw views are T2's and 2.7's.
+
 use std::path::PathBuf;
 use std::sync::OnceLock;
+
+use crate::families::child;
+use crate::object::{OLD, PIPELINE as K_PIPELINE, Table};
+
+/// The pipeline table (2.7).
+pub(crate) static PIPELINE: Table<24> = Table(child::<K_PIPELINE, OLD, 24>());
+
+/// The pipeline device slots: 10, 11, 62, 86 (graphics, compute, compute X,
+/// stream). Today none.
+pub(crate) const fn fill_device(f: [*const (); 160]) -> [*const (); 160] {
+    f
+}
 
 /// A title pipeline object (its address).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PipelineRef(pub usize);
+
+/// What list translation (2.8) needs of a pipeline: the host pipeline and
+/// root signature (opaque handles, 2.7's) and its table plan (which root
+/// parameters are tables, and how slots map; 2.7 moves `TablePlan` along).
+#[derive(Debug)]
+pub struct PipelineInfo {
+    pub host: u32,
+    pub root_signature: u32,
+    pub compute: bool,
+}
+
+/// What `pipeline` is, once made (made at creation or on workers, never per
+/// draw). shortcut: no pipelines yet (2.7).
+pub fn info(pipeline: PipelineRef) -> Option<std::sync::Arc<PipelineInfo>> {
+    let _ = pipeline;
+    None
+}
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
