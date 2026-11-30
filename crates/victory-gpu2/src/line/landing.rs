@@ -74,6 +74,8 @@ pub(crate) fn watch() {
         calls: u64,
         pieces: usize,
         pipelines: Vec<String>,
+        /// Its calls: `op:arg,arg,..` (at most 4 words each, 160 calls).
+        ops: String,
     }
     let (total, batches, recs) = {
         let Ok(i) = ITEMS.try_lock() else { return };
@@ -109,6 +111,17 @@ pub(crate) fn watch() {
                     calls: r.calls,
                     pieces: r.translated().map_or(0, |t| t.pieces.len()),
                     pipelines,
+                    ops: {
+                        use std::fmt::Write as _;
+                        let mut o = String::new();
+                        for (op, w) in crate::list::record::calls(&r.words).take(160) {
+                            let _ = write!(o, " {op}:");
+                            for x in w.iter().take(4) {
+                                let _ = write!(o, "{x:x},");
+                            }
+                        }
+                        o
+                    },
                 });
             }
             batches.push((key.0, landing.len(), seen.len(), host_lists));
@@ -141,6 +154,7 @@ pub(crate) fn watch() {
             r.value,
             r.pipelines.join(" ; ")
         );
+        tracing::error!(value = r.value, recording = r.number, "card stuck: the recording's calls:{}", r.ops);
     }
     for (value, landings, recordings, host_lists) in batches {
         tracing::error!(value, landings, recordings, host_lists, "card stuck: batch {value} in all");
