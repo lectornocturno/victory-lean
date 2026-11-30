@@ -60,6 +60,8 @@ pub(crate) struct Plan {
     /// Tiles looked at; of them diffed against "last sent".
     pub tiles: u64,
     pub diffed: u64,
+    /// Title tiles with copies in this plan (to put back if it is not sent).
+    pub touched: Vec<u64>,
 }
 
 /// The upload ring's space: a byte range handed out in order and given back
@@ -115,6 +117,61 @@ impl Ring {
 
     pub fn used(&self) -> u64 {
         self.used
+    }
+
+    /// Whether earlier harvests' bytes are still out (waiting can free room).
+    pub fn in_flight(&self) -> bool {
+        !self.taken.is_empty()
+    }
+}
+
+/// Readback staging's space: pieces handed out and given back one by one
+/// (first fit), as entries come and go in any order.
+pub(crate) struct Staging {
+    size: u64,
+    /// Free pieces: start → length.
+    free: BTreeMap<u64, u64>,
+}
+
+impl Staging {
+    pub fn new(size: u64) -> Staging {
+        Staging { size, free: BTreeMap::from([(0, size)]) }
+    }
+
+    /// `len` bytes (16-aligned): the offset, or None.
+    pub fn alloc(&mut self, len: u64) -> Option<u64> {
+        let len = len.max(1).next_multiple_of(16);
+        let (&at, &n) = self.free.iter().find(|e| *e.1 >= len)?;
+        self.free.remove(&at);
+        if n > len {
+            self.free.insert(at + len, n - len);
+        }
+        Some(at)
+    }
+
+    /// Gives back a piece from [`alloc`](Self::alloc) of `len` bytes.
+    pub fn free(&mut self, at: u64, len: u64) {
+        let mut len = len.max(1).next_multiple_of(16);
+        let mut at = at;
+        debug_assert!(at + len <= self.size);
+        if let Some((&next, &n)) = self.free.range(at + len..).next()
+            && next == at + len
+        {
+            self.free.remove(&next);
+            len += n;
+        }
+        if let Some((&prev, &n)) = self.free.range(..at).next_back()
+            && prev + n == at
+        {
+            self.free.remove(&prev);
+            at = prev;
+            len += n;
+        }
+        self.free.insert(at, len);
+    }
+
+    pub fn free_bytes(&self) -> u64 {
+        self.free.values().sum()
     }
 }
 
@@ -227,6 +284,15 @@ impl Spine {
         }
     }
 
+    /// A plan's card-written tiles lost their copies (the sync list was not
+    /// recorded): their "last sent" goes, so they go up whole next time.
+    pub fn put_back(&self, plan: &Plan) {
+        for &t in &plan.touched {
+            self.force(t, TILE);
+            self.forget_sent(t, TILE);
+        }
+    }
+
     pub fn card_tiles(&self) -> usize {
         self.card.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
@@ -327,6 +393,7 @@ impl Spine {
         for (&tile, &mask) in &tiles {
             let Some(mirror) = self.bound_mirror(tile) else { continue };
             plan.tiles += 1;
+            let copies_before = plan.copies.len();
             match card.get_mut(&tile) {
                 Some(Some(sent)) => {
                     plan.diffed += 1;
@@ -347,16 +414,18 @@ impl Spine {
                     }
                 }
                 Some(slot @ None) => {
-                    // First harvest since the card was said to write it: up
-                    // as usual, then the whole tile as "last sent" (the card
-                    // has not written it yet: the mirror is what the title
-                    // holds where the title did not write).
-                    let ok = self.copy_parts(tile, mirror, mask, checked.contains(&tile), os, memory, &mut plan, &mut alloc, &mut room);
-                    if !ok {
-                        put_back.push((tile, mask));
-                        continue;
-                    }
+                    // First harvest since the card was said to write it (or
+                    // since the tile showed something else): the whole tile
+                    // goes up from one read, and those same bytes are "last
+                    // sent". (Two reads would let a title write between them
+                    // into "last sent" without reaching the mirror.)
                     os.read(tile as usize, &mut scratch, true);
+                    let Some(at) = alloc(TILE, &mut plan, &mut room) else {
+                        put_back.push((tile, WHOLE));
+                        continue;
+                    };
+                    memory.bytes(at, TILE).copy_from_slice(&scratch);
+                    plan.copies.push(SyncCopy { ring: at, mirror, len: TILE });
                     *slot = Some(scratch.clone().into_boxed_slice());
                 }
                 None => {
@@ -364,6 +433,9 @@ impl Spine {
                         put_back.push((tile, mask));
                     }
                 }
+            }
+            if plan.copies.len() > copies_before {
+                plan.touched.push(tile);
             }
         }
         drop(card);
@@ -554,7 +626,8 @@ pub(crate) mod tests {
         apply(&mut mirror, &mem, &p);
         s.card_writes(0x100_0000, TILE);
         let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
-        assert!(p.copies.is_empty(), "nothing written: only last sent taken");
+        assert_eq!(p.bytes, TILE, "the tile once more, as last sent");
+        apply(&mut mirror, &mem, &p);
         // The card writes bytes 100..104 (in the mirror only).
         mirror[100..104].copy_from_slice(&[0xAA; 4]);
         // The title writes bytes 0..4 of the same page.
@@ -628,6 +701,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn last_sent_is_taken_from_the_bytes_sent() {
+        let (s, mut os, ring, mut mem) = setup();
+        s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 1);
+        s.harvest(1, &mut os, &ring, &mut mem, || false);
+        s.card_writes(0x100_0000, TILE);
+        os.write(0x100_0000 + 8, &[5; 4]);
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert_eq!(p.copies.len(), 1);
+        assert_eq!(p.bytes, TILE, "the whole tile, once");
+        // Same bytes again: nothing to send.
+        os.write(0x100_0000 + 8, &[5; 4]);
+        assert!(s.harvest(3, &mut os, &ring, &mut mem, || false).copies.is_empty());
+    }
+
+    #[test]
     fn changed_runs_join_close_differences() {
         let sent = vec![0u8; TILE as usize];
         let mut now = sent.clone();
@@ -636,6 +725,22 @@ pub(crate) mod tests {
         now[4096 + 500] = 1;
         assert_eq!(changed(&now, &sent, WHOLE), vec![(8, 44), (4596, 4600)]);
         assert_eq!(changed(&now, &sent, 0b10), vec![(4596, 4600)]);
+    }
+
+    #[test]
+    fn staging_pieces_come_back_in_any_order() {
+        let mut s = Staging::new(1024);
+        let a = s.alloc(100).unwrap();
+        let b = s.alloc(200).unwrap();
+        let c = s.alloc(300).unwrap();
+        assert_eq!((a, b, c), (0, 112, 320));
+        s.free(b, 200);
+        assert_eq!(s.alloc(150), Some(112), "first fit, in the hole");
+        s.free(a, 100);
+        s.free(c, 300);
+        s.free(112, 150);
+        assert_eq!(s.free_bytes(), 1024);
+        assert_eq!(s.alloc(1024), Some(0), "merged whole again");
     }
 
     #[test]

@@ -2,7 +2,8 @@
 //! allocations and section views), told to the spine as the OS layer would tell it, harvested in
 //! "batches" (`cycle`), and read back from the mirror. No title data.
 //!
-//! Tests: `alias`, `remap`, `mixed_page`, `copy_order`, `value_later_list`, `budget`.
+//! Tests: `alias`, `remap`, `mixed_page`, `copy_order`, `value_later_list`, `out_of_order`, `decommit`,
+//! `budget`.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -40,12 +41,14 @@ pub fn run(gpu: &Gpu, _o: &Options) -> Report {
             return r;
         }
     };
-    let tests: [(&str, fn(&Gpu, &Program, &Card, &mut Report) -> R<()>); 5] = [
+    let tests: [(&str, fn(&Gpu, &Program, &Card, &mut Report) -> R<()>); 7] = [
         ("alias", alias),
         ("remap", remap),
         ("mixed_page", mixed_page),
         ("copy_order", copy_order),
         ("value_later_list", value_later_list),
+        ("out_of_order", out_of_order),
+        ("decommit", decommit),
     ];
     for (name, f) in tests {
         if let Err(e) = f(gpu, &prog, card, &mut r) {
@@ -235,7 +238,10 @@ fn alias(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()> {
     // SAFETY: mapped memory (the other view shows the same page).
     let other = unsafe { ((v2 + 4 * page as usize) as *const u32).read_volatile() };
     r.check("alias: view 2 shows the written page", other == pattern(0xB2, page), "");
+    let before = total(Counter::PageCopyBytes);
     cycle(gpu, |_| Ok(()))?;
+    let sent = total(Counter::PageCopyBytes) - before;
+    r.check("alias: only the written page went up, at both addresses", sent == 2 * TILE as u64, format!("{sent} bytes"));
     let mut expect = want(0xA1, 0, DW);
     expect[page as usize..page as usize + TILE / 4].copy_from_slice(&want(0xB2, page, (TILE / 4) as u32));
     verify(r, "alias: after the write, view 2's tiles", &mirror(gpu, prog, card, o2, DW)?, &expect);
@@ -387,6 +393,60 @@ fn value_later_list(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R
         }
         r.check(name, bad == 0, if bad == 0 { "100 values seen by the next list".into() } else { format!("{bad} of 100 stale; {first}") });
     }
+    Ok(())
+}
+
+/// Two harvests done before either batch goes; the later batch is sent first and must bring both.
+fn out_of_order(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()> {
+    let at = watched(2 * TILE)?;
+    let o = offset(at, 2 * TILE)?;
+    cycle(gpu, |_| Ok(()))?;
+    let wait = |e| {
+        let start = Instant::now();
+        while !harvested(e) {
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err::<(), String>("harvest not done in 5 s".into());
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        Ok(())
+    };
+    put(at, 0xC1, 0, 16);
+    let e1 = request_harvest();
+    wait(e1)?;
+    put(at + TILE, 0xC2, (TILE / 4) as u32, 16);
+    let e2 = request_harvest();
+    wait(e2)?;
+    let h2 = take_harvest(e2).ok_or("second harvest not handed over")?;
+    let h1 = take_harvest(e1).ok_or("first harvest not handed over")?;
+    r.check("out_of_order: the earlier batch, taken later, brings nothing", h1.work.host.is_empty(), format!("{} lists", h1.work.host.len()));
+    gpu.execute(&h2.work.host);
+    let (a, b) = (Reader::new(gpu, card, 0, o, 16)?, Reader::new(gpu, card, 2, o + TILE as u64, 16)?);
+    gpu.run(LIMIT, |l| {
+        a.record(gpu, prog, l);
+        b.record(gpu, prog, l);
+        Ok(())
+    })?;
+    landed(e2);
+    verify(r, "out_of_order: the first harvest's write", &a.get(gpu)?, &want(0xC1, 0, 16));
+    verify(r, "out_of_order: the second harvest's write", &b.get(gpu)?, &want(0xC2, (TILE / 4) as u32, 16));
+    Ok(())
+}
+
+/// Part of a watched allocation is decommitted (told first, as the OS layer does) after it was
+/// written: the harvest must not fault, and the rest still goes up.
+fn decommit(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()> {
+    let at = watched(4 * TILE)?;
+    let o = offset(at, 4 * TILE)?;
+    cycle(gpu, |_| Ok(()))?;
+    put(at, 0xD1, 0, 16);
+    put(at + 2 * TILE, 0xD3, (2 * TILE / 4) as u32, 16);
+    victory_gpu2::memory::title_memory_freed(at + 2 * TILE, 2 * TILE);
+    // SAFETY: our allocation; its second half goes.
+    let ok = unsafe { VirtualFree((at + 2 * TILE) as *mut _, 2 * TILE, MEM_DECOMMIT) }.is_ok();
+    r.check("decommit: second half decommitted", ok, "");
+    cycle(gpu, |_| Ok(()))?;
+    verify(r, "decommit: the first half's write went up, no fault", &mirror(gpu, prog, card, o, 16)?, &want(0xD1, 0, 16));
     Ok(())
 }
 

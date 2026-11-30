@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
-use super::harvest::{Ring, RingMemory, SyncCopy};
+use super::harvest::{Ring, RingMemory, Staging, SyncCopy};
 use super::TILE;
 
 /// Tiles of a card heap (256 MiB), unless a bound range needs more.
@@ -29,7 +29,7 @@ const HEAP_TILES: u64 = 4096;
 const RING_BYTES: u64 = 256 << 20;
 const READBACK_BYTES: u64 = 32 << 20;
 /// Sync lists kept for reuse (each with its two timestamps).
-const LISTS: usize = 64;
+const LISTS: usize = 256;
 
 pub type R<T> = Result<T, String>;
 
@@ -65,7 +65,7 @@ pub struct Card {
     pub(crate) ring: Mutex<Ring>,
     rb_res: ID3D12Resource,
     rb_ptr: usize,
-    pub(crate) readback: Mutex<Ring>,
+    pub(crate) readback: Mutex<Staging>,
     slots: Mutex<Vec<Slot>>,
     ts_heap: ID3D12QueryHeap,
     ts_res: ID3D12Resource,
@@ -235,7 +235,7 @@ impl Card {
             ring: Mutex::new(Ring::new(RING_BYTES)),
             rb_res,
             rb_ptr,
-            readback: Mutex::new(Ring::new(READBACK_BYTES)),
+            readback: Mutex::new(Staging::new(READBACK_BYTES)),
             slots: Mutex::new(Vec::new()),
             ts_heap: ts_heap.ok_or("no query heap")?,
             ts_res,
@@ -270,12 +270,15 @@ impl Card {
         let r = *r;
         let end = at.saturating_add(len).min(r.end());
         let (m0, m1) = (r.mirror_of(at / TILE * TILE) / TILE, r.mirror_of(end.div_ceil(TILE) * TILE) / TILE);
+        // The unbound runs are found and marked bound under the heaps' lock:
+        // two threads binding overlapping ranges must not both bind a tile
+        // (that would be a rebind).
+        let mut h = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
         let runs = spine.dir.unbound_runs(m0, m1);
         if runs.is_empty() {
             return true;
         }
         let need: u64 = runs.iter().map(|r| r.1 * TILE).sum();
-        let mut h = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
         if h.bound_bytes + need > self.room {
             tracing::warn!(need, bound = h.bound_bytes, room = self.room, "mirror: room used up, range not bound");
             return false;
@@ -416,7 +419,13 @@ impl Card {
     /// else a readback list entry the landing finishes.
     pub fn record_copy(&self, list: &ID3D12GraphicsCommandList, dst: u64, src: u64, len: u64) -> R<CopyRoute> {
         let spine = super::spine();
-        let (d, s) = (spine.dir.locate(dst, len), spine.dir.locate(src, len));
+        let d = spine.dir.locate(dst, len);
+        let mut s = spine.dir.locate(src, len);
+        if d.is_some() && s.is_none() && self.bind(src, len) {
+            // Bound now: its contents go up with this batch's harvest (asked
+            // after translation), ahead of the copy.
+            s = spine.dir.locate(src, len);
+        }
         match (d, s) {
             (Some((dm, _)), Some((sm, _))) => {
                 spine.card_writes(dst, len);
@@ -427,6 +436,8 @@ impl Card {
                 Ok(CopyRoute::Card)
             }
             (None, Some((sm, _))) => {
+                // Staging of its own for as long as the translation lives (a
+                // list submitted again copies to the same place each time).
                 let at = self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(len).ok_or("readback staging full")?;
                 before_copy(list, &self.mirror)?;
                 // SAFETY: ranges inside both buffers.
@@ -443,8 +454,8 @@ impl Card {
     pub fn record_readback(&self, list: &ID3D12GraphicsCommandList, index: super::ReadbackIndex) -> R<()> {
         let e = super::readback::entry(index).ok_or("no such readback entry")?;
         let (m, _) = super::spine().dir.locate(e.address, e.len).ok_or("readback buffer not mirrored")?;
-        let at = self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(e.len).ok_or("readback staging full")?;
-        super::readback::staged(index, at);
+        let at = super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(e.len))
+            .ok_or("readback staging full")?;
         before_copy(list, &self.mirror)?;
         // SAFETY: ranges inside both buffers.
         unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, m, e.len) };

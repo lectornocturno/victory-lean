@@ -37,8 +37,6 @@ pub(crate) enum From {
 struct Entry {
     rb: Readback,
     from: Option<From>,
-    /// The staging ring's sequence number of its piece.
-    seq: u64,
 }
 
 struct Table {
@@ -48,7 +46,6 @@ struct Table {
 }
 
 static TABLE: Mutex<Table> = Mutex::new(Table { fixed: Vec::new(), copies: Vec::new(), next: 0 });
-static SEQ: AtomicU64 = AtomicU64::new(0);
 /// Bytes stored by landings, since the start (the log line).
 pub(crate) static BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -69,7 +66,7 @@ pub fn buffer(address: u64, len: u64) -> Option<ReadbackIndex> {
         tracing::warn!(len, "readback list: fixed entries used up");
         return None;
     }
-    t.fixed.push(Entry { rb: Readback { address, len, kind: ReadbackKind::Buffer }, from: None, seq: 0 });
+    t.fixed.push(Entry { rb: Readback { address, len, kind: ReadbackKind::Buffer }, from: None });
     Some(ReadbackIndex(t.fixed.len() as u16 - 1))
 }
 
@@ -78,23 +75,27 @@ pub(crate) fn fixed() -> Vec<Readback> {
     table().fixed.iter().map(|e| e.rb).collect()
 }
 
-/// A copy entry for a title copy's destination `[dst, dst + len)`.
-pub(crate) fn copy_entry(dst: u64, len: u64, from: From) -> ReadbackIndex {
-    let seq = match from {
-        From::Staging(_) => SEQ.fetch_add(1, Ordering::Relaxed) + 1,
-        From::Title(_) => 0,
-    };
-    if seq != 0
-        && let Some(c) = super::card::card()
-    {
-        c.readback.lock().unwrap_or_else(|e| e.into_inner()).close(seq);
+/// A fixed entry's staging, made at its first card copy (`alloc`) and kept.
+pub(crate) fn staging_of(index: ReadbackIndex, alloc: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    let mut t = table();
+    let e = t.fixed.get_mut(index.0 as usize)?;
+    if let Some(From::Staging(at)) = e.from {
+        return Some(at);
     }
+    let at = alloc()?;
+    e.from = Some(From::Staging(at));
+    Some(at)
+}
+
+/// A copy entry for a title copy's destination `[dst, dst + len)`. It lives
+/// as long as the translation that made it ([`release`]): a list submitted
+/// again lands it again, from the same staging.
+pub(crate) fn copy_entry(dst: u64, len: u64, from: From) -> ReadbackIndex {
     let mut t = table();
     let slots = (u16::MAX - FIXED) as usize;
     if t.copies.len() < slots {
         t.copies.resize(slots, None);
     }
-    // The next free slot (copies land in order, so this rarely walks).
     let mut i = t.next;
     for _ in 0..slots {
         if t.copies[i].is_none() {
@@ -102,9 +103,26 @@ pub(crate) fn copy_entry(dst: u64, len: u64, from: From) -> ReadbackIndex {
         }
         i = (i + 1) % slots;
     }
-    t.copies[i] = Some(Entry { rb: Readback { address: dst, len, kind: ReadbackKind::CopyDest }, from: Some(from), seq });
+    if t.copies[i].is_some() {
+        tracing::error!("readback list: copy entries used up (translations not released)");
+    }
+    t.copies[i] = Some(Entry { rb: Readback { address: dst, len, kind: ReadbackKind::CopyDest }, from: Some(from) });
     t.next = (i + 1) % slots;
     ReadbackIndex(FIXED + i as u16)
+}
+
+/// The translation that made copy entry `index` is gone (its list was reset
+/// or freed: 2.8 calls it): the entry and its staging go.
+pub fn release(index: ReadbackIndex) {
+    if index.0 < FIXED {
+        return;
+    }
+    let e = table().copies.get_mut((index.0 - FIXED) as usize).and_then(Option::take);
+    if let Some(Entry { rb, from: Some(From::Staging(at)) }) = e
+        && let Some(c) = super::card::card()
+    {
+        c.readback.lock().unwrap_or_else(|e| e.into_inner()).free(at, rb.len);
+    }
 }
 
 /// Entry `index`.
@@ -117,54 +135,39 @@ pub(crate) fn entry(index: ReadbackIndex) -> Option<Readback> {
     }
 }
 
-/// A fixed entry's card copy went to staging `at`.
-pub(crate) fn staged(index: ReadbackIndex, at: u64) {
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    if let Some(c) = super::card::card() {
-        c.readback.lock().unwrap_or_else(|e| e.into_inner()).close(seq);
-    }
-    if let Some(e) = table().fixed.get_mut(index.0 as usize) {
-        e.from = Some(From::Staging(at));
-        e.seq = seq;
-    }
-}
-
 /// The landing of entry `index` (after its batch's host fence): its bytes
-/// are stored into title memory. Copy entries are done with after this.
+/// are stored into title memory.
+///
+/// Limit: one staging place per entry, so two submissions of the same list
+/// in flight at once share it; the host queue runs them in order, but the
+/// first one's landing may read after the second one's copy (2.8 decides
+/// whether that can happen for the resubmitted list).
 pub fn land(index: ReadbackIndex) {
     let e = {
-        let mut t = table();
+        let t = table();
         if index.0 < FIXED {
             t.fixed.get(index.0 as usize).copied()
         } else {
-            t.copies.get_mut((index.0 - FIXED) as usize).and_then(Option::take)
+            t.copies.get((index.0 - FIXED) as usize).copied().flatten()
         }
     };
     let Some(e) = e else { return };
     let (dst, len) = (e.rb.address, e.rb.len);
-    let spine = super::spine();
     match e.from {
         Some(From::Staging(at)) => {
             let Some(c) = super::card::card() else { return };
             let bytes = c.staging(at, len);
-            store(dst, bytes);
+            super::write_title(dst, bytes);
             // The mirror already holds these bytes: "last sent" takes them,
-            // so the harvest that sees the store sends nothing.
-            spine.landed_bytes(dst, bytes);
-            c.readback.lock().unwrap_or_else(|e| e.into_inner()).landed(e.seq);
+            // so the harvest that sees the store sends nothing for it.
+            super::spine().landed_bytes(dst, bytes);
         }
         Some(From::Title(src)) => {
             let mut buf = vec![0u8; len as usize];
             super::read_title(src, &mut buf);
-            store(dst, &buf);
+            super::write_title(dst, &buf);
         }
         None => return,
     }
     BYTES.fetch_add(len, Ordering::Relaxed);
-}
-
-/// Stores `bytes` at title address `at` (a CPU store, as the title's own:
-/// write watching and the guards see it).
-fn store(at: u64, bytes: &[u8]) {
-    super::write_title(at, bytes);
 }

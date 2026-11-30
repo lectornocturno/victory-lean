@@ -63,44 +63,11 @@ impl Os for Win {
     }
 
     fn read(&mut self, at: usize, dst: &mut [u8], checked: bool) -> bool {
-        if !checked {
-            // SAFETY: pages the kernel or a guard says were written: committed,
-            // and nothing frees or unmaps them while the harvest holds the
-            // freeing and mapping locks.
-            unsafe { std::ptr::copy_nonoverlapping(at as *const u8, dst.as_mut_ptr(), dst.len()) };
-            return true;
-        }
-        let mut all = true;
-        let end = at + dst.len();
-        let mut p = at;
-        while p < end {
-            let (ok, to) = readable(p);
-            let to = to.min(end).max(p + 1);
-            let piece = &mut dst[p - at..to - at];
-            if ok {
-                // SAFETY: committed readable memory, held as above.
-                unsafe { std::ptr::copy_nonoverlapping(p as *const u8, piece.as_mut_ptr(), piece.len()) };
-            } else {
-                piece.fill(0);
-                all = false;
-            }
-            p = to;
-        }
-        all
+        // Always a copy that fails instead of faulting: the title frees and
+        // decommits after its notification, while a harvest may be reading.
+        let _ = checked;
+        super::safe::read(at, dst)
     }
-}
-
-/// Whether `at` is committed readable memory, and where that answer ends.
-fn readable(at: usize) -> (bool, usize) {
-    // SAFETY: plain data filled in by the query.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid out pointer of the right size.
-    let n = unsafe { crate::native::VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
-    if n == 0 {
-        return (false, (at | 0xfff) + 1);
-    }
-    let end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
-    (info.State == MEM_COMMIT && matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE), end)
 }
 
 /// Whether `at` is committed read-write memory now.
@@ -149,11 +116,21 @@ pub(crate) fn install() {
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
+        let ours = super::safe::failing_exit(r.ExceptionAddress as usize);
+        let fail = |exit: usize| {
+            // SAFETY: the context the system passes, to go on from.
+            unsafe { (*(*info).ContextRecord).Rip = exit as u64 };
+            EXCEPTION_CONTINUE_EXECUTION
+        };
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != 1
         {
-            return EXCEPTION_CONTINUE_SEARCH;
+            // A read of ours that met memory not there: the copy fails.
+            return match ours {
+                Some(exit) => fail(exit),
+                None => EXCEPTION_CONTINUE_SEARCH,
+            };
         }
         let at = r.ExceptionInformation[1];
         let Some(spine) = super::spine_if_made() else {
@@ -167,7 +144,11 @@ pub(crate) fn install() {
         if p.page_at(at / super::TILE as usize * super::TILE as usize).is_some() && writable(at) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
-        EXCEPTION_CONTINUE_SEARCH
+        drop(p);
+        match ours {
+            Some(exit) => fail(exit),
+            None => EXCEPTION_CONTINUE_SEARCH,
+        }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler only touches the spine's page state and protections.

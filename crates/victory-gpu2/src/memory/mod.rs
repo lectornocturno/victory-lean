@@ -69,6 +69,8 @@ mod physical;
 #[cfg(windows)]
 pub mod readback;
 #[cfg(windows)]
+mod safe;
+#[cfg(windows)]
 mod upload;
 #[cfg(windows)]
 mod win;
@@ -189,6 +191,9 @@ fn spine() -> &'static Spine {
     static SPINE: OnceLock<Spine> = OnceLock::new();
     SPINE.get_or_init(|| {
         let gib = std::env::var("VICTORY_MIRROR_GIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(128).clamp(1, 256);
+        // Reads of title memory fail through the handler: it is there first.
+        #[cfg(windows)]
+        win::install();
         Spine::new(gib << 30)
     })
 }
@@ -240,32 +245,68 @@ pub fn harvested(epoch: HarvestEpoch) -> bool {
     harvests().done >= epoch.0
 }
 
-/// The finished harvest `epoch` (once [`harvested`]), handed over once. One
-/// harvest serves every epoch asked before it began: the first of them to be
-/// taken gets its card work (and that batch goes first on the host queue);
-/// the others get an empty harvest.
+/// The finished harvest `epoch` (once [`harvested`]), handed over once. It
+/// carries the card work of **every** harvest done up to `epoch` that no
+/// batch took yet, oldest first: batches of different title queues may be
+/// sent in any order, and whichever goes first must bring the card up to
+/// date for all of them (a later-taken earlier epoch then gets nothing).
 pub fn take_harvest(epoch: HarvestEpoch) -> Option<Harvest> {
-    let mut h = harvests();
-    if h.done < epoch.0 {
-        return None;
+    harvests().take(epoch)
+}
+
+impl Harvests {
+    fn take(&mut self, epoch: HarvestEpoch) -> Option<Harvest> {
+        if self.done < epoch.0 {
+            return None;
+        }
+        let mut out = Harvest { epoch, ..Harvest::default() };
+        let firsts: Vec<u64> = self.ready.range(..=epoch.0).map(|(&f, _)| f).collect();
+        for f in firsts {
+            let Some((_, slot)) = self.ready.remove(&f) else { continue };
+            if let Some(h) = slot {
+                out.runs.extend(h.runs);
+                out.work.lists.extend(h.work.lists);
+                #[cfg(windows)]
+                out.work.host.extend(h.work.host);
+                out.work.bytes += h.work.bytes;
+            }
+        }
+        Some(out)
     }
-    let first = h.ready.range(..=epoch.0).next_back().map(|(&f, _)| f);
-    let Some(first) = first else { return Some(Harvest { epoch, ..Harvest::default() }) };
-    let (last, slot) = h.ready.get_mut(&first).expect("found just now");
-    if epoch.0 > *last {
-        return Some(Harvest { epoch, ..Harvest::default() });
+}
+
+#[cfg(test)]
+mod take_tests {
+    use super::*;
+
+    fn done(h: &mut Harvests, first: u64, last: u64, bytes: u64) {
+        let mut x = Harvest::default();
+        x.work.bytes = bytes;
+        h.ready.insert(first, (last, Some(x)));
+        h.done = last;
+        h.asked = last;
     }
-    let taken = slot.take();
-    let out = taken.map(|mut x| {
-        x.epoch = epoch;
-        x
-    });
-    // Drop finished groups wholly before this epoch.
-    let old: Vec<u64> = h.ready.range(..first).map(|(&f, _)| f).collect();
-    for f in old {
-        h.ready.remove(&f);
+
+    #[test]
+    fn whichever_batch_goes_first_takes_every_earlier_harvest() {
+        let mut h = Harvests::default();
+        done(&mut h, 5, 5, 10);
+        done(&mut h, 6, 6, 20);
+        // The batch of epoch 6 goes first: it brings both.
+        assert_eq!(h.take(HarvestEpoch(6)).unwrap().work.bytes, 30);
+        // Epoch 5's batch, later: nothing left to send, and not an error.
+        assert_eq!(h.take(HarvestEpoch(5)).unwrap().work.bytes, 0);
+        assert!(h.take(HarvestEpoch(7)).is_none(), "not done yet");
     }
-    Some(out.unwrap_or(Harvest { epoch, ..Harvest::default() }))
+
+    #[test]
+    fn a_harvest_serving_several_epochs_is_handed_out_once() {
+        let mut h = Harvests::default();
+        done(&mut h, 1, 3, 7);
+        assert_eq!(h.take(HarvestEpoch(2)).unwrap().work.bytes, 7);
+        assert_eq!(h.take(HarvestEpoch(1)).unwrap().work.bytes, 0);
+        assert_eq!(h.take(HarvestEpoch(3)).unwrap().work.bytes, 0);
+    }
 }
 
 /// Waits for and does harvests, for ever.
@@ -279,10 +320,24 @@ fn worker() {
             h.asked
         };
         let first = harvests().done + 1;
-        let harvest = harvest_now(first);
+        let harvest = match std::panic::catch_unwind(|| harvest_now(first)) {
+            Ok(h) => h,
+            Err(_) => {
+                // The line must not wait for ever; what this harvest held is
+                // lost (said loudly).
+                tracing::error!(epoch = first, "harvest worker panicked: this harvest is empty, title writes may be missing from the mirror");
+                Harvest { epoch: HarvestEpoch(first), ..Harvest::default() }
+            }
+        };
         let mut h = harvests();
         h.ready.insert(first, (upto, Some(harvest)));
         h.done = upto;
+        // Harvests nobody took (the line asks without taking until 2.8)
+        // are let go after a while.
+        let stale: Vec<u64> = h.ready.range(..first.saturating_sub(4096)).map(|(&f, _)| f).collect();
+        for f in stale {
+            h.ready.remove(&f);
+        }
         HARVESTS.1.notify_all();
     }
 }
@@ -301,14 +356,23 @@ fn harvest_now(epoch: u64) -> Harvest {
             let mut memory = c.ring_memory();
             let plan = s.harvest(epoch, &mut os, &c.ring, &mut memory, || {
                 // The ring is full: wait for landings (on this worker, never
-                // the submit thread), up to a second.
+                // the submit thread) if any are out, briefly; else the rest
+                // goes up at the next harvest.
+                if !c.ring.lock().unwrap_or_else(|e| e.into_inner()).in_flight() {
+                    return false;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(1));
-                started.elapsed().as_secs() < 1
+                started.elapsed().as_millis() < 50
             });
             match c.record_sync(epoch, &plan.copies) {
                 Ok(Some(list)) => out.work.host.push(list),
                 Ok(None) => {}
-                Err(e) => tracing::error!(error = e, "harvest: sync list not recorded"),
+                Err(e) => {
+                    // The pages were reset: their tiles go up whole next time
+                    // (and "last sent" is taken again from what goes up).
+                    tracing::error!(error = e, "harvest: sync list not recorded; its tiles go up at the next harvest");
+                    s.put_back(&plan);
+                }
             }
             crate::budget::add(crate::budget::Counter::PageCopyBytes, plan.bytes);
             out.work.bytes += plan.bytes;
@@ -459,42 +523,18 @@ pub fn free_upload(address: u64, bytes: u64) {
 /// Reads title memory (what is not there reads as zeros).
 #[cfg(windows)]
 fn read_title(at: u64, dst: &mut [u8]) {
-    use harvest::Os;
-    let _reading = title_memory_reading_now();
-    win::Win::new().read(at as usize, dst, true);
+    let _ = spine();
+    safe::read(at as usize, dst);
 }
 
 /// Stores into title memory where it is there (a CPU store: write watching
-/// and the guards see it); what is not there is dropped, counted.
+/// and the guards see it; a guarded view page is opened by the handler);
+/// what cannot be stored is dropped, counted in the log.
 #[cfg(windows)]
 fn write_title(at: u64, bytes: &[u8]) {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE};
-    let mut p = at as usize;
-    let end = p + bytes.len();
-    while p < end {
-        // SAFETY: plain data filled in by the query.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        let n = unsafe { crate::native::VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
-        let to = if n == 0 { (p | 0xfff) + 1 } else { (info.BaseAddress as usize).saturating_add(info.RegionSize) }.min(end).max(p + 1);
-        // A read-only page may be a guarded view: the store faults into the
-        // guards' handler, which opens it.
-        if n != 0 && info.State == MEM_COMMIT && matches!(info.Protect, PAGE_READWRITE | PAGE_READONLY) {
-            // SAFETY: committed title memory; the bytes are ours.
-            unsafe { std::ptr::copy_nonoverlapping(bytes[p - at as usize..].as_ptr(), p as *mut u8, to - p) };
-        } else {
-            tracing::debug!(len = to - p, "readback: title memory not there, store dropped");
-        }
-        p = to;
-    }
-}
-
-/// Holds remaps off if that can be had now.
-fn title_memory_reading_now() -> Option<Reading> {
-    match MAPPING.try_read() {
-        Ok(g) => Some(Reading(g)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
-        Err(std::sync::TryLockError::WouldBlock) => None,
+    let _ = spine();
+    if !safe::store(at as usize, bytes) {
+        tracing::debug!(len = bytes.len(), "readback: title memory not there (or not writable), store dropped");
     }
 }
 
@@ -550,8 +590,11 @@ pub fn title_memory_reading() -> Reading {
 /// The title allocated graphics memory: a mirror region (bound when
 /// resources and views there ask).
 pub fn title_memory_allocated(at: usize, len: usize) {
-    if let Err(e) = spine().dir.add(at as u64, len as u64, RegionKind::Watched) {
-        tracing::debug!(?e, len, "mirror: allocation not mirrored");
+    match spine().dir.add(at as u64, len as u64, RegionKind::Watched) {
+        // Taken back with its tiles bound (or committed anew): what the title
+        // holds now goes up.
+        Ok(_) => force_clipped(at, len),
+        Err(e) => tracing::debug!(?e, len, "mirror: allocation not mirrored"),
     }
 }
 
