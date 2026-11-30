@@ -1,7 +1,9 @@
 //! A house-shaped load on the memory spine's sync path (session 2.8b): many card-written tiles
 //! spread over the mirror's 1 GiB windows as the house run showed them (windows 0, 1, 2, 4 and three
 //! above 50 GiB), rewritten by the "title" in scattered small runs at every harvest while card
-//! stores to other bytes of the same tiles are in flight, about 25-31 harvests a "frame". Checks
+//! stores to other bytes of the same tiles are in flight (the proof's own lists, submitted without
+//! a wait just before a harvest is asked for: they sit on the queue ahead of that harvest's sync
+//! list, and one wait covers both), about 25-31 harvests a "frame". Checks
 //! the mirror's contents exactly at the end and prints, per frame, the sync copies, the scatter
 //! records and windows, the card time of the copies and of the scatter pass, and the harvest
 //! worker's time. Synthetic memory only, no title data. Opt-in (`--only house`), alone in its
@@ -18,7 +20,8 @@
 //!   ten get 100-200 runs, one in ten 1,500-2,500 (about 335 a tile, 670k a harvest: the house run's
 //!   largest plans were 770k copies). Runs: 80% of 1-4 bytes, 15% of 5-16, 4% of 17-64, about 1% of
 //!   65-256.
-//! - `VICTORY_HOUSE_LONG` (200): runs of over 256 bytes per million runs (they stay copies). The
+//! - `VICTORY_HOUSE_LONG` (200): runs of over 256 bytes per million runs (they stay copies).
+//!   shortcut: not the house run's share (ledger). The
 //!   house run had about 4,000 per million at a twentieth of this load's runs a frame; at that
 //!   share this load alone would make about 75,000 copies a frame, so the default is set for about
 //!   4,000 a frame and the share is printed.
@@ -37,6 +40,7 @@ use victory_gpu2::memory::card::{self, Card};
 use victory_gpu2::memory::{
     card_writes, harvested, landed, locate, make_resident, request_harvest, take_harvest, title_memory_allocated, title_memory_freed,
 };
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::Win32::System::Memory::*;
 
 use super::{LIMIT, Options, Rng, copy_out, median, pattern};
@@ -179,7 +183,19 @@ fn run_len(rng: &mut Rng, long_per_million: u64) -> usize {
 }
 
 /// The proof's own card stores: `tiles` tiles, `spots` two-byte stores each, into the mirror only.
-fn card_stores(gpu: &Gpu, card: &Card, regions: &[Region], rng: &mut Rng, tiles: usize, spots: usize, model: &mut HashMap<u64, [u8; 2]>) -> R<()> {
+/// Submitted and **not waited for**: they are in flight when the next harvest's sync list is
+/// recorded and sent behind them (a sync list that did not order itself after earlier card work
+/// would lose them or its own stores). The upload buffer they read is returned: keep it until
+/// the wait of the `cycle` that follows.
+fn card_stores(
+    gpu: &Gpu,
+    card: &Card,
+    regions: &[Region],
+    rng: &mut Rng,
+    tiles: usize,
+    spots: usize,
+    model: &mut HashMap<u64, [u8; 2]>,
+) -> R<ID3D12Resource> {
     // One store a place in a list (a place drawn twice keeps the last value).
     let mut drawn: HashMap<u64, u32> = HashMap::new();
     for _ in 0..tiles {
@@ -195,13 +211,14 @@ fn card_stores(gpu: &Gpu, card: &Card, regions: &[Region], rng: &mut Rng, tiles:
     }
     let data: Vec<u32> = places.iter().map(|p| p.1).collect();
     let up = gpu.upload(&data)?;
-    gpu.run(LIMIT, |l| {
+    gpu.submit(|l| {
         for (k, &(m, _)) in places.iter().enumerate() {
             // SAFETY: live resources, in range (from a common-state buffer: promoted).
             unsafe { l.CopyBufferRegion(card.mirror(), m, &up, 4 * k as u64, CARD_BYTES as u64) };
         }
         Ok(())
-    })
+    })?;
+    Ok(up)
 }
 
 /// Compares every byte of every tile with title memory, the card's bytes laid over it. The
@@ -250,7 +267,7 @@ fn audit(gpu: &Gpu, card: &Card, regions: &[Region], model: &HashMap<u64, [u8; 2
 }
 
 /// The counters a frame line is made of.
-fn counters() -> [u64; 7] {
+fn counters() -> [u64; 9] {
     [
         total(Counter::SyncCopies),
         total(Counter::ScatterRecords),
@@ -259,10 +276,13 @@ fn counters() -> [u64; 7] {
         total(Counter::ScatterNs),
         total(Counter::HarvestNs),
         total(Counter::Harvests),
+        total(Counter::SyncDrainNs),
+        total(Counter::ReadbackCardNs),
     ]
 }
 
 fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
+    // (Asked in any spelling: a value the core does not know leaves the pass off, and fails here.)
     let asked = Card::scatter_asked();
     let load = {
         let rewrite = std::env::var("VICTORY_HOUSE_REWRITE")
@@ -286,7 +306,11 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
         card.sync_mode(),
         std::env::var("VICTORY_SCATTER").unwrap_or_else(|_| "(not set)".into())
     ));
-    r.check("mode: the scatter pass runs when VICTORY_SCATTER asks for it", !asked || card.sync_mode() != "copies", card.sync_mode());
+    r.check(
+        "mode: the scatter pass runs when VICTORY_SCATTER asks for it (any value but empty or 0)",
+        !asked || card.sync_mode() != "copies",
+        format!("{} (VICTORY_SCATTER={:?})", card.sync_mode(), std::env::var("VICTORY_SCATTER").unwrap_or_default()),
+    );
     r.say(format!(
         "info load: {} tiles ({per_window} in each of windows {WINDOWS:?}), {} frames of 25-31 harvests, {}-{} tiles rewritten a harvest, {} runs per million over 256 bytes{}",
         per_window * WINDOWS.len(),
@@ -332,14 +356,16 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
     r.check("setup: every tile's bytes are in the mirror", bad == 0, if bad == 0 { format!("{} MiB compared", (per_window * WINDOWS.len() * TILE) >> 20) } else { format!("{bad} bytes differ; {first}") });
 
     let mut rng = Rng::new(0x5EED_2B8B_0000_0001);
-    let (mut worst_copies, mut card_ms, mut over) = (0u64, Vec::new(), 0u32);
+    let (mut worst_copies, mut card_ms, mut drain_ms, mut over) = (0u64, Vec::new(), Vec::new(), 0u32);
+    // The upload buffers of card stores in flight (until the next cycle's wait).
+    let mut in_flight: Vec<ID3D12Resource> = Vec::new();
     let (mut runs_total, mut long_total) = (0u64, 0u64);
     let started = Instant::now();
     for frame in 0..load.frames {
         let before = counters();
         let frame_started = Instant::now();
         let (mut runs, mut long) = (0u64, 0u64);
-        card_stores(gpu, card, &regions, &mut rng, 300, 8, &mut model)?;
+        in_flight.push(card_stores(gpu, card, &regions, &mut rng, 300, 8, &mut model)?);
         let harvests = 25 + rng.below(7);
         for h in 0..harvests {
             let tiles = load.rewrite.0 + rng.below(load.rewrite.1 - load.rewrite.0 + 1);
@@ -356,26 +382,32 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
                 }
                 runs += n;
             }
-            if h == harvests / 2 {
-                card_stores(gpu, card, &regions, &mut rng, 100, 8, &mut model)?;
+            // Twice more a frame, right before the harvest is asked for.
+            if h == harvests / 3 || h == 2 * harvests / 3 {
+                in_flight.push(card_stores(gpu, card, &regions, &mut rng, 100, 8, &mut model)?);
             }
             cycle(gpu)?;
+            in_flight.clear();
         }
         let now = counters();
-        let d: [u64; 7] = std::array::from_fn(|i| now[i] - before[i]);
-        let (page_ms, scatter_ms) = (d[3] as f64 / 1e6, d[4] as f64 / 1e6);
+        let d: [u64; 9] = std::array::from_fn(|i| now[i] - before[i]);
+        // Our own passes: page copies (from after the sync list's opening barrier), the scatter
+        // pass, readback copies (none in this proof). The drain before the opening barrier is
+        // printed beside them: here it is the proof's own card stores.
+        let (page_ms, scatter_ms, drain, readback_ms) = (d[3] as f64 / 1e6, d[4] as f64 / 1e6, d[7] as f64 / 1e6, d[8] as f64 / 1e6);
+        let own = page_ms + scatter_ms + readback_ms;
         worst_copies = worst_copies.max(d[0]);
-        card_ms.push(page_ms + scatter_ms);
-        over += u32::from(page_ms + scatter_ms > CARD_BUDGET_MS);
+        card_ms.push(own);
+        drain_ms.push(drain);
+        over += u32::from(own > CARD_BUDGET_MS);
         runs_total += runs;
         long_total += long;
         r.say(format!(
-            "info frame {frame}: harvests {} sync_copies {} scatter_records {} scatter_windows {} page_copy_ms {page_ms:.2} scatter_ms {scatter_ms:.2} card_ms {:.2} (of {CARD_BUDGET_MS:.2}) harvest_ms_per_harvest {:.2} | title runs stored {runs} (over 256 bytes: {long}) wall_s {:.1}",
+            "info frame {frame}: harvests {} sync_copies {} scatter_records {} scatter_windows {} page_copy_ms {page_ms:.2} scatter_ms {scatter_ms:.2} readback_card_ms {readback_ms:.2} card_ms {own:.2} (of {CARD_BUDGET_MS:.2}) sync_drain_ms {drain:.2} harvest_ms_per_harvest {:.2} | title runs stored {runs} (over 256 bytes: {long}) wall_s {:.1}",
             d[6],
             d[0],
             d[1],
             d[2],
-            page_ms + scatter_ms,
             d[5] as f64 / 1e6 / d[6].max(1) as f64,
             frame_started.elapsed().as_secs_f64(),
         ));
@@ -408,10 +440,15 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
     r.check(&format!("sync copies a frame under {COPIES_BAR}"), worst_copies < COPIES_BAR, format!("worst frame {worst_copies}"));
     let worst = card_ms.iter().copied().fold(0.0, f64::max);
     let mid = if card_ms.is_empty() { 0.0 } else { median(&mut card_ms) };
+    let mid_drain = if drain_ms.is_empty() { 0.0 } else { median(&mut drain_ms) };
     r.check(
-        &format!("page copies + scatter within {CARD_BUDGET_MS:.0} ms of card time a frame (median)"),
+        &format!("our own passes (page copies + scatter + readback copies) within {CARD_BUDGET_MS:.0} ms of card time a frame (median)"),
         mid <= CARD_BUDGET_MS,
-        format!("median {mid:.2} ms, worst {worst:.2} ms, {over} of {} frames over", load.frames),
+        format!(
+            "median {mid:.2} ms, worst {worst:.2} ms, {over} of {} frames over; sync_drain_ms median {mid_drain:.2} (to the end of each sync list's opening barrier: earlier card work draining, in no budget; with it {:.2})",
+            load.frames,
+            mid + mid_drain
+        ),
     );
     Ok(())
 }

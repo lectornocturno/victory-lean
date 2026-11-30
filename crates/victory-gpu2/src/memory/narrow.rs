@@ -57,6 +57,9 @@
 //!   same race as a store during the batch). A range of more than
 //!   [`Stage::piece`] bytes is split into pieces of at most that, each an
 //!   entry of its own; pieces fare one by one.
+//!   shortcut: nothing bounds how long a range is carried (ledger): its card
+//!   results reach title memory when it finds room, and `rb_carried` counts
+//!   it at every harvest until then.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
