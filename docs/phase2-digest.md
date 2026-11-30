@@ -1426,7 +1426,12 @@ of one heap tile at both mirror addresses: changes "bound once, never rebound", 
 tile); (b) dirty bits from the translated stores (exact, cost follows real writes; changes the translation of every
 storing shader: the shader crate); (c) accept ~4.3 ms of compare.
 
-**Exit.** 300 s twice with the line healthy: met (see the final runs in the handover). Readback ~28 MB a frame against
+**Final code** (`c6ae856`: `s28d-f-seal1`, `-seal2`; `18a876f`: `s28d-m5-seal1`; all 300 s, clean, Xid 0): 18-19 fps,
+readback 28 MB / 1.2 ms, compare ~276 MB / 4.3-4.4 ms, page copies ~57 MB / 1.2-1.3 ms, scatter 0.06 ms, card_ms
+6.8-7.0, harvest worker 36-38 ms, 124-150 fetches a run (~0.6 s waited in all), every safety counter 0. Two earlier runs
+of the same shape (`m3-on1`, `-on2`) show the spread by the title's own work: compare 268 / 331 MB.
+
+**Exit.** 300 s twice with the line healthy: met (three times on the final code). Readback ~28 MB a frame against
 the old core's ~12.5 MB: near, not at. Compare + page copies + scatter ~5.8 ms against ~3 ms: not met. Harvest worker
 ~35 ms a frame at ~55 ms frames: under a frame, not "well under". First-touch fetches counted: met. Translation stays off
 by default (the exit is not met in full).
