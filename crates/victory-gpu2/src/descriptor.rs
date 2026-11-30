@@ -31,13 +31,18 @@
 //! Budget line: `HeapSyncSlots`, `HeapSyncNs` (exit: 14 k byte-copied slots
 //! a frame synced in < 1 ms, off the submit thread), and `HeapGateNs`: what
 //! a batch pays for the sync, on the harvest worker's clock from the sync's
-//! start to its end ([`Gate`]). The descriptor line
+//! start to its end ([`Gate`]), plus what a harvest request waited behind a
+//! pre-round. `HeapPreNs`, `HeapPreRounds`: the harvest worker's pre-rounds
+//! between harvests, where the sync makes early what the title has written
+//! so far (`sync`'s text; not on the batch path). The descriptor line
 //! (target `descriptor`, every 10 s) says what the syncs made.
 //!
 //! [`Gate::HeapSynced`]: crate::line::Gate::HeapSynced
 
 mod book;
 pub mod heap;
+#[cfg(test)]
+mod model;
 #[cfg(windows)]
 mod fast;
 #[cfg(windows)]
@@ -227,6 +232,51 @@ impl crate::memory::DirtySubscriber for DiffWorker {
     /// The sync of one harvest: only records with a byte in a dirty 4 KiB
     /// part of a dirty tile are compared.
     fn dirty_parts(&self, epoch: crate::memory::HarvestEpoch, runs: &[crate::memory::PageRun], parts: &[crate::memory::TileParts], into: &mut crate::memory::CardWork) {
+        self.dirty_seen(epoch, runs, parts, &[], into);
+    }
+
+    /// The placed heaps shaders read whose memory the spine write-watches:
+    /// what the harvest worker's pre-rounds look at between harvests
+    /// (`sync`'s text). None: no pre-round runs.
+    ///
+    /// shortcut: none while texture views are on
+    /// (`VICTORY_TEXTURE_VIEWS=1`; off by default): making a texture's slot
+    /// asks 2.5 for its host copy and waits for its upload, which stays the
+    /// harvest's work, after the texture subscriber (ledger).
+    fn early_ranges(&self) -> Vec<(u64, u64)> {
+        #[cfg(windows)]
+        if texture::views_on() {
+            return Vec::new();
+        }
+        heap::visible_heaps()
+            .iter()
+            .filter(|h| h.placed && !matches!(h.watch, heap::Watch::None) && h.region == crate::memory::WATCHED_REGION)
+            .map(|h| (h.start, h.end()))
+            .collect()
+    }
+
+    /// A pre-round's part of the sync: the compare and make of the records
+    /// in `parts` and of the API-asked slots so far, in short jobs that look
+    /// at `stop`. What it does not get to stays in the heaps' `left` ranges
+    /// and `asked` sets, for the next round. (A panic is the worker's to
+    /// catch: the parts are then the next harvest's own finds.)
+    fn early(&self, parts: &[crate::memory::TileParts], stop: &(dyn Fn() -> bool + Sync)) {
+        #[cfg(windows)]
+        sync::pre(parts, stop);
+        #[cfg(not(windows))]
+        let _ = (parts, stop);
+    }
+
+    /// The sync of one harvest. `seen`: the parts only a pre-round found
+    /// (compared by it, or kept in the heaps' `left` ranges).
+    fn dirty_seen(
+        &self,
+        epoch: crate::memory::HarvestEpoch,
+        runs: &[crate::memory::PageRun],
+        parts: &[crate::memory::TileParts],
+        seen: &[crate::memory::TileParts],
+        into: &mut crate::memory::CardWork,
+    ) {
         // Descriptor writes are CPU stores into the host heaps: no card work.
         let _ = (epoch, into);
         // What the batch pays: from here, on the harvest worker's clock, to
@@ -235,19 +285,26 @@ impl crate::memory::DirtySubscriber for DiffWorker {
         #[cfg(windows)]
         {
             let synced = heap::WRITTEN.load(std::sync::atomic::Ordering::Acquire);
-            if std::panic::catch_unwind(|| sync::sync(runs, parts)).is_err() {
-                tracing::error!("descriptor sync panicked: slots of this harvest may be missing");
+            if std::panic::catch_unwind(|| sync::sync(runs, parts, seen)).is_err() {
+                // (What the job that panicked held is kept and comes again
+                // at the next sync, so a job that always panics says this
+                // at every harvest: at most once a second.)
+                static T: crate::memory::card::Rare = crate::memory::card::Rare::new();
+                if let Some(times) = T.now() {
+                    tracing::error!(times, "descriptor sync panicked: slots of this harvest may be missing until the next (what the job held is kept and tried again)");
+                }
             }
             SYNCED.fetch_max(synced, std::sync::atomic::Ordering::AcqRel);
             line();
         }
         #[cfg(not(windows))]
-        let _ = (runs, parts);
+        let _ = (runs, parts, seen);
     }
 }
 
 /// Nanoseconds the harvest worker spent between the start of a descriptor
-/// sync and its end, since the start: what batches paid for the descriptor
+/// sync and its end, since the start, plus what harvest requests waited
+/// behind a pre-round ([`gate_waited`]): what batches paid for the descriptor
 /// sync (`budget::Counter::HeapGateNs`, `heap_gate_ms` on the budget line).
 /// Measured on the worker that the harvest's `done` waits for, so it holds
 /// whatever runs where: if the sync's round is ever started beside other
@@ -321,12 +378,34 @@ fn bind_for(view: &View) {
     };
     // A view over a descriptor heap's own memory: a reader of the heap's
     // bytes on the card (counted; none is known).
-    if heap::over_heap(address, bytes) {
-        heap::VIEWS_OVER_HEAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
+    heap::count_over_heap(heap::OVER_VIEWS, address, bytes);
     if crate::memory::locate_clipped(address, bytes).is_none() {
         crate::memory::make_resident(address, bytes);
     }
+}
+
+/// A root view, vertex or index view of `[address, address + len)` is bound
+/// by translation: counted if it reads a placed descriptor heap's own bytes
+/// (`heap::OVER_HEAP`).
+#[inline]
+pub(crate) fn count_over_heap_root(address: u64, len: u64) {
+    heap::count_over_heap(heap::OVER_ROOTS, address, len);
+}
+
+/// A title buffer copy of `len` bytes from `src` to `dst` is recorded:
+/// counted if either end is a placed descriptor heap's own memory.
+#[inline]
+pub(crate) fn count_over_heap_copy(dst: u64, src: u64, len: u64) {
+    if heap::over_heap(dst, len) || heap::over_heap(src, len) {
+        heap::OVER_HEAP[heap::OVER_COPIES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A harvest request waited `ns` behind a pre-round (`memory`'s `PreStop`):
+/// part of what the batches pay for the descriptor sync.
+pub(crate) fn gate_waited(ns: u64) {
+    GATE_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    crate::budget::add(crate::budget::Counter::HeapGateNs, ns);
 }
 
 /// (Slots whose memory was not in the mirror when made, constant buffer
@@ -364,6 +443,8 @@ fn line() {
         unmirrored_hits: u64,
         locatable_epoch: u64,
         gate_ns: u64,
+        pre: [u64; 6],
+        pre_sync: [u64; 5],
     }
     static LAST: Mutex<Option<(std::time::Instant, [u64; 9], [u64; 10], [u64; 4], u64, More)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -386,6 +467,8 @@ fn line() {
         unmirrored_hits: host::UNMIRRORED_HITS.load(Relaxed),
         locatable_epoch: crate::memory::locatable_epoch(),
         gate_ns: GATE_NS.load(Relaxed),
+        pre: crate::memory::pre_counts(),
+        pre_sync: sync::PRE.each_ref().map(|c| c.load(Relaxed)),
     };
     let frame = crate::frame::current();
     let Some((_, d0, k0, c0, f0, m0)) = last.replace((now, done, kinds, cache, frame, more)) else {
@@ -421,7 +504,10 @@ fn line() {
          none_wrong_kind {:.0} null_already {:.0} | thread ms a frame: compare_ms {:.3} make_ms {:.3}; compare_ns_a_record {:.1}; ns a make: \
          hit_ns {:.0} null_hit_ns {:.0} none_ns {:.0} constants_ns {:.0} buffers_ns {:.0} textures_ns {:.0} samplers_ns {:.0} refused_ns {:.0} | \
          view_calls {:.0} api_slot_writes {:.0} | pool_wakes_a_sync {:.2} jobs_a_sync {:.2} | sync_wall_p50_us {:.1} sync_wall_p90_us {:.1} (last second, {} syncs) | \
-         regions_epoch_moves {} ({:.2} a frame) locatable_epoch_moves {} unmirrored_hits {:.0} | gate_ms {:.3} | views_over_heap {} | heaps: {}",
+         regions_epoch_moves {} ({:.2} a frame) locatable_epoch_moves {} unmirrored_hits {:.0} | gate_ms {:.3} | \
+         pre: heap_pre_rounds {:.1} (empty {:.1}, with work {:.1}) heap_pre_ms {:.3} (empty ones {:.3}) cut {:.2} waited_ms {:.3} (in gate_ms) \
+         made {:.0} looked {:.0} left_to_later {:.0} put_back {:.0} | views_over_heap {} records_over_heap {} roots_over_heap {} copies_over_heap {} \
+         heaps_not_noted {} | heaps: {}",
         d(sync::SYNCS),
         d(sync::BY_API),
         d(sync::BY_BYTES),
@@ -476,7 +562,22 @@ fn line() {
         more.locatable_epoch - m0.locatable_epoch,
         (more.unmirrored_hits - m0.unmirrored_hits) as f64 / frames,
         (more.gate_ns - m0.gate_ns) as f64 / 1e6 / frames,
-        heap::VIEWS_OVER_HEAP.load(Relaxed),
+        (more.pre[0] - m0.pre[0]) as f64 / frames,
+        (more.pre[1] - m0.pre[1]) as f64 / frames,
+        (more.pre_sync[sync::PRE_ROUNDS] - m0.pre_sync[sync::PRE_ROUNDS]) as f64 / frames,
+        (more.pre[2] - m0.pre[2]) as f64 / 1e6 / frames,
+        (more.pre[3] - m0.pre[3]) as f64 / 1e6 / frames,
+        (more.pre[4] - m0.pre[4]) as f64 / frames,
+        (more.pre[5] - m0.pre[5]) as f64 / 1e6 / frames,
+        (more.pre_sync[sync::PRE_MADE] - m0.pre_sync[sync::PRE_MADE]) as f64 / frames,
+        (more.pre_sync[sync::PRE_LOOKED] - m0.pre_sync[sync::PRE_LOOKED]) as f64 / frames,
+        (more.pre_sync[sync::PRE_LEFT] - m0.pre_sync[sync::PRE_LEFT]) as f64 / frames,
+        (more.pre_sync[sync::PRE_PUT_BACK] - m0.pre_sync[sync::PRE_PUT_BACK]) as f64 / frames,
+        heap::OVER_HEAP[heap::OVER_VIEWS].load(Relaxed),
+        heap::OVER_HEAP[heap::OVER_RECORDS].load(Relaxed),
+        heap::OVER_HEAP[heap::OVER_ROOTS].load(Relaxed),
+        heap::OVER_HEAP[heap::OVER_COPIES].load(Relaxed),
+        heap::HEAP_RANGES_FULL.load(Relaxed),
         heaps.join("; "),
     );
 }
@@ -608,6 +709,28 @@ pub mod harness {
     /// showed exactly that null and strides word.
     pub fn nulls_not_written() -> u64 {
         super::host::NONE[super::host::NULL_ALREADY].load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The pre-rounds since the start: rounds, of them with nothing dirty,
+    /// nanoseconds of the harvest worker in all of them, in the empty ones,
+    /// rounds a harvest request came behind, nanoseconds such requests
+    /// waited (counted in [`done`]'s nanoseconds too: the batches paid
+    /// them); then of the pre-rounds' syncs: rounds with work, slots made,
+    /// records looked at, records left to a later round, slots put back.
+    pub fn pre() -> [u64; 11] {
+        let mut out = [0; 11];
+        out[..6].copy_from_slice(&crate::memory::pre_counts());
+        for (to, from) in out[6..].iter_mut().zip(&super::sync::PRE) {
+            *to = from.load(std::sync::atomic::Ordering::Relaxed);
+        }
+        out
+    }
+
+    /// Sets the idle harvest worker's wait before a pre-round, microseconds
+    /// (0: no pre-rounds), and returns what it was. Takes effect at the
+    /// worker's next wake (a harvest).
+    pub fn set_pre_us(us: u64) -> u64 {
+        crate::memory::set_pre_us(us)
     }
 
     /// Times the sync pool's helpers were woken, since the start.

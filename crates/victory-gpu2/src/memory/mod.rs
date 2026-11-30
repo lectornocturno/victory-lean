@@ -33,6 +33,11 @@
 //!   call the subscribers with the runs, and an epoch is
 //!   [`harvested`] only when every subscriber has added its card work to the
 //!   [`Harvest`]. So the heap's dirty-page sync is part of the last gate.
+//!   Between harvests the idle worker runs **pre-rounds** for subscribers
+//!   that name memory to look at early (the descriptor heaps): still the
+//!   spine's own write watching, on the same thread, and whatever a
+//!   pre-round found is dirty for the next harvest too (see "Pre-rounds"
+//!   below the worker).
 //! - The readback list ([`readback_list`]): fixed at start-up (checked
 //!   against 2.2's read trap), named by index ([`ReadbackIndex`]) in the
 //!   landing. Nothing else is copied back. A copy-back of anything else
@@ -204,6 +209,36 @@ pub trait DirtySubscriber: Send + Sync {
         let _ = parts;
         self.dirty(epoch, runs, into);
     }
+    /// [`dirty_parts`](Self::dirty_parts), with `seen`: the parts of `parts`
+    /// (a subset, in address order) that are dirty at this harvest only
+    /// because a pre-round found them and handed them to
+    /// [`early`](Self::early): nothing wrote them after that pre-round's
+    /// reset of their write watch. What the harvest calls; by default they
+    /// are not told apart (a subscriber that did nothing in `early` must
+    /// look at them now).
+    fn dirty_seen(&self, epoch: HarvestEpoch, runs: &[PageRun], parts: &[TileParts], seen: &[TileParts], into: &mut CardWork) {
+        let _ = seen;
+        self.dirty_parts(epoch, runs, parts, into);
+    }
+    /// Title memory (`[from, to)`) this subscriber wants looked at
+    /// **between** harvests too, by the harvest worker's pre-rounds
+    /// (`pre_round`): none by default.
+    fn early_ranges(&self) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
+    /// A pre-round: `parts` are the dirty parts found under the
+    /// [`early_ranges`](Self::early_ranges) of every subscriber since the
+    /// last pre-round or harvest (their write watch is reset; read the pages
+    /// after this call began, as in a harvest). On the harvest worker,
+    /// between harvests, never the submit thread. `stop()` says a harvest is
+    /// asked for: return soon (a few hundred microseconds). Whatever of
+    /// `parts` the subscriber does not get done it must keep for itself and
+    /// do at the next [`dirty_seen`](Self::dirty_seen), which names these
+    /// parts in `seen` unless something dirtied them again. A panic here
+    /// leaves the parts the next harvest's own finds (not `seen`).
+    fn early(&self, parts: &[TileParts], stop: &(dyn Fn() -> bool + Sync)) {
+        let _ = (parts, stop);
+    }
     /// Batches up to harvest `epoch` have landed (the card work a
     /// subscriber added to them is done): its staging can come back.
     fn landed(&self, epoch: HarvestEpoch) {
@@ -299,6 +334,8 @@ pub fn request_harvest() -> HarvestEpoch {
     let mut h = harvests();
     h.asked += 1;
     let epoch = h.asked;
+    // (What a pre-round looks at between its jobs, without the lock.)
+    ASKED.store(epoch, std::sync::atomic::Ordering::Release);
     if !h.started {
         h.started = true;
         std::thread::Builder::new()
@@ -407,15 +444,41 @@ mod take_tests {
     }
 }
 
-/// Waits for and does harvests, for ever.
+/// Waits for and does harvests, for ever; between them, while none is asked
+/// for, it runs the pre-rounds ([`pre_round`]).
+///
+/// **One thread.** A pre-round and a harvest never overlap: whatever a
+/// pre-round did (its write-watch resets, noted in the spine; its
+/// subscribers' work, joined before it returns) is complete before the next
+/// harvest begins, and so before that harvest is marked done. The harvest
+/// stays the last gate of every batch.
 fn worker() {
+    let mut pre = PreClock::new();
+    #[cfg(windows)]
+    let mut os = win::Win::new();
+    #[cfg(not(windows))]
+    let mut os = NoOs;
     loop {
         let upto = {
             let mut h = harvests();
-            while h.asked == h.done {
-                h = HARVESTS.1.wait(h).unwrap_or_else(|e| e.into_inner());
+            loop {
+                if h.asked != h.done {
+                    break h.asked;
+                }
+                // Idle: an untimed wait when pre-rounds are off or nobody
+                // wants one, else a timed one until the next is due.
+                match pre.left() {
+                    None => h = HARVESTS.1.wait(h).unwrap_or_else(|e| e.into_inner()),
+                    Some(left) if !left.is_zero() => h = HARVESTS.1.wait_timeout(h, left).unwrap_or_else(|e| e.into_inner()).0,
+                    Some(_) => {
+                        let done = h.done;
+                        drop(h);
+                        let did = pre_round(done, &mut os);
+                        pre.done(did);
+                        h = harvests();
+                    }
+                }
             }
-            h.asked
         };
         let first = harvests().done + 1;
         let mut out = Harvest { epoch: HarvestEpoch(first), ..Harvest::default() };
@@ -458,12 +521,391 @@ fn worker() {
         // gate (it polls only memory values): it must be woken, or it waits
         // for the next title call (the house boot ran at one frame in 3 s).
         crate::line::order::wake();
+        pre.harvested();
+    }
+}
+
+// ---- Pre-rounds ----
+//
+// The title writes its descriptor records over several milliseconds and then
+// submits; found only at the submission's harvest, all of that work sits on
+// the batch path. A **pre-round** moves it ahead of the gate: while no
+// harvest is asked for, the harvest worker asks write watching for the
+// memory its subscribers name (`DirtySubscriber::early_ranges`: the placed
+// descriptor heaps), hands the dirty parts to them (`early`: the descriptor
+// sync's own compare and make), and the spine remembers those parts for the
+// next harvest (`Spine::pre_watch`).
+//
+// What holds (tests named where each is made to hold):
+// - **One owner of write watching.** The pre-round's look is the spine's own
+//   (`Spine::pre_watch`: the helper and the runs of the harvest's step 1),
+//   on the harvest worker. No other thread, no other caller.
+// - **The harvest sees everything a pre-round saw.** The parts are remembered
+//   in the spine and are dirty for the next harvest in every respect: their
+//   bytes go up to the mirror, and every subscriber gets them in its runs
+//   and parts (`harvest::tests::a_pre_rounds_parts_are_the_next_harvests_too`).
+//   A pre-round only adds an earlier look by its subscribers.
+// - **No write is missed.** A pre-round resets the write watch first and its
+//   subscribers read the pages after (as a harvest does): a write before
+//   the reset is in the page when it is read; a write after it dirties the
+//   page again, for the next pre-round or the harvest
+//   (`a_part_written_again_after_a_pre_round_is_not_seen`).
+// - **The harvest is still the last gate.** Every write made before the
+//   title submitted is found by the gate's harvest or was found by an
+//   earlier pre-round, whose subscribers finished (or kept the rest for the
+//   harvest) before the harvest began: one thread does both (`worker`).
+// - **Not on the batch path**, unless a harvest is asked for while a
+//   pre-round runs: the subscribers look at `stop()` between their jobs and
+//   return. What such a request waited is measured ([`PreStop`]) and counted
+//   as what the batches pay (`heap_gate_ms`); the pre-rounds' own wall is
+//   `heap_pre_ms`, their number `heap_pre_rounds`.
+// - Nothing is added to the submit thread but one store: `request_harvest`
+//   puts the epoch it already has in one more atomic.
+
+/// The last epoch asked for ([`request_harvest`]), for a look without the lock.
+static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Microseconds the idle harvest worker waits before a pre-round
+/// (`VICTORY_HEAP_PRE_US`, default 1000; 0: no pre-rounds). `u64::MAX`: not
+/// read yet. (The wait is a condition variable's: on Windows it is rounded
+/// up to whole milliseconds.)
+static PRE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn pre_us() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match PRE_US.load(Relaxed) {
+        u64::MAX => {
+            let us = std::env::var("VICTORY_HEAP_PRE_US").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1000).min(1_000_000);
+            // (Kept if the harness set it meanwhile.)
+            match PRE_US.compare_exchange(u64::MAX, us, Relaxed, Relaxed) {
+                Ok(_) => us,
+                Err(set) => set,
+            }
+        }
+        us => us,
+    }
+}
+
+/// Sets the pre-rounds' wait, and returns what it was (the harness: a case
+/// with pre-rounds off or on, whatever the environment says). Takes effect
+/// at the worker's next wake (a harvest).
+pub fn set_pre_us(us: u64) -> u64 {
+    let was = pre_us();
+    PRE_US.store(us.min(1_000_000), std::sync::atomic::Ordering::Relaxed);
+    was
+}
+
+/// The pre-rounds' counters, since the start ([`pre_counts`]).
+static PRE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+const PRE_ROUNDS: usize = 0;
+const PRE_EMPTY: usize = 1;
+const PRE_NS: usize = 2;
+const PRE_EMPTY_NS: usize = 3;
+const PRE_CUT: usize = 4;
+const PRE_WAITED_NS: usize = 5;
+
+/// The pre-rounds since the start: rounds; of them with nothing dirty;
+/// nanoseconds of the worker in all of them; in the empty ones (the cost of
+/// its idle wakes: the look itself); rounds a harvest request came behind;
+/// nanoseconds harvest requests waited behind a pre-round (in
+/// `heap_gate_ms` too).
+pub fn pre_counts() -> [u64; 6] {
+    PRE.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// When the idle worker's next pre-round is due.
+struct PreClock {
+    /// When the worker went idle (after a harvest or a pre-round).
+    since: std::time::Instant,
+    /// Nobody wanted a pre-round at the last look (no write-watched heap):
+    /// none until the next harvest.
+    nobody: bool,
+    /// Pre-rounds in a row that found nothing dirty (the title is not
+    /// writing: the wait grows, up to sixteen times, until one finds
+    /// something or a harvest comes).
+    empty: u32,
+}
+
+/// What a pre-round did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreDid {
+    /// No subscriber names memory to look at.
+    Nobody,
+    /// Nothing was dirty (or the look could not be made now).
+    Empty,
+    Work,
+}
+
+impl PreClock {
+    fn new() -> PreClock {
+        PreClock { since: std::time::Instant::now(), nobody: false, empty: 0 }
+    }
+
+    /// The wait before a pre-round at `us` microseconds, after `empty`
+    /// empty ones in a row.
+    fn wait_of(us: u64, empty: u32) -> std::time::Duration {
+        std::time::Duration::from_micros(us << (empty / 64).min(4))
+    }
+
+    /// How long the idle worker waits before its next pre-round (zero: now);
+    /// `None`: no pre-round, wait for a harvest.
+    fn left(&self) -> Option<std::time::Duration> {
+        let us = pre_us();
+        if us == 0 || self.nobody {
+            return None;
+        }
+        Some(Self::wait_of(us, self.empty).saturating_sub(self.since.elapsed()))
+    }
+
+    fn done(&mut self, did: PreDid) {
+        self.since = std::time::Instant::now();
+        match did {
+            PreDid::Nobody => self.nobody = true,
+            PreDid::Empty => self.empty = self.empty.saturating_add(1),
+            PreDid::Work => self.empty = 0,
+        }
+    }
+
+    fn harvested(&mut self) {
+        self.since = std::time::Instant::now();
+        self.nobody = false;
+        self.empty = 0;
+    }
+}
+
+/// What a pre-round's subscribers ask between their jobs: whether a harvest
+/// is asked for. It also notes the last moment none was, so that the time a
+/// request waits behind the pre-round is known with nothing on the asker's
+/// side: the wait is at most the time from the last "no" to the pre-round's
+/// end ([`waited`](Self::waited): never less than the true wait).
+struct PreStop<'a> {
+    /// The last epoch asked for ([`ASKED`]; a test's own).
+    asked: &'a std::sync::atomic::AtomicU64,
+    /// The last harvest done when the pre-round began.
+    done: u64,
+    started: std::time::Instant,
+    /// Nanoseconds after `started` of the last look that found no request.
+    free: std::sync::atomic::AtomicU64,
+}
+
+impl<'a> PreStop<'a> {
+    fn new(asked: &'a std::sync::atomic::AtomicU64, done: u64) -> PreStop<'a> {
+        PreStop { asked, done, started: std::time::Instant::now(), free: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    fn asked(&self) -> bool {
+        self.asked.load(std::sync::atomic::Ordering::Acquire) != self.done
+    }
+
+    /// Whether a harvest is asked for (the subscribers' `stop`).
+    fn stop(&self) -> bool {
+        if self.asked() {
+            return true;
+        }
+        self.free.fetch_max(self.started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        false
+    }
+
+    /// At the pre-round's end: (its wall, the most a harvest request waited
+    /// behind it), nanoseconds.
+    fn waited(&self) -> (u64, u64) {
+        let wall = self.started.elapsed().as_nanos() as u64;
+        let waited = if self.asked() { wall.saturating_sub(self.free.load(std::sync::atomic::Ordering::Relaxed)) } else { 0 };
+        (wall, waited)
+    }
+}
+
+/// No platform under the harvest (not Windows): nothing is write-watched.
+#[cfg(not(windows))]
+struct NoOs;
+#[cfg(not(windows))]
+impl physical::Protect for NoOs {
+    fn protect(&mut self, _: usize, _: usize, _: bool) -> bool {
+        false
+    }
+}
+#[cfg(not(windows))]
+impl harvest::Os for NoOs {
+    fn write_watch(&mut self, _: usize, _: usize, _: &mut Vec<usize>) -> bool {
+        false
+    }
+    fn read(&mut self, _: usize, _: &mut [u8], _: bool) -> bool {
+        false
+    }
+}
+
+/// One pre-round, on the idle harvest worker (`done`: the last harvest
+/// done): the spine's write watch of what the subscribers name, then their
+/// early look at the dirty parts. See the notes above.
+fn pre_round(done: u64, os: &mut impl harvest::Os) -> PreDid {
+    let subscribers: Vec<&'static dyn DirtySubscriber> = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if subscribers.is_empty() {
+        return PreDid::Nobody;
+    }
+    pre_round_with(spine(), &subscribers, done, os)
+}
+
+fn pre_round_with(s: &Spine, subscribers: &[&'static dyn DirtySubscriber], done: u64, os: &mut impl harvest::Os) -> PreDid {
+    pre_round_on(s, subscribers, &ASKED, done, os)
+}
+
+fn pre_round_on(s: &Spine, subscribers: &[&'static dyn DirtySubscriber], asked: &std::sync::atomic::AtomicU64, done: u64, os: &mut impl harvest::Os) -> PreDid {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ranges: Vec<(u64, u64)> = subscribers.iter().flat_map(|sub| sub.early_ranges()).collect();
+    if ranges.is_empty() {
+        return PreDid::Nobody;
+    }
+    // No remap while title memory is watched and read, as in a harvest; a
+    // remap under way is not waited for (the harvest takes what it leaves).
+    let Ok(_reading) = MAPPING.try_read() else { return PreDid::Empty };
+    stage(5);
+    let stop = PreStop::new(asked, done);
+    let parts = s.pre_watch(os, &ranges);
+    if !parts.is_empty() {
+        let mut failed = false;
+        for sub in subscribers {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sub.early(&parts, &|| stop.stop()))).is_err() {
+                tracing::error!("a pre-round's subscriber panicked: its parts are the next harvest's own");
+                failed = true;
+            }
+        }
+        // Taken by every subscriber (looked at, or kept by it for the
+        // harvest): the harvest may tell them apart. Else they stay its own.
+        if !failed {
+            s.early_seen(&parts);
+        }
+    }
+    let (wall, waited) = stop.waited();
+    stage(0);
+    PRE[PRE_ROUNDS].fetch_add(1, Relaxed);
+    PRE[PRE_NS].fetch_add(wall, Relaxed);
+    crate::budget::add(crate::budget::Counter::HeapPreRounds, 1);
+    crate::budget::add(crate::budget::Counter::HeapPreNs, wall);
+    if parts.is_empty() {
+        PRE[PRE_EMPTY].fetch_add(1, Relaxed);
+        PRE[PRE_EMPTY_NS].fetch_add(wall, Relaxed);
+    }
+    if waited != 0 {
+        // What the batch behind that request paid for the pre-round.
+        PRE[PRE_CUT].fetch_add(1, Relaxed);
+        PRE[PRE_WAITED_NS].fetch_add(waited, Relaxed);
+        crate::descriptor::gate_waited(waited);
+    }
+    if parts.is_empty() { PreDid::Empty } else { PreDid::Work }
+}
+
+#[cfg(test)]
+mod pre_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[test]
+    fn the_idle_wait_grows_only_while_pre_rounds_find_nothing() {
+        let us = |us, empty| PreClock::wait_of(us, empty).as_micros() as u64;
+        assert_eq!((us(1000, 0), us(1000, 63), us(1000, 64), us(1000, 200), us(1000, 100_000)), (1000, 1000, 2000, 8000, 16_000));
+        let mut c = PreClock::new();
+        c.done(PreDid::Empty);
+        c.done(PreDid::Empty);
+        assert_eq!(c.empty, 2);
+        c.done(PreDid::Work);
+        assert_eq!(c.empty, 0);
+        // Nobody wants one: no timed wait until a harvest was done.
+        c.done(PreDid::Nobody);
+        assert_eq!(c.left(), None);
+        c.harvested();
+        assert!(!c.nobody);
+    }
+
+    /// `stop` is false until a harvest is asked for; the wait counted for a
+    /// request is the time since the last look that found none, so never
+    /// less than what the request waited.
+    #[test]
+    fn a_request_behind_a_pre_round_is_counted_from_the_last_free_look() {
+        let asked = AtomicU64::new(7);
+        let free = PreStop::new(&asked, 7);
+        assert!(!free.stop());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let (wall, waited) = free.waited();
+        assert!(wall >= 2_000_000 && waited == 0, "no request: nothing waited ({wall}, {waited})");
+        // A request is there (the epochs differ): stop, and the wait runs
+        // from the last free look (the pre-round's start here).
+        let behind = PreStop::new(&asked, 7);
+        assert!(!behind.stop());
+        asked.store(8, Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(behind.stop());
+        let (wall, waited) = behind.waited();
+        assert!(waited >= 2_000_000 && waited <= wall, "({wall}, {waited})");
+    }
+
+    /// A subscriber that looks at ranges in pre-rounds.
+    struct Early {
+        ranges: Vec<(u64, u64)>,
+        got: std::sync::Mutex<Vec<TileParts>>,
+        calls: AtomicU64,
+        panics: bool,
+    }
+
+    impl DirtySubscriber for Early {
+        fn dirty(&self, _: HarvestEpoch, _: &[PageRun], _: &mut CardWork) {}
+        fn early_ranges(&self) -> Vec<(u64, u64)> {
+            self.ranges.clone()
+        }
+        fn early(&self, parts: &[TileParts], stop: &(dyn Fn() -> bool + Sync)) {
+            self.calls.fetch_add(1, Relaxed);
+            let _ = stop();
+            self.got.lock().unwrap().extend_from_slice(parts);
+            assert!(!self.panics, "the test's panic");
+        }
+    }
+
+    fn early(ranges: Vec<(u64, u64)>, panics: bool) -> &'static Early {
+        Box::leak(Box::new(Early { ranges, got: Default::default(), calls: AtomicU64::new(0), panics }))
+    }
+
+    /// The pre-round as the worker runs it, on a spine and a platform of
+    /// the test's own: nobody to look for, nothing dirty, dirty parts handed
+    /// to the subscriber and told seen to the harvest, and a subscriber
+    /// that panics (its parts stay the harvest's own finds).
+    #[test]
+    fn a_pre_round_hands_the_dirty_parts_on_and_the_harvest_still_has_them() {
+        use harvest::tests::{FakeOs, nothing};
+        let base = 0x100_0000u64;
+        let spine = || {
+            let s = Spine::new(64 * TILE);
+            s.dir.add(base, 2 * TILE, RegionKind::Watched).unwrap();
+            s.dir.bind_mark(0, 2);
+            (s, FakeOs::default(), Mutex::new(harvest::Ring::new(32 * TILE)), vec![0u8; 32 * TILE as usize])
+        };
+        let (s, mut os, ring, mut mem) = spine();
+        let asked = AtomicU64::new(0);
+        let pre_round_with = |s: &Spine, subs: &[&'static dyn DirtySubscriber], os: &mut FakeOs| pre_round_on(s, subs, &asked, 0, os);
+        assert_eq!(pre_round_with(&s, &[], &mut os), PreDid::Nobody);
+        let quiet = early(Vec::new(), false);
+        assert_eq!(pre_round_with(&s, &[quiet], &mut os), PreDid::Nobody, "a subscriber with no ranges");
+        let sub = early(vec![(base, base + 2 * TILE)], false);
+        assert_eq!(pre_round_with(&s, &[sub], &mut os), PreDid::Empty);
+        assert_eq!(sub.calls.load(Relaxed), 0, "nothing dirty: nobody is called");
+        os.write(base + 3 * PAGE, &[9]);
+        assert_eq!(pre_round_with(&s, &[quiet, sub], &mut os), PreDid::Work);
+        let want = vec![TileParts { address: base, mask: 1 << 3 }];
+        assert_eq!(*sub.got.lock().unwrap(), want);
+        let plan = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        assert_eq!((plan.parts.clone(), plan.seen.clone(), plan.copies.len()), (want.clone(), want.clone(), 1), "the harvest still sends the page");
+        assert!(nothing(&s.harvest(2, &mut os, &ring, &mut mem, || false)));
+        // A subscriber that panics: the worker goes on, and the parts are not "seen".
+        let (s, mut os, ring, mut mem) = spine();
+        let bad = early(vec![(base, base + TILE)], true);
+        os.write(base + 3 * PAGE, &[9]);
+        assert_eq!(pre_round_with(&s, &[bad], &mut os), PreDid::Work);
+        let plan = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        assert_eq!((plan.parts, plan.seen, plan.copies.len()), (want, Vec::new(), 1));
     }
 }
 
 /// Where the harvest worker is (diagnostics, [`watch`]): 0 idle, 1 waiting
-/// for remaps to end, 2 the spine's harvest, 3 the sync list, 10 + i
-/// subscriber i; and since when (ms since the start of the process's clock).
+/// for remaps to end, 2 the spine's harvest, 3 the sync list, 5 a pre-round,
+/// 10 + i subscriber i; and since when (ms since the start of the process's clock).
 static STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static STAGE_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The plan the harvest worker is recording (stage 3): its copies and bytes
@@ -489,7 +931,7 @@ pub(crate) fn watch() {
             stage = n,
             plan_copies = PLAN_COPIES.load(Relaxed),
             plan_bytes = PLAN_BYTES.load(Relaxed),
-            "memory: a harvest has stood at one stage for over 2 s (1 remap lock, 2 spine, 3 sync list, 4 readback list, 10+ subscriber; the plan is the last one that reached stage 3)"
+            "memory: a harvest has stood at one stage for over 2 s (1 remap lock, 2 spine, 3 sync list, 4 readback list, 5 pre-round, 10+ subscriber; the plan is the last one that reached stage 3)"
         );
     }
     // The instruments' line (2.8b), on this thread once a second.
@@ -567,6 +1009,11 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     let parts: Vec<TileParts>;
     #[cfg(not(windows))]
     let parts: Vec<TileParts> = Vec::new();
+    // Of them, those only a pre-round found (`harvest::Plan::seen`).
+    #[cfg(windows)]
+    let seen: Vec<TileParts>;
+    #[cfg(not(windows))]
+    let seen: Vec<TileParts> = Vec::new();
     #[cfg(not(windows))]
     let _ = (epoch, &taken);
     #[cfg(windows)]
@@ -645,6 +1092,7 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             stats(&plan);
             out.runs = plan.runs;
             parts = plan.parts;
+            seen = plan.seen;
         } else {
             // No card side yet: nothing is bound, so nothing goes up; the
             // dirty state is still taken (guards, resets).
@@ -653,13 +1101,14 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             let plan = s.harvest(epoch, &mut os, &ring, &mut Vec::new(), || false);
             out.runs = plan.runs;
             parts = plan.parts;
+            seen = plan.seen;
         }
     }
     crate::budget::add(crate::budget::Counter::Harvests, 1);
     let subscribers: Vec<&'static dyn DirtySubscriber> = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for (i, sub) in subscribers.into_iter().enumerate() {
         stage(10 + i as u64);
-        sub.dirty_parts(out.epoch, &out.runs, &parts, &mut out.work);
+        sub.dirty_seen(out.epoch, &out.runs, &parts, &seen, &mut out.work);
     }
     let _ = started;
 }
@@ -935,11 +1384,15 @@ pub(crate) fn locatable_epoch() -> u64 {
     spine().dir.locatable()
 }
 
+/// [`region_kind_name`] of private memory with write watching (what a
+/// pre-round can look at).
+pub(crate) const WATCHED_REGION: &str = "private write-watched";
+
 /// What the region holding `address` is, in words (the descriptor line: how
 /// the dirtiness of a descriptor heap's memory is found).
 pub(crate) fn region_kind_name(address: u64) -> &'static str {
     match spine().dir.lookup(address).map(|(_, r)| r.kind) {
-        Some(RegionKind::Watched) => "private write-watched",
+        Some(RegionKind::Watched) => WATCHED_REGION,
         Some(RegionKind::Pool) => "view memory",
         None => "no region",
     }

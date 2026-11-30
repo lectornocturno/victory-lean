@@ -176,6 +176,13 @@ pub(crate) struct TitleHeap {
     /// Slots written by a view method or a descriptor copy since the diff
     /// worker last took them.
     pub asked: Slots,
+    /// Records (index ranges, in order) with a byte in a dirty part that no
+    /// round has compared yet: what a pre-round was handed and did not get
+    /// to (a harvest was asked for, the host heap is not made yet, a job
+    /// panicked), and all of a placed heap until its first sync. The next
+    /// rounds compare them; a harvest's sync leaves none. Only the harvest
+    /// worker's rounds change it (`sync::round`).
+    pub left: std::sync::Mutex<Vec<(u32, u32)>>,
     /// The host heap, made at the first sync that has work for it (a host
     /// view heap of a million slots is made late, as the old core does).
     #[cfg(windows)]
@@ -257,6 +264,10 @@ impl Watch {
 
 impl Drop for TitleHeap {
     fn drop(&mut self) {
+        // (Noted at creation for a placed heap shaders read.)
+        if self.placed && self.visible() {
+            forget_heap_range(self.start, self.end());
+        }
         if let Watch::Tracked(t) = std::mem::replace(&mut self.watch, Watch::None) {
             crate::memory::untrack(t);
         }
@@ -271,30 +282,80 @@ fn heap_tracked() -> bool {
 }
 
 /// The memory of the placed heaps shaders read, for [`over_heap`] (a few
-/// loads on the title's thread; ranges of released heaps stay).
-static HEAP_RANGES: [(AtomicU64, AtomicU64); 8] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 8];
+/// loads on the caller's thread). A range goes when its heap is dropped.
+static HEAP_RANGES: [(AtomicU64, AtomicU64); 16] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 16];
+/// Ranges noted now, and the lowest start and highest end ever noted: a
+/// look that cannot touch any heap is one load or three.
+static HEAP_NOTED: AtomicU64 = AtomicU64::new(0);
+static HEAP_SPAN: (AtomicU64, AtomicU64) = (AtomicU64::new(u64::MAX), AtomicU64::new(0));
+/// Placed heaps whose memory found no place among [`HEAP_RANGES`]: readers
+/// of their bytes are **not** counted (said once in the log, and on the
+/// descriptor line: a 0 there is not proof while this is not 0).
+pub(crate) static HEAP_RANGES_FULL: AtomicU64 = AtomicU64::new(0);
+static HEAP_RANGES_CHANGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn note_heap_range(start: u64, end: u64) {
-    static ADD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _add = ADD.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((s, e)) = HEAP_RANGES.iter().find(|(_, e)| e.load(Ordering::Acquire) == 0) {
-        // (The end last: a reader takes a range only once both are there.)
-        s.store(start, Ordering::Release);
-        e.store(end, Ordering::Release);
+    let _change = HEAP_RANGES_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((s, e)) = HEAP_RANGES.iter().find(|(_, e)| e.load(Ordering::Acquire) == 0) else {
+        if HEAP_RANGES_FULL.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(heaps = HEAP_RANGES.len(), "descriptor: more placed heaps than are noted for the count of readers of heap memory; readers of this heap's bytes are not counted");
+        }
+        return;
+    };
+    HEAP_SPAN.0.fetch_min(start, Ordering::AcqRel);
+    HEAP_SPAN.1.fetch_max(end, Ordering::AcqRel);
+    // (The end last: a reader takes a range only once both are there.)
+    s.store(start, Ordering::Release);
+    e.store(end, Ordering::Release);
+    HEAP_NOTED.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The heap at `[start, end)` is gone: memory that comes at these addresses
+/// later is not heap memory.
+fn forget_heap_range(start: u64, end: u64) {
+    let _change = HEAP_RANGES_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, e)) = HEAP_RANGES.iter().find(|(s, e)| e.load(Ordering::Acquire) == end && s.load(Ordering::Acquire) == start) {
+        e.store(0, Ordering::Release);
+        HEAP_NOTED.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-/// Views made over the memory of a placed heap shaders read, since the
-/// start: readers of the heap's own bytes on the card (none is known; with
-/// the heap tracked each binds the tiles it views).
-pub(crate) static VIEWS_OVER_HEAP: AtomicU64 = AtomicU64::new(0);
+/// Readers of a placed heap's own bytes on the card, since the start, by
+/// who needs them there: [`OVER_VIEWS`] views made by a view method over
+/// heap memory, [`OVER_RECORDS`] views the sync made of mirror memory that
+/// is heap memory (records copied as bytes included), [`OVER_ROOTS`] root
+/// views, vertex and index views bound by translation, [`OVER_COPIES`] title
+/// buffer copies from or to it. None is known; what the
+/// `VICTORY_HEAP_TRACKED` decision rests on (with the heap tracked each of
+/// them binds the tiles it needs).
+pub(crate) static OVER_HEAP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(crate) const OVER_VIEWS: usize = 0;
+pub(crate) const OVER_RECORDS: usize = 1;
+pub(crate) const OVER_ROOTS: usize = 2;
+pub(crate) const OVER_COPIES: usize = 3;
+
+/// Counts a reader of kind `who` if `[address, address + bytes)` touches the
+/// memory of a placed heap shaders read.
+#[inline]
+pub(crate) fn count_over_heap(who: usize, address: u64, bytes: u64) {
+    if over_heap(address, bytes) {
+        OVER_HEAP[who].fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// Whether `[address, address + bytes)` touches the memory of a placed heap
 /// shaders read.
 pub(crate) fn over_heap(address: u64, bytes: u64) -> bool {
+    if HEAP_NOTED.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let to = address.saturating_add(bytes);
+    if address >= HEAP_SPAN.1.load(Ordering::Acquire) || to <= HEAP_SPAN.0.load(Ordering::Acquire) {
+        return false;
+    }
     HEAP_RANGES.iter().any(|(s, e)| {
         let end = e.load(Ordering::Acquire);
-        end != 0 && address < end && address.saturating_add(bytes) > s.load(Ordering::Acquire)
+        end != 0 && address < end && to > s.load(Ordering::Acquire)
     })
 }
 
@@ -419,6 +480,10 @@ pub(crate) extern "system" fn create_heap(_: This, desc_ptr: *const HeapDesc, ii
         region,
         watch,
         asked: Slots::new(desc.count as usize),
+        // A placed heap holds whatever the title wrote there before it made
+        // the heap: all of it is compared at its first sync, whatever the
+        // harvest finds dirty then.
+        left: std::sync::Mutex::new(if visible && placed { vec![(0, desc.count)] } else { Vec::new() }),
         #[cfg(windows)]
         host: std::sync::OnceLock::new(),
     });
@@ -652,12 +717,16 @@ mod tests {
         assert_eq!(t.tiles(), 4, "every tile with a byte of the heap");
         assert_eq!(watch.name(), "tracked");
         assert!(crate::memory::locate(start + 8, 64).is_none(), "not in the mirror");
-        // Its memory is known for the count of views over it.
+        // Its memory is known for the count of readers of it.
         note_heap_range(start + 8, start + size);
         assert!(over_heap(start + 100, 16));
         assert!(over_heap(start, 16), "a view that reaches into it");
         assert!(!over_heap(start, 8));
         assert!(!over_heap(start + size, 64));
+        let before = OVER_HEAP[OVER_ROOTS].load(Ordering::Relaxed);
+        count_over_heap(OVER_ROOTS, start + 64, 256);
+        count_over_heap(OVER_ROOTS, start + size, 256);
+        assert_eq!(OVER_HEAP[OVER_ROOTS].load(Ordering::Relaxed), before + 1, "a root view over heap memory is counted, one beside it is not");
         // The heap goes: its tiles are given back (the token is taken by the drop).
         let heap = TitleHeap {
             desc: HeapDesc { kind: VIEWS_KIND, count: 1, flags: SHADER_VISIBLE, nodes: 0 },
@@ -669,6 +738,7 @@ mod tests {
             region: "private write-watched",
             watch,
             asked: Slots::new(1),
+            left: std::sync::Mutex::new(Vec::new()),
             #[cfg(windows)]
             host: std::sync::OnceLock::new(),
         };
@@ -678,6 +748,9 @@ mod tests {
         assert_eq!(tracked(), [true, true]);
         drop(heap);
         assert_eq!(tracked(), [true, true], "still asked for once");
+        // Review 1: the heap's range went with it (memory that comes there
+        // later is not counted as heap memory).
+        assert!(!over_heap(start + 100, 16), "a released heap's memory is heap memory no more");
         crate::memory::untrack(again);
         assert_eq!(tracked(), [false, false], "the last ask gone: its tiles are tracked no more");
         // Memory the spine does not know cannot be tracked (the heap warns).

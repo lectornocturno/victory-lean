@@ -377,7 +377,7 @@ impl Maker<'_> {
         // since: its null again, without the plan and the look-up.
         if keyed && let Some((kind, stride)) = host.unmirrored_keys.get(key, locatable) {
             self.s.write_null(index, kind, stride);
-            self.s.settle(index, true, false);
+            self.s.settle(index, true, false, false);
             self.s.tally.unmirrored_hits += 1;
             return self.s.done(index, key, NULL_HIT);
         }
@@ -415,8 +415,19 @@ impl Maker<'_> {
         {
             self.s.write_null(index, kind, stride);
             // (A texture not shown stays among those wanting one: `retexture`.)
-            self.s.settle(index, false, texture);
-            if keyed && let Some(table) = &host.book.table {
+            self.s.settle(index, false, texture, false);
+            // Remembered for the key only when it holds for good. A record
+            // that names no view **now** may name one later: the compare
+            // reads records unlocked while the title writes them, so a key
+            // can be torn (the entry of one record, the generation of
+            // another) or ahead of its entry's generation, and that entry
+            // reaches that generation when its index is used again. Such a
+            // null is written and not remembered (cached, every later copy
+            // of the real record would have shown the null). A view that is
+            // gone (a generation behind its entry's), one of the other heap
+            // kind, a refused one and a texture not shown do hold.
+            let holds = held.is_some() || record::gone_for_good(key);
+            if keyed && holds && let Some(table) = &host.book.table {
                 self.s.tally.stats[super::fast::NULL_PUTS] += 1;
                 super::fast::put_null(table, host.sampler, key, if texture { round::Cached::Texture(kind) } else { round::Cached::Null(kind) }, stride);
             }
@@ -443,7 +454,8 @@ impl Maker<'_> {
                     host.write_stride(index, stride);
                 }
                 host.show(index, round::UNKNOWN);
-                self.s.settle(index, false, false);
+                // (A constant buffer or buffer view: of a mirror place.)
+                self.s.settle(index, false, false, !host.sampler);
                 return self.s.done(index, key, class);
             }
             // Not in the mirror (the only make of these plans that is not
@@ -452,7 +464,7 @@ impl Maker<'_> {
             debug_assert!(matches!(made, Some(Made::Unmirrored)));
             if let Some(kind) = round::null_kind(&plan, false, host.sampler) {
                 self.s.write_null(index, kind, stride);
-                self.s.settle(index, true, false);
+                self.s.settle(index, true, false, false);
                 host.unmirrored_keys.put(key, locatable, kind, stride);
                 return self.s.done(index, key, class);
             }
@@ -467,6 +479,9 @@ impl Maker<'_> {
         };
         // A host write that is not one of the typed nulls: unknown.
         host.show(index, round::UNKNOWN);
+        // A constant buffer or buffer view made in place (T2's raw constants,
+        // no cache slot) is of a mirror place too (`Book::stale_mirror`).
+        host.set_mirror(index, matches!(made, Made::View(_)) && matches!(plan, Plan::Constant { .. } | Plan::Buffer { .. }));
         let waiting = matches!(made, Made::Texture);
         let kept = match made {
             Made::View(kept) => {

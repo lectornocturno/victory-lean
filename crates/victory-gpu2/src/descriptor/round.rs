@@ -512,6 +512,150 @@ pub(crate) fn grains(ranges: &[(u32, u32)], n: u32) -> Vec<Vec<(u32, u32)>> {
     out
 }
 
+/// `parts` without the parts of `seen` (both in address order, a tile once
+/// each): what a harvest found dirty by itself, when `seen` are the parts
+/// only a pre-round found. Tiles left with no part are left out.
+pub(crate) fn parts_minus(parts: &[crate::memory::TileParts], seen: &[crate::memory::TileParts]) -> Vec<crate::memory::TileParts> {
+    let mut out = Vec::with_capacity(parts.len());
+    let mut k = 0;
+    for p in parts {
+        while k < seen.len() && seen[k].address < p.address {
+            k += 1;
+        }
+        let mask = if k < seen.len() && seen[k].address == p.address { p.mask & !seen[k].mask } else { p.mask };
+        if mask != 0 {
+            out.push(crate::memory::TileParts { address: p.address, mask });
+        }
+    }
+    out
+}
+
+/// Record index ranges in any order, as ranges in order that neither
+/// overlap nor touch.
+fn ranges_joined(mut all: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    all.retain(|&(a, b)| a < b);
+    all.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(all.len());
+    for (a, b) in all {
+        match out.last_mut() {
+            Some((_, e)) if a <= *e => *e = (*e).max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Every record of `a` or `b` (record index ranges), in order.
+pub(crate) fn ranges_union(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    if b.is_empty() {
+        return a.to_vec();
+    }
+    ranges_joined(a.iter().chain(b).copied().collect())
+}
+
+/// The records of `a` (in order, disjoint) that are in no range of `done`
+/// (any order): what a round that did `done` leaves of `a`.
+pub(crate) fn ranges_minus(a: &[(u32, u32)], done: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let done = ranges_joined(done);
+    let mut out = Vec::new();
+    let mut k = 0;
+    for &(mut from, to) in a {
+        while k < done.len() && done[k].1 <= from {
+            k += 1;
+        }
+        let mut j = k;
+        while from < to {
+            match done.get(j) {
+                Some(&(d0, d1)) if d0 < to => {
+                    if d0 > from {
+                        out.push((from, d0));
+                    }
+                    from = from.max(d1);
+                    j += 1;
+                }
+                _ => {
+                    out.push((from, to));
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One job of a sync's round. Any thread of the pool takes any job: no two
+/// jobs make one slot from different reads of one kind (records are cut by
+/// index, so each has one compare job; slots asked by API are left out of
+/// the compare), and a slot job reads its record under the slot's lock.
+pub(crate) enum Job {
+    /// Compare the records of these index ranges of `work`'s heap with the
+    /// keys their host slots were made from, and make those that differ.
+    Compare { work: usize, pieces: Vec<(u32, u32)> },
+    /// Make these slots of `work`'s heap, each read under its lock
+    /// (`force`: whatever its key; `api`: slots written by API).
+    Slots { work: usize, slots: Vec<u32>, force: bool, api: bool },
+}
+
+/// The jobs of a round of `shape`: per heap with work (`work`: its number),
+/// its record ranges cut into grains, and its slot lists (with `force` and
+/// `api`) cut into chunks.
+pub(crate) fn jobs(compares: Vec<(usize, Vec<(u32, u32)>)>, slots: Vec<(usize, Vec<u32>, bool, bool)>, shape: Shape) -> Vec<Job> {
+    let mut jobs: Vec<Job> = Vec::new();
+    for (work, ranges) in compares {
+        jobs.extend(grains(&ranges, shape.grain).into_iter().map(|pieces| Job::Compare { work, pieces }));
+    }
+    for (work, list, force, api) in slots {
+        jobs.extend(list.chunks(shape.slots.max(1) as usize).map(|c| Job::Slots { work, slots: c.to_vec(), force, api }));
+    }
+    jobs
+}
+
+/// What a round's jobs did and did not get done, for one heap with work.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct Kept {
+    /// Record ranges compared to the end of their job: they leave the
+    /// heap's `left` ranges (everything else stays there).
+    pub compared: Vec<(u32, u32)>,
+    /// Slots written by API whose job was not done: back into the heap's
+    /// `asked` set (the next round takes them).
+    pub asked: Vec<u32>,
+    /// Slots to make whatever their key whose job was not done: into the
+    /// host heap's `redo` set (the next harvest's sync makes them).
+    pub redo: Vec<u32>,
+}
+
+/// [`undone`]'s answer.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct Undone {
+    /// By heap with work.
+    pub works: Vec<Kept>,
+    /// Records of compare jobs not done; slots of slot jobs not done.
+    pub left_records: u64,
+    pub put_back: u64,
+}
+
+/// What is kept of a round of `jobs` over `works` heaps, of which those
+/// with `done` set ran to their end (a job a pre-round did not begin because
+/// a harvest was asked for, or one that panicked, did not): nothing a job
+/// held is lost.
+pub(crate) fn undone(works: usize, jobs: &[Job], done: &[std::sync::atomic::AtomicBool]) -> Undone {
+    let mut out = Undone { works: (0..works).map(|_| Kept::default()).collect(), ..Undone::default() };
+    for (job, done) in jobs.iter().zip(done) {
+        let done = done.load(std::sync::atomic::Ordering::Acquire);
+        match job {
+            Job::Compare { work, pieces } if done => out.works[*work].compared.extend_from_slice(pieces),
+            Job::Compare { pieces, .. } => out.left_records += pieces.iter().map(|&(a, b)| u64::from(b - a)).sum::<u64>(),
+            Job::Slots { .. } if done => {}
+            Job::Slots { work, slots, api, .. } => {
+                out.put_back += slots.len() as u64;
+                let kept = &mut out.works[*work];
+                if *api { &mut kept.asked } else { &mut kept.redo }.extend_from_slice(slots);
+            }
+        }
+    }
+    out
+}
+
 /// How a sync's round is cut ([`shape`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Shape {
@@ -1074,6 +1218,37 @@ mod tests {
         let ranges: Vec<(u64, u64)> = TileParts { address: TILE, mask: 0b1000_0000_0000_0111 }.ranges().collect();
         assert_eq!(ranges, vec![(TILE, TILE + 0x3000), (TILE + 0xf000, TILE + 0x1_0000)]);
         assert_eq!(TileParts { address: TILE, mask: 0 }.ranges().count(), 0);
+    }
+
+    /// What a harvest's sync compares after pre-rounds: the parts the
+    /// harvest found by itself, and the records pre-rounds left over.
+    #[test]
+    fn parts_and_ranges_are_taken_apart_and_joined_exactly() {
+        use crate::memory::TileParts;
+        let p = |address: u64, mask: u16| TileParts { address, mask };
+        let parts = [p(0x10000, 0b1011), p(0x20000, 0xffff), p(0x40000, 0b1)];
+        assert_eq!(parts_minus(&parts, &[]), parts.to_vec());
+        // A tile seen in part, one seen whole (left out), one not in the parts at all.
+        let seen = [p(0x10000, 0b0010), p(0x30000, 0b1), p(0x40000, 0b1)];
+        assert_eq!(parts_minus(&parts, &seen), vec![p(0x10000, 0b1001), p(0x20000, 0xffff)]);
+        // Unions: in order, joined where they touch or overlap.
+        assert_eq!(ranges_union(&[(0, 4), (10, 20)], &[]), vec![(0, 4), (10, 20)]);
+        assert_eq!(ranges_union(&[(0, 4), (10, 20)], &[(4, 6), (15, 30), (40, 41)]), vec![(0, 6), (10, 30), (40, 41)]);
+        assert_eq!(ranges_union(&[], &[(7, 9), (1, 2)]), vec![(1, 2), (7, 9)]);
+        // What a round that did `done` leaves: nothing done, all done, pieces
+        // out of the middle and over the ends, pieces of other ranges.
+        let left = [(0u32, 100u32), (200, 300), (400, 401)];
+        assert_eq!(ranges_minus(&left, Vec::new()), left.to_vec());
+        assert_eq!(ranges_minus(&left, vec![(200, 300), (0, 100), (400, 401)]), Vec::new());
+        assert_eq!(ranges_minus(&left, vec![(250, 260), (10, 20), (0, 5), (90, 210), (500, 600)]), vec![(5, 10), (20, 90), (210, 250), (260, 300), (400, 401)]);
+        assert_eq!(ranges_minus(&left, vec![(0, 1000)]), Vec::new());
+        // Every record is in exactly one of "done" and "left" (a walk of both).
+        let done = vec![(3, 17), (17, 40), (99, 205), (290, 500)];
+        let rest = ranges_minus(&left, done.clone());
+        for i in 0..600u32 {
+            let inside = |r: &[(u32, u32)]| r.iter().any(|&(a, b)| (a..b).contains(&i));
+            assert_eq!(inside(&rest), inside(&left) && !inside(&done), "record {i}");
+        }
     }
 
     #[test]

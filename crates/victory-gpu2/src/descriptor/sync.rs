@@ -25,12 +25,68 @@
 //! one owner. API-asked and retried slots are read under their slot's lock
 //! (`HostHeap::make`), after the byte compare: a record the title wrote by
 //! API while the compare read the page is made from its new bytes last.
+//!
+//! # Pre-rounds
+//!
+//! The title writes its records over several milliseconds and then submits.
+//! Between harvests, while none is asked for, the harvest worker runs
+//! **pre-rounds** (`memory`'s `pre_round`): the spine's own write watch of
+//! the placed heaps' memory, then [`pre`]: the same compare and make as a
+//! harvest's, with the API-asked slots taken so far. The harvest's sync
+//! ([`sync`]) then has what was written since the last pre-round, and what
+//! a pre-round did not get to. What holds, and where it is tested (the
+//! spine's half: `memory::harvest::tests::a_pre_rounds_parts_are_the_next_harvests_too`
+//! and its neighbours; this half natively in [`model`] below, on the real
+//! stack by the harness proof `heaps`, cases `pre_rounds` and `house_pre`):
+//!
+//! - **(a) Exactness is unchanged.** A slot is made from the record as it is
+//!   when the round reads it, and the read comes after the reset of the
+//!   page's write watch (the spine resets, then hands the parts over). A
+//!   write before the reset is in the page when it is read. A write after
+//!   it, a record half written when a pre-round read it included, dirties
+//!   the page again: the next pre-round or the harvest compares the record
+//!   again and makes it from what it holds then. A pre-round can only make
+//!   a slot **earlier** than the harvest would; whatever it made, the last
+//!   compare of a record comes after the title's last write to it.
+//! - **(b) The harvest is still the last gate.** Every write made before
+//!   the title submitted has its page dirty at the gate's harvest, or was
+//!   found by an earlier pre-round. What a pre-round found it compared, or
+//!   left in the heap's `left` ranges, which the harvest's sync compares
+//!   with its own finds; the harvest's sync is never cut. Pre-rounds and
+//!   harvests run on **one thread** (the harvest worker), and a round
+//!   returns only when all its jobs have (the pool's join; each job fences
+//!   its streaming stores): a pre-round's makes are complete before the
+//!   harvest behind it begins, so before that harvest is marked done.
+//! - **(c) API-asked slots are never lost.** Whichever round comes takes
+//!   the heap's `asked` set before it reads any record and makes those
+//!   slots from a read under their lock (the compare leaves them out):
+//!   asked slots are still read last. The slots of a slot job a pre-round
+//!   did not get to (a harvest was asked for) are put back into `asked`,
+//!   for the next round. `synced()` moves only with a harvest's sync.
+//! - **(d) Texture work stays the harvest's.** Evictions, `retexture`,
+//!   textures whose upload is ready, unmirrored retries, stale mirror views
+//!   and the retired sweeps are done by the harvest's sync only, after the
+//!   texture subscriber of the same harvest, as before. A pre-round also
+//!   leaves a heap alone whose slots show textures (texture views on): there
+//!   an unchanged record seen in a dirty tile is what tells its texture it
+//!   is still wanted, tile by tile, and that stays the harvest's.
+//! - **(e) Not on the batch path.** A pre-round's jobs look at `stop` before
+//!   they begin (a harvest is asked for) and the round ends with the jobs
+//!   under way: grains of at most [`pre_grain`] records. The wait is
+//!   measured by the worker and counted in `heap_gate_ms`.
+//!
+//! In-place rewrites: a pre-round writes host slots earlier than the
+//! harvest would have, while the same earlier batches may be on the card.
+//! That is the assumption the sync already rests on (the title does not
+//! rewrite a record that a batch it has submitted still reads; ledger),
+//! over a longer time, not a new one.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use super::heap::{TitleHeap, visible_heaps};
 use super::pool::pool;
+use super::round::Job;
 use crate::memory::{PageRun, TILE, TileParts};
 
 /// What a sync did (since the start; the descriptor line takes differences).
@@ -50,6 +106,17 @@ pub(crate) const NANOS: usize = 5;
 pub(crate) const RANGES: usize = 6;
 pub(crate) const COMPARE_NS: usize = 7;
 pub(crate) const MAKE_NS: usize = 8;
+
+/// What the pre-rounds did, since the start: rounds that had work, slots
+/// they made (by API and from bytes: in [`DONE`] too), records they looked
+/// at, records they left to a later round (a harvest was asked for), slots
+/// by API they put back.
+pub(crate) static PRE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+pub(crate) const PRE_ROUNDS: usize = 0;
+pub(crate) const PRE_MADE: usize = 1;
+pub(crate) const PRE_LOOKED: usize = 2;
+pub(crate) const PRE_LEFT: usize = 3;
+pub(crate) const PRE_PUT_BACK: usize = 4;
 
 /// The walls of the last second's syncs (the descriptor line's p50 and p90).
 static WALLS: std::sync::Mutex<super::round::Walls> = std::sync::Mutex::new(super::round::Walls::new());
@@ -92,19 +159,6 @@ struct Work {
     asked: Vec<u32>,
 }
 
-/// One job of a sync's round. Any thread of the pool takes any job: no two
-/// jobs make one slot from different reads of one kind (records are cut by
-/// index, so each has one compare job; slots asked by API are left out of
-/// the compare), and a slot job reads its record under the slot's lock.
-enum Job {
-    /// Compare the records of these index ranges of `work`'s heap with the
-    /// keys their host slots were made from, and make those that differ.
-    Compare { work: usize, pieces: Vec<(u32, u32)> },
-    /// Make these slots of `work`'s heap, each read under its lock
-    /// (`force`: whatever its key).
-    Slots { work: usize, slots: Vec<u32>, force: bool, api: bool },
-}
-
 /// The most records a compare job looks at: grains of at most this many
 /// records across all the dirty ranges of a heap (`VICTORY_HEAP_GRAIN`), not
 /// one job per dirty 64 KiB tile; fewer when the round is small
@@ -114,136 +168,290 @@ fn grain() -> u32 {
     *N.get_or_init(|| std::env::var("VICTORY_HEAP_GRAIN").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(2048).clamp(64, 1 << 20))
 }
 
+/// The most records a compare job of a **pre-round** looks at
+/// (`VICTORY_HEAP_PRE_GRAIN`, default 256): a harvest asked for while a
+/// pre-round runs waits for the jobs under way, so they are short (256
+/// records: ~25 us of cache hits, ~0.4 ms if every one is a first sight).
+fn pre_grain() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_HEAP_PRE_GRAIN").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(256).clamp(16, 1 << 20))
+}
+/// The most slots a slot job of a pre-round makes.
+const PRE_SLOTS: u32 = 64;
+
 /// Jobs of the sync rounds, since the start (the descriptor line).
 pub(crate) static JOBS: AtomicU64 = AtomicU64::new(0);
 
+/// What a round is run for.
+#[derive(Clone, Copy)]
+enum Round<'a> {
+    /// A harvest's sync: its dirty `runs`, their dirty `parts`, and of
+    /// those the parts only a pre-round found (`seen`).
+    Gate { runs: &'a [PageRun], parts: &'a [TileParts], seen: &'a [TileParts] },
+    /// A pre-round: the dirty parts the spine just found; `stop`: a harvest
+    /// is asked for.
+    Pre { parts: &'a [TileParts], stop: &'a (dyn Fn() -> bool + Sync) },
+}
+
 /// One sync, for the harvest's dirty `runs` and their dirty `parts`: **one**
 /// round of the pool (one wake, or none when there is a single job) over
-/// every heap's compare grains and slot lists.
-pub(crate) fn sync(runs: &[PageRun], parts: &[TileParts]) {
+/// every heap's compare grains and slot lists. `seen`: the parts of `parts`
+/// that only a pre-round found since the harvest before (the pre-rounds
+/// compared their records, or left them in the heaps' `left` ranges, which
+/// this sync takes with its own finds).
+pub(crate) fn sync(runs: &[PageRun], parts: &[TileParts], seen: &[TileParts]) {
+    round(Round::Gate { runs, parts, seen });
+}
+
+/// A pre-round's part of the sync (see the module's text): the compare and
+/// make of the records in `parts` and of the API-asked slots so far, in
+/// short jobs that look at `stop` before they begin.
+pub(crate) fn pre(parts: &[TileParts], stop: &(dyn Fn() -> bool + Sync)) {
+    round(Round::Pre { parts, stop });
+}
+
+fn round(what: Round<'_>) {
     let started = Instant::now();
-    let Some(device) = super::device() else { return };
+    let gate = matches!(what, Round::Gate { .. });
+    let device = super::device();
     let raw_constants = victory_shader::emit::raw_constants();
-    let retexture = RETEXTURE.swap(false, Ordering::AcqRel);
-    let ready = take_ready();
-    let retry_mirror = crate::memory::card::card().is_some();
+    // (The harvest's sync only: see (d) in the module's text.)
+    let retexture = gate && RETEXTURE.swap(false, Ordering::AcqRel);
+    let ready = if gate { take_ready() } else { Vec::new() };
+    let retry_mirror = gate && crate::memory::card::card().is_some();
     // Read before this sync makes anything: slots found unmirrored are
     // retried only when something became locatable since their last retry
     // (not at every sync: with the mirror room full that was every
     // unmirrored slot, every sync).
     let locatable = crate::memory::locatable_epoch();
-    super::heap::sweep_retired();
-    super::host::sweep_retired();
+    if gate {
+        super::heap::sweep_retired();
+        super::host::sweep_retired();
+    }
     let mut works: Vec<Work> = Vec::new();
-    // (Per heap with work: its dirty record ranges; its slot lists, with
+    // (Per heap with work: its record ranges to compare; its slot lists, with
     // `force` and whether they are API writes.)
     let mut compares: Vec<(usize, Vec<(u32, u32)>)> = Vec::new();
     let mut slots: Vec<(usize, Vec<u32>, bool, bool)> = Vec::new();
-    // (Every dirty tile whole: made once, if a heap needs it.)
+    // (Every dirty tile whole, and the parts the harvest found by itself:
+    // each made once, if a heap needs it.)
     let mut whole: Option<Vec<TileParts>> = None;
+    let mut fresh: Option<Vec<TileParts>> = None;
     for heap in visible_heaps() {
-        // Nothing to do for this heap: no API writes, no dirty tile of it,
-        // nothing waiting (the common case: a sync runs at every harvest).
-        let ready_slots = if ready.is_empty() { Vec::new() } else { heap.host.get().and_then(|h| h.as_ref()).map_or_else(Vec::new, |h| h.take_waiting(&ready)) };
-        // The unmirrored slots to retry: those of before this sync (what it
-        // finds unmirrored itself was looked up after the epoch was read).
-        let unmirrored = match heap.host.get().and_then(|h| h.as_ref()) {
-            Some(h) if retry_mirror && h.unmirrored.len() > 0 && h.retry_unmirrored(locatable) => h.unmirrored.all(),
-            _ => Vec::new(),
+        let host_now = heap.host.get().and_then(|h| h.as_ref());
+        // 0. The records with a byte in a dirty part are **noted first**, in
+        // the heap's `left` ranges: whatever this round does not compare (no
+        // device or host heap yet, a pre-round cut short or one that leaves
+        // the heap alone, a job that panics) stays there for the next round.
+        let found = match what {
+            Round::Gate { runs, .. } if !runs.iter().any(|r| r.address < heap.end() && r.address + u64::from(r.tiles) * TILE > heap.start) => Vec::new(),
+            // While slots show textures (or were nulled by eviction; texture
+            // views on) every record of a dirty tile is looked at, as before
+            // the parts were used: an unchanged record seen in a dirty tile
+            // is what tells its texture it is still wanted
+            // (`Book::seen_again`), and that stays as it was.
+            Round::Gate { runs, .. } if host_now.is_some_and(|h| h.keeping.len() != 0 || h.evicted.len() != 0) => {
+                dirty_in(&heap, whole.get_or_insert_with(|| TileParts::whole(runs)))
+            }
+            // The records to compare: those with a byte in a part the
+            // harvest found dirty by itself. The parts only a pre-round
+            // found were compared by it, or are in `left`.
+            Round::Gate { parts, seen, .. } => dirty_in(&heap, fresh.get_or_insert_with(|| super::round::parts_minus(parts, seen))),
+            Round::Pre { parts, .. } => dirty_in(&heap, parts),
         };
-        let waiting = !ready_slots.is_empty()
-            || !unmirrored.is_empty()
-            || heap.host.get().and_then(|h| h.as_ref()).is_some_and(|h| retexture && h.textures.len() > 0);
-        if heap.asked.len() == 0 && !waiting && heap.host.get().is_some() && !runs.iter().any(|r| r.address < heap.end() && r.address + u64::from(r.tiles) * TILE > heap.start) {
-            continue;
-        }
-        // (Taken before any record of this round is read: an API write that
-        // comes later is the next round's.)
-        let asked = heap.asked.take();
-        // The host heap is made here, on the harvest worker, at the first
-        // sync that has work for it.
-        let host = heap.host.get_or_init(|| super::host::HostHeap::new(device, heap.samplers(), heap.desc.count));
-        let Some(host) = host.as_ref() else { continue };
-        // The records to compare: those with a byte in a dirty part. While
-        // slots show textures (or were nulled by eviction; texture views on)
-        // every record of a dirty tile is looked at, as before the parts
-        // were used: an unchanged record seen in a dirty tile is what tells
-        // its texture it is still wanted (`Book::seen_again`), and that
-        // stays as it was.
-        let ranges = if host.keeping.len() != 0 || host.evicted.len() != 0 {
-            dirty_in(&heap, whole.get_or_insert_with(|| TileParts::whole(runs)))
-        } else {
-            dirty_in(&heap, parts)
+        let ranges = {
+            let mut left = heap.left.lock().unwrap_or_else(|e| e.into_inner());
+            if !found.is_empty() {
+                *left = super::round::ranges_union(&left, &found);
+            }
+            left.clone()
+        };
+        let Some(device) = device else { continue };
+        let asked = match what {
+            Round::Pre { stop, .. } => {
+                // A pre-round makes no host heap (a harvest's sync does, at
+                // its first work), leaves a heap whose slots show textures to
+                // the harvest, and takes nothing once a harvest is asked for.
+                let Some(host) = host_now else { continue };
+                if host.keeping.len() != 0 || host.evicted.len() != 0 || (ranges.is_empty() && heap.asked.len() == 0) || stop() {
+                    continue;
+                }
+                let asked = heap.asked.take();
+                let work = works.len();
+                slots.push((work, asked.clone(), false, true));
+                asked
+            }
+            Round::Gate { .. } => {
+                // Nothing to do for this heap: no API writes, no record to
+                // compare, nothing waiting (the common case: a sync runs at
+                // every harvest).
+                let ready_slots = if ready.is_empty() { Vec::new() } else { host_now.map_or_else(Vec::new, |h| h.take_waiting(&ready)) };
+                // The unmirrored slots to retry: those of before this sync (what it
+                // finds unmirrored itself was looked up after the epoch was read).
+                let unmirrored = match host_now {
+                    Some(h) if retry_mirror && h.unmirrored.len() > 0 && h.retry_unmirrored(locatable) => h.unmirrored.all(),
+                    _ => Vec::new(),
+                };
+                // Slots that show a view of a mirror place, when a region
+                // left the directory since the last sync: made again
+                // whatever their key (`Book::stale_mirror`).
+                let stale = host_now.map_or_else(Vec::new, |h| h.stale_mirror());
+                let waiting = !ready_slots.is_empty()
+                    || !unmirrored.is_empty()
+                    || !stale.is_empty()
+                    || host_now.is_some_and(|h| h.redo.len() > 0 || (retexture && h.textures.len() > 0));
+                if heap.asked.len() == 0 && !waiting && heap.host.get().is_some() && ranges.is_empty() {
+                    continue;
+                }
+                // (Taken before any record of this round is read: an API write that
+                // comes later is the next round's.)
+                let asked = heap.asked.take();
+                // The host heap is made here, on the harvest worker, at the first
+                // sync that has work for it.
+                let host = heap.host.get_or_init(|| super::host::HostHeap::new(device, heap.samplers(), heap.desc.count));
+                let Some(host) = host.as_ref() else {
+                    // No host heap can be made: nothing shows this heap's
+                    // slots, and its records are not kept for later.
+                    heap.left.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    continue;
+                };
+                let work = works.len();
+                // 2. Slots written by API (read last, under their locks).
+                slots.push((work, asked.clone(), false, true));
+                // 3. Slots that could not be made before and now may be, and
+                // slots an earlier round was to make and did not.
+                let mut again = ready_slots;
+                again.extend(unmirrored);
+                again.extend(stale);
+                again.extend(host.redo.take());
+                if retexture && host.textures.len() > 0 {
+                    again.extend(host.textures.all());
+                }
+                slots.push((work, again, true, false));
+                asked
+            }
         };
         let work = works.len();
-        // 1. Records copied as bytes: the dirty ranges, cut into grains below.
+        // 1. Records copied as bytes: the ranges, cut into grains below.
         let per_tile = (TILE / u64::from(heap.step.max(1))) as u32;
         DONE[RANGES].fetch_add(ranges.iter().map(|&(a, b)| u64::from((b - a).div_ceil(per_tile))).sum(), Ordering::Relaxed);
         compares.push((work, ranges));
-        // 2. Slots written by API (read last, under their locks).
-        slots.push((work, asked.clone(), false, true));
-        // 3. Slots that could not be made before and now may be.
-        let mut again = ready_slots;
-        again.extend(unmirrored);
-        if retexture && host.textures.len() > 0 {
-            again.extend(host.textures.all());
-        }
-        slots.push((work, again, true, false));
         works.push(Work { heap, asked });
+    }
+    let Some(device) = device else { return };
+    if works.is_empty() {
+        if gate {
+            ended(started);
+        }
+        return;
     }
     // The round's shape, from all its work: a small sync is made here, on
     // the harvest worker alone (waking the helpers costs more than it
     // saves); a large one is cut so that every thread of the pool has
-    // several jobs to take, whatever each turns out to cost.
+    // several jobs to take, whatever each turns out to cost. A pre-round's
+    // jobs are short whatever its size: a harvest asked for meanwhile waits
+    // for the ones under way.
     let records: u64 = compares.iter().flat_map(|(_, r)| r.iter()).map(|&(a, b)| u64::from(b - a)).sum();
     let writes: u64 = slots.iter().map(|(_, s, ..)| s.len() as u64).sum();
-    let shape = super::round::shape(records, writes, pool().threads(), grain());
-    let mut jobs: Vec<Job> = Vec::new();
-    for (work, ranges) in compares {
-        jobs.extend(super::round::grains(&ranges, shape.grain).into_iter().map(|pieces| Job::Compare { work, pieces }));
+    let mut shape = super::round::shape(records, writes, pool().threads(), if gate { grain() } else { grain().min(pre_grain()) });
+    if !gate {
+        shape.slots = shape.slots.min(PRE_SLOTS);
     }
-    for (work, list, force, api) in slots {
-        jobs.extend(list.chunks(shape.slots.max(1) as usize).map(|c| Job::Slots { work, slots: c.to_vec(), force, api }));
-    }
+    let jobs = super::round::jobs(compares, slots, shape);
+    // Which jobs were done to their end (a job a pre-round did not begin,
+    // or one that panicked, is not: what it held is kept below).
+    let done: Vec<std::sync::atomic::AtomicBool> = jobs.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+    let stop: Option<&(dyn Fn() -> bool + Sync)> = match what {
+        Round::Pre { stop, .. } => Some(stop),
+        Round::Gate { .. } => None,
+    };
     let (looked, made_bytes, made_api, retried) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     JOBS.fetch_add(jobs.len() as u64, Ordering::Relaxed);
-    pool().run_on(if shape.inline { 1 } else { usize::MAX }, jobs.len(), &|n| {
-        // The makes' stores into the host heap are streaming stores: out of
-        // this core's buffers before the job is counted done, so before the
-        // pool lets its caller (the harvest) go on. (A drop guard: a job
-        // that panics has fenced what it stored, too.)
-        let _fence = Fence;
-        let t = Instant::now();
-        match &jobs[n] {
-            Job::Compare { work, pieces } => {
-                let w = &works[*work];
-                let Some(host) = w.heap.host.get().and_then(|h| h.as_ref()) else { return };
-                let (seen, made, compare_ns) = compare_and_make(&mut host.maker(device, raw_constants), &w.heap, host, pieces, &w.asked);
-                looked.fetch_add(seen, Ordering::Relaxed);
-                made_bytes.fetch_add(made, Ordering::Relaxed);
-                DONE[COMPARE_NS].fetch_add(compare_ns, Ordering::Relaxed);
-                DONE[MAKE_NS].fetch_add((t.elapsed().as_nanos() as u64).saturating_sub(compare_ns), Ordering::Relaxed);
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool().run_on(if shape.inline { 1 } else { usize::MAX }, jobs.len(), &|n| {
+            // A harvest is asked for: the pre-round's jobs not begun are left.
+            if stop.is_some_and(|stop| stop()) {
+                return;
             }
-            Job::Slots { work, slots, force, api } => {
-                let w = &works[*work];
-                let Some(host) = w.heap.host.get().and_then(|h| h.as_ref()) else { return };
-                let mut k = 0;
-                let mut maker = host.maker(device, raw_constants);
-                for &index in slots {
-                    k += u64::from(maker.make(index, w.heap.handle(index), *force));
+            // The makes' stores into the host heap are streaming stores: out of
+            // this core's buffers before the job is counted done, so before the
+            // pool lets its caller (the harvest worker) go on. (A drop guard: a
+            // job that panics has fenced what it stored, too.)
+            let _fence = Fence;
+            let t = Instant::now();
+            match &jobs[n] {
+                Job::Compare { work, pieces } => {
+                    let w = &works[*work];
+                    let Some(host) = w.heap.host.get().and_then(|h| h.as_ref()) else { return };
+                    let (seen, made, compare_ns) = compare_and_make(&mut host.maker(device, raw_constants), &w.heap, host, pieces, &w.asked);
+                    looked.fetch_add(seen, Ordering::Relaxed);
+                    made_bytes.fetch_add(made, Ordering::Relaxed);
+                    DONE[COMPARE_NS].fetch_add(compare_ns, Ordering::Relaxed);
+                    DONE[MAKE_NS].fetch_add((t.elapsed().as_nanos() as u64).saturating_sub(compare_ns), Ordering::Relaxed);
                 }
-                drop(maker);
-                if *api { &made_api } else { &retried }.fetch_add(k, Ordering::Relaxed);
-                DONE[MAKE_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                Job::Slots { work, slots, force, api } => {
+                    let w = &works[*work];
+                    let Some(host) = w.heap.host.get().and_then(|h| h.as_ref()) else { return };
+                    let mut k = 0;
+                    let mut maker = host.maker(device, raw_constants);
+                    for &index in slots {
+                        k += u64::from(maker.make(index, w.heap.handle(index), *force));
+                    }
+                    drop(maker);
+                    if *api { &made_api } else { &retried }.fetch_add(k, Ordering::Relaxed);
+                    DONE[MAKE_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+            }
+            done[n].store(true, Ordering::Release);
+        });
+    }));
+    // What the round did not get done is kept: the compared records leave
+    // the heaps' `left` ranges, the rest stay for the next round; slots by
+    // API go back into `asked` (the next round takes them), slots that were
+    // to be made whatever their key into `redo` (the next harvest's sync).
+    let undone = super::round::undone(works.len(), &jobs, &done);
+    for (w, kept) in works.iter().zip(undone.works) {
+        let heap = &w.heap;
+        if !kept.compared.is_empty() {
+            let mut left = heap.left.lock().unwrap_or_else(|e| e.into_inner());
+            *left = super::round::ranges_minus(&left, kept.compared);
+        }
+        for index in kept.asked {
+            heap.asked.put(index);
+        }
+        if let Some(host) = heap.host.get().and_then(|h| h.as_ref()) {
+            for index in kept.redo {
+                host.redo.put(index);
             }
         }
-    });
+    }
+    let (left_records, put_back) = (undone.left_records, undone.put_back);
     let (looked, made_bytes, made_api, retried) = (looked.into_inner(), made_bytes.into_inner(), made_api.into_inner(), retried.into_inner());
     DONE[LOOKED].fetch_add(looked, Ordering::Relaxed);
     DONE[BY_BYTES].fetch_add(made_bytes, Ordering::Relaxed);
     DONE[BY_API].fetch_add(made_api, Ordering::Relaxed);
     DONE[RETRIED].fetch_add(retried, Ordering::Relaxed);
     crate::budget::add(crate::budget::Counter::HeapSyncSlots, made_bytes + made_api + retried);
+    if gate {
+        ended(started);
+    } else {
+        PRE[PRE_ROUNDS].fetch_add(1, Ordering::Relaxed);
+        PRE[PRE_MADE].fetch_add(made_bytes + made_api, Ordering::Relaxed);
+        PRE[PRE_LOOKED].fetch_add(looked, Ordering::Relaxed);
+        PRE[PRE_LEFT].fetch_add(left_records, Ordering::Relaxed);
+        PRE[PRE_PUT_BACK].fetch_add(put_back, Ordering::Relaxed);
+    }
+    // A job panicked (the pool raised it again once every job had ended):
+    // what it held is kept above, and the panic is the caller's (the diff
+    // worker says it; the harvest worker goes on).
+    if let Err(e) = ran {
+        std::panic::resume_unwind(e);
+    }
+}
+
+/// A harvest's sync ended: its wall (the syncs' own; a pre-round's is the
+/// harvest worker's to count, `memory`'s `pre_counts`).
+fn ended(started: Instant) {
     let nanos = started.elapsed().as_nanos() as u64;
     WALLS.lock().unwrap_or_else(|e| e.into_inner()).push(crate::line::now_ns(), nanos);
     DONE[SYNCS].fetch_add(1, Ordering::Relaxed);

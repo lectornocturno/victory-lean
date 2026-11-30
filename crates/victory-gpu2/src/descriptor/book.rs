@@ -20,6 +20,11 @@
 //!   memo with the shard's generation read before and after the copy
 //!   (`round::KeyTable::peek`); cache entries are keyed by heap kind and
 //!   stamped with the regions epoch read before the mirror was looked up.
+//! - A slot that shows a view made of a mirror place is flagged
+//!   ([`Book::stale_mirror`]): when a region left the directory since the
+//!   last look, every such slot is made again whatever its key (a title
+//!   address may have come back at another mirror place, and the record's
+//!   key does not say so).
 //! - No locked instruction lies between two slots' host writes of a job
 //!   (they are streaming stores); the job's thread fences before its job
 //!   is counted done (`sync::Fence`, a drop guard), so before the round's
@@ -171,6 +176,17 @@ pub(crate) struct Book {
     pub evicted: Slots,
     /// Slots that keep an object, so a slot that keeps none skips its lock.
     pub keeping: Slots,
+    /// Slots a round was to make whatever their key (retried, ready,
+    /// retextured, a stale mirror view) and did not get done (a job that
+    /// panicked): made by the next harvest's sync.
+    pub redo: Slots,
+    /// Per slot: non-zero while it shows a view made of a mirror place (a
+    /// constant buffer or buffer view). Stored under the slot's stripe lock
+    /// by a plain store (no locked instruction between two slots' host
+    /// writes), and only when it changes.
+    mirror: Box<[std::sync::atomic::AtomicU8]>,
+    /// The regions epoch at the last [`stale_mirror`](Self::stale_mirror).
+    regions_seen: AtomicU64,
     /// Record keys found unmirrored, until something becomes locatable.
     pub unmirrored_keys: round::UnmirroredKeys,
     /// Host results by record key (`super::fast` has its heap); none: no
@@ -195,10 +211,41 @@ impl Book {
             textures: Slots::new(count as usize),
             evicted: Slots::new(count as usize),
             keeping: Slots::new(count as usize),
+            redo: Slots::new(count as usize),
+            mirror: (0..count).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
+            regions_seen: AtomicU64::new(crate::memory::REGIONS_EPOCH.load(Ordering::Acquire)),
             unmirrored_keys: round::UnmirroredKeys::new(),
             table: (cache > 0).then(|| KeyTable::new(cache)),
             regions: &crate::memory::REGIONS_EPOCH,
         }
+    }
+
+    /// Notes whether slot `index` shows a view made of a mirror place (under
+    /// its stripe's lock).
+    pub fn set_mirror(&self, index: u32, on: bool) {
+        if let Some(m) = self.mirror.get(index as usize)
+            && (m.load(Ordering::Relaxed) != 0) != on
+        {
+            m.store(u8::from(on), Ordering::Relaxed);
+        }
+    }
+
+    /// The slots to make again whatever their key because a region left the
+    /// directory since the last call (`memory::REGIONS_EPOCH` moved): every
+    /// slot that shows a view made of a mirror place. A record's key is its
+    /// title address and shape; a freed block's address can come back in a
+    /// region with another mirror place, and a slot written again with the
+    /// same record would otherwise keep its view of the old place (the
+    /// same-key shortcut of the makes, and the compare never lists it).
+    /// Empty when no region left (the house: 0 moves in 300 s, run
+    /// s28b-r5-desc2). The harvest's sync asks once a round and makes them
+    /// with `force`; the key cache has dropped its views by the same epoch.
+    pub fn stale_mirror(&self) -> Vec<u32> {
+        let now = self.regions.load(Ordering::Acquire);
+        if self.regions_seen.swap(now, Ordering::AcqRel) == now {
+            return Vec::new();
+        }
+        self.mirror.iter().enumerate().filter(|(_, m)| m.load(Ordering::Relaxed) != 0).map(|(i, _)| i as u32).collect()
     }
 
     /// Every slot shows `shows` (the heap was filled with that null).
@@ -351,7 +398,7 @@ impl<'a, W: HostWrite> Session<'a, W> {
             self.tally.kinds[0] += 1;
             self.tally.none[NONE_KEY0] += 1;
             self.write_null(index, if book.sampler { NullKind::Sampler } else { NullKind::VIEW }, 0);
-            self.settle(index, false, false);
+            self.settle(index, false, false, false);
             return Some(self.done(index, key, 0));
         }
         // A record seen before: one look-up, and one copy (a view, made once
@@ -384,21 +431,22 @@ impl<'a, W: HostWrite> Session<'a, W> {
                 if !book.sampler {
                     self.w.stride(index, stride);
                 }
-                // A view: no typed null.
+                // A view: no typed null. (In a view heap, of a mirror place:
+                // the cache keeps constant buffer and buffer views only.)
                 book.show(index, round::UNKNOWN);
-                self.settle(index, false, false);
+                self.settle(index, false, false, !book.sampler);
                 self.done(index, key, HIT)
             }
             Cached::Null(kind) => {
                 self.tally.stats[NULL_HITS] += 1;
                 self.write_null(index, kind, stride);
-                self.settle(index, false, false);
+                self.settle(index, false, false, false);
                 self.done(index, key, NULL_HIT)
             }
             Cached::Texture(kind) => {
                 self.tally.stats[TEXTURE_HITS] += 1;
                 self.write_null(index, kind, stride);
-                self.settle(index, false, true);
+                self.settle(index, false, true, false);
                 self.done(index, key, NULL_HIT)
             }
         })
@@ -406,10 +454,12 @@ impl<'a, W: HostWrite> Session<'a, W> {
 
     /// The sets of a slot that now keeps no texture and waits for no upload:
     /// whether its memory is not in the mirror, and whether it is a texture
-    /// not shown (made again at `retexture`). (Each set is changed by its
-    /// own atomic and / or, and only when the slot's bit is not as wanted.)
-    pub fn settle(&mut self, index: u32, unmirrored: bool, texture: bool) {
+    /// not shown (made again at `retexture`); `mirror`: whether it now shows
+    /// a view made of a mirror place. (Each set is changed by its own atomic
+    /// and / or, and only when the slot's bit is not as wanted.)
+    pub fn settle(&mut self, index: u32, unmirrored: bool, texture: bool, mirror: bool) {
         let book = self.book;
+        book.set_mirror(index, mirror);
         if unmirrored {
             book.unmirrored.put(index);
         } else {
@@ -490,6 +540,14 @@ pub(crate) mod tests {
                 plain: false,
                 touched: AtomicU64::new(0),
                 unkept: AtomicU64::new(0),
+            }
+        }
+
+        /// Every host slot holds `slot` (as a host heap filled with a null).
+        pub(crate) fn fill(&self, slot: Slot) {
+            for s in self.host.iter() {
+                // SAFETY: see `Sync` (before any writer starts).
+                unsafe { *s.get() = slot };
             }
         }
 
@@ -623,7 +681,7 @@ pub(crate) mod tests {
         assert!(make_key(s, 7, view_key(8)));
         s.begin(7);
         s.write_null(7, NullKind::BufferSrv, 4);
-        s.settle(7, true, false);
+        s.settle(7, true, false, false);
         s.done(7, view_key(5000), 3);
         fence();
         assert_eq!((w.slot(7), w.stride_of(7)), (null_slot(NullKind::BufferSrv), 4));
@@ -648,6 +706,40 @@ pub(crate) mod tests {
         // The counts are the session's own until it ends.
         let hits = s.tally.stats[VIEW_HITS];
         assert!(hits >= 5 && s.tally.kinds[0] == 1 && s.tally.none[NONE_KEY0] == 1, "{hits}");
+    }
+
+    /// Review 1 (host.rs, a stale mirror place): a slot that shows a mirror
+    /// view is made again once a region left the directory, though its
+    /// record's key is the same; slots that show nulls are not, and it is
+    /// asked for once a move.
+    #[test]
+    fn slots_showing_mirror_views_are_made_again_when_a_region_left() {
+        let regions: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+        let mut book = warm(4096, 100, 10);
+        book.regions = regions;
+        book.regions_seen.store(0, Ordering::Relaxed);
+        let w = Plain::new(4096, 1 << 18);
+        let s = &mut Session::new(&book, &w);
+        assert!(make_key(s, 5, view_key(7)));
+        assert!(make_key(s, 6, view_key(8)));
+        assert!(make_key(s, 9, texture_key(1)), "a texture null: no mirror view");
+        assert!(make_key(s, 6, 0), "data over the view at 6: a null now");
+        assert!(book.stale_mirror().is_empty(), "no region left");
+        // The same record again: not made (the shortcut this fix goes around).
+        assert!(!make_key(s, 5, view_key(7)));
+        regions.fetch_add(2, Ordering::Relaxed);
+        assert_eq!(book.stale_mirror(), vec![5], "only the slot that shows a mirror view");
+        assert!(book.stale_mirror().is_empty(), "once a move");
+        // Made with `force`, as the sync does: made though the key is the same.
+        s.begin(5);
+        assert_eq!(s.quick(5, view_key(7), true, true), None, "the cache dropped its views with the epoch: the plan path makes it anew");
+        // (The plan path's own end, as `HostHeap::make_locked`: a null of the
+        // view's kind where the address is not in the mirror any more.)
+        s.write_null(5, NullKind::BufferSrv, 0);
+        s.settle(5, true, false, false);
+        s.done(5, view_key(7), 3);
+        regions.fetch_add(2, Ordering::Relaxed);
+        assert!(book.stale_mirror().is_empty(), "it shows no mirror view any more");
     }
 
     /// A session holds one stripe's lock at a time, and lets it go at its end.

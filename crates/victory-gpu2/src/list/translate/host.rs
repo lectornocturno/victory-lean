@@ -632,6 +632,10 @@ impl Recorder {
             return None;
         }
         let len = want.min(crate::memory::region_rest(address)?);
+        // (A reader of a descriptor heap's own bytes on the card, if this is
+        // heap memory: counted. One load while no placed heap is noted,
+        // three for memory outside every heap's span.)
+        crate::descriptor::count_over_heap_root(address, len);
         let r = crate::memory::locate(address, len)
             .or_else(|| crate::memory::make_resident(address, len).then(|| crate::memory::locate(address, len)).flatten())?;
         // Guard (always on): a view that would pass the mirror is never
@@ -1177,6 +1181,8 @@ impl Recorder {
             return;
         }
         let Some(l) = self.list() else { return };
+        // (A copy from or to a descriptor heap's own memory: counted.)
+        crate::descriptor::count_over_heap_copy(dst, src, len);
         match card.record_copy(&l, dst, src, len) {
             Ok(route) => {
                 let index = match route {

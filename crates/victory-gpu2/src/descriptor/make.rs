@@ -167,6 +167,9 @@ pub(crate) static OFF_ELEMENT: AtomicU64 = AtomicU64::new(0);
 /// that holds `address` (the console is lax: views reach past their memory).
 fn mirrored(address: u64, bytes: u64) -> Option<(&'static crate::memory::card::Card, u64, u64)> {
     let card = crate::memory::card::card()?;
+    // (A view the sync makes of a descriptor heap's own memory: a reader of
+    // the heap's bytes on the card, whoever wrote the record. Counted.)
+    super::heap::count_over_heap(super::heap::OVER_RECORDS, address, bytes);
     let r = crate::memory::locate_clipped(address, bytes)?;
     Some((card, r.offset, r.len))
 }

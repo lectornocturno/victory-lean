@@ -290,6 +290,23 @@ pub fn view_of_key(key: u64) -> Option<View> {
     view_at(key as u32, (key >> 32) as u32)
 }
 
+/// Whether `key` names a table entry that is **gone for good**: a generation
+/// behind its entry's current one (the view's resource was released; an
+/// entry's generation only grows). False for a key that names no view only
+/// *now*: an entry that does not exist yet, a generation ahead of its
+/// entry's (a record read torn while the title wrote it, or before its
+/// entry was made), a placed view of a shape not known yet. Those may name
+/// a view later, so "no view" must not be remembered for them. (After 2^30
+/// releases at one index its generations start again at 1, as for the
+/// records themselves.)
+pub(crate) fn gone_for_good(key: u64) -> bool {
+    let (i, generation) = (key as u32, (key >> 32) as u32);
+    if key == 0 || generation >> KIND_SHIFT != 0 {
+        return false;
+    }
+    views_read().list.get(i as usize).is_some_and(|&(_, current)| generation < current)
+}
+
 /// A reference held on a view's resource object while its host slot is
 /// made (released on drop).
 pub(crate) struct Held(usize);
@@ -440,6 +457,33 @@ mod tests {
         assert_eq!(view(a), None, "stale after release");
         let again = write(c, View::Shader(0x7171_0000, None));
         assert_ne!(again, key, "a new generation");
+    }
+
+    /// Review 1 (the key cache's nulls): "no view" holds for good only for a
+    /// generation behind its entry's. A key ahead of it (read torn, or
+    /// before its entry was made), an entry that does not exist yet, a
+    /// placed view of an unknown shape and a live view do not.
+    #[test]
+    fn a_key_is_gone_for_good_only_behind_its_entrys_generation() {
+        let slot = [0u64; 4];
+        let at = slot.as_ptr() as u64;
+        let key = write(at, View::Shader(0x7272_0000, None));
+        let (i, generation) = (key as u32, (key >> 32) as u32);
+        let with = |generation: u32| u64::from(generation) << 32 | u64::from(i);
+        assert!(!gone_for_good(key), "alive");
+        assert!(!gone_for_good(with(generation + 1)), "ahead of its generation: it may come");
+        forget(0x7272_0000);
+        assert_eq!(view_of_key(key), None);
+        assert!(gone_for_good(key), "released: a generation behind for good");
+        // (The index is free now, and other tests' views may take it: its
+        // later generations are not looked at here.)
+        // An index past the table, a placed key of a shape nobody made, a constant, no view.
+        assert!(!gone_for_good(u64::from(1u32) << 32 | 0x3fff_ffff));
+        let [w0, w1] = placed_words((SHAPES - 1) as u32, 0x1000);
+        assert!(!gone_for_good(u64::from(w1) << 32 | u64::from(w0)));
+        let [w0, w1] = constant_words(0x1000, 256).unwrap();
+        assert!(!gone_for_good(u64::from(w1) << 32 | u64::from(w0)));
+        assert!(!gone_for_good(0));
     }
 
     #[test]

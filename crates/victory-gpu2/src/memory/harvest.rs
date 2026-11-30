@@ -102,6 +102,12 @@ pub(crate) struct Plan {
     /// The dirty 4 KiB parts of every tile of `runs`, in address order (for
     /// the subscribers that look only at what was written).
     pub parts: Vec<TileParts>,
+    /// Of `parts`, those this harvest holds only because a pre-round found
+    /// them and its subscribers took them ([`Spine::pre_watch`],
+    /// [`Spine::early_seen`]): nothing wrote them after that pre-round's
+    /// reset (this harvest's own write watch, the view guards and the forced
+    /// set did not name them). In address order; a subset of `parts`.
+    pub seen: Vec<TileParts>,
     /// Title bytes the plan sends: its copies' lengths and the bytes its
     /// scatter records carry (their runs' lengths; the records themselves
     /// take 8 ring bytes a dword, which is not counted). `page_copy_mb`.
@@ -360,6 +366,26 @@ pub(crate) struct Spine {
     /// Held to read by a harvest's reads of title memory, to write by a free
     /// (`title_memory_freeing`): nothing is freed under a read.
     pub freeing: RwLock<()>,
+    /// Dirty parts found by pre-rounds since the last harvest
+    /// ([`pre_watch`](Self::pre_watch)): the next harvest takes them as dirty.
+    early: Mutex<Early>,
+}
+
+/// What pre-rounds found since the last harvest ([`Spine::pre_watch`]): the
+/// write watch of these pages is **reset**, so nothing but this says they
+/// were written. The next harvest takes both maps as dirty parts for
+/// everything it does (the copies to the mirror, `Plan::runs` and
+/// `Plan::parts` for every subscriber), exactly as if its own write watch
+/// had found them.
+#[derive(Default)]
+struct Early {
+    /// Tile → parts found and not (yet) taken by the pre-round's
+    /// subscribers: the harvest hands them out as its own finds.
+    unseen: BTreeMap<u64, u16>,
+    /// Tile → parts the pre-round's subscribers took
+    /// ([`Spine::early_seen`]): the harvest hands them out too, and names
+    /// those nothing dirtied again in `Plan::seen`.
+    seen: BTreeMap<u64, u16>,
 }
 
 impl Spine {
@@ -377,6 +403,7 @@ impl Spine {
             landed_after: std::sync::atomic::AtomicU64::new(0),
             seq: std::sync::atomic::AtomicU64::new(0),
             freeing: RwLock::new(()),
+            early: Mutex::new(Early::default()),
         }
     }
 
@@ -862,6 +889,87 @@ impl Spine {
         self.dir.mirror_of(tile).is_some_and(|m| self.dir.is_watched(m / TILE))
     }
 
+    /// A **pre-round**'s look at `ranges` (`[from, to)` title addresses: the
+    /// placed descriptor heaps'), between two harvests, on the harvest
+    /// worker: asks write watching (with reset) for the watched tiles of the
+    /// write-watched regions under the ranges, **remembers** the dirty parts
+    /// for the next harvest, and returns them (in address order).
+    ///
+    /// This is the spine's own write watching, by the same helper
+    /// (`Os::write_watch`) and the same runs of watched tiles as step 1 of
+    /// [`harvest`](Self::harvest): the spine stays the only caller of write
+    /// watching for this memory, and what one call resets the other is told.
+    /// Nothing is read, copied or forced here. A range write watching cannot
+    /// see is left to the harvest (which takes it whole or by its guards, as
+    /// before); view memory and forced tiles are the harvest's alone.
+    ///
+    /// Nothing is lost between the reset and the note: both happen under the
+    /// `early` lock, which the harvest takes to collect what is remembered.
+    /// (The harvest worker is the one thread that calls either; the lock
+    /// makes it hold for any caller: a harvest that collects before this
+    /// call's note waited for it, and one that collected earlier ran its own
+    /// write watch before this reset, so these pages are the next one's.)
+    pub fn pre_watch(&self, os: &mut impl Os, ranges: &[(u64, u64)]) -> Vec<TileParts> {
+        let _reads = self.freeing.read().unwrap_or_else(|e| e.into_inner());
+        let mut early = self.early.lock().unwrap_or_else(|e| e.into_inner());
+        let mut found: BTreeMap<u64, u16> = BTreeMap::new();
+        let mut pages = Vec::new();
+        for &(from, to) in ranges {
+            for r in self.dir.live_in(from, to) {
+                if r.kind != RegionKind::Watched {
+                    continue;
+                }
+                // The region's tiles with a byte of the range, by index.
+                let (m0, tiles) = (r.mirror / TILE, r.len / TILE);
+                let first = (from.max(r.start) - r.start) / TILE;
+                let end = (to.min(r.end()) - r.start).div_ceil(TILE).min(tiles);
+                let mut t = first;
+                while t < end {
+                    if !self.dir.is_watched(m0 + t) {
+                        t += 1;
+                        continue;
+                    }
+                    let s = t;
+                    while t < end && self.dir.is_watched(m0 + t) {
+                        t += 1;
+                    }
+                    pages.clear();
+                    if os.write_watch((r.start + s * TILE) as usize, ((t - s) * TILE) as usize, &mut pages) {
+                        for &p in &pages {
+                            let p = p as u64;
+                            *found.entry(p / TILE * TILE).or_default() |= 1 << ((p % TILE) / PAGE);
+                        }
+                    }
+                }
+            }
+        }
+        for (&t, &m) in &found {
+            *early.unseen.entry(t).or_default() |= m;
+        }
+        found.into_iter().map(|(address, mask)| TileParts { address, mask }).collect()
+    }
+
+    /// The subscribers of a pre-round took `parts` (what
+    /// [`pre_watch`](Self::pre_watch) returned): each has looked at them, or
+    /// keeps what it did not get to for itself. The next harvest still takes
+    /// them as dirty, and names in `Plan::seen` those nothing dirtied again.
+    /// Not called when a subscriber failed: the parts then stay the harvest's
+    /// own finds.
+    pub fn early_seen(&self, parts: &[TileParts]) {
+        let mut early = self.early.lock().unwrap_or_else(|e| e.into_inner());
+        for p in parts {
+            let Some(unseen) = early.unseen.get_mut(&p.address) else { continue };
+            let moved = *unseen & p.mask;
+            *unseen &= !moved;
+            if *unseen == 0 {
+                early.unseen.remove(&p.address);
+            }
+            if moved != 0 {
+                *early.seen.entry(p.address).or_default() |= moved;
+            }
+        }
+    }
+
     /// One harvest into `ring` / `memory`. `room` is called when the ring is
     /// full: it waits for landings and says whether to try again (false: the
     /// rest of the harvest is put back for the next one).
@@ -942,6 +1050,16 @@ impl Spine {
                 }
             }
         }
+        // 1b. What pre-rounds found since the last harvest (their write
+        // watch is reset: this is all that says these pages were written).
+        // Parts no subscriber took are this harvest's own finds; parts they
+        // took are merged after step 3, which tells whether anything else
+        // names them. (Collected after this harvest's own write watch, under
+        // the lock a pre-round holds over its reset and its note.)
+        let early = std::mem::take(&mut *self.early.lock().unwrap_or_else(|e| e.into_inner()));
+        for (&t, &m) in &early.unseen {
+            *tiles.entry(t).or_default() |= m;
+        }
         // 2. View memory (guard, then read below).
         let views = {
             let mut p = self.physical();
@@ -976,6 +1094,19 @@ impl Spine {
                 for (k, n) in counts.forced_taken.iter_mut().enumerate() {
                     *n += u64::from(why & (1 << k) != 0);
                 }
+            }
+        }
+        // 3b. The parts the pre-rounds' subscribers took: dirty for this
+        // harvest like any other (their bytes go up, every subscriber gets
+        // them). Those nothing above names are told apart (`Plan::seen`): no
+        // write came to them after the pre-round's reset.
+        let mut seen: Vec<TileParts> = Vec::new();
+        for (&t, &m) in &early.seen {
+            let now = tiles.entry(t).or_default();
+            let only = m & !*now;
+            *now |= m;
+            if only != 0 && self.watched(t) {
+                seen.push(TileParts { address: t, mask: only });
             }
         }
         // 4. Read into the ring. Card-written tiles with no "last sent" yet
@@ -1284,6 +1415,7 @@ impl Spine {
         // handed out here alone (for the subscribers).
         plan.parts = tiles.iter().filter(|&(&t, &m)| m != 0 && self.watched(t)).map(|(&t, &m)| TileParts { address: t, mask: m }).collect();
         plan.runs = runs_of(plan.parts.iter().map(|p| p.address));
+        plan.seen = seen;
         plan
     }
 
@@ -1751,6 +1883,13 @@ pub(crate) mod tests {
         (s, FakeOs::default(), Mutex::new(Ring::new(32 * TILE)), vec![0; 32 * TILE as usize])
     }
 
+    /// A write-watched region of `tiles` tiles at `base` in `s`, every tile
+    /// bound (for tests outside this module; the region is the spine's first).
+    pub(crate) fn watched_and_bound(s: &Spine, base: u64, tiles: u64) {
+        s.dir.add(base, tiles * TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, tiles);
+    }
+
     /// Whether a plan sends nothing, by copy or by record.
     pub(crate) fn nothing(p: &Plan) -> bool {
         p.copies.is_empty() && p.scatter.is_empty()
@@ -2089,6 +2228,130 @@ pub(crate) mod tests {
         assert_eq!(s.tracked_tiles(), 0);
         // Outside every region: refused.
         assert!(s.track(0x900_0000, TILE).is_none());
+    }
+
+    /// A pre-round's dirty parts are the next harvest's too: their bytes go
+    /// up and every subscriber gets them, exactly as if no pre-round had
+    /// run; those nothing wrote again are named in `seen`.
+    #[test]
+    fn a_pre_rounds_parts_are_the_next_harvests_too() {
+        let (s, mut os, ring, mut mem) = setup();
+        let base = 0x100_0000u64;
+        s.dir.add(base, 4 * TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 3);
+        let heap = [(base + 8, base + 2 * TILE)];
+        os.write(base + 5000, &[1, 2, 3]);
+        os.write(base + TILE + 9 * PAGE, &[4]);
+        // Outside the pre-round's range (tile 2), and in an unbound tile (3).
+        os.write(base + 2 * TILE + 7, &[5]);
+        os.write(base + 3 * TILE, &[6]);
+        let found = s.pre_watch(&mut os, &heap);
+        assert_eq!(found, vec![TileParts { address: base, mask: 1 << 1 }, TileParts { address: base + TILE, mask: 1 << 9 }]);
+        assert!(os.watched.contains(&(base + 2 * TILE)), "the pre-round asks only for its ranges: tile 2 is not reset");
+        assert!(s.pre_watch(&mut os, &heap).is_empty(), "reset: a second pre-round finds nothing new");
+        s.early_seen(&found);
+        let plan = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        // The mirror gets the pre-round's pages and the harvest's own.
+        let mut sent: Vec<(u64, u64)> = plan.copies.iter().map(|c| (c.mirror, c.len)).collect();
+        sent.sort_unstable();
+        assert_eq!(sent, vec![(PAGE, PAGE), (TILE + 9 * PAGE, PAGE), (2 * TILE, PAGE)]);
+        let mut mirror = vec![0u8; 4 * TILE as usize];
+        apply(&mut mirror, &mem, &plan);
+        assert_eq!((&mirror[5000..5003], mirror[(TILE + 9 * PAGE) as usize], mirror[2 * TILE as usize + 7]), (&[1u8, 2, 3][..], 4, 5));
+        // Every subscriber gets them in the runs and the parts.
+        assert_eq!(plan.runs, vec![PageRun { address: base, tiles: 3 }]);
+        assert_eq!(
+            plan.parts,
+            vec![TileParts { address: base, mask: 1 << 1 }, TileParts { address: base + TILE, mask: 1 << 9 }, TileParts { address: base + 2 * TILE, mask: 1 }]
+        );
+        assert_eq!(plan.seen, found, "nothing wrote them after the pre-round's reset");
+        // Once: the next harvest has nothing.
+        let again = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert!(nothing(&again) && again.parts.is_empty() && again.seen.is_empty());
+    }
+
+    /// A page written again after a pre-round took it is the harvest's own
+    /// find (not `seen`); so is a part no subscriber took, a part of a tile
+    /// that is forced, and nothing of a pre-round is lost over two of them.
+    #[test]
+    fn a_part_written_again_after_a_pre_round_is_not_seen() {
+        let (s, mut os, ring, mut mem) = setup();
+        let base = 0x100_0000u64;
+        s.dir.add(base, 4 * TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 4);
+        let heap = [(base, base + 4 * TILE)];
+        os.write(base, &[1]);
+        os.write(base + 3 * PAGE, &[1]);
+        os.write(base + TILE, &[1]);
+        os.write(base + 2 * TILE, &[1]);
+        let first = s.pre_watch(&mut os, &heap);
+        assert_eq!(first.len(), 3);
+        s.early_seen(&first);
+        // Part 0 of tile 0 again, and a new part of it; tile 3 for the first time.
+        os.write(base + 1, &[2]);
+        os.write(base + 5 * PAGE, &[2]);
+        os.write(base + 3 * TILE, &[2]);
+        let second = s.pre_watch(&mut os, &heap);
+        assert_eq!(second, vec![TileParts { address: base, mask: 1 | 1 << 5 }, TileParts { address: base + 3 * TILE, mask: 1 }]);
+        // Its subscriber failed: `early_seen` is not called for the second.
+        // Tile 1's part is written once more, after both; tile 2 is forced.
+        os.write(base + TILE + 2, &[3]);
+        s.force(base + 2 * TILE, 1, Src::Other);
+        let plan = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        assert_eq!(
+            plan.parts,
+            vec![
+                TileParts { address: base, mask: 1 | 1 << 3 | 1 << 5 },
+                TileParts { address: base + TILE, mask: 1 },
+                TileParts { address: base + 2 * TILE, mask: u16::MAX },
+                TileParts { address: base + 3 * TILE, mask: 1 },
+            ]
+        );
+        // Seen: only part 3 of tile 0 (taken by the first pre-round's
+        // subscriber and not written since).
+        assert_eq!(plan.seen, vec![TileParts { address: base, mask: 1 << 3 }]);
+        let mut mirror = vec![0u8; 4 * TILE as usize];
+        apply(&mut mirror, &mem, &plan);
+        assert_eq!((mirror[0], mirror[1], mirror[3 * PAGE as usize], mirror[5 * PAGE as usize]), (1, 2, 1, 2));
+        assert_eq!((mirror[TILE as usize], mirror[TILE as usize + 2], mirror[2 * TILE as usize], mirror[3 * TILE as usize]), (1, 3, 1, 2));
+    }
+
+    /// A pre-round looks only at write-watched memory the harvest watches:
+    /// a range write watching cannot see is left to the harvest whole, as
+    /// before; a tracked tile (not bound) is found and handed out, never
+    /// copied; unwatched tiles and view memory are not asked for.
+    #[test]
+    fn a_pre_round_leaves_what_it_cannot_watch_to_the_harvest() {
+        let (s, mut os, ring, mut mem) = setup();
+        let base = 0x100_0000u64;
+        s.dir.add(base, 2 * TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 2);
+        os.unwatchable.push((base, base + 2 * TILE));
+        os.write(base + 9, &[1]);
+        assert!(s.pre_watch(&mut os, &[(base, base + 2 * TILE)]).is_empty());
+        let plan = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        assert_eq!((plan.whole_unwatched, plan.seen.len()), (2, 0), "whole at the harvest, as with no pre-round");
+        // A tracked tile, and one neither bound nor tracked.
+        let (s, mut os, ring, mut mem) = setup();
+        s.dir.add(base, 3 * TILE, RegionKind::Watched).unwrap();
+        let _tracked = s.track(base + TILE, TILE).unwrap();
+        let _ = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        os.write(base + TILE + 2 * PAGE, &[7]);
+        os.write(base + 2 * TILE, &[8]);
+        let found = s.pre_watch(&mut os, &[(base, base + 3 * TILE)]);
+        assert_eq!(found, vec![TileParts { address: base + TILE, mask: 1 << 2 }]);
+        assert!(os.watched.contains(&(base + 2 * TILE)), "a tile the harvest does not watch is not reset");
+        s.early_seen(&found);
+        let plan = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert!(nothing(&plan), "tracked, not bound: nothing is copied");
+        assert_eq!((plan.parts.clone(), plan.seen), (found.clone(), found));
+        // A pool region (view memory) is the guards': never asked for.
+        let (s, mut os, _, _) = setup();
+        s.dir.add(base, TILE, RegionKind::Pool).unwrap();
+        s.dir.bind_mark(0, 1);
+        os.write(base, &[1]);
+        assert!(s.pre_watch(&mut os, &[(base, base + TILE)]).is_empty());
+        assert!(os.watched.contains(&base));
     }
 
     #[test]

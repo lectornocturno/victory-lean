@@ -25,6 +25,9 @@ struct State {
     job: Option<Job>,
     generation: u64,
     active: usize,
+    /// The first panic of a helper's job in the set under way: raised again
+    /// by `run_on` once every job has ended (a helper never dies of it).
+    panic: Option<Box<dyn std::any::Any + Send>>,
 }
 
 /// Looks at the helpers before the caller sleeps on them at the end of a
@@ -51,7 +54,7 @@ pub(crate) fn pool() -> &'static Pool {
     static POOL: std::sync::OnceLock<&'static Pool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let p: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State { job: None, generation: 0, active: 0 }),
+            state: Mutex::new(State { job: None, generation: 0, active: 0, panic: None }),
             wake: Condvar::new(),
             idle: Condvar::new(),
             one: Mutex::new(()),
@@ -59,14 +62,19 @@ pub(crate) fn pool() -> &'static Pool {
             helpers: std::env::var("VICTORY_HEAP_SYNC_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(7).min(15),
             working: AtomicUsize::new(0),
         }));
-        for i in 0..p.helpers {
-            let _ = std::thread::Builder::new().name(format!("victory-heap-sync-{i}")).spawn(move || p.helper());
-        }
+        p.start();
         p
     })
 }
 
 impl Pool {
+    /// Starts the helper threads (once, by whoever made the pool).
+    fn start(&'static self) {
+        for i in 0..self.helpers {
+            let _ = std::thread::Builder::new().name(format!("victory-heap-sync-{i}")).spawn(move || self.helper());
+        }
+    }
+
     fn helper(&self) {
         let mut seen = 0;
         loop {
@@ -86,15 +94,28 @@ impl Pool {
             };
             // SAFETY: see `Job::f`.
             let f = unsafe { &*job.f };
+            // A panic in a job does not end the helper or the set: the other
+            // jobs are still taken, and the first panic is kept for the
+            // caller, who raises it again when the set is over (so a job
+            // that died on a helper is as loud as one that died on the
+            // caller: before, it was swallowed here and the sync looked done).
+            let mut panic = None;
             loop {
                 let i = job.next.fetch_add(1, Ordering::AcqRel);
                 if i >= job.n {
                     break;
                 }
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(i)));
+                if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(i))) {
+                    panic.get_or_insert(e);
+                }
             }
             self.working.fetch_sub(1, Ordering::AcqRel);
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = panic
+                && s.panic.is_none()
+            {
+                s.panic = Some(e);
+            }
             s.active -= 1;
             if s.active == 0 {
                 self.idle.notify_all();
@@ -162,8 +183,10 @@ impl Pool {
         while s.active > 0 {
             s = self.idle.wait(s).unwrap_or_else(|e| e.into_inner());
         }
+        // (Every helper has let go: a panic of one of their jobs is in.)
+        let helpers_panic = s.panic.take();
         drop(s);
-        if let Some(e) = panic {
+        if let Some(e) = panic.or(helpers_panic) {
             std::panic::resume_unwind(e);
         }
     }
@@ -176,7 +199,7 @@ mod tests {
     /// A pool of its own, with no helpers (the caller does every job).
     fn alone() -> Pool {
         Pool {
-            state: Mutex::new(State { job: None, generation: 0, active: 0 }),
+            state: Mutex::new(State { job: None, generation: 0, active: 0, panic: None }),
             wake: Condvar::new(),
             idle: Condvar::new(),
             one: Mutex::new(()),
@@ -184,6 +207,78 @@ mod tests {
             helpers: 0,
             working: AtomicUsize::new(0),
         }
+    }
+
+    /// A pool of its own with `helpers` helper threads (kept for the run).
+    fn with_helpers(helpers: usize) -> &'static Pool {
+        let p: &'static Pool = Box::leak(Box::new(Pool { helpers, ..alone() }));
+        p.start();
+        p
+    }
+
+    /// Review 1: a panic in a job a **helper** runs is the caller's too.
+    /// Every job still runs once, the caller returns only when no helper
+    /// holds the set, and the panic is raised again (before: swallowed, and
+    /// the round looked done). The next set runs as if nothing had been.
+    #[test]
+    fn a_job_that_panics_on_a_helper_is_raised_by_the_caller() {
+        let p = with_helpers(3);
+        let me = std::thread::current().id();
+        const N: usize = 64;
+        for _ in 0..20 {
+            let hits: Vec<AtomicUsize> = (0..N).map(|_| AtomicUsize::new(0)).collect();
+            let on_helper = AtomicUsize::new(0);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                p.run(N, &|i| {
+                    hits[i].fetch_add(1, Ordering::Relaxed);
+                    // (Long enough for the helpers to come and take jobs.)
+                    std::thread::sleep(std::time::Duration::from_micros(300));
+                    if std::thread::current().id() != me && on_helper.fetch_add(1, Ordering::Relaxed) == 0 {
+                        panic!("the first job a helper takes");
+                    }
+                });
+            }));
+            assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1), "every job ran once");
+            assert_eq!(p.state.lock().unwrap().active, 0, "no helper holds the set when the caller returns");
+            assert!(on_helper.load(Ordering::Relaxed) > 0, "the helpers took jobs");
+            assert!(r.is_err(), "the helper's panic is raised by the caller");
+            assert!(p.state.lock().unwrap().panic.is_none(), "taken: the next set starts clean");
+        }
+        // A set with no panic after it returns normally.
+        let n = AtomicUsize::new(0);
+        p.run(N, &|_| {
+            n.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(n.load(Ordering::Relaxed), N);
+    }
+
+    /// The caller's own job panics while helpers are inside long jobs: the
+    /// caller still waits for them (they hold what the jobs borrow) before
+    /// the panic goes on.
+    #[test]
+    fn a_callers_panic_waits_for_the_helpers_still_running() {
+        let p = with_helpers(3);
+        let me = std::thread::current().id();
+        const N: usize = 16;
+        let hits: Vec<AtomicUsize> = (0..N).map(|_| AtomicUsize::new(0)).collect();
+        let ended: Vec<AtomicUsize> = (0..N).map(|_| AtomicUsize::new(0)).collect();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            p.run(N, &|i| {
+                hits[i].fetch_add(1, Ordering::Relaxed);
+                if std::thread::current().id() == me {
+                    // (Lets the helpers get into their jobs first.)
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    ended[i].fetch_add(1, Ordering::Relaxed);
+                    panic!("the caller's job");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                ended[i].fetch_add(1, Ordering::Relaxed);
+            });
+        }));
+        assert!(r.is_err());
+        assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1), "every job ran once");
+        assert!(ended.iter().all(|h| h.load(Ordering::Relaxed) == 1), "and had ended when the caller's panic went on");
+        assert_eq!(p.state.lock().unwrap().active, 0);
     }
 
     /// A set told to run on one thread wakes nobody, whatever its size.

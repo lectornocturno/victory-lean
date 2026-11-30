@@ -35,7 +35,8 @@
 //! | `ScatterFallbacks` | total | the scatter pass was asked for and could not be made: copies are used (2.8b) |
 //! | `SyncDrainNs`, `ReadbackDrainNs` | info | card time from a sync / readback list's start to the end of its opening barrier: the earlier work draining, not ours (2.8b) |
 //! | `HeapSyncSlots`, `HeapSyncNs` | budget | the descriptor diff worker (2.6) |
-//! | `HeapGateNs` | budget | the harvest worker, from the start of the descriptor sync to its end: what a batch pays for it (2.8b) |
+//! | `HeapGateNs` | budget | the harvest worker, from the start of the descriptor sync to its end, plus what a harvest request waited behind a pre-round: what a batch pays for it (2.8b) |
+//! | `HeapPreNs`, `HeapPreRounds` | info | the harvest worker's pre-rounds between harvests (the descriptor sync's early look): their wall and their number. Off the batch path: what a request waited behind one is in `HeapGateNs` (2.8b) |
 //! | `TextureUploadBytes` | budget | texture uploads by dirty page (2.5) |
 //! | `TextureCardBytes` | gauge (total) | card bytes of host textures now (2.5) |
 //! | `PerDrawObjects` | invariant | any host object or descriptor made while translating a draw (2.5-2.8) |
@@ -70,6 +71,8 @@ pub enum Counter {
     /// Today the sync runs inside the harvest from start to end, so this is
     /// `HeapSyncNs` plus the little around it; it is the number that stays
     /// the batch's when the sync's round runs beside other harvest stages.
+    /// With pre-rounds: plus the time a harvest request stood behind one
+    /// (`memory::PreStop`).
     HeapGateNs,
     /// Texture bytes detiled and uploaded by the harvest's trigger (2.5).
     TextureUploadBytes,
@@ -108,6 +111,11 @@ pub enum Counter {
     /// The harvest worker's time in the spine's harvest and the recording
     /// of its sync list.
     HarvestNs,
+    /// The harvest worker's pre-rounds between harvests (`memory`'s
+    /// `pre_round`): their wall (the write-watch look and the descriptor
+    /// sync's early compare and make) and how many. Not what a batch pays.
+    HeapPreNs,
+    HeapPreRounds,
     /// The scatter pass was asked for and could not be made (copies are
     /// used instead).
     ScatterFallbacks,
@@ -170,6 +178,8 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::SyncDrainNs, "sync_drain_ms", Kind::Info, Unit::Ns),
     (Counter::ReadbackDrainNs, "readback_drain_ms", Kind::Info, Unit::Ns),
     (Counter::HarvestNs, "harvest_ms", Kind::Info, Unit::Ns),
+    (Counter::HeapPreNs, "heap_pre_ms", Kind::Info, Unit::Ns),
+    (Counter::HeapPreRounds, "heap_pre_rounds", Kind::Info, Unit::N),
     (Counter::ScatterFallbacks, "scatter_fallbacks", Kind::Total, Unit::N),
     (Counter::StuckWaits, "stuck_waits", Kind::Total, Unit::N),
     (Counter::TextureCardBytes, "texture_card_mb", Kind::Total, Unit::Mb),

@@ -7,7 +7,11 @@
 //! Tests: `api_views`, `byte_copies`, `constants`, `strides`, `speed` (the exit: 14 k byte-copied
 //! slots a frame synced in < 1 ms, off the submit thread); and, from session 2.8b, `shown` (a null
 //! is never left where a view belongs, and a null a slot already shows is not written again) and
-//! `house` (a frame shaped like the title's house scene, against the 1 ms line: it may fail).
+//! `house` (a frame shaped like the title's house scene, against the 1 ms line: it may fail); and,
+//! with the pre-rounds (the harvest worker's early descriptor rounds between harvests), `pre_rounds`
+//! (a record made early and written again, records written while pre-rounds run, a harvest asked
+//! for behind a pre-round, slots by API) and `house_pre` (the house frame with its records written
+//! over a few milliseconds before each of three submissions, as the title writes them).
 
 use std::time::{Duration, Instant};
 
@@ -53,7 +57,7 @@ pub fn run(gpu: &Gpu, o: &Options) -> Report {
         }
     };
     // (The two cases of session 2.8b come last: nothing they do can stand in front of the others.)
-    let tests: [(&str, fn(&Gpu, &Bed, &Options, &mut Report) -> R<()>); 8] = [
+    let tests: [(&str, fn(&Gpu, &Bed, &Options, &mut Report) -> R<()>); 10] = [
         ("watch", watch),
         ("api_views", api_views),
         ("byte_copies", byte_copies),
@@ -62,6 +66,9 @@ pub fn run(gpu: &Gpu, o: &Options) -> Report {
         ("speed", speed),
         ("shown", shown),
         ("house", house),
+        // (The pre-rounds' own cases: after every case that was there before.)
+        ("pre_rounds", pre_rounds),
+        ("house_pre", house_pre),
     ];
     for (name, f) in tests {
         if let Err(e) = f(gpu, &bed, o, &mut r) {
@@ -402,6 +409,7 @@ fn speed(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
         let mut made_bytes = 0;
         let mut made_api = 0;
         let mut split = [0u64; 5];
+        let pre0 = harness::pre();
         for _ in 0..frames {
             let before = harness::done();
             let mut wall = Duration::ZERO;
@@ -473,6 +481,7 @@ fn speed(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
             split[2] as f64 / 1e6 / f,
             split[3] as f64 / 1e6 / f
         ));
+        r.say(format!("speed:   {}", pre_said(&pre0, &harness::pre(), f)));
         if copies == 14_000 && api == [0; 3] {
             // (Slots must have been made: a sync that made nothing proves nothing.)
             let per_frame = made_bytes as f64 / f64::from(frames);
@@ -611,7 +620,72 @@ fn shown(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
 /// with a writer thread copying records into the heap while the syncs run. Honest: the speed
 /// check is against the exit's 1 ms a frame of what the batches pay, and may fail.
 fn house(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
+    house_frames(gpu, bed, r, false)
+}
+
+/// The house frame as the title writes it, with the pre-rounds on (whatever the environment says):
+/// the frame's records come in three submissions, each written over about 4 ms before its harvest
+/// (sixteen slices with a pause between), and the other 25 harvests of the frame carry nothing.
+/// The same checks as `house` on every slot; what the batches pay and what the pre-rounds took.
+fn house_pre(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
+    if harness::texture_views() {
+        r.say("house_pre: texture views are on: no pre-rounds run; the frame's numbers are the harvests' alone");
+    }
+    let _pre = PreRounds::on();
+    house_frames(gpu, bed, r, true)
+}
+
+/// Pre-rounds on for a case (at the environment's wait, or 1 ms if it turns them off), and as
+/// they were when it ends.
+struct PreRounds(u64);
+
+impl PreRounds {
+    fn on() -> PreRounds {
+        let was = harness::set_pre_us(1000);
+        if was != 0 {
+            harness::set_pre_us(was);
+        }
+        PreRounds(was)
+    }
+}
+
+impl Drop for PreRounds {
+    fn drop(&mut self) {
+        harness::set_pre_us(self.0);
+    }
+}
+
+/// What the pre-rounds did between two readings of `harness::pre`, per frame of `frames`.
+fn pre_said(a: &[u64; 11], b: &[u64; 11], frames: f64) -> String {
+    let d = |i: usize| (b[i] - a[i]) as f64 / frames;
+    format!(
+        "pre-rounds a frame {:.1} ({:.1} with nothing dirty, {:.1} with work), their wall {:.3} ms ({:.3} ms of it the empty ones: the idle worker's own cost), \
+         a harvest asked for behind one {:.2} times, waited {:.3} ms (counted in what the batches pay); slots made early {:.0}, records looked at early {:.0}, \
+         left to a later round {:.0}, slots by API put back {:.0}",
+        d(0),
+        d(1),
+        d(6),
+        d(2) / 1e6,
+        d(3) / 1e6,
+        d(4),
+        d(5) / 1e6,
+        d(7),
+        d(8),
+        d(9),
+        d(10)
+    )
+}
+
+/// [`house`] (`spread` false: every harvest of the frame carries its share, written at once) or
+/// [`house_pre`] (`spread`).
+fn house_frames(gpu: &Gpu, bed: &Bed, r: &mut Report, spread: bool) -> R<()> {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let name = if spread { "house_pre" } else { "house" };
+    // (`spread`) The harvests that carry the frame's records, the slices each one's records are
+    // written in and the pause between two slices.
+    const HEAVY: u32 = 3;
+    const SLICES: u32 = 16;
+    const PAUSE: Duration = Duration::from_micros(250);
     const PER_TILE: u64 = 65536 / STEP;
     // Table scratch: the frame's tiles come from this pool, so slots are used again frame after frame.
     const FIRST_TILE: u64 = 60;
@@ -669,6 +743,7 @@ fn house(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
     let mut writer_writes = 0u64;
     let (mut skipped, mut wakes) = (0u64, 0u64);
     let mut cache = [0u64; 5];
+    let pre0 = std::cell::Cell::new(harness::pre());
     let done: R<()> = std::thread::scope(|scope| {
         // The writer: a title thread that keeps copying records into its tiles while harvests run
         // (a few thousand a frame; its slots are checked with the rest at the end).
@@ -711,11 +786,33 @@ fn house(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
                         harness::cbv(at, any_constant(&mut rng), 256);
                     }
                 }
+                if frame == WARM {
+                    pre0.set(harness::pre());
+                }
                 let frame_tiles: Vec<u64> = (0..TILES).map(|_| rng.below(POOL_TILES)).collect();
                 let mut next_fresh = 0;
                 for h in 0..HARVESTS {
-                    let share = |n: u32| n / HARVESTS + u32::from(h < n % HARVESTS);
-                    let mine: Vec<u64> = frame_tiles.iter().copied().skip(h as usize).step_by(HARVESTS as usize).collect();
+                    // (`spread`: harvests 0, 9 and 18 carry a third of the frame each; the rest nothing.)
+                    let heavy = h % (HARVESTS / HEAVY) == 0 && h / (HARVESTS / HEAVY) < HEAVY;
+                    let (parts, k) = if spread { (HEAVY, h / (HARVESTS / HEAVY)) } else { (HARVESTS, h) };
+                    let share = |n: u32| if spread && !heavy { 0 } else { n / parts + u32::from(k < n % parts) };
+                    let mine: Vec<u64> = frame_tiles.iter().copied().skip(k as usize).step_by(parts as usize).collect();
+                    if spread && !heavy {
+                        wall += cycle(gpu, None, |_| Ok(()))?;
+                        continue;
+                    }
+                    // (`spread`) A pause after each slice of this harvest's records.
+                    let slice = ((share(SEEN) + share(TEXTURE) + share(fresh) + share(NONE) + share(API)) / SLICES).max(1);
+                    let mut written = 0u32;
+                    let mut pace = || {
+                        written += 1;
+                        if spread && written.is_multiple_of(slice) {
+                            let pause = Instant::now();
+                            while pause.elapsed() < PAUSE {
+                                std::hint::spin_loop();
+                            }
+                        }
+                    };
                     let place = |rng: &mut Rng| {
                         let tile = mine[rng.below(mine.len() as u64) as usize];
                         (tile, ((FIRST_TILE + tile) * PER_TILE + rng.below(PER_TILE)) as u32)
@@ -732,14 +829,17 @@ fn house(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
                     for _ in 0..share(SEEN) {
                         let from = st(rng.below(u64::from(SOURCES)) as u32);
                         view(&mut live, &mut rng, from);
+                        pace();
                     }
                     for _ in 0..share(TEXTURE) {
                         let from = st(SOURCES + rng.below(u64::from(TEXTURES)) as u32);
                         view(&mut live, &mut rng, from);
+                        pace();
                     }
                     for _ in 0..share(fresh) {
                         view(&mut live, &mut rng, st(SOURCES + TEXTURES + next_fresh));
                         next_fresh += 1;
+                        pace();
                     }
                     // No view: data over a slot that showed a view (table scratch cleared or reused for data).
                     for _ in 0..share(NONE) {
@@ -748,6 +848,7 @@ fn house(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
                         let d = if l.is_empty() { anywhere } else { l.swap_remove(rng.below(l.len() as u64) as usize) };
                         // SAFETY: a slot of the heap.
                         unsafe { std::ptr::write_bytes(slot(bed, d) as *mut u8, 0x5a, STEP as usize) };
+                        pace();
                     }
                     for k in 0..share(API) {
                         let (_, d) = place(&mut rng);
@@ -756,6 +857,7 @@ fn house(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
                             1 => data_view(bed, d, any_offset(&mut rng)),
                             _ => harness::copy(slot(bed, d), st(rng.below(u64::from(SOURCES)) as u32), 1),
                         }
+                        pace();
                     }
                     wall += cycle(gpu, None, |_| Ok(()))?;
                 }
@@ -782,6 +884,7 @@ fn house(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
         run
     });
     done?;
+    let pre1 = harness::pre();
     // The writer has stopped: what it and the last frame wrote is brought in by one more harvest
     // (two: an API write of the last harvest's own window is the next one's).
     cycle(gpu, None, |_| Ok(()))?;
@@ -790,16 +893,21 @@ fn house(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
     let copies = SEEN + NONE + TEXTURE + fresh;
     let made = sums[2] as f64 / f;
     let (gate, sync, wall) = (median(&mut gate_ms), median(&mut sync_ms), median(&mut wall_ms));
+    let how = if spread {
+        format!("{HARVESTS} harvests a frame of which {HEAVY} carry the records, each written over {SLICES} slices with {} us between", PAUSE.as_micros())
+    } else {
+        format!("{HARVESTS} harvests a frame")
+    };
     r.say(format!(
-        "house: {copies} byte-copied records a frame ({SEEN} seen before, {NONE} no view, {TEXTURE} textures{}, {BUFFERS} + {CONSTANTS} first sights) + {API} by API, \
-         {TILES} tiles, {HARVESTS} harvests a frame, a writer thread beside ({:.0} records a frame): what the batches pay (gate) {gate:.3} ms a frame \
+        "{name}: {copies} byte-copied records a frame ({SEEN} seen before, {NONE} no view, {TEXTURE} textures{}, {BUFFERS} + {CONSTANTS} first sights) + {API} by API, \
+         {TILES} tiles, {how}, a writer thread beside ({:.0} records a frame): what the batches pay (gate) {gate:.3} ms a frame \
          (median of {FRAMES}; max {:.3}), the syncs' own wall {sync:.3} ms, harvests' wall {wall:.2} ms",
         if textures { " (views off)" } else { " (texture views ON: buffer views stand in)" },
         writer_writes as f64 / f,
         gate_ms.iter().copied().fold(0.0, f64::max),
     ));
     r.say(format!(
-        "house:   per frame: syncs {:.0}, slots made from bytes {made:.0} (of {:.0} looked at) and {:.0} by API, null writes left out {:.0}, dirty heap ranges {:.0}, \
+        "{name}:   per frame: syncs {:.0}, slots made from bytes {made:.0} (of {:.0} looked at) and {:.0} by API, null writes left out {:.0}, dirty heap ranges {:.0}, \
          pool wakes {:.1}; thread time: comparing {:.3} ms, making {:.3} ms; key cache: view hits {:.0}, views put {:.0}, null hits {:.0}, texture-null hits {:.0}, nulls put {:.0}",
         sums[0] as f64 / f,
         sums[3] as f64 / f,
@@ -817,8 +925,9 @@ fn house(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
     ));
     // (The load must have been there: a frame that made far fewer slots proves nothing. Writes that
     // land on one slot twice in a harvest, and data over data, make one slot or none.)
+    r.say(format!("{name}:   {}", pre_said(&pre0.get(), &pre1, f)));
     r.check(
-        "house: exit, a house-shaped frame: the batches pay < 1 ms a frame for the descriptor sync",
+        &format!("{name}: exit, a house-shaped frame: the batches pay < 1 ms a frame for the descriptor sync"),
         gate < 1.0 && made > 0.75 * f64::from(copies),
         format!("gate {gate:.3} ms, syncs' own wall {sync:.3} ms, {made:.0} slots made from bytes a frame (of {copies} records written)"),
     );
@@ -837,7 +946,11 @@ fn house(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
             first.get_or_insert(index);
         }
     }
-    r.check("house: every slot of the tiles written (the writer thread's too) was made from the record it holds", wrong == 0, format!("{wrong} of {checked} (first {first:?})"));
+    r.check(
+        &format!("{name}: every slot of the tiles written (the writer thread's too) was made from the record it holds"),
+        wrong == 0,
+        format!("{wrong} of {checked} (first {first:?})"),
+    );
     // And what the slots show: sources copied as bytes (from the key cache by now) read their data.
     const PROBES: u32 = 32;
     let mut tables = Vec::new();
@@ -860,6 +973,195 @@ fn house(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
     }
     let got = read_tables(gpu, bed, &tables.iter().map(|&(t, _)| t).collect::<Vec<_>>())?;
     let bad = (0..PROBES as usize).filter(|&k| compare(&got[k], &wants[k]).0 != 0).count();
-    r.check("house: records copied from the key cache read their source's data", bad == 0, format!("{bad} of {PROBES} wrong"));
+    r.check(&format!("{name}: records copied from the key cache read their source's data"), bad == 0, format!("{bad} of {PROBES} wrong"));
+    Ok(())
+}
+
+/// Waits until `done()` (at most `limit`): whether it came.
+fn until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while !done() {
+        if start.elapsed() > limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    true
+}
+
+/// The pre-rounds on the real stack (the harvest worker's own, at their real pace): what a
+/// pre-round makes is in place before any harvest; a record written again after it is made again
+/// by the harvest; records written **while** pre-rounds run end made from what they hold; a
+/// harvest asked for behind a pre-round is not kept waiting long and misses nothing; slots written
+/// by API are taken by a pre-round or by the harvest. Every check on what a slot holds is made
+/// after a harvest, whatever the pre-rounds' timing was.
+fn pre_rounds(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    const PER_TILE: u64 = 65536 / STEP;
+    // Tiles 430 to 461 of the heap's 488 (written before by the speed and house cases, and synced:
+    // every slot here is checked against the record it holds, whoever wrote it).
+    const TILE0: u64 = 430;
+    const SOURCES: u32 = 64;
+    if harness::texture_views() {
+        r.say("pre_rounds: texture views are on: no pre-rounds run (they are the harvest's alone then); the case is left out");
+        return Ok(());
+    }
+    let _pre = PreRounds::on();
+    let stage = staging(SOURCES)?;
+    let st = |i: u32| stage + u64::from(i) * STEP;
+    let at = |k: u32| u64::from(k) * 1024;
+    for k in 0..SOURCES {
+        harness::placed_buffer(st(k), false, bed.data as u64, DATA as u64, raw_srv(at(k) / 4, N));
+    }
+    let base = (TILE0 * PER_TILE) as u32;
+    let key = |index: u32| {
+        // SAFETY: a slot of the heap.
+        record::key_of(unsafe { (slot(bed, index) as *const [u32; 3]).read_unaligned() })
+    };
+    let made = |index: u32| harness::made(bed.heap, index) == Some(key(index));
+    // (A harvest, so that the worker is awake to the pre-rounds' wait and the tiles are quiet.)
+    cycle(gpu, None, |_| Ok(()))?;
+    let pre0 = harness::pre();
+
+    // 1. A record written: a pre-round makes it, with no harvest asked for.
+    let (s, t) = (base + 10, base + 20);
+    // (Each is read alone: output block 0.)
+    out_view(bed, s + 1, 0);
+    out_view(bed, t + 1, 0);
+    cycle(gpu, None, |_| Ok(()))?;
+    let syncs = harness::done()[0];
+    copy_record(bed, st(3), s);
+    let early = until(Duration::from_millis(500), || made(s));
+    r.check(
+        "pre_rounds: a record written is made by a pre-round, before any harvest is asked for",
+        early && harness::done()[0] == syncs,
+        format!("made early {early}, harvests' syncs meanwhile {}, pre-rounds with work {}", harness::done()[0] - syncs, harness::pre()[6] - pre0[6]),
+    );
+    // Written again before the harvest (a pre-round may or may not come between): the harvest's
+    // batch reads the new record's data.
+    copy_record(bed, st(4), s);
+    let got = read_tables(gpu, bed, &[s])?;
+    let (bad, what) = compare(&got[0], &data_at(at(4), N));
+    r.check("pre_rounds: written again after a pre-round made it: the harvest's batch reads the new record", bad == 0 && made(s), what);
+    // And once more with no time for a pre-round between the write and the harvest.
+    copy_record(bed, st(5), s);
+    until(Duration::from_millis(500), || made(s));
+    copy_record(bed, st(6), s);
+    let got = read_tables(gpu, bed, &[s])?;
+    let (bad, what) = compare(&got[0], &data_at(at(6), N));
+    r.check("pre_rounds: made early, written again at once, harvested: the batch reads the last record", bad == 0 && made(s), what);
+
+    // 2. Records written while pre-rounds run: a writer thread rewrites a block of slots over
+    // and over (several pre-rounds come and go meanwhile, with no harvest), stops, and the
+    // harvest that follows leaves every slot made from the record it holds. Many times.
+    const BLOCK: u32 = 3 * PER_TILE as u32;
+    const BURSTS: u32 = 40;
+    let block = base + PER_TILE as u32;
+    let (mut wrong, mut wrong_read, mut rewrites) = (0u64, 0u32, 0u64);
+    let mut during = 0u64;
+    for burst in 0..BURSTS {
+        let stop = AtomicBool::new(false);
+        let writes = AtomicU64::new(0);
+        let before = harness::pre()[6];
+        let last = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut rng = Rng::new(0x9e_0000 + u64::from(burst));
+                let mut last = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    // (A run of slots in a row, then one anywhere: both shapes of the title's writes.)
+                    let first = rng.below(u64::from(BLOCK) - 64) as u32;
+                    for i in 0..48 {
+                        copy_record(bed, st(rng.below(u64::from(SOURCES)) as u32), block + first + i);
+                    }
+                    last = rng.below(u64::from(SOURCES)) as u32;
+                    // (The probed slot: rewritten in every pass, so some pre-round reads it mid-flight.)
+                    copy_record(bed, st(last), t);
+                    writes.fetch_add(49, Ordering::Relaxed);
+                }
+                last
+            });
+            // (Long enough for several pre-rounds at 1 ms.)
+            std::thread::sleep(Duration::from_millis(6));
+            stop.store(true, Ordering::Relaxed);
+            writer.join().unwrap_or(0)
+        });
+        during += harness::pre()[6] - before;
+        rewrites += writes.load(Ordering::Relaxed);
+        // The harvest after the writer's last write: its batch reads the probed slot's last record.
+        let got = read_tables(gpu, bed, &[t])?;
+        wrong_read += u32::from(compare(&got[0], &data_at(at(last), N)).0 != 0);
+        wrong += (0..BLOCK).filter(|&i| !made(block + i)).count() as u64 + u64::from(!made(t));
+    }
+    r.check(
+        "pre_rounds: records rewritten while pre-rounds run: after the harvest every slot is made from the record it holds",
+        wrong == 0 && during > 0,
+        format!("{wrong} wrong of {} slots over {BURSTS} bursts ({rewrites} records written, {during} pre-rounds with work meanwhile)", u64::from(BLOCK + 1) * u64::from(BURSTS)),
+    );
+    r.check("pre_rounds: and the batch reads the last record written to the probed slot", wrong_read == 0, format!("{wrong_read} of {BURSTS} wrong"));
+
+    // 3. A harvest asked for while a pre-round has work: a large block is written at once, a
+    // pre-round begins on it, and the harvest is asked for a moment later. Nothing is missed.
+    const BIG: u32 = 24 * PER_TILE as u32;
+    let big = base + 8 * PER_TILE as u32;
+    let mut rng = Rng::new(0x9e_b160);
+    let (mut wrong, mut longest, mut ended_before) = (0u64, Duration::ZERO, 0u32);
+    let behind0 = harness::pre();
+    const ROUNDS: u32 = 30;
+    for round in 0..ROUNDS {
+        let pre = harness::pre()[6];
+        for i in 0..BIG {
+            copy_record(bed, st(rng.below(u64::from(SOURCES)) as u32), big + i);
+        }
+        // (A different moment each time, from at once to 1.5 ms after the last write: the worker's
+        // pre-round begins within a millisecond of its last work, so some of these harvests are
+        // asked for while it runs. `pre`: how many had begun and ended before.)
+        let spin = Instant::now();
+        while spin.elapsed() < Duration::from_micros(u64::from(round) * 50) {
+            std::hint::spin_loop();
+        }
+        ended_before += u32::from(harness::pre()[6] != pre);
+        longest = longest.max(cycle(gpu, None, |_| Ok(()))?);
+        wrong += (0..BIG).filter(|&i| !made(big + i)).count() as u64;
+    }
+    let behind1 = harness::pre();
+    r.check(
+        "pre_rounds: a harvest asked for while a pre-round works: every slot is made from its record after it",
+        wrong == 0,
+        format!(
+            "{wrong} wrong of {} slots; a harvest came behind a pre-round {} times of {ROUNDS} ({ended_before} times a pre-round with work had ended before) \
+             and waited {:.3} ms in all (longest harvest {:.3} ms); records left to the harvest {}",
+            u64::from(BIG) * u64::from(ROUNDS),
+            behind1[4] - behind0[4],
+            (behind1[5] - behind0[5]) as f64 / 1e6,
+            longest.as_secs_f64() * 1e3,
+            behind1[9] - behind0[9]
+        ),
+    );
+
+    // 4. Slots written by API: made by a pre-round with no harvest, and by API again right before
+    // the harvest (the API's last write is what the batch reads).
+    let (a, b) = (base + 30, base + 40);
+    out_view(bed, a + 1, 0);
+    out_view(bed, b + 1, 1);
+    cycle(gpu, None, |_| Ok(()))?;
+    let by_api = harness::done()[1];
+    data_view(bed, a, at(7));
+    harness::copy(slot(bed, b), st(8), 1);
+    let early = until(Duration::from_millis(500), || made(a) && made(b));
+    // (Counted "by API" unless a pre-round read the record between its write and its mark: then
+    // the byte compare made it.)
+    r.check("pre_rounds: slots written by API are made by a pre-round", early, format!("made early {early}, slots made by API meanwhile {}", harness::done()[1] - by_api));
+    data_view(bed, a, at(9));
+    harness::copy(slot(bed, b), st(10), 1);
+    let got = read_tables(gpu, bed, &[a, b])?;
+    let bad = u32::from(compare(&got[0], &data_at(at(9), N)).0 != 0) + u32::from(compare(&got[1], &data_at(at(10), N)).0 != 0);
+    r.check("pre_rounds: written by API again before the harvest: the batch reads the last views", bad == 0 && made(a) && made(b), format!("{bad} of 2 wrong"));
+    // A record copied as bytes and the same slot written by API, with pre-rounds between or not: the API's.
+    copy_record(bed, st(11), a);
+    data_view(bed, a, at(12));
+    let got = read_tables(gpu, bed, &[a])?;
+    let (bad, what) = compare(&got[0], &data_at(at(12), N));
+    r.check("pre_rounds: copied and then written by API: the API's view", bad == 0, what);
+    r.say(format!("pre_rounds: over the case: {}", pre_said(&pre0, &harness::pre(), 1.0)));
     Ok(())
 }
