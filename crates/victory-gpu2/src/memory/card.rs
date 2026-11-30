@@ -204,6 +204,20 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
         match made {
             Ok(pass) => {
                 let (slots, cap) = (pass.slots(), pass.cap_max());
+                // Its card memory, said where the card's memory is said
+                // (the mirror's room, the ring): committed now, whole, for
+                // the life of the process, beside what the mirror binds.
+                let [r, tables, out] = pass.card_bytes();
+                tracing::warn!(
+                    target: "memory",
+                    "memory: card memory of the compare, beside the mirror: reference R {} MiB ({slots} slots; VICTORY_REF_MB) + slot tables {} MiB + out buffer {} MiB (cap {cap} blocks; VICTORY_COMPARE_CAP_BLOCKS) = {} MiB, committed now | the mirror may bind {} MiB (its room, which does not count these, nor the upload ring's {} MiB when that is in card memory)",
+                    r >> 20,
+                    tables >> 20,
+                    out >> 20,
+                    (r + tables + out) >> 20,
+                    c.room >> 20,
+                    RING_BYTES >> 20,
+                );
                 tracing::info!(shader = compare::Pass::variants()[pass.variant()], "mirror: the compare's shader (VICTORY_COMPARE_SHADER)");
                 if let Err(second) = c.compare.set(pass) {
                     // (Never dropped: the queue may still hold the list that set its tables.)
@@ -522,6 +536,12 @@ impl Card {
     /// Whether the card-side compare runs.
     pub(crate) fn compares(&self) -> bool {
         self.compare.get().is_some()
+    }
+
+    /// Card memory the compare holds beside the mirror (its reference, slot
+    /// tables and out buffer), in bytes; 0 with the compare off.
+    pub fn compare_card_bytes(&self) -> u64 {
+        self.compare.get().map_or(0, |p| p.card_bytes().iter().sum())
     }
 
     /// The pass whose window views dispatches use.

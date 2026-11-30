@@ -397,6 +397,9 @@ pub(crate) struct Spine {
     caps: Mutex<compare::Caps>,
     /// Compare sets made so far: the turn of the next one's dispatch order.
     compare_turn: std::sync::atomic::AtomicU64,
+    /// Whole sends that found the compare's reference full
+    /// ([`compare_no_room`](Self::compare_no_room)).
+    ref_full: std::sync::atomic::AtomicU64,
     /// The tiles the last harvest that compared looked at, and that
     /// harvest's epoch (count only: [`compared_tiles`](Self::compared_tiles)).
     compared: Mutex<(u64, std::collections::HashSet<u64>)>,
@@ -443,6 +446,7 @@ impl Spine {
             refs: Mutex::new(None),
             caps: Mutex::new(compare::Caps::new(compare::CAP_MAX)),
             compare_turn: std::sync::atomic::AtomicU64::new(0),
+            ref_full: std::sync::atomic::AtomicU64::new(0),
             compared: Mutex::new((0, std::collections::HashSet::new())),
             scatter_bufs: Mutex::new(ScatterBufs::default()),
             landed_after: std::sync::atomic::AtomicU64::new(0),
@@ -479,6 +483,28 @@ impl Spine {
     /// Slots of `R` handed out, and how many it has (the log line).
     pub fn compare_slots(&self) -> Option<(u32, u32)> {
         self.refs.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| (s.used(), s.count()))
+    }
+
+    /// Whole sends of card tiles that found `R` full so far (each such tile
+    /// has no slot and is read back whole; it asks again at its next whole
+    /// send).
+    pub fn compare_no_room(&self) -> u64 {
+        self.ref_full.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A card tile's whole send found `R` full (`count` slots, all taken).
+    /// Counted, and said loudly the first time: from here on every new card
+    /// tile is read back whole, range by range, which is the cost the
+    /// compare is there to remove (`rb_noref_bytes` counts the bytes; the
+    /// `memory:` line shows the slots every 300 harvests).
+    fn ref_full(&self, count: u32) {
+        if self.ref_full.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            tracing::error!(
+                slots = count,
+                mib = u64::from(count) * TILE >> 20,
+                "mirror: THE COMPARE'S REFERENCE IS FULL: every slot is taken (slots are never given back), so card tiles first sent from now on have none and are READ BACK WHOLE at every harvest that names them (rb_noref_bytes counts it; VICTORY_REF_MB sets the size, at most 1024)"
+            );
+        }
     }
 
     /// Harvest `epoch` compares `set` (its list is recorded): the tiles it
@@ -1647,7 +1673,13 @@ impl Spine {
                         // room), filled by a second copy of the same bytes;
                         // the table says the slot, or "no slot".
                         let slot = match self.refs.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                            Some(slots) => ct.place.whole_send(slots, epoch),
+                            Some(slots) => {
+                                let slot = ct.place.whole_send(slots, epoch);
+                                if slot.is_none() {
+                                    self.ref_full(slots.count());
+                                }
+                                slot
+                            }
                             None => None,
                         };
                         memory.bytes(entry, 4).copy_from_slice(&slot.unwrap_or(compare::NO_SLOT).to_le_bytes());
@@ -3155,6 +3187,7 @@ pub(crate) mod tests {
         card.apply(&mem, &p);
         assert_eq!(s.compare_slots(), Some((1, 1)));
         assert_eq!(card.tables[&1], compare::NO_SLOT, "the tile that found no room says so in its table");
+        assert_eq!(s.compare_no_room(), 1, "and the full reference is counted (and said, once)");
         // The same harvest: nothing is ready yet.
         let (mut whole, mut pieces, mut compared) = (Vec::new(), Vec::new(), Vec::new());
         s.compare_split(1, 0x100_0000 + 100, 2 * TILE, &mut whole, &mut pieces, &mut compared);

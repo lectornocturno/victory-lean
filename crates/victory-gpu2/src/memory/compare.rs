@@ -863,6 +863,13 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             self.cap_max
         }
 
+        /// Card memory the pass holds beside the mirror, in bytes: `R`, the
+        /// slot tables, the out buffer (all three committed in the default
+        /// heap for the life of the process).
+        pub fn card_bytes(&self) -> [u64; 3] {
+            [u64::from(self.slots) * TILE, u64::from(self.windows) * TABLE_BYTES, out_bytes(self.cap_max).next_multiple_of(TILE)]
+        }
+
         /// `R` (slot `s` at byte `s * 64 KiB`): the destination of the sync
         /// lists' second copies.
         pub fn reference(&self) -> &ID3D12Resource {

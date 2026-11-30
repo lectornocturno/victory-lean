@@ -325,12 +325,14 @@ pub(super) fn read_back(
         let set = s.compare_set(&pieces, compared.clone());
         let (bytes, out) = (set.bytes(), compare::out_bytes(set.cap));
         let tiles = s.compared_tiles(epoch, &set);
+        // (One dispatch a mirror window with entries: the find passes.)
+        let passes = set.dispatches.iter().filter(|d| d.count != 0).count() as u64;
         match stage.set_entry(set) {
             Some(i) => {
                 taken.entries.push(i);
                 entries.push(i);
                 of.push(compared);
-                counted = Some((i, bytes, tiles));
+                counted = Some((i, bytes, tiles, passes));
                 instr::add(N::RbEntries, 1);
                 instr::add(N::RbEntryBytes, out);
             }
@@ -355,8 +357,12 @@ pub(super) fn read_back(
                 for &(a, len) in &ranges {
                     s.in_flight(a, len, true);
                 }
-                if let Some((_, bytes, (tiles, again))) = counted.filter(|c| c.0 == i) {
-                    // (Counted for a compare whose list goes.)
+                if let Some((_, bytes, (tiles, again), passes)) = counted.filter(|c| c.0 == i) {
+                    // (Counted for a compare whose list goes.) The compare's
+                    // dispatches are find passes: the invariant counter must
+                    // not read 0 while they run (mandate item 1; the PM
+                    // approved this pass, and the budget line says so).
+                    crate::budget::add(crate::budget::Counter::FindPasses, passes);
                     crate::budget::add(crate::budget::Counter::CompareBytes, bytes);
                     crate::budget::add(crate::budget::Counter::CompareTiles, tiles);
                     crate::budget::add(crate::budget::Counter::CompareTilesAgain, again);
@@ -637,7 +643,10 @@ mod tests {
             stage.release(i);
         }
         // The next harvest: one set for all three ranges.
+        let passes = crate::budget::total(crate::budget::Counter::FindPasses);
         assert_eq!(read_back(s2, 2, &ranges, &mut stage, &mut out, &mut taken), Step::default());
+        // (At least: other tests compare too. Both tiles lie in one window: one dispatch.)
+        assert!(crate::budget::total(crate::budget::Counter::FindPasses) > passes, "a compare's dispatches are counted as find passes");
         assert_eq!((out.len(), stage.sets.len(), stage.lists), (1, 1, 2));
         assert_eq!(out[0].1, HarvestEpoch(1));
         let set = &stage.sets[&out[0].0.0];

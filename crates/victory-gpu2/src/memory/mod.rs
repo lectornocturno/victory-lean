@@ -1588,9 +1588,12 @@ fn stats(plan: &harvest::Plan) {
             (p.guards, p.faults, p.many)
         };
         let card_tiles = s.card_tiles();
+        // (The compare's card memory beside the mirror's, and how full its
+        // reference is: slots taken of all, and whole sends that found none.)
+        let (ref_used, ref_slots) = s.compare_slots().unwrap_or((0, 0));
         tracing::info!(
             target: "memory",
-            "memory: harvests 300 tiles {} diffed {} copies {} | whole: unwatched {} views {} forced {} all_parts {} | card tiles {} | bound_mb {:.1} | orphaned_mb {:.1} refused {} | guards {} faults {} many {} | readback_mb {:.1} readback_stored_mb {:.1} | card diffed: forced {} views {} watched {} first {} ring_full {} | cursor_mb {:.1}",
+            "memory: harvests 300 tiles {} diffed {} copies {} | whole: unwatched {} views {} forced {} all_parts {} | card tiles {} | bound_mb {:.1} | orphaned_mb {:.1} refused {} | guards {} faults {} many {} | readback_mb {:.1} readback_stored_mb {:.1} | card diffed: forced {} views {} watched {} first {} ring_full {} | cursor_mb {:.1} | compare: card_mb {:.1} ref_slots {}/{} ref_no_room {}",
             SUM[0].swap(0, Relaxed),
             SUM[1].swap(0, Relaxed),
             SUM[2].swap(0, Relaxed),
@@ -1613,6 +1616,10 @@ fn stats(plan: &harvest::Plan) {
             MORE[3].swap(0, Relaxed),
             MORE[4].swap(0, Relaxed),
             s.dir.cursor() as f64 / 1e6,
+            card::card().map_or(0, |c| c.compare_card_bytes()) as f64 / 1e6,
+            ref_used,
+            ref_slots,
+            s.compare_no_room(),
         );
     }
 }

@@ -8,8 +8,8 @@
 //! ```text
 //! new core budget: t 12 s, frames 30 (+30) | per frame: submit_ms 0.00 title_wait_ms 0.00 card_ms 0.00
 //!   page_copy_mb 0.0 page_copy_ms 0.00 heap_sync_slots 0 heap_sync_ms 0.00 heap_gate_ms 0.00 texture_upload_mb 0.0 | invariants
-//!   (since start): per_draw_objects 0 deferred_steps 0 submit_other_ms 0.00 find_passes 0 copyback_bytes 0
-//!   sync_points 0 | missing_calls 0 pace_wait_ms 0.00 stuck_waits 0 texture_card_mb 0.0
+//!   (since start): per_draw_objects 0 deferred_steps 0 submit_other_ms 0.00 find_passes 0 (the approved compare)
+//!   copyback_bytes 0 sync_points 0 | missing_calls 0 pace_wait_ms 0.00 stuck_waits 0 texture_card_mb 0.0
 //! ```
 //!
 //! (one line in the log; wrapped here). Budgets are per frame over the last
@@ -17,6 +17,15 @@
 //! frame pacing counts them (`frame::current`), or the total itself when
 //! none was); invariants are totals since the start
 //! and must read 0 at every session's exit.
+//!
+//! **One exception, said on the line itself:** `find_passes` counts the
+//! dispatches of the card-side compare (`memory::compare`, one a 1 GiB
+//! mirror window a harvest), the one find pass there is. The PM approved it
+//! on 2026-11-30 (2.8b step 7: a narrow compare on card-written tiles,
+//! inside the card budget). The counter is fed so that it never reads 0
+//! while a find pass runs, and the line says what it counts
+//! (`find_passes N (the approved compare)`). It reads 0 with
+//! `VICTORY_COMPARE` off, and no other pass may feed it.
 //!
 //! Who counts what (the session that owns the code adds to its counters;
 //! a counter nobody feeds yet reads 0, which is what the invariants want
@@ -26,7 +35,7 @@
 //! |---|---|---|
 //! | `SubmitNs` | budget | the submit thread, around order, gates, stitch, send (2.3) |
 //! | `TitleWaitNs` | budget | title waits on fences and memory values *beyond card completion* (2.3) |
-//! | `CardNs` | budget | timestamps around our own card work: the sync lists' copies and scatter pass, the readback lists' copies (2.8b; stitch and passes when they come) |
+//! | `CardNs` | budget | timestamps around our own card work: the sync lists' copies and scatter pass, the readback lists' compare and copies (2.8b; stitch and passes when they come) |
 //! | `PageCopyBytes`, `PageCopyNs` | budget | the dirty harvest and sync list (2.4); the time is from after the list's opening barrier (2.8b) |
 //! | `ReadbackStoredBytes` | budget | bytes the readback landings really stored into title memory (2.8b) |
 //! | `ReadbackCardNs` | budget | timestamps around the readback lists' copies (2.8b) |
@@ -45,7 +54,7 @@
 //! | `PerDrawObjects` | invariant | any host object or descriptor made while translating a draw (2.5-2.8) |
 //! | `DeferredSteps` | invariant | a CPU step moved from a draw to submission (2.8) |
 //! | `SubmitOtherNs` | invariant | submit-thread time that is not order, gates, stitch or send (2.3) |
-//! | `FindPasses` | invariant | card passes that only find changes, hash or compare (none may exist) |
+//! | `FindPasses` | invariant | card passes that only find changes, hash or compare: the card-side compare's dispatches (`narrow::read_back`, for a compare whose list goes), the one such pass, approved by the PM (2.8b step 7); none other may exist, and it reads 0 with `VICTORY_COMPARE` off |
 //! | `CopybackBytes` | invariant | shader writes copied back outside the readback list (2.4) |
 //! | `SyncPoints` | invariant | waits on the card inside a frame that we added (2.3) |
 //!
@@ -122,6 +131,10 @@ pub enum Counter {
     PerDrawObjects,
     DeferredSteps,
     SubmitOtherNs,
+    /// Card passes that only find changes: the card-side compare's
+    /// dispatches, the one find pass, approved by the PM (2.8b step 7). Fed
+    /// so that it does not read 0 while the pass runs; 0 with the compare
+    /// off. The line says what it counts ([`FIND_PASSES_ARE`]).
     FindPasses,
     CopybackBytes,
     SyncPoints,
@@ -275,6 +288,10 @@ pub fn total(counter: Counter) -> u64 {
     TOTALS[counter as usize].load(Relaxed)
 }
 
+/// What follows `find_passes N` on the line: what the invariant counts when
+/// it is not 0 (the one find pass there is, which the PM approved).
+const FIND_PASSES_ARE: &str = " (the approved compare)";
+
 /// What the line shows for one interval, given the totals now and at the
 /// interval's start, the frames in it and the seconds since the start.
 fn line(
@@ -307,6 +324,9 @@ fn line(
     for &(c, name, kind, unit) in &SHOWN {
         if kind == Kind::Invariant {
             shown(&mut s, name, unit, now[c as usize] as f64);
+            if c == Counter::FindPasses {
+                s.push_str(FIND_PASSES_ARE);
+            }
         }
     }
     let _ = write!(s, " | missing_calls {missing}");
@@ -414,5 +434,17 @@ mod tests {
         assert!(l.contains("submit_ms 3.00"), "{l}");
         assert!(l.contains("sync_points 5"), "{l}");
         assert!(l.contains("frames 60 (+10)"), "{l}");
+    }
+
+    /// The find-pass invariant says on the line what it counts: the
+    /// compare the PM approved (a total since the start, like the others).
+    #[test]
+    fn find_passes_says_what_it_counts() {
+        let mut now = [0; COUNT];
+        let before = [0; COUNT];
+        assert!(line(&now, &before, 0, 0, 0, 0, None).contains(" find_passes 0 (the approved compare) copyback_bytes 0"));
+        now[Counter::FindPasses as usize] = 81;
+        let l = line(&now, &before, 60, 3, 2, 0, None);
+        assert!(l.contains(" find_passes 81 (the approved compare) copyback_bytes 0"), "{l}");
     }
 }
