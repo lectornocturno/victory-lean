@@ -135,13 +135,14 @@ pub fn run(gpu: &Gpu, _o: &Options) -> Report {
             return r;
         }
     };
-    let tests: [(&str, fn(&Gpu, &mut Bed, &mut Report) -> R<()>); 7] = [
+    let tests: [(&str, fn(&Gpu, &mut Bed, &mut Report) -> R<()>); 8] = [
         ("exact", exact),
         ("scatter_records", scatter_records),
         ("no_slot", no_slot),
         ("edges", edges),
         ("overflow", overflow),
         ("rate", rate),
+        ("variants", variants),
         ("last audit", last_audit),
     ];
     for (name, f) in tests {
@@ -920,6 +921,118 @@ fn rate(gpu: &Gpu, bed: &mut Bed, r: &mut Report) -> R<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// The shader's variants side by side (step 3): each is judged exact on a case with edges and an
+/// overflow, then timed on 256 MB and 700 MB with 1 % of the blocks changed (every timed compare
+/// judged exact too, and a second one that must find nothing). The pass is left on the variant it
+/// started with.
+fn variants(gpu: &Gpu, bed: &mut Bed, r: &mut Report) -> R<()> {
+    const REPS: usize = 3;
+    let names = compare::Pass::variants();
+    let started_with = bed.pass.variant();
+    let mut rng = Rng::new(0x7A71);
+    for (v, name) in names.iter().enumerate() {
+        r.say(format!("info variants: {name}{}", if v == started_with { " (the pass's own)" } else { "" }));
+    }
+    // Exact, each variant: the edge regions with ranges inside blocks, a window's last tile and
+    // the next one's first, and a cap below the changes.
+    let mut made = Vec::new();
+    for v in 0..names.len() {
+        match bed.pass.set_variant(v) {
+            Ok(()) => made.push(v),
+            Err(e) => {
+                r.check(&format!("variants: variant {v} is made"), false, e);
+                continue;
+            }
+        }
+        let mut writes = Vec::new();
+        let mut pieces = Vec::new();
+        for &e in &EDGE {
+            writes.extend(random_writes(bed, &[e], EDGE_TILES - 1, 700, &mut rng));
+            for at in [0, TILE - 1, 8 * TILE - 1, 8 * TILE] {
+                let old = bed.regions[e].m[at];
+                if !writes.iter().any(|w| w.region == e && w.at / BLOCK == at / BLOCK) {
+                    writes.push(Write { region: e, at, bytes: vec![old ^ 0x77] });
+                }
+            }
+            pieces.extend(bed.whole(e, 0..5));
+            pieces.push(bed.piece(e, 5, 300, 1000));
+            pieces.push(bed.piece(e, 5, 40_000, 40_001));
+            pieces.extend(bed.whole(e, 6..EDGE_TILES));
+        }
+        card_writes(gpu, bed, &writes)?;
+        let (mut ok, mut rounds, mut total) = (true, 0, 0u32);
+        loop {
+            let o = compare_and_judge(gpu, bed, r, &format!("variants, variant {v}, compare {}", rounds + 1), &pieces, 512)?;
+            ok &= o.ok;
+            total += o.taken;
+            rounds += 1;
+            if o.count <= 512 || rounds >= 8 {
+                break;
+            }
+        }
+        // What the partial entries of tile 5 left out, and then nothing.
+        let rest: Vec<Piece> = EDGE.iter().flat_map(|&e| bed.whole(e, 0..EDGE_TILES)).collect();
+        let o = compare_and_judge(gpu, bed, r, &format!("variants, variant {v}, the rest"), &rest, 4096)?;
+        let again = compare_and_judge(gpu, bed, r, &format!("variants, variant {v}, again"), &rest, 4096)?;
+        let audited = audit(gpu, bed, r, &format!("variants, variant {v}"), &EDGE, true)?;
+        r.check(
+            &format!("variants: variant {v} is exact (edges, ranges inside blocks, a cap below the changes; then nothing left; mirror and R as the model)"),
+            ok && o.ok && again.ok && again.count == 0 && audited && total + o.taken == writes.len() as u32 && rounds >= 2,
+            format!("{} changed blocks: {total} in {rounds} compares of cap 512, {} in the rest", writes.len(), o.taken),
+        );
+    }
+    // Timed.
+    for (tiles, mb) in [(572usize, 256u32), (BIG_TILES, 700)] {
+        let pieces: Vec<Piece> = BIG.iter().flat_map(|&i| bed.whole(i, 0..tiles)).collect();
+        let blocks = pieces.len() * (TILE / BLOCK);
+        let bytes = (blocks * BLOCK) as f64;
+        let changed = blocks / 100;
+        let cap = ((2 * changed) as u32).clamp(compare::CAP_MIN, PROOF_CAP);
+        let mut best = (f64::MAX, 0);
+        let mut row = Vec::new();
+        for &v in &made {
+            bed.pass.set_variant(v)?;
+            let (mut closed, mut whole, mut idle) = (Vec::new(), Vec::new(), Vec::new());
+            let mut ok = true;
+            for rep in 0..REPS {
+                let writes = random_writes(bed, &BIG, tiles, changed, &mut rng);
+                card_writes(gpu, bed, &writes)?;
+                let label = format!("variants {mb} MB variant {v} rep {}", rep + 1);
+                let o = compare_and_judge(gpu, bed, r, &label, &pieces, cap)?;
+                ok &= o.ok && o.count == changed as u32;
+                closed.push(o.ms[1]);
+                whole.push(o.ms[2]);
+                let o = compare_and_judge(gpu, bed, r, &format!("{label}, again"), &pieces, cap)?;
+                ok &= o.ok && o.count == 0;
+                idle.push(o.ms[1]);
+            }
+            let lists = [list(&closed), list(&whole), list(&idle)];
+            let (c, w, i) = (median(&mut closed), median(&mut whole), median(&mut idle));
+            r.check(&format!("variants: {mb} MB / 1 %: variant {v} exact in every compare"), ok, format!("{REPS} rounds"));
+            r.say(format!(
+                "info variants: {mb} MB / 1 % ({changed} blocks), variant {v}: compare ms [{}] median {c:.3} = {:.1} GB/s of mirror; with the copy to staging [{}] median {w:.3}; nothing changed [{}] median {i:.3}",
+                lists[0],
+                bytes / 1e9 / (c / 1000.0).max(1e-9),
+                lists[1],
+                lists[2],
+            ));
+            row.push(format!("{v}: {c:.3}"));
+            if c < best.0 {
+                best = (c, v);
+            }
+        }
+        r.say(format!(
+            "info variants: {mb} MB / 1 %, compare ms by variant: {} | fastest: variant {} ({:.3} ms; the {BAR_MS} ms line is for 700 MB) = {}",
+            row.join(", "),
+            best.1,
+            best.0,
+            names[best.1]
+        ));
+    }
+    bed.pass.set_variant(started_with)?;
     Ok(())
 }
 

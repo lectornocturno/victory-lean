@@ -192,6 +192,7 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
         match made {
             Ok(pass) => {
                 let (slots, cap) = (pass.slots(), pass.cap_max());
+                tracing::info!(shader = compare::Pass::variants()[pass.variant()], "mirror: the compare's shader (VICTORY_COMPARE_SHADER)");
                 let _ = c.compare.set(pass);
                 super::spine().set_compare(u64::from(slots) * TILE, cap);
                 tracing::warn!(slots, mib = u64::from(slots) * TILE >> 20, cap, "mirror: VICTORY_COMPARE: card results are found by a compare on the card (a reference of the card tiles; only changed blocks are read back)");
