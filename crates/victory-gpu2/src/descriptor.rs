@@ -44,7 +44,7 @@ mod make;
 pub mod plan;
 mod pool;
 pub mod record;
-mod round;
+pub(crate) mod round;
 #[cfg(windows)]
 mod sync;
 #[cfg(windows)]
@@ -315,6 +315,8 @@ fn line() {
         api_slot_writes: u64,
         pool_wakes: u64,
         regions_epoch: u64,
+        unmirrored_hits: u64,
+        locatable_epoch: u64,
     }
     static LAST: Mutex<Option<(std::time::Instant, [u64; 9], [u64; 10], [u64; 4], u64, More)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -333,6 +335,8 @@ fn line() {
         api_slot_writes: heap::WRITTEN.load(Relaxed),
         pool_wakes: pool::WAKES.load(Relaxed),
         regions_epoch: crate::memory::REGIONS_EPOCH.load(Relaxed),
+        unmirrored_hits: host::UNMIRRORED_HITS.load(Relaxed),
+        locatable_epoch: crate::memory::locatable_epoch(),
     };
     let frame = crate::frame::current();
     let Some((_, d0, k0, c0, f0, m0)) = last.replace((now, done, kinds, cache, frame, more)) else {
@@ -364,7 +368,7 @@ fn line() {
          none_wrong_kind {:.0} null_already {:.0} | thread ms a frame: compare_ms {:.3} make_ms {:.3}; compare_ns_a_record {:.1}; ns a make: \
          hit_ns {:.0} none_ns {:.0} constants_ns {:.0} buffers_ns {:.0} textures_ns {:.0} samplers_ns {:.0} refused_ns {:.0} | \
          view_calls {:.0} api_slot_writes {:.0} | pool_wakes_a_sync {:.2} | sync_wall_p50_us {:.1} sync_wall_p90_us {:.1} (last second, {} syncs) | \
-         regions_epoch_moves {} ({:.2} a frame) | heaps: {}",
+         regions_epoch_moves {} ({:.2} a frame) locatable_epoch_moves {} unmirrored_hits {:.0} | heaps: {}",
         d(sync::SYNCS),
         d(sync::BY_API),
         d(sync::BY_BYTES),
@@ -411,6 +415,8 @@ fn line() {
         wall_n,
         more.regions_epoch - m0.regions_epoch,
         (more.regions_epoch - m0.regions_epoch) as f64 / frames,
+        more.locatable_epoch - m0.locatable_epoch,
+        (more.unmirrored_hits - m0.unmirrored_hits) as f64 / frames,
         heaps.join("; "),
     );
 }

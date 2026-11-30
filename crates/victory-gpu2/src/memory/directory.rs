@@ -79,6 +79,14 @@ pub(crate) struct Directory {
     tracked: Box<[AtomicU64]>,
     /// The mirror's size in bytes.
     capacity: u64,
+    /// Moves whenever an address that [`Directory::locate`] refused may now
+    /// be located: after tiles are marked bound, after a removed region is
+    /// taken back (its tiles are still bound), and when the card side comes
+    /// up ([`Directory::locatable_moved`]). Always bumped **after** the
+    /// change is visible to `locate`: whoever reads the epoch, then fails to
+    /// locate, and later sees the same epoch, knows nothing became
+    /// locatable in between.
+    locatable: AtomicU64,
     pub change: Mutex<Changes>,
 }
 
@@ -118,12 +126,24 @@ impl Directory {
             bound: (0..tiles.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             tracked: (0..tiles.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             capacity,
+            locatable: AtomicU64::new(0),
             change: Mutex::new(Changes::default()),
         }
     }
 
     pub fn capacity(&self) -> u64 {
         self.capacity
+    }
+
+    /// The locatable epoch (see the field).
+    pub fn locatable(&self) -> u64 {
+        self.locatable.load(Ordering::Acquire)
+    }
+
+    /// Something may have become locatable by a change outside the directory
+    /// (the card side was made: views of the mirror can exist now).
+    pub fn locatable_moved(&self) {
+        self.locatable.fetch_add(1, Ordering::AcqRel);
     }
 
     fn slot(&self, tile: u64) -> Option<&AtomicU32> {
@@ -203,7 +223,9 @@ impl Directory {
         if !over.is_empty() {
             return Err(AddError::Overlaps);
         }
+        let mut back = false;
         let id = if let Some(id) = c.dormant.remove(&(start, len)).filter(|&id| self.region(id).is_some_and(|r| r.kind == kind)) {
+            back = true;
             id
         } else {
             if c.regions as usize >= MAX_REGIONS || c.cursor + len > self.capacity {
@@ -230,6 +252,12 @@ impl Directory {
             }
         }
         c.live.insert(start, id);
+        if back {
+            // Taken back with whatever tiles it had bound: addresses in it
+            // may be located again, with no bind call anywhere. After the
+            // tiles answer (the stores above).
+            self.locatable_moved();
+        }
         Ok(id)
     }
 
@@ -315,6 +343,9 @@ impl Directory {
                 w.fetch_or(1 << (t % 64), Ordering::AcqRel);
             }
         }
+        // After the marks (a bump before them could be read, the locate
+        // still fail, and the epoch never move again).
+        self.locatable_moved();
     }
 
     /// Whether mirror tile `mirror_tile` is tracked ([`Directory::set_tracked`]).
@@ -401,6 +432,104 @@ mod tests {
         assert_ne!(c, a);
         assert_eq!(d.mirror_of(0x40_0000), Some(2 * TILE));
         assert_eq!(d.losses().0, 2 * TILE, "the old range is orphaned");
+    }
+
+    /// The locatable epoch moves whenever a refused `locate` may now succeed,
+    /// and only after it can: at a bind mark, and when a removed region is
+    /// taken back with its bound tiles (no bind call is made then).
+    #[test]
+    fn the_locatable_epoch_moves_when_an_address_becomes_locatable() {
+        let d = Directory::new(G);
+        let e0 = d.locatable();
+        d.add(0x40_0000, 2 * TILE, RegionKind::Watched).unwrap();
+        assert_eq!(d.locate(0x40_0000, 64), None);
+        assert_eq!(d.locatable(), e0, "a new region has no bound tile: nothing became locatable");
+        d.bind_mark(0, 1);
+        let e1 = d.locatable();
+        assert_ne!(e1, e0, "bound");
+        assert!(d.locate(0x40_0000, 64).is_some());
+        // The region leaves: nothing becomes locatable.
+        d.remove(0x40_0000, 2 * TILE);
+        assert_eq!(d.locate(0x40_0000, 64), None);
+        assert_eq!(d.locatable(), e1);
+        // It comes back with its bound tile, without any bind.
+        d.add(0x40_0000, 2 * TILE, RegionKind::Watched).unwrap();
+        assert!(d.locate(0x40_0000, 64).is_some());
+        assert_ne!(d.locatable(), e1, "taken back");
+        // The same live region asked for again: no change.
+        let e2 = d.locatable();
+        d.add(0x40_0000, 2 * TILE, RegionKind::Watched).unwrap();
+        assert_eq!(d.locatable(), e2);
+        // The card side coming up is told from outside.
+        d.locatable_moved();
+        assert_ne!(d.locatable(), e2);
+    }
+
+    /// The descriptor sync's retry rule against the epoch: slots made
+    /// unmirrored are retried once after each bind mark, region taken back or
+    /// card init, and not at all while nothing becomes locatable (the mirror
+    /// room full: every sync used to retry all of them).
+    #[test]
+    fn unmirrored_slots_are_retried_only_when_something_became_locatable() {
+        use crate::descriptor::round::retry_unmirrored;
+        let d = Directory::new(G);
+        d.add(0x40_0000, 2 * TILE, RegionKind::Watched).unwrap();
+        // The heap's first sync: never retried yet.
+        let mut retried_at = u64::MAX;
+        let mut retries = 0;
+        let mut sync = |d: &Directory| {
+            let now = d.locatable();
+            if retry_unmirrored(retried_at, now) {
+                retried_at = now;
+                retries += 1;
+            }
+            retries
+        };
+        assert_eq!(sync(&d), 1);
+        // The room is full: no bind succeeds, and no sync retries.
+        for _ in 0..1000 {
+            assert_eq!(sync(&d), 1);
+        }
+        // A bind: one retry, at the next sync.
+        d.bind_mark(0, 1);
+        assert_eq!(sync(&d), 2);
+        assert_eq!(sync(&d), 2);
+        // The region leaves and comes back (no bind call anywhere): one retry.
+        d.remove(0x40_0000, 2 * TILE);
+        assert_eq!(sync(&d), 2);
+        d.add(0x40_0000, 2 * TILE, RegionKind::Watched).unwrap();
+        assert_eq!(sync(&d), 3);
+        // The card side comes up.
+        d.locatable_moved();
+        assert_eq!(sync(&d), 4);
+        assert_eq!(sync(&d), 4);
+    }
+
+    /// A reader that sees the epoch move finds the tiles bound: the bump
+    /// comes after the marks, never before.
+    #[test]
+    fn the_locatable_epoch_never_moves_before_the_tiles_answer() {
+        let d = std::sync::Arc::new(Directory::new(64 * G));
+        const N: u64 = 2000;
+        for i in 0..N {
+            d.add(0x100_0000_0000 + i * TILE, TILE, RegionKind::Watched).unwrap();
+        }
+        let r = d.clone();
+        let reader = std::thread::spawn(move || {
+            let mut seen = 0;
+            while seen < N {
+                let e = r.locatable();
+                // Every bind mark up to epoch `e` is visible.
+                for i in seen..e.min(N) {
+                    assert!(r.locate(0x100_0000_0000 + i * TILE, 16).is_some(), "epoch {e} moved before tile {i} answered");
+                }
+                seen = e.min(N);
+            }
+        });
+        for i in 0..N {
+            d.bind_mark(i, 1);
+        }
+        reader.join().unwrap();
     }
 
     #[test]

@@ -92,14 +92,26 @@ pub(crate) fn sync(runs: &[PageRun]) {
     let retexture = RETEXTURE.swap(false, Ordering::AcqRel);
     let ready = take_ready();
     let retry_mirror = crate::memory::card::card().is_some();
+    // Read before this sync makes anything: slots found unmirrored are
+    // retried only when something became locatable since their last retry
+    // (not at every sync: with the mirror room full that was every
+    // unmirrored slot, every sync).
+    let locatable = crate::memory::locatable_epoch();
     super::heap::sweep_retired();
     super::host::sweep_retired();
     for heap in visible_heaps() {
         // Nothing to do for this heap: no API writes, no dirty tile of it,
         // nothing waiting (the common case: a sync runs at every harvest).
         let ready_slots = if ready.is_empty() { Vec::new() } else { heap.host.get().and_then(|h| h.as_ref()).map_or_else(Vec::new, |h| h.take_waiting(&ready)) };
+        // The unmirrored slots to retry: those of before this sync (what it
+        // finds unmirrored itself was looked up after the epoch was read).
+        let unmirrored = match heap.host.get().and_then(|h| h.as_ref()) {
+            Some(h) if retry_mirror && h.unmirrored.len() > 0 && h.retry_unmirrored(locatable) => h.unmirrored.all(),
+            _ => Vec::new(),
+        };
         let waiting = !ready_slots.is_empty()
-            || heap.host.get().and_then(|h| h.as_ref()).is_some_and(|h| (retry_mirror && h.unmirrored.len() > 0) || (retexture && h.textures.len() > 0));
+            || !unmirrored.is_empty()
+            || heap.host.get().and_then(|h| h.as_ref()).is_some_and(|h| retexture && h.textures.len() > 0);
         if heap.asked.len() == 0 && !waiting && heap.host.get().is_some() && !runs.iter().any(|r| r.address < heap.end() && r.address + u64::from(r.tiles) * TILE > heap.start) {
             continue;
         }
@@ -117,9 +129,7 @@ pub(crate) fn sync(runs: &[PageRun]) {
         let made_api = make_all(device, &heap, host, &asked, false, raw_constants);
         // 3. Slots that could not be made before and now may be.
         let mut again = ready_slots;
-        if retry_mirror && host.unmirrored.len() > 0 {
-            again.extend(host.unmirrored.all());
-        }
+        again.extend(unmirrored);
         if retexture && host.textures.len() > 0 {
             again.extend(host.textures.all());
         }

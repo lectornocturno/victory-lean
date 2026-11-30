@@ -277,6 +277,30 @@ pub(crate) fn null_sampler(device: &ID3D12Device, at: Cpu) {
     sampler(device, &desc, at);
 }
 
+/// The null descriptor of `kind` (what [`make`] and the heap write for a
+/// plan that is no view: `round::null_kind`).
+pub(super) fn null_of(device: &ID3D12Device, kind: super::round::NullKind, at: Cpu) {
+    use super::round::NullKind;
+    match kind {
+        NullKind::Sampler => null_sampler(device, at),
+        NullKind::Cbv => null_cbv(device, at),
+        NullKind::BufferSrv => null_buffer(device, at),
+        NullKind::BufferUav => null_uav(device, true, 0, at),
+        NullKind::TextureUav(dimension) => null_uav(device, false, u32::from(dimension), at),
+        NullKind::TextureSrv(dimension) => null_texture(device, u32::from(dimension), at),
+    }
+}
+
+// The unordered view dimensions `null_uav` tells apart are the numbers
+// `round::UAV_DIMENSIONS` folds by.
+const _: () = assert!(
+    D3D12_UAV_DIMENSION_TEXTURE1D.0 == 2
+        && D3D12_UAV_DIMENSION_TEXTURE1DARRAY.0 == 3
+        && D3D12_UAV_DIMENSION_TEXTURE2D.0 == 4
+        && D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 == 5
+        && D3D12_UAV_DIMENSION_TEXTURE3D.0 == 8
+);
+
 // ---- The cache ----
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

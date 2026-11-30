@@ -709,6 +709,14 @@ pub fn region_rest(address: u64) -> Option<u64> {
     Some(r.end() - address)
 }
 
+/// Moves whenever title memory that [`locate`] refused may now be located:
+/// after a bind is marked, after a freed region is taken back with its bound
+/// tiles, and when the card side is made (`directory::Directory::locatable`).
+/// The descriptor sync retries its unmirrored slots only when it moved.
+pub(crate) fn locatable_epoch() -> u64 {
+    spine().dir.locatable()
+}
+
 /// What the region holding `address` is, in words (the descriptor line: how
 /// the dirtiness of a descriptor heap's memory is found).
 pub(crate) fn region_kind_name(address: u64) -> &'static str {

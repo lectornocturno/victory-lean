@@ -91,6 +91,11 @@ pub(crate) struct HostHeap {
     /// slots showing a texture (or waiting for one): made again when the
     /// mirror or 2.5 can make them ([`HostHeap::retry`], `retexture`).
     pub unmirrored: Slots,
+    /// The locatable epoch (`memory::locatable_epoch`) the unmirrored slots
+    /// were last retried at: they are retried only when it has moved.
+    retried_at: AtomicU64,
+    /// Record keys found unmirrored, until something becomes locatable.
+    unmirrored_keys: round::UnmirroredKeys,
     /// Slots null for want of a host texture (refused, past the room).
     pub textures: Slots,
     /// Slots written null because their texture was let go: made again when
@@ -180,6 +185,8 @@ impl HostHeap {
             strides,
             kept: (0..KEPT).map(|_| Mutex::new(Default::default())).collect(),
             unmirrored: Slots::new(count as usize),
+            retried_at: AtomicU64::new(u64::MAX),
+            unmirrored_keys: round::UnmirroredKeys::new(),
             textures: Slots::new(count as usize),
             evicted: Slots::new(count as usize),
             upload_wait: Mutex::new(Default::default()),
@@ -241,6 +248,14 @@ impl HostHeap {
         self.made.get(index as usize).map_or(0, |k| k.load(Ordering::Acquire))
     }
 
+    /// Whether the unmirrored slots are to be retried by a sync that read
+    /// locatable epoch `now` at its start (before it made anything): only
+    /// when something became locatable since they were last retried. Notes
+    /// `now` as retried.
+    pub fn retry_unmirrored(&self, now: u64) -> bool {
+        round::retry_unmirrored(self.retried_at.swap(now, Ordering::AcqRel), now)
+    }
+
     /// The card address of the strides table (view heaps).
     pub fn strides_gpu(&self) -> Option<u64> {
         self.strides.as_ref().map(|s| s.1)
@@ -293,6 +308,33 @@ impl HostHeap {
             MAKE_NS[HIT].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return true;
         }
+        // Read before the mirror is looked up: a record found unmirrored is
+        // known as such only until this moves.
+        let locatable = crate::memory::locatable_epoch();
+        // (As above for constant records while T2's raw form is on: the null's
+        // kind follows the form.)
+        let keyed = key != 0 && !(raw_constants && key >> 62 == 1);
+        // A record found unmirrored before, and nothing became locatable
+        // since: its null again, without the plan and the look-up.
+        if keyed && let Some((kind, stride)) = self.unmirrored_keys.get(key, locatable) {
+            make::null_of(device, kind, self.cpu(index));
+            self.unmirrored.put(index);
+            self.textures.remove(index);
+            self.evicted.remove(index);
+            self.keep(index, None, (false, 0));
+            if !self.sampler {
+                self.write_stride(index, stride);
+            }
+            let shows = round::shown(kind, stride);
+            if self.show(index, shows) == shows {
+                NONE[NULL_ALREADY].fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(k) = self.made.get(index as usize) {
+                k.store(key, Ordering::Release);
+            }
+            UNMIRRORED_HITS.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         // (The resource object stays held while the slot is made.)
         let held = record::view_held(key);
         // A sampler heap holds samplers only; a view heap no samplers.
@@ -318,6 +360,7 @@ impl HostHeap {
             make::make(device, &plan, view.as_ref(), self.cpu(index))
         };
         let null = round::null_kind(&plan, matches!(made, Made::View(_)), self.sampler);
+        let unmirrored = matches!(made, Made::Unmirrored);
         let waiting = matches!(made, Made::Texture);
         let kept = match made {
             Made::View(kept) => {
@@ -363,6 +406,9 @@ impl HostHeap {
         let shows = null.map_or(round::UNKNOWN, |kind| round::shown(kind, stride));
         if self.show(index, shows) == shows && shows != round::UNKNOWN {
             NONE[NULL_ALREADY].fetch_add(1, Ordering::Relaxed);
+        }
+        if unmirrored && keyed && let Some(kind) = null {
+            self.unmirrored_keys.put(key, locatable, kind, stride);
         }
         if cacheable && key != 0 && let Some(fast) = &self.fast {
             fast.put(key, stride, |to| {
@@ -566,6 +612,10 @@ pub(crate) const NONE_KEY0: usize = 0;
 pub(crate) const NONE_STALE: usize = 1;
 pub(crate) const NONE_WRONG_KIND: usize = 2;
 pub(crate) const NULL_ALREADY: usize = 3;
+
+/// Slots made null from a record key known to be unmirrored (no plan, no
+/// mirror look-up), since the start.
+pub(crate) static UNMIRRORED_HITS: AtomicU64 = AtomicU64::new(0);
 
 /// The [`KINDS`] slots: nothing, constants, constants off 256 (CBV form),
 /// buffers, raw off 16, structured off stride, textures, samplers, refused.
