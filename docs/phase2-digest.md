@@ -1483,3 +1483,6 @@ fetches 145 / 186 a run. Card frame on a capture-C replay: not part of this chec
 
 **To the PM:** (1) the alias decision of section 25 (it is most of the card-work overrun); (2) whether to name what paces
 the frame before Wave C, since the frame is the goal and the line's counters do not see it.
+
+**PM decision (2026-11-30):** find what paces the frame first: session **2.8f** added to the plan ahead of Wave C. The
+alias decision waits behind it (the card is mostly idle, so its overrun does not cost frame time at the house today).
