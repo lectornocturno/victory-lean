@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 use super::desc::{self, state};
-use super::host::{HostTexture, copy_location_buffer, copy_texture, device, filled_in, let_go_idle};
+use super::host::{HostTexture, copy_location_buffer, copy_texture, device, filled_in, flush_pending, log_line, sweep};
 use crate::budget::{self, Counter};
 use crate::memory::harvest::Ring;
 use crate::memory::{CardWork, DirtySubscriber, HarvestEpoch, PageRun, TILE};
@@ -155,7 +155,9 @@ struct Copy {
 
 impl DirtySubscriber for super::UploadTrigger {
     fn dirty(&self, epoch: HarvestEpoch, runs: &[PageRun], into: &mut CardWork) {
-        let_go_idle(false);
+        sweep(false);
+        flush_pending();
+        log_line();
         if crate::memory::card::card().is_none() || runs.is_empty() {
             return;
         }

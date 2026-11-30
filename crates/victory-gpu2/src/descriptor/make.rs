@@ -68,10 +68,10 @@ pub(crate) fn make(device: &ID3D12Device, plan: &Plan, view: Option<&View>, at: 
             sampler(device, &crate::sampler::console(&words), at);
             Made::View(None)
         }
-        // shortcut: texture views are off by default (PM, 2026-11-30): made,
-        // each would make and hold its texture's host copy (house: 7.5 GB of
-        // textures against 3.6 GB, digest section 19). `VICTORY_TEXTURE_VIEWS=1`
-        // turns them on until the texture-view policy is decided.
+        // Texture views are off by default (PM, 2026-11-30):
+        // `VICTORY_TEXTURE_VIEWS=1` turns them on. Made, a slot keeps no
+        // host texture; the budget policy (`texture::policy`) lets idle ones
+        // go and nulls their slots until asked for again.
         Plan::Texture { unordered, dimension } => {
             if super::texture::views_on()
                 && let Some(v) = view
@@ -211,7 +211,7 @@ pub(crate) fn null_view(device: &ID3D12Device, at: Cpu) {
 
 /// A texture view that reads zeros with the title's view dimension (2D if
 /// it names none; old core `null_like`).
-fn null_texture(device: &ID3D12Device, dimension: u32, at: Cpu) {
+pub(super) fn null_texture(device: &ID3D12Device, dimension: u32, at: Cpu) {
     let dimension = if (2..=10).contains(&dimension) { dimension } else { 4 };
     let mut w = [0u32; 10];
     w[1] = dimension;
@@ -229,7 +229,7 @@ fn null_texture(device: &ID3D12Device, dimension: u32, at: Cpu) {
 }
 
 /// A null unordered view: of a buffer, or a texture of the title's dimension.
-fn null_uav(device: &ID3D12Device, buffer: bool, dimension: u32, at: Cpu) {
+pub(super) fn null_uav(device: &ID3D12Device, buffer: bool, dimension: u32, at: Cpu) {
     let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: DXGI_FORMAT_R32_UINT,
         ViewDimension: if buffer { D3D12_UAV_DIMENSION_BUFFER } else { D3D12_UAV_DIMENSION_TEXTURE2D },

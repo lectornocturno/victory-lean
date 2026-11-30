@@ -28,12 +28,20 @@
 //!   Outside lists a host texture rests in [`HostTexture::state`]: a filled
 //!   texture in shader-resource state after its first upload, a written one in
 //!   the state the title created it in.
-//! - **Room.** Host texture bytes are counted (budget line `texture_card_mb`)
-//!   against a room ([`room`]). A filled texture nothing holds (no resource
-//!   object, slot, list or present: only this registry) and that nothing asked
-//!   for in [`IDLE`] is let go: it can be made again from title memory. Past
-//!   the room a filled texture is refused (its views stay empty); a written one
-//!   is made all the same (counted, said).
+//! - **Budget and room.** Host texture bytes (those the card writes too) are
+//!   counted (budget line `texture_card_mb`) against a budget ([`budget`],
+//!   `VICTORY_TEXTURE_BUDGET_MB`) and a room ([`room`], the hard ceiling).
+//!   Descriptor slots hold no host texture, only its serial and a weak
+//!   reference, so a filled texture nothing else holds (no resource object,
+//!   list or present: only this registry) can go: idle ones go after
+//!   [`idle`], and over the budget the least recently asked for go first
+//!   ([`policy`], pure). Its slots are written null (on the harvest worker,
+//!   never the title's or the submit thread) and the host copy is held until
+//!   the batches sent meanwhile have landed. A view asked for again makes it
+//!   again. Textures the card writes are never evicted by the policy. Past the
+//!   room a filled texture is refused (its views stay empty until
+//!   `descriptor::retexture`); a written one is made all the same (counted,
+//!   said).
 //! - **Twins.** A depth texture the title also writes as unordered access
 //!   gets colour twins at its making ([`Twin`], [`desc::twin_plan`]); keeping
 //!   the two sides alike happens in lists (2.8).
@@ -43,6 +51,7 @@
 //! and the bench's texture access.
 
 pub(crate) mod desc;
+pub(crate) mod policy;
 pub mod state;
 #[cfg(windows)]
 pub mod upload;
@@ -77,8 +86,8 @@ impl crate::memory::DirtySubscriber for UploadTrigger {
     }
 }
 
-/// How long a filled texture nothing holds may stay unasked before it is
-/// let go.
+/// How long a written texture nothing holds (its resource is gone) may stay
+/// unasked before it is let go.
 pub const IDLE: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[cfg(windows)]
@@ -161,6 +170,16 @@ mod host {
             self.used.store(now_ms(), Relaxed);
         }
 
+        /// A use now, written only when the last one was 100 ms ago or more
+        /// (what slots do for each view the title makes again: no cache line
+        /// bounced between threads for nothing).
+        pub fn touch_coarse(&self) {
+            let t = now_ms();
+            if t.saturating_sub(self.used.load(Relaxed)) >= 100 {
+                self.used.store(t, Relaxed);
+            }
+        }
+
         /// Whether its first upload is recorded (a filled texture).
         pub fn uploaded(&self) -> bool {
             self.uploaded.load(Relaxed)
@@ -225,7 +244,12 @@ mod host {
     static LIVE: AtomicU64 = AtomicU64::new(0);
     /// Filled textures refused for want of room; let go as idle.
     pub static REFUSED: AtomicU64 = AtomicU64::new(0);
+    /// Textures let go (evicted by the policy, or written ones whose
+    /// resource is gone).
     pub static LET_GO: AtomicU64 = AtomicU64::new(0);
+    /// Filled textures made, and made again after being let go.
+    pub static MADE: AtomicU64 = AtomicU64::new(0);
+    pub static REMADE: AtomicU64 = AtomicU64::new(0);
 
     fn once_warn(what: &'static str) {
         static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
@@ -252,6 +276,8 @@ mod host {
         refused: HashSet<Key>,
         serial: u32,
         swept: u64,
+        /// Keys of filled textures let go (a make of one is a remake).
+        evicted: HashSet<Key>,
     }
 
     static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
@@ -299,6 +325,29 @@ mod host {
         *ROOM.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_ROOM_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(7 << 10) << 20
         })
+    }
+
+    /// Card bytes host textures should stay under, written ones included
+    /// (`VICTORY_TEXTURE_BUDGET_MB`, default 5,000: the old core held ~5.1 GB
+    /// of textures on the same house run, 1.9 GB written and 3.2 GB filled;
+    /// the exit is total texture card memory at or below it). Filled textures
+    /// go, least recently used first, to keep under it (`policy`). 0: no
+    /// budget (only the idle time lets go). taken overnight, for the PM to
+    /// confirm.
+    pub fn budget() -> u64 {
+        static BUDGET: OnceLock<u64> = OnceLock::new();
+        *BUDGET.get_or_init(|| std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(5000) << 20)
+    }
+
+    /// How long a filled texture may go unasked for before it is let go, in
+    /// milliseconds, with room on the card (`VICTORY_TEXTURE_IDLE_S`, default
+    /// 120; near the budget the policy shortens it, as the old core did).
+    /// A slot's view is asked again whenever the title re-creates it; a view
+    /// the title never creates again is not asked again, so this is long.
+    /// taken overnight, for the PM to confirm.
+    pub fn idle_ms() -> u64 {
+        static IDLE: OnceLock<u64> = OnceLock::new();
+        *IDLE.get_or_init(|| std::env::var("VICTORY_TEXTURE_IDLE_S").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(120) * 1000)
     }
 
     fn d3d(d: &ResourceDesc) -> D3D12_RESOURCE_DESC {
@@ -361,7 +410,7 @@ mod host {
             unsafe { device.GetResourceAllocationInfo(0, &[d]) }.SizeInBytes
         };
         if budget::total(Counter::TextureCardBytes) + wanted > room() {
-            let_go_idle(true);
+            sweep(true);
             if budget::total(Counter::TextureCardBytes) + wanted > room() {
                 if filled {
                     REFUSED.fetch_add(1, Relaxed);
@@ -417,6 +466,12 @@ mod host {
         let t = registry(|r| {
             if let Some(there) = r.by_key.get(&key) {
                 return there.clone();
+            }
+            if t.filled {
+                MADE.fetch_add(1, Relaxed);
+                if r.evicted.remove(&key) {
+                    REMADE.fetch_add(1, Relaxed);
+                }
             }
             r.serial = r.serial.wrapping_add(1).max(1);
             let mut t = t;
@@ -556,38 +611,121 @@ mod host {
         })
     }
 
-    /// Lets go of host textures only the registry holds, unasked for
-    /// [`super::IDLE`] (`now`: whatever their age, for room). At most once a
-    /// second unless `now`.
-    pub fn let_go_idle(now: bool) {
+    /// Serials of textures let go whose slots are not yet written null (the
+    /// harvest worker does that: [`sweep`] may run inside a slot's lock).
+    static PENDING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    static PENDING_ANY: AtomicBool = AtomicBool::new(false);
+
+    /// Lets go of host textures only the registry holds: filled ones by the
+    /// budget policy ([`super::policy`]: idle ones, least recently used first
+    /// over the budget), written ones when their resource is gone and
+    /// [`super::IDLE`] has passed. At most twice a second, or every 100 ms
+    /// when `now` (room wanted). The host copies are held until the batches
+    /// sent so far have landed; the slots that showed them are written null by
+    /// [`flush_pending`].
+    pub fn sweep(now: bool) {
         let t = now_ms();
         let gone: Vec<Arc<HostTexture>> = registry(|r| {
-            if !now && t.saturating_sub(r.swept) < 1000 {
+            if t.saturating_sub(r.swept) < if now { 100 } else { 500 } {
                 return Vec::new();
             }
             r.swept = t;
-            let idle = super::IDLE.as_millis() as u64;
-            let keys: Vec<Key> = r
-                .by_key
-                .iter()
-                .filter(|(_, h)| Arc::strong_count(h) == 1 && (now || t.saturating_sub(h.used.load(Relaxed)) >= idle))
-                // A written texture is let go only when its resource is gone
-                // (the resource holds it: the count says so) and it is idle.
-                .map(|(k, _)| *k)
-                .collect();
+            let released = super::IDLE.as_millis() as u64;
+            // Only the registry holds them (a clone is made under this lock).
+            let mut used = 0u64;
+            let mut entries = Vec::new();
+            let mut ids: Vec<Key> = Vec::new();
+            for (k, h) in &r.by_key {
+                used += h.bytes;
+                if Arc::strong_count(h) != 1 {
+                    continue;
+                }
+                if h.filled {
+                    entries.push(super::policy::Entry { id: u64::from(h.serial), bytes: h.bytes, last_used: h.used.load(Relaxed) });
+                } else if t.saturating_sub(h.used.load(Relaxed)) >= released {
+                    ids.push(*k);
+                }
+            }
+            let chosen: HashSet<u32> = super::policy::choose(&entries, used, t, budget(), idle_ms()).into_iter().map(|i| i as u32).collect();
+            for (k, h) in &r.by_key {
+                if chosen.contains(&h.serial) && Arc::strong_count(h) == 1 {
+                    ids.push(*k);
+                }
+            }
             let mut gone = Vec::new();
-            for k in keys {
+            for k in ids {
                 if let Some(h) = r.by_key.remove(&k) {
                     r.by_serial.remove(&h.serial);
                     r.filled.remove(&(h.address, h.serial));
+                    if h.filled {
+                        r.evicted.insert(k);
+                    }
                     gone.push(h);
                 }
             }
             gone
         });
+        if gone.is_empty() {
+            return;
+        }
         LET_GO.fetch_add(gone.len() as u64, Relaxed);
-        // Released outside the registry's lock (untracking takes the spine's).
-        drop(gone);
+        PENDING.lock().unwrap_or_else(|e| e.into_inner()).extend(gone.iter().map(|h| h.serial));
+        PENDING_ANY.store(true, Relaxed);
+        // Held until landing (a list in flight may read them), released
+        // outside the registry's lock (untracking takes the spine's).
+        for h in gone {
+            crate::descriptor::retire_texture(h);
+        }
+    }
+
+    /// Writes null into the slots that showed the textures [`sweep`] let go
+    /// (harvest worker only: never a title thread, the submit thread, or
+    /// inside a slot's lock). Then, when room came free and slots were
+    /// refused, asks for them to be made again.
+    pub fn flush_pending() {
+        if !PENDING_ANY.swap(false, Relaxed) {
+            return;
+        }
+        let serials = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+        crate::descriptor::textures_gone(&serials);
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        let refused = REFUSED.load(Relaxed);
+        let used = budget::total(Counter::TextureCardBytes);
+        if refused > ASKED.load(Relaxed) && used < room().min(budget().max(1)) / 100 * 90 {
+            ASKED.store(refused, Relaxed);
+            crate::descriptor::retexture();
+        }
+    }
+
+    /// The periodic line (target `texture`, every 10 s).
+    pub fn log_line() {
+        static LAST: Mutex<Option<(std::time::Instant, [u64; 4])>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let (since, before) = last.get_or_insert((now, [0; 4]));
+        if now.duration_since(*since) < std::time::Duration::from_secs(10) {
+            return;
+        }
+        let cur = [MADE.load(Relaxed), LET_GO.load(Relaxed), REMADE.load(Relaxed), REFUSED.load(Relaxed)];
+        let d = |i: usize| cur[i] - before[i];
+        let (alive, bytes, ..) = stats();
+        let (filled_mb, written_mb) = registry(|r| {
+            let (mut f, mut w) = (0u64, 0u64);
+            for h in r.by_key.values() {
+                if h.filled { f += h.bytes } else { w += h.bytes }
+            }
+            (f >> 20, w >> 20)
+        });
+        tracing::info!(
+            target: "texture",
+            made = d(0), evicted = d(1), remade = d(2), refused = d(3),
+            made_total = cur[0], evicted_total = cur[1], remade_total = cur[2],
+            null_slots = crate::descriptor::evicted_slots(),
+            alive, card_mb = bytes >> 20, filled_mb, written_mb, budget_mb = budget() >> 20,
+            "textures (10 s): made {} evicted {} remade {} refused {}, {} slots null from eviction, {} alive, {} MB on the card ({} filled, {} written, budget {} MB)",
+            d(0), d(1), d(2), d(3), crate::descriptor::evicted_slots(), alive, bytes >> 20, filled_mb, written_mb, budget() >> 20
+        );
+        *last = Some((now, cur));
     }
 
     /// (host textures alive, their card bytes, filled refused, let go).

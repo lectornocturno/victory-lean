@@ -18,8 +18,11 @@
 //!   point. (`line::Gate::HeapSynced` stays met: the harvest covers it.)
 //! - Buffer and constant buffer views are views of the **mirror** at the
 //!   title's own address ([`plan`]); no per-view copy exists. Texture views
-//!   show 2.5's host copies (`texture::at`, `texture::of_resource`), and a
-//!   slot holds the copy it shows.
+//!   show 2.5's host copies (`texture::at`, `texture::of_resource`); a slot
+//!   holds **no** copy (its serial and a weak reference only): 2.5's budget
+//!   policy lets idle textures go, their slots are written null
+//!   ([`textures_gone`]) and made again when the title asks for the view
+//!   again.
 //! - No dynamic slots, no per-draw tables (`budget::Counter::PerDrawObjects`).
 //!
 //! **Owns** the descriptor heap table ([`DESCRIPTOR_HEAP`]) and the device
@@ -131,11 +134,46 @@ pub fn host_heap(heap: usize) -> Option<(windows::Win32::Graphics::Direct3D12::I
     Some((host.heap.clone(), host.strides_gpu()))
 }
 
-/// Every slot showing a texture is made again at the next sync (2.5 calls it
-/// when host textures appear or change).
+/// Every slot left null for want of a host texture (refused, past the room)
+/// is made again at the next sync (2.5 calls it when room comes free). Slots
+/// nulled by eviction are not: they are made again when asked for.
 pub fn retexture() {
     #[cfg(windows)]
     sync::retexture();
+}
+
+/// Holds a host texture let go until every batch sent so far has landed (the
+/// card may still read it).
+#[cfg(windows)]
+pub(crate) fn retire_texture(t: std::sync::Arc<crate::texture::HostTexture>) {
+    host::retire(t);
+}
+
+/// Writes null into the slots that showed the host textures with these
+/// serials (they were let go). Harvest worker.
+pub(crate) fn textures_gone(serials: &[u32]) {
+    #[cfg(windows)]
+    {
+        let Some(device) = device() else { return };
+        let set: std::collections::HashSet<u32> = serials.iter().copied().collect();
+        for heap in heap::visible_heaps() {
+            if let Some(Some(host)) = heap.host.get() {
+                host.evict_textures(device, &set);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = serials;
+}
+
+/// Slots now null because their texture was let go and not asked for again.
+pub(crate) fn evicted_slots() -> u64 {
+    #[cfg(windows)]
+    {
+        heap::visible_heaps().iter().filter_map(|h| h.host.get()?.as_ref().map(|h| h.evicted.len())).sum()
+    }
+    #[cfg(not(windows))]
+    0
 }
 
 /// Subscribes the diff worker to the harvest, once (at device creation, and

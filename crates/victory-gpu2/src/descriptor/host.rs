@@ -7,7 +7,6 @@
 //! (`budget::Counter::PerDrawObjects`), so every host slot is a title slot,
 //! up to the null slot at the end that shaders clamp view indices to.
 
-use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -78,15 +77,19 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its card address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
-    /// The host object each slot shows, held while it does: shaders index
-    /// heaps directly, so a slot the title has not rewritten since it
-    /// released the object may still be read.
-    kept: Box<[Mutex<HashMap<u32, super::texture::Kept>>]>,
+    /// The host texture each slot shows: its serial and a weak reference,
+    /// **not** the texture (2.5's budget policy lets idle ones go, and
+    /// [`HostHeap::evict_textures`] writes their slots null).
+    kept: Box<[Mutex<crate::texture::policy::Book<Shown>>]>,
     /// Slots left null because their memory is not in the mirror yet, and
     /// slots showing a texture (or waiting for one): made again when the
     /// mirror or 2.5 can make them ([`HostHeap::retry`], `retexture`).
     pub unmirrored: Slots,
+    /// Slots null for want of a host texture (refused, past the room).
     pub textures: Slots,
+    /// Slots written null because their texture was let go: made again when
+    /// asked for (the title re-creates most views every frame).
+    pub evicted: Slots,
     /// Slots that keep an object (`kept`), so a slot that keeps none skips its lock.
     keeping: Slots,
     /// Descriptors by record key (`super::fast`).
@@ -98,10 +101,21 @@ pub(crate) struct HostHeap {
 unsafe impl Send for HostHeap {}
 unsafe impl Sync for HostHeap {}
 
-/// Objects let go by slots, held until every batch sent before they were
-/// let go has landed (the card may still read the slot in a list in
-/// flight): the host value that lands them (`line::order::sent` + 1), object.
+/// Host textures let go (evicted), held until every batch sent before they
+/// were let go has landed (the card may still read them in a list in flight):
+/// the host value that lands them (`line::order::sent` + 1), object.
 static RETIRED: Mutex<Vec<(u64, super::texture::Kept)>> = Mutex::new(Vec::new());
+
+pub(crate) fn retire(t: super::texture::Kept) {
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::line::order::sent() + 1, t));
+}
+
+/// What a slot shows of a texture.
+struct Shown {
+    weak: std::sync::Weak<crate::texture::HostTexture>,
+    unordered: bool,
+    dimension: u32,
+}
 
 pub(crate) fn sweep_retired() {
     let landed = crate::line::landing::landed();
@@ -147,9 +161,10 @@ impl HostHeap {
             made: (0..count).map(|_| AtomicU64::new(0)).collect(),
             locks: [const { Mutex::new(()) }; LOCKS],
             strides,
-            kept: (0..KEPT).map(|_| Mutex::new(HashMap::new())).collect(),
+            kept: (0..KEPT).map(|_| Mutex::new(Default::default())).collect(),
             unmirrored: Slots::new(count as usize),
             textures: Slots::new(count as usize),
+            evicted: Slots::new(count as usize),
             keeping: Slots::new(count as usize),
             fast: super::fast::Fast::new(device, sampler),
         };
@@ -219,7 +234,17 @@ impl HostHeap {
         let w = |i: usize| u32::from_le_bytes(words[4 * i..4 * i + 4].try_into().unwrap_or_default());
         let key = record::key_of([w(0), w(1), w(2)]);
         if !force && key == self.made_key(index) {
-            return false;
+            // Asked for again with the same record. A slot showing a texture
+            // tells the texture it is still wanted (what keeps it from the
+            // budget policy); one nulled by eviction is made again.
+            if self.keeping.contains(index)
+                && let Some(t) = self.kept[index as usize % KEPT].lock().unwrap_or_else(|e| e.into_inner()).payload(index).and_then(|s| s.weak.upgrade())
+            {
+                t.touch_coarse();
+            }
+            if !crate::texture::policy::needs_make(true, false, self.evicted.contains(index)) {
+                return false;
+            }
         }
         // A record seen before, of a kind whose descriptor cannot change:
         // one copy (the slot then shows a mirror view or a sampler, keeps no
@@ -233,7 +258,8 @@ impl HostHeap {
         {
             self.unmirrored.remove(index);
             self.textures.remove(index);
-            self.keep(index, None);
+            self.evicted.remove(index);
+            self.keep(index, None, (false, 0));
             if !self.sampler {
                 self.write_stride(index, stride);
             }
@@ -254,6 +280,7 @@ impl HostHeap {
         } else {
             make::make(device, &plan, view.as_ref(), self.cpu(index))
         };
+        let waiting = matches!(made, Made::Texture);
         let kept = match made {
             Made::View(kept) => {
                 self.unmirrored.remove(index);
@@ -268,16 +295,21 @@ impl HostHeap {
                 None
             }
         };
-        if matches!(plan, Plan::Texture { .. }) {
+        if waiting {
             self.textures.put(index);
         } else {
             self.textures.remove(index);
         }
+        self.evicted.remove(index);
         let cacheable = kept.is_none()
             && !self.unmirrored_now(index)
             // (T2's raw constant views are left out: the key does not say the form.)
             && matches!(plan, Plan::Constant { as_raw: false, .. } | Plan::Buffer { .. } | Plan::Sampler(_) | Plan::ConsoleSampler(_));
-        self.keep(index, kept);
+        let shape = match plan {
+            Plan::Texture { unordered, dimension } => (unordered, dimension),
+            _ => (false, 0),
+        };
+        self.keep(index, kept, shape);
         let stride = if self.sampler { 0 } else { plan::stride_word(view.as_ref(), info) };
         if !self.sampler {
             self.write_stride(index, stride);
@@ -297,24 +329,55 @@ impl HostHeap {
         self.unmirrored.contains(index)
     }
 
-    fn keep(&self, index: u32, kept: Option<super::texture::Kept>) {
+    /// Records the texture slot `index` shows (a weak reference and its
+    /// serial; `shape` is the view's kind and dimension, for the null view
+    /// written if it goes). Called with the slot's lock held and `kept`
+    /// alive, so a texture is never let go before its slot has its serial.
+    fn keep(&self, index: u32, kept: Option<super::texture::Kept>, shape: (bool, u32)) {
         if kept.is_none() && !self.keeping.contains(index) {
             return;
         }
-        if kept.is_some() {
+        let mut shard = self.kept[index as usize % KEPT].lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = kept {
             self.keeping.put(index);
+            shard.show(index, t.serial, Shown { weak: std::sync::Arc::downgrade(&t), unordered: shape.0, dimension: shape.1 });
         } else {
             self.keeping.remove(index);
+            shard.clear(index);
         }
-        let mut shard = self.kept[index as usize % KEPT].lock().unwrap_or_else(|e| e.into_inner());
-        let old = match kept {
-            Some(r) => shard.insert(index, r),
-            None => shard.remove(&index),
-        };
-        drop(shard);
-        if let Some(old) = old {
-            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::line::order::sent() + 1, old));
+    }
+
+    /// Writes null into every slot showing a texture whose serial is in
+    /// `gone` (let go by 2.5's policy) and notes them as evicted: they are made
+    /// again when asked for. Harvest worker; not inside a slot's lock. How many.
+    pub fn evict_textures(&self, device: &ID3D12Device, gone: &std::collections::HashSet<u32>) -> u64 {
+        if self.sampler || gone.is_empty() || self.keeping.len() == 0 {
+            return 0;
         }
+        let mut candidates = Vec::new();
+        for shard in self.kept.iter() {
+            let shard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            candidates.extend(shard.candidates(gone));
+        }
+        let mut nulled = 0;
+        for index in candidates {
+            let _lock = self.locks[index as usize % LOCKS].lock().unwrap_or_else(|e| e.into_inner());
+            let mut shard = self.kept[index as usize % KEPT].lock().unwrap_or_else(|e| e.into_inner());
+            // Still showing a texture that went (the slot may have been made
+            // again since the candidates were listed).
+            let Some(Shown { unordered, dimension, .. }) = shard.evict(index, gone) else { continue };
+            drop(shard);
+            self.keeping.remove(index);
+            if unordered {
+                make::null_uav(device, false, dimension, self.cpu(index));
+            } else {
+                make::null_texture(device, dimension, self.cpu(index));
+            }
+            self.evicted.put(index);
+            nulled += 1;
+        }
+        NULLED.fetch_add(nulled, Ordering::Relaxed);
+        nulled
     }
 
     /// The strides table's word for slot `index` (the test bed).
@@ -389,6 +452,9 @@ pub(crate) fn info(resource: usize) -> Option<ObjectInfo> {
 }
 
 
+
+/// Slots written null because their texture was let go, since the start.
+pub(crate) static NULLED: AtomicU64 = AtomicU64::new(0);
 
 /// Counters of the descriptor line (since the last line): slots made by
 /// plan kind, and views off their element.

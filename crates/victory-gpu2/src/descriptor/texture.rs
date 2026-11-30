@@ -3,9 +3,10 @@
 //! there is none, and a filled one is tracked and uploaded by dirty page
 //! before the next batch), and the title's view description on it.
 //!
-//! The slot holds the host texture (`Arc<HostTexture>`) while it shows it:
-//! 2.5 lets a texture go only when nothing but its registry holds it, so a
-//! texture a slot shows stays the one uploads reach.
+//! The slot does **not** keep the host texture alive: `make` hands it back
+//! only so the heap can note its serial and a weak reference (`host.rs`
+//! `keep`). 2.5's budget policy lets an idle filled texture go, the slots
+//! that showed it are written null, and a view asked for again makes it again.
 
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ use super::record::View;
 use crate::resource::ResourceRef;
 use crate::texture::HostTexture;
 
-/// What a texture slot keeps.
+/// What `make` hands back (held only until the slot has noted it).
 pub(crate) type Kept = Arc<HostTexture>;
 
 /// Texture views not made, since the start: no host copy (refused, past
