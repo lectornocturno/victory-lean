@@ -96,6 +96,34 @@ impl Os for Win {
         any
     }
 
+    /// The first 20 ranges whose write watching fails, with what the system
+    /// says of their first page (diagnostics: such a range goes up whole at
+    /// every harvest).
+    fn unwatched(&mut self, at: usize, len: usize) {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static TOLD: AtomicU32 = AtomicU32::new(0);
+        if TOLD.fetch_add(1, Relaxed) >= 20 {
+            return;
+        }
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { crate::native::VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        tracing::warn!(
+            target: "memory",
+            at = format_args!("{at:#x}"),
+            len,
+            queried = n != 0,
+            base = format_args!("{:#x}", info.AllocationBase as usize),
+            region = info.RegionSize,
+            state = info.State,
+            protect = info.Protect,
+            alloc_protect = info.AllocationProtect,
+            kind = info.Type,
+            "memory: write watching failed for a bound range: it goes up whole at every harvest"
+        );
+    }
+
     fn read(&mut self, at: usize, dst: &mut [u8], checked: bool) -> bool {
         // Always a copy that fails instead of faulting: the title frees and
         // decommits after its notification, while a harvest may be reading.

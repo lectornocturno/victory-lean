@@ -52,6 +52,10 @@ pub(crate) trait Os: Protect {
     /// hold memory that is not there (what cannot be read reads as zeros);
     /// else it is known present (pages found written). Whether all could.
     fn read(&mut self, at: usize, dst: &mut [u8], checked: bool) -> bool;
+    /// Write watching failed for `[at, at + len)` (diagnostics only).
+    fn unwatched(&mut self, at: usize, len: usize) {
+        let _ = (at, len);
+    }
 }
 
 /// One copy of the sync list: ring bytes to mirror bytes.
@@ -71,6 +75,13 @@ pub(crate) struct Plan {
     /// Tiles looked at; of them diffed against "last sent".
     pub tiles: u64,
     pub diffed: u64,
+    /// Tiles taken whole, by why: write watching failed for their range,
+    /// a view guard fault, forced (put back, or asked).
+    pub whole_unwatched: u64,
+    pub whole_views: u64,
+    pub whole_forced: u64,
+    /// Tiles with every 4 KiB part written (write watching said so).
+    pub all_parts: u64,
     /// Title tiles with copies in this plan (to put back if it is not sent).
     pub touched: Vec<u64>,
     /// The harvest's epoch (its undo entries carry it).
@@ -489,6 +500,7 @@ impl Spine {
         let _reads = self.freeing.read().unwrap_or_else(|e| e.into_inner());
         // Tile → dirty parts.
         let mut tiles: BTreeMap<u64, u16> = BTreeMap::new();
+        let mut whole_unwatched = 0u64;
         // 1. Write-watched regions, their bound (or tracked) runs.
         let mut pages = Vec::new();
         for r in self.dir.live() {
@@ -515,6 +527,8 @@ impl Spine {
                         *tiles.entry(p / TILE * TILE).or_default() |= 1 << ((p % TILE) / PAGE);
                     }
                 } else {
+                    whole_unwatched += len / TILE;
+                    os.unwatched(at as usize, len as usize);
                     for k in 0..len / TILE {
                         tiles.insert(at + k * TILE, WHOLE);
                     }
@@ -526,23 +540,28 @@ impl Spine {
             let mut p = self.physical();
             p.take_dirty(os, |a| self.watched(a as u64))
         };
+        let mut whole_views = 0u64;
         for (_, addrs) in &views {
             for &a in addrs {
+                whole_views += 1;
                 tiles.insert(a as u64, WHOLE);
             }
         }
         // 3. Forced (read with a look at what is there: a forced tile may
         // hold pages never committed).
         let mut checked: BTreeSet<u64> = BTreeSet::new();
+        let mut whole_forced = 0u64;
         for t in std::mem::take(&mut *self.forced.lock().unwrap_or_else(|e| e.into_inner())) {
             if self.watched(t) {
+                whole_forced += 1;
                 tiles.insert(t, WHOLE);
                 checked.insert(t);
             }
         }
         // 4. Read into the ring. Card-written tiles with no "last sent" yet
         // take it now, written or not.
-        let mut plan = Plan { epoch, ..Plan::default() };
+        let all_parts = tiles.values().filter(|&&m| m == WHOLE).count() as u64;
+        let mut plan = Plan { epoch, whole_unwatched, whole_views, whole_forced, all_parts, ..Plan::default() };
         let landed_after = self.landed_after.load(std::sync::atomic::Ordering::Acquire);
         let mut card = self.card.lock().unwrap_or_else(|e| e.into_inner());
         for (&t, ct) in card.iter() {

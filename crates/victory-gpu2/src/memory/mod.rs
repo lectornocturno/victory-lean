@@ -425,20 +425,28 @@ fn harvest_now(epoch: u64) -> Harvest {
 fn stats(plan: &harvest::Plan) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static N: AtomicU64 = AtomicU64::new(0);
-    static SUM: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static SUM: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
     SUM[0].fetch_add(plan.tiles, Relaxed);
     SUM[1].fetch_add(plan.diffed, Relaxed);
     SUM[2].fetch_add(plan.copies.len() as u64, Relaxed);
+    SUM[3].fetch_add(plan.whole_unwatched, Relaxed);
+    SUM[4].fetch_add(plan.whole_views, Relaxed);
+    SUM[5].fetch_add(plan.whole_forced, Relaxed);
+    SUM[6].fetch_add(plan.all_parts, Relaxed);
     if N.fetch_add(1, Relaxed) % 300 == 299 {
         let s = spine();
         let (orphaned, refused) = s.dir.losses();
         let p = s.physical();
         tracing::info!(
             target: "memory",
-            "memory: harvests 300 tiles {} diffed {} copies {} | card tiles {} | bound_mb {:.1} | orphaned_mb {:.1} refused {} | guards {} faults {} many {} | readback_mb {:.1}",
+            "memory: harvests 300 tiles {} diffed {} copies {} | whole: unwatched {} views {} forced {} all_parts {} | card tiles {} | bound_mb {:.1} | orphaned_mb {:.1} refused {} | guards {} faults {} many {} | readback_mb {:.1}",
             SUM[0].swap(0, Relaxed),
             SUM[1].swap(0, Relaxed),
             SUM[2].swap(0, Relaxed),
+            SUM[3].swap(0, Relaxed),
+            SUM[4].swap(0, Relaxed),
+            SUM[5].swap(0, Relaxed),
+            SUM[6].swap(0, Relaxed),
             s.card_tiles(),
             card::card().map_or(0, |c| c.bound_bytes()) as f64 / 1e6,
             orphaned as f64 / 1e6,
