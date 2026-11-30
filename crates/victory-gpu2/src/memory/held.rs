@@ -60,6 +60,9 @@ pub(crate) enum At {
     PutBack,
     /// The instruments' gauges and counts.
     Gauges,
+    /// The readback step's look at which tiles have a ready slot of the
+    /// compare's reference (`Spine::compare_split`).
+    CompareSplit,
     /// The write-fault handler (any thread that stores to a guarded page).
     Fault,
     /// A notification of the OS layer (views, unmappings, kernel writes), a bind.
@@ -69,7 +72,7 @@ pub(crate) enum At {
 }
 
 impl At {
-    const ALL: [At; 23] = [
+    const ALL: [At; 24] = [
         At::Nothing,
         At::Idle,
         At::Mapping,
@@ -90,6 +93,7 @@ impl At {
         At::Declare,
         At::PutBack,
         At::Gauges,
+        At::CompareSplit,
         At::Fault,
         At::Notify,
         At::Test,
@@ -121,6 +125,7 @@ impl At {
             At::Declare => "card-writes",
             At::PutBack => "put-back",
             At::Gauges => "gauges",
+            At::CompareSplit => "compare-split",
             At::Fault => "write-fault",
             At::Notify => "notify",
             At::Test => "test",

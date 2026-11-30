@@ -589,7 +589,10 @@ fn worker() {
                 // whole, and its entries go.
                 tracing::error!(epoch = first, "harvest worker panicked: this harvest is empty, title writes may be missing from the mirror");
                 abandon(&out.readbacks, &taken);
-                // Its lists are never sent: their stamps are not read.
+                // Its lists are never sent: their stamps are not read, and a
+                // slot of the compare's reference its sync list would have
+                // filled is not ready.
+                spine().sync_unsent(first);
                 #[cfg(windows)]
                 if let Some(c) = card::card() {
                     c.unsent(first);
@@ -607,6 +610,7 @@ fn worker() {
             // Its readbacks never land: their ranges go up whole.
             if let Some((_, Some(x))) = h.ready.remove(&f) {
                 abandon(&x.readbacks, &Taken::default());
+                spine().sync_unsent(f);
                 #[cfg(windows)]
                 if let Some(c) = card::card() {
                     c.unsent(f);
@@ -1247,14 +1251,14 @@ fn abandon(readbacks: &[(ReadbackIndex, HarvestEpoch)], taken: &Taken) {
     #[cfg(windows)]
     {
         for &(i, _) in readbacks {
-            if let Some(e) = readback::entry(i) {
+            for (address, len) in readback::ranges(i) {
                 // resend: this harvest's lists are never sent. Its own diff
                 // may have moved "last sent" of these tiles for copies that
                 // die with it, so what the mirror holds against "last sent"
                 // is unknowable there, card results included: whole, from
                 // title memory. (A carry would land the card's bytes against
                 // a "last sent" the mirror never got.)
-                s.resend(e.address, e.len, Src::Abandon);
+                s.resend(address, len, Src::Abandon);
             }
             readback_done(i);
         }
@@ -1375,7 +1379,7 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                 crate::budget::add(crate::budget::Counter::ScatterWindows, plan.scatter.len() as u64);
                 out.work.bytes += plan.bytes;
             };
-            match c.record_sync(epoch, &plan.copies, &plan.scatter) {
+            match c.record_sync(epoch, &plan.copies, &plan.scatter, &plan.refs) {
                 Ok(Some(list)) => {
                     out.work.host.push(list);
                     sent(out);
@@ -1452,7 +1456,7 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     // counted: the pieces of the three, joined where they touch, must cover
     // each range.
     let mut pieces: Vec<(u64, u64)> =
-        out.readbacks[before..].iter().filter_map(|&(i, _)| readback::entry(i)).map(|e| (e.address, e.len)).collect();
+        out.readbacks[before..].iter().flat_map(|&(i, _)| readback::ranges(i)).collect();
     pieces.extend(carried.iter().chain(&lost).copied());
     pieces.sort_unstable();
     let mut joined: Vec<(u64, u64)> = Vec::with_capacity(pieces.len());
@@ -1505,6 +1509,14 @@ impl narrow::Stage for CardStage<'_> {
         self.list = list;
         Ok(got)
     }
+
+    fn compares(&self) -> bool {
+        self.card.compares()
+    }
+
+    fn set_entry(&mut self, set: compare::Set) -> Option<ReadbackIndex> {
+        readback::written_set(set)
+    }
 }
 
 /// Card results over `[at, at + len)` will not be read back: the tiles go
@@ -1533,8 +1545,8 @@ pub fn writes_alive(at: u64, len: u64, add: bool) {
 pub fn readback_done(index: ReadbackIndex) {
     #[cfg(windows)]
     {
-        if let Some(e) = readback::entry(index) {
-            spine().in_flight(e.address, e.len, false);
+        for (address, len) in readback::ranges(index) {
+            spine().in_flight(address, len, false);
         }
         readback::release(index);
     }

@@ -63,6 +63,35 @@ pub(crate) static BYTES: AtomicU64 = AtomicU64::new(0);
 /// Of them, bytes the landings stored into title memory (2.8b).
 pub(crate) static STORED: AtomicU64 = AtomicU64::new(0);
 
+/// The compare sets of written entries made by [`written_set`], by index.
+static SETS: Mutex<Option<std::collections::HashMap<u16, std::sync::Arc<super::compare::Set>>>> = Mutex::new(None);
+
+/// A written entry for a harvest's compare set (`narrow::read_back`): its
+/// staging is the compare's out buffer (`compare::out_bytes` of its cap),
+/// copied by the harvest's readback list; its landing ([`land`]) lands the
+/// blocks the card found. None when every entry is taken.
+pub(crate) fn written_set(set: super::compare::Set) -> Option<ReadbackIndex> {
+    let len = super::compare::out_bytes(set.cap);
+    let address = set.ranges.first().map_or(0, |r| r.0);
+    let index = put_copy(&mut table(), Entry { rb: Readback { address, len, kind: ReadbackKind::Written }, from: None })?;
+    SETS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(index.0, std::sync::Arc::new(set));
+    Some(index)
+}
+
+/// The compare set of entry `index`, if it is one.
+pub(crate) fn set_of(index: ReadbackIndex) -> Option<std::sync::Arc<super::compare::Set>> {
+    SETS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&index.0).cloned()
+}
+
+/// The title ranges entry `index` reads back: its own, or its compare
+/// set's.
+pub(crate) fn ranges(index: ReadbackIndex) -> Vec<(u64, u64)> {
+    match set_of(index) {
+        Some(set) => set.ranges.clone(),
+        None => entry(index).map(|e| (e.address, e.len)).into_iter().collect(),
+    }
+}
+
 /// Whether the list's lock is taken right now (a look by the watch).
 pub(crate) fn busy() -> bool {
     super::held::busy(&TABLE)
@@ -168,6 +197,9 @@ pub fn release(index: ReadbackIndex) {
         return;
     }
     let e = table().copies.get_mut((index.0 - FIXED) as usize).and_then(Option::take);
+    if let Some(sets) = SETS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        sets.remove(&index.0);
+    }
     if let Some(Entry { rb, from: Some(From::Staging(at)) }) = e
         && let Some(c) = super::card::card()
     {
@@ -205,6 +237,30 @@ pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
     };
     let Some(e) = e else { return };
     let (dst, len) = (e.rb.address, e.rb.len);
+    if let Some(set) = set_of(index) {
+        // A harvest's compare: the blocks the card found, landed whole.
+        let (Some(From::Staging(at)), Some(c)) = (e.from, super::card::card()) else { return };
+        let l = super::narrow::land_set(super::spine(), &set, c.staging(at, len), after.0, |a, b, whole| {
+            super::trace::note(a, b.len() as u64, super::trace::Kind::Written, whole, after.0);
+            super::write_title(a, b);
+        });
+        if l.no_sent + l.whole_undo != 0 {
+            use super::instr::{N, add};
+            add(N::RbWholeSkippedBytes, l.no_sent + l.whole_undo);
+            add(N::RbWholeSkippedNoSentBytes, l.no_sent);
+            add(N::RbWholeSkippedWholeUndoBytes, l.whole_undo);
+        }
+        super::instr::landed_entry(len, l.stored);
+        BYTES.fetch_add(len, Ordering::Relaxed);
+        STORED.fetch_add(l.stored, Ordering::Relaxed);
+        super::instr::add(super::instr::N::RbStoredBytes, l.stored);
+        use crate::budget::{Counter, add};
+        add(Counter::ReadbackBytes, len);
+        add(Counter::ReadbackStoredBytes, l.stored);
+        add(Counter::CompareBlocksFound, l.found);
+        add(Counter::CompareOverflows, u64::from(l.overflow));
+        return;
+    }
     let stored = match e.from {
         Some(From::Staging(at)) => {
             let Some(c) = super::card::card() else { return };

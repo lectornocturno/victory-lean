@@ -18,8 +18,8 @@ use victory_gpu2::budget::{Counter, total};
 use victory_gpu2::memory::HarvestEpoch;
 use victory_gpu2::memory::card::{self, Card, CopyRoute};
 use victory_gpu2::memory::{
-    card_writes, harvested, landed, locate, make_resident, must_read_back, readback, request_harvest, take_harvest,
-    title_memory_allocated,
+    card_writes, harvested, landed, locate, make_resident, must_read_back, narrow, readback, readback_done, request_harvest,
+    take_harvest, title_memory_allocated,
     title_memory_remapped, title_memory_remapping, title_memory_unmapping, title_memory_view,
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -62,11 +62,23 @@ pub fn run(gpu: &Gpu, _o: &Options) -> Report {
         !asked || card.sync_mode() != "copies",
         format!("{} (VICTORY_SCATTER={:?})", card.sync_mode(), std::env::var("VICTORY_SCATTER").unwrap_or_default()),
     );
-    let tests: [(&str, fn(&Gpu, &Program, &Card, &mut Report) -> R<()>); 8] = [
+    // How card results come back: found by the card-side compare, or whole ranges.
+    r.say(format!(
+        "info readback mode: {} (VICTORY_COMPARE={})",
+        card.readback_mode(),
+        std::env::var("VICTORY_COMPARE").unwrap_or_else(|_| "(not set)".into())
+    ));
+    r.check(
+        "mode: the card-side compare runs when VICTORY_COMPARE=1",
+        !Card::compare_asked() || card.readback_mode() == "compare",
+        format!("{} (compare_fallbacks {})", card.readback_mode(), total(Counter::CompareFallbacks)),
+    );
+    let tests: [(&str, fn(&Gpu, &Program, &Card, &mut Report) -> R<()>); 9] = [
         ("alias", alias),
         ("remap", remap),
         ("mixed_page", mixed_page),
         ("same_value_rewrite", same_value_rewrite),
+        ("harvest_readback", harvest_readback),
         ("copy_order", copy_order),
         ("value_later_list", value_later_list),
         ("out_of_order", out_of_order),
@@ -450,6 +462,138 @@ fn same_value_rewrite(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) ->
         if bad == 0 { format!("{ROUNDS} rounds ok") } else { format!("{bad} of {ROUNDS} rounds wrong; {first}") },
     );
     readback::release(entry);
+    Ok(())
+}
+
+/// [`cycle`], as the line does it for a harvest that carries readback entries (the narrow readback:
+/// the ranges handed over at the last send): its card work is sent, then its entries land with
+/// their `through`, then the harvest's `landed`, then the entries go. How many entries landed.
+fn cycle_readbacks(gpu: &Gpu, f: impl FnOnce(&ID3D12GraphicsCommandList) -> R<()>) -> R<usize> {
+    let e = request_harvest();
+    let start = Instant::now();
+    while !harvested(e) {
+        if start.elapsed() > Duration::from_secs(5) {
+            return Err("harvest not done in 5 s".into());
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    CYCLES.fetch_add(1, Relaxed);
+    let h = take_harvest(e).ok_or("harvest not handed over")?;
+    gpu.execute(&h.work.host);
+    gpu.run(LIMIT, f)?;
+    for &(i, through) in &h.readbacks {
+        readback::land(i, through);
+    }
+    landed(e);
+    for &(i, _) in &h.readbacks {
+        readback_done(i);
+    }
+    Ok(h.readbacks.len())
+}
+
+/// [`same_value_rewrite`] through the harvest's own readback (2.8's narrow readback; with
+/// `VICTORY_COMPARE=1` the card-side compare): a batch writes a counter, a run and a lone dword of
+/// a card-written tile in the mirror, and its written range is handed over at its send, as the
+/// line does. The next harvest reads it back (a compare of the tile against the reference, or the
+/// whole range), the landing stores the card's bytes into title memory and keeps a title store
+/// made meanwhile; then the title stores back the old values and the next list must read them.
+/// A second tile is handed too and never written by the card: nothing may land there. In odd
+/// rounds the range is handed as two ranges that touch inside one block.
+fn harvest_readback(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()> {
+    const DW: u32 = (TILE / 4) as u32;
+    const ROUNDS: u32 = 8;
+    let at = watched(2 * TILE)?;
+    put(at, 0xA7, 0, 2 * DW);
+    cycle(gpu, |_| Ok(()))?;
+    card_writes(at as u64, 2 * TILE as u64);
+    // The whole send (with the compare on: the tiles' slots are filled by this list).
+    cycle(gpu, |_| Ok(()))?;
+    let (found0, stored0, bytes0) = (total(Counter::CompareBlocksFound), total(Counter::ReadbackStoredBytes), total(Counter::ReadbackBytes));
+    let (mut bad, mut first) = (0, String::new());
+    let mut expect = want(0xA7, 0, DW);
+    let mut entries = 0;
+    for round in 0..ROUNDS {
+        let counter = [round + 1];
+        let run = want(0xC7 + round, 256, 256);
+        let lone = [0xBEEF_0000 | round];
+        let (up0, up1, up2) = (gpu.upload(&counter)?, gpu.upload(&run)?, gpu.upload(&lone)?);
+        let o = offset(at, TILE)?;
+        // The batch: the card's stores, in the mirror only.
+        cycle(gpu, |l| {
+            // SAFETY: live resources, in range (from common-state buffers: promoted).
+            unsafe {
+                l.CopyBufferRegion(card.mirror(), o, &up0, 0, 4);
+                l.CopyBufferRegion(card.mirror(), o + 1024, &up1, 0, 1024);
+                l.CopyBufferRegion(card.mirror(), o + 3 * 4096 + 64, &up2, 0, 4);
+            }
+            Ok(())
+        })?;
+        // Its written ranges, handed over at its send.
+        let a = at as u64;
+        let ranges = if round % 2 == 1 { vec![(a, 1100), (a + 1100, 2 * TILE as u64 - 1100)] } else { vec![(a, 2 * TILE as u64)] };
+        narrow::handed([std::sync::Arc::new(ranges)]);
+        // The title stores to a dword the card did not change, before the landing.
+        put(at, 0xE7 + round, 2 * 1024, 1);
+        expect[2 * 1024] = pattern(0xE7 + round, 2 * 1024);
+        // The next batch: its harvest reads the range back, and the entries land.
+        entries += cycle_readbacks(gpu, |_| Ok(()))?;
+        // SAFETY: inside the watched allocation.
+        let (c0, c3, e2, run_first, other) = unsafe {
+            (
+                (at as *const u32).read_volatile(),
+                ((at + 3 * 4096 + 64) as *const u32).read_volatile(),
+                ((at + 8192) as *const u32).read_volatile(),
+                ((at + 1024) as *const u32).read_volatile(),
+                ((at + TILE + 64) as *const u32).read_volatile(),
+            )
+        };
+        if (c0, c3, e2, run_first, other) != (round + 1, lone[0], pattern(0xE7 + round, 2 * 1024), run[0], pattern(0xA7, DW + 16)) {
+            bad += 1;
+            if first.is_empty() {
+                first = format!(
+                    "round {round}: title memory after the landing: counter {c0:#x} (want {:#x}), lone {c3:#x} (want {:#x}), the title's own store {e2:#x}, the run's first dword {run_first:#x} (want {:#x}), the second tile {other:#x}",
+                    round + 1,
+                    lone[0],
+                    run[0]
+                );
+            }
+        }
+        // The title stores back exactly what it held.
+        put(at, 0xA7, 0, 1);
+        put(at, 0xA7, 256, 256);
+        put(at, 0xA7, 3 * 1024 + 16, 1);
+        let o = offset(at, TILE)?;
+        let rd = Reader::new(gpu, card, 0, o, DW)?;
+        cycle(gpu, |l| {
+            rd.record(gpu, prog, l);
+            Ok(())
+        })?;
+        let (n, detail) = compare(&rd.get(gpu)?, &expect);
+        if n != 0 {
+            bad += 1;
+            if first.is_empty() {
+                first = format!("round {round}: the next list read the tile: {detail}");
+            }
+        }
+    }
+    let (found, stored, bytes) = (total(Counter::CompareBlocksFound) - found0, total(Counter::ReadbackStoredBytes) - stored0, total(Counter::ReadbackBytes) - bytes0);
+    r.check(
+        "harvest_readback: card results handed at the send land through the harvest's readback, and the title's same-value stores win",
+        bad == 0 && entries > 0,
+        if bad == 0 {
+            format!("{ROUNDS} rounds ok; {entries} entries landed, {bytes} bytes copied to staging, {stored} bytes stored into title memory, compare_blocks_found {found} ({})", card.readback_mode())
+        } else {
+            format!("{bad} of {} checks wrong; {first}", 2 * ROUNDS)
+        },
+    );
+    if card.readback_mode() == "compare" {
+        // 6 blocks a round: the counter's, the run's four, the lone dword's.
+        r.check(
+            "harvest_readback: the compare found the card's blocks and only those were copied back",
+            found == u64::from(6 * ROUNDS) && bytes < u64::from(2 * ROUNDS) * TILE as u64,
+            format!("{found} blocks found (want {}), {bytes} bytes copied to staging (two whole tiles a round would be {})", 6 * ROUNDS, 2 * ROUNDS as usize * TILE),
+        );
+    }
     Ok(())
 }
 

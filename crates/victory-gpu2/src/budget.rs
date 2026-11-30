@@ -31,6 +31,8 @@
 //! | `ReadbackStoredBytes` | budget | bytes the readback landings really stored into title memory (2.8b) |
 //! | `ReadbackCardNs` | budget | timestamps around the readback lists' copies (2.8b) |
 //! | `ScatterNs`, `ScatterRecords`, `ScatterWindows` | budget | the scatter pass in the sync lists: card time from after the barrier behind the copies to the end of its closing barrier, records applied, dispatches (one a 1 GiB mirror window with records) (2.8b, `VICTORY_SCATTER`) |
+//! | `CompareNs`, `CompareBytes`, `CompareBlocksFound`, `CompareOverflows`, `CompareTiles`, `CompareTilesAgain` | budget | the card-side compare in the readback lists: card time of its dispatches (in `CardNs`), bytes of mirror compared, blocks found different, compares whose out buffer was too small (their ranges are compared again), tiles compared (once a harvest each) and those of them the harvest before compared too (2.8b step 7, `VICTORY_COMPARE`) |
+//! | `CompareFallbacks` | total | the compare was asked for and could not be made: whole ranges are read back (2.8b) |
 //! | `HarvestNs` | info | the harvest worker's time in the spine's harvest and the recording of its sync list (2.8b) |
 //! | `ScatterFallbacks` | total | the scatter pass was asked for and could not be made: copies are used (2.8b) |
 //! | `SyncDrainNs`, `ReadbackDrainNs` | info | card time from a sync / readback list's start to the end of its opening barrier: the earlier work draining, not ours (2.8b) |
@@ -94,6 +96,18 @@ pub enum Counter {
     ScatterNs,
     ScatterRecords,
     ScatterWindows,
+    /// The card-side compare in the readback lists: card time of its
+    /// dispatches, bytes of mirror compared, blocks found different, and
+    /// compares that found more than their out buffer took.
+    CompareNs,
+    CompareBytes,
+    CompareBlocksFound,
+    CompareOverflows,
+    /// Tiles the compares looked at (a tile once a harvest), and of them
+    /// those the harvest before had compared too (count only: what a rule
+    /// cheaper than once a harvest could save).
+    CompareTiles,
+    CompareTilesAgain,
     // Invariants (since the start; must read 0).
     PerDrawObjects,
     DeferredSteps,
@@ -119,6 +133,9 @@ pub enum Counter {
     /// The scatter pass was asked for and could not be made (copies are
     /// used instead).
     ScatterFallbacks,
+    /// The card-side compare was asked for and could not be made (whole
+    /// ranges are read back instead).
+    CompareFallbacks,
     /// Waits that stood over 2 s: a title thread on a fence, or an entry of
     /// the line at its gates (2.3's exit: none).
     StuckWaits,
@@ -168,6 +185,12 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::ScatterNs, "scatter_ms", Kind::Budget, Unit::Ns),
     (Counter::ScatterRecords, "scatter_records", Kind::Budget, Unit::N),
     (Counter::ScatterWindows, "scatter_windows", Kind::Budget, Unit::N),
+    (Counter::CompareNs, "compare_ms", Kind::Budget, Unit::Ns),
+    (Counter::CompareBytes, "compare_mb", Kind::Budget, Unit::Mb),
+    (Counter::CompareBlocksFound, "compare_blocks_found", Kind::Budget, Unit::N),
+    (Counter::CompareOverflows, "compare_overflows", Kind::Budget, Unit::N),
+    (Counter::CompareTiles, "compare_tiles", Kind::Budget, Unit::N),
+    (Counter::CompareTilesAgain, "compare_tiles_again", Kind::Budget, Unit::N),
     (Counter::PerDrawObjects, "per_draw_objects", Kind::Invariant, Unit::N),
     (Counter::DeferredSteps, "deferred_steps", Kind::Invariant, Unit::N),
     (Counter::SubmitOtherNs, "submit_other_ms", Kind::Invariant, Unit::Ns),
@@ -181,6 +204,7 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::HeapPreNs, "heap_pre_ms", Kind::Info, Unit::Ns),
     (Counter::HeapPreRounds, "heap_pre_rounds", Kind::Info, Unit::N),
     (Counter::ScatterFallbacks, "scatter_fallbacks", Kind::Total, Unit::N),
+    (Counter::CompareFallbacks, "compare_fallbacks", Kind::Total, Unit::N),
     (Counter::StuckWaits, "stuck_waits", Kind::Total, Unit::N),
     (Counter::TextureCardBytes, "texture_card_mb", Kind::Total, Unit::Mb),
 ];
