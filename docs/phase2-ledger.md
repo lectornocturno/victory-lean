@@ -59,7 +59,7 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 |---|---|---|
 | `N/descriptor/plan.rs` `buffer` | A raw (or structured, made raw) view whose address is off 16 bytes is made at its exact start: dword loads read right, **8/16-byte loads read from the 16-byte boundary below** (2.1). Counted on the descriptor line (`raw off 16`) | the PM's choice: the translator splits wide loads through heap views, or slots carry a byte bias (digest section 17) |
 | `N/descriptor/make.rs` `make` | A typed buffer view of 12-byte elements whose mirror place is off 12 (the mirror keeps addresses modulo 64 KiB) is null; counted (`typed off element`) | 2.12, if the count is not 0 |
-| `N/descriptor/make.rs` `make` | Texture slots are null views of their dimension until 2.5 sets the maker (`descriptor::set_texture_maker`; `descriptor::retexture` makes them again) | 2.5 |
+| `N/descriptor/texture.rs` `make` | An unordered view of a depth texture with no colour twin is null (counted, `texture::NOT_MADE`); texture slots 2.5 refuses (past the room) stay null until `descriptor::retexture`, which nothing calls yet | 2.8 (twins kept alike in lists), 2.11 (room) |
 | `N/descriptor/host.rs` `RETIRED`, `N/descriptor/heap.rs` `RETIRED` | Objects a slot lets go and released heaps are held 4 frames, not until the batches that could read them have landed | 2.8 (landing epochs) |
 | `N/descriptor/heap.rs` `create_heap` | In the game the heap is not bound into the mirror (no card side, see 2.4's first row), so records the title copies as bytes are not seen, and buffer and constant views are null (counted, `unmirrored`). The harness covers both | 2.8 (with `card::init`) |
 

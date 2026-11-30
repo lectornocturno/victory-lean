@@ -17,8 +17,9 @@
 //!   are made; [`synced`] (the epoch of [`Gate::HeapSynced`]) is that same
 //!   point. (`line::Gate::HeapSynced` stays met: the harvest covers it.)
 //! - Buffer and constant buffer views are views of the **mirror** at the
-//!   title's own address ([`plan`]); no per-view copy exists. Textures are
-//!   2.5's ([`set_texture_maker`]).
+//!   title's own address ([`plan`]); no per-view copy exists. Texture views
+//!   show 2.5's host copies (`texture::at`, `texture::of_resource`), and a
+//!   slot holds the copy it shows.
 //! - No dynamic slots, no per-draw tables (`budget::Counter::PerDrawObjects`).
 //!
 //! **Owns** the descriptor heap table ([`DESCRIPTOR_HEAP`]) and the device
@@ -42,6 +43,8 @@ mod pool;
 pub mod record;
 #[cfg(windows)]
 mod sync;
+#[cfg(windows)]
+mod texture;
 
 use crate::families::child;
 use crate::object::{DESCRIPTOR_HEAP as K_DESCRIPTOR_HEAP, OLD, Table};
@@ -127,10 +130,6 @@ pub fn host_heap(heap: usize) -> Option<(windows::Win32::Graphics::Direct3D12::I
     let host = h.host.get()?.as_ref()?;
     Some((host.heap.clone(), host.strides_gpu()))
 }
-
-/// 2.5's texture view maker ([`make::TextureMaker`]).
-#[cfg(windows)]
-pub use make::{TextureMaker, set_texture_maker};
 
 /// Every slot showing a texture is made again at the next sync (2.5 calls it
 /// when host textures appear or change).

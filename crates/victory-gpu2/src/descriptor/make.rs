@@ -26,26 +26,15 @@ type Cpu = D3D12_CPU_DESCRIPTOR_HANDLE;
 
 /// What became of a slot.
 pub(crate) enum Made {
-    /// A view; the host resource the slot must keep alive (textures).
-    View(Option<ID3D12Resource>),
+    /// A view; the host texture the slot must keep (texture views).
+    View(Option<super::texture::Kept>),
     /// Null: the memory is not in the mirror (yet).
     Unmirrored,
-    /// Null: a texture, and no maker (2.5) or the maker could not.
+    /// Null: a texture view 2.5 has no host copy for (counted in
+    /// `texture::NOT_MADE`; made again at `descriptor::retexture`).
     Texture,
     /// Null: refused by the plan, or no view.
     Null,
-}
-
-/// 2.5's texture view maker: makes the host view of `view` (a texture view)
-/// at the handle, and gives the host resource the slot must keep; `None`
-/// when it cannot (the slot stays null and is made again at
-/// `descriptor::retexture`).
-pub type TextureMaker = fn(&View, Cpu) -> Option<ID3D12Resource>;
-static TEXTURES: std::sync::OnceLock<TextureMaker> = std::sync::OnceLock::new();
-
-/// Sets the texture view maker (2.5, once).
-pub fn set_texture_maker(f: TextureMaker) {
-    let _ = TEXTURES.set(f);
 }
 
 /// Counters of the descriptor line: 0 calls made (cache misses), 1 copies
@@ -79,11 +68,9 @@ pub(crate) fn make(device: &ID3D12Device, plan: &Plan, view: Option<&View>, at: 
             sampler(device, &crate::sampler::console(&words), at);
             Made::View(None)
         }
-        // shortcut: until 2.5 sets the maker, texture slots are null views of
-        // their dimension (made again at `retexture`).
         Plan::Texture { unordered, dimension } => {
-            if let (Some(maker), Some(v)) = (TEXTURES.get(), view)
-                && let Some(kept) = maker(v, at)
+            if let Some(v) = view
+                && let Some(kept) = super::texture::make(device, v, at)
             {
                 return Made::View(Some(kept));
             }

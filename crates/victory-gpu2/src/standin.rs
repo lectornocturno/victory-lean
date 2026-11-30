@@ -24,7 +24,6 @@
 use std::sync::Mutex;
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PAGEABLE_IIDS, PIPELINE, S_OK, Table, This, guid};
-use crate::resource::sizes::Memory;
 
 /// The device slots the stand-ins fill. Chained **first** in
 /// `device::FUNCTIONS`, so the owning module's own `fill_device` overrides.

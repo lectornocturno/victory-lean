@@ -81,7 +81,7 @@ pub(crate) struct HostHeap {
     /// The host object each slot shows, held while it does: shaders index
     /// heaps directly, so a slot the title has not rewritten since it
     /// released the object may still be read.
-    kept: Box<[Mutex<HashMap<u32, ID3D12Resource>>]>,
+    kept: Box<[Mutex<HashMap<u32, super::texture::Kept>>]>,
     /// Slots left null because their memory is not in the mirror yet, and
     /// slots showing a texture (or waiting for one): made again when the
     /// mirror or 2.5 can make them ([`HostHeap::retry`], `retexture`).
@@ -102,7 +102,7 @@ unsafe impl Sync for HostHeap {}
 /// slot have landed (2.8 has the landing epochs).
 /// Objects let go by slots, held a few frames (the card may still read the
 /// slot in a list in flight): frame, object.
-static RETIRED: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
+static RETIRED: Mutex<Vec<(u64, super::texture::Kept)>> = Mutex::new(Vec::new());
 
 pub(crate) fn sweep_retired() {
     let now = crate::frame::current();
@@ -298,7 +298,7 @@ impl HostHeap {
         self.unmirrored.contains(index)
     }
 
-    fn keep(&self, index: u32, kept: Option<ID3D12Resource>) {
+    fn keep(&self, index: u32, kept: Option<super::texture::Kept>) {
         if kept.is_none() && !self.keeping.contains(index) {
             return;
         }
