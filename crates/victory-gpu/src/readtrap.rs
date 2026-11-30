@@ -371,6 +371,8 @@ const VB: usize = 64 << 10;
 
 /// View blocks no-access by the trap now (by block number).
 static VTRAPPED: Bits = Bits::new();
+/// View blocks ever trapped (the fallback looks only at these).
+static VEVER: Bits = Bits::new();
 
 struct ViewTrap {
     /// Trapped block: the protection it gets when opened, and its group.
@@ -460,6 +462,7 @@ fn arm_views(
             }
             // (The bit ahead of the protection: a fault in between waits for `VIEWS`.)
             VTRAPPED.set(b);
+            VEVER.set(b);
             if set_view(b * VB, PAGE_NOACCESS) {
                 t.blocks.insert(b, (info.Protect, id));
                 armed.push(b);
@@ -484,6 +487,31 @@ fn arm_views(
     any
 }
 
+/// A fault in a view block the trap once held but holds no more: its
+/// protection may have been left behind by a race (the table and the real
+/// protection disagreeing). It is given the guards' protection again, under
+/// `VIEWS`; whether the access may go again. The same block faulting this
+/// way again and again is let go (the fault is not ours).
+fn view_fallback(block: usize) -> bool {
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    static REPEATS: AtomicU64 = AtomicU64::new(0);
+    if LAST.swap(block as u64, Ordering::Relaxed) == block as u64 {
+        if REPEATS.fetch_add(1, Ordering::Relaxed) >= 8 {
+            REPEATS.store(0, Ordering::Relaxed);
+            return false;
+        }
+    } else {
+        REPEATS.store(0, Ordering::Relaxed);
+    }
+    let _guard = views_lock();
+    if VTRAPPED.test(block) {
+        // Armed again meanwhile: the next fault opens it as usual.
+        return true;
+    }
+    let give = if crate::watch::block_guarded(block) { PAGE_READONLY } else { PAGE_READWRITE };
+    set_view(block * VB, give)
+}
+
 /// Opens trapped view block `block` and every other address of its page.
 /// `Some(true)`: opened here; `Some(false)`: not trapped any more (opened
 /// by another thread); `None`: giving a block back failed (the fault is not
@@ -499,7 +527,13 @@ fn open_view(block: usize) -> Option<bool> {
     let mut ok = true;
     for b in t.groups.remove(&id).unwrap_or_default() {
         if let Some((wanted, _)) = t.blocks.remove(&b) {
-            let done = set_view(b * VB, wanted);
+            // Read-only only where the guards hold the block now: a write
+            // then faults into them. Anything else is read-write (what the
+            // guards asked may be stale by a path that does not go through
+            // `native::VirtualProtect`).
+            let _ = wanted;
+            let give = if crate::watch::block_guarded(b) { PAGE_READONLY } else { PAGE_READWRITE };
+            let done = set_view(b * VB, give);
             if !done {
                 // Another address that went meanwhile: counted, not the fault's.
                 add(N::ViewOpenFailed, 1);
@@ -655,6 +689,10 @@ pub(crate) fn on_fault(at: usize, write: bool, rip: usize, ours: bool) -> bool {
             Some(false) => true,
             None => false,
         };
+    }
+    if VEVER.test(at / VB) && view_fallback(at / VB) {
+        add(N::Orphan, 1);
+        return true;
     }
     let page = at / KP;
     if TRAPPED.test(page) {
@@ -1007,7 +1045,7 @@ pub(crate) fn line(frames: f64) {
         w[Who::Other as usize][1] as f64 / frames,
     );
     report.lines += 1;
-    if report.lines % 30 != 0 {
+    if report.lines % 10 != 0 {
         return;
     }
     let mut list: Vec<_> = report.list.iter().collect();

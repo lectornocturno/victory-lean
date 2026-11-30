@@ -1253,6 +1253,13 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
     (noted, before)
 }
 
+/// Diagnostics (`crate::readtrap`): whether the guards hold view block
+/// `block` read-only now (lock-free, as the handler asks).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn block_guarded(block: usize) -> bool {
+    PROTECTED.any(block, block + 1)
+}
+
 /// Whether every write of the title's to 64 KiB block `block` so far is in
 /// the journal ([`PUBLISHED`]).
 pub(crate) fn block_published(block: usize) -> bool {
