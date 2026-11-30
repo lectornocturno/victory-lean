@@ -69,6 +69,12 @@ pub(crate) fn sync(runs: &[PageRun]) {
     super::heap::sweep_retired();
     super::host::sweep_retired();
     for heap in visible_heaps() {
+        // Nothing to do for this heap: no API writes, no dirty tile of it,
+        // nothing waiting (the common case: a sync runs at every harvest).
+        let waiting = heap.host.get().and_then(|h| h.as_ref()).is_some_and(|h| (retry_mirror && h.unmirrored.len() > 0) || (retexture && h.textures.len() > 0));
+        if heap.asked.len() == 0 && !waiting && heap.host.get().is_some() && !runs.iter().any(|r| r.address < heap.end() && r.address + u64::from(r.tiles) * TILE > heap.start) {
+            continue;
+        }
         let byte_ranges = dirty_in(&heap, runs);
         let asked = heap.asked.take();
         let host = heap.host.get_or_init(|| super::host::HostHeap::new(device, heap.samplers(), heap.desc.count));

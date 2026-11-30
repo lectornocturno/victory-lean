@@ -89,6 +89,11 @@ impl Slots {
     /// All of them, in order, and none is left.
     pub fn take(&self) -> Vec<u32> {
         let mut out = Vec::new();
+        // (No walk of a million slots when none are in: a sync runs at every
+        // harvest, a few hundred a frame in the house.)
+        if self.len() == 0 {
+            return out;
+        }
         for (n, bits) in self.0.iter().enumerate() {
             if bits.load(Ordering::Acquire) != 0 {
                 let mut b = bits.swap(0, Ordering::AcqRel);
