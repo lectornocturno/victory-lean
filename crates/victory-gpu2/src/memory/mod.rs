@@ -373,7 +373,94 @@ pub fn harvested(epoch: HarvestEpoch) -> bool {
 /// sent in any order, and whichever goes first must bring the card up to
 /// date for all of them (a later-taken earlier epoch then gets nothing).
 pub fn take_harvest(epoch: HarvestEpoch) -> Option<Harvest> {
-    harvests().take(epoch)
+    let h = harvests().take(epoch);
+    if h.is_some() {
+        TAKEN.fetch_max(epoch.0, std::sync::atomic::Ordering::AcqRel);
+    }
+    h
+}
+
+/// The newest harvest epoch taken by the line ([`take_harvest`]).
+static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The newest harvest epoch whose card work is on the host queue
+/// ([`harvests_sent`]): a fetch reads it before its own copy goes.
+static SENT_THROUGH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The line sent what it took (submit thread, right after
+/// `ExecuteCommandLists`: one atomic). Every harvest taken so far is on
+/// the host queue now (2.8d: a fetch of a sealed tile lands only what a
+/// harvest at or below this sent).
+pub fn harvests_sent() {
+    use std::sync::atomic::Ordering::AcqRel;
+    SENT_THROUGH.fetch_max(TAKEN.load(std::sync::atomic::Ordering::Acquire), AcqRel);
+}
+
+/// Who asked for a fetch (counted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FetchWhy {
+    Fault,
+    Unmap,
+    Kernel,
+    Track,
+}
+
+/// Fetches sealed title tile `tile` (2.8d, `harvest::seal`): the mirror tile
+/// is copied to PC memory behind everything sent, the caller waits for the
+/// card (once a tile; counted with its wait), and the tile's title memory
+/// and "last sent" take it; shared from then on. Never called holding the
+/// card or the physical lock. Whether the tile is not sealed any more.
+#[cfg(windows)]
+pub(crate) fn fetch(tile: u64, why: FetchWhy) -> bool {
+    use instr::{N, add};
+    // One at a time: a second thread that touched the same tile finds it
+    // fetched when it gets here.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let s = spine();
+    let Some(mirror) = s.sealed_at(tile) else { return true };
+    let Some(c) = card::card() else { return false };
+    let v = SENT_THROUGH.load(std::sync::atomic::Ordering::Acquire);
+    let started = std::time::Instant::now();
+    let bytes = match c.fetch_tile(mirror) {
+        Ok(b) => b,
+        Err(e) => {
+            add(N::FetchFailed, 1);
+            tracing::error!(error = e, "fetch of a sealed tile failed: it stays sealed");
+            return false;
+        }
+    };
+    let ns = started.elapsed().as_nanos() as u64;
+    let done = s.fetch_apply(tile, &bytes, v, &mut win::Win::new(), |at, b| {
+        // SAFETY: the tile's title memory, opened by `fetch_apply` for this store.
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), at as *mut u8, b.len()) }
+    });
+    if done.done {
+        add(N::Fetches, 1);
+        add(N::FetchNs, ns);
+        add(
+            match why {
+                FetchWhy::Fault => N::FetchFault,
+                FetchWhy::Unmap => N::FetchUnmap,
+                FetchWhy::Kernel => N::FetchKernel,
+                FetchWhy::Track => N::FetchTrack,
+            },
+            1,
+        );
+        crate::budget::add(crate::budget::Counter::Fetches, 1);
+        crate::budget::add(crate::budget::Counter::FetchWaitNs, ns);
+    }
+    s.sealed_at(tile).is_none()
+}
+
+/// Fetches every sealed tile of `[at, at + len)` (a hook before the title's
+/// memory there changes hands).
+fn fetch_range(at: u64, len: u64, why: FetchWhy) {
+    #[cfg(windows)]
+    for t in spine().sealed_in(at, len) {
+        fetch(t, why);
+    }
+    #[cfg(not(windows))]
+    let _ = (at, len, why);
 }
 
 
@@ -846,9 +933,18 @@ impl physical::Protect for NoOs {
     fn protect(&mut self, _: usize, _: usize, _: bool) -> bool {
         false
     }
+    fn noaccess(&mut self, _: usize, _: usize) -> bool {
+        false
+    }
 }
 #[cfg(not(windows))]
 impl harvest::Os for NoOs {
+    fn seal_private(&mut self, _: usize, _: usize) -> harvest::PrivateSeal {
+        harvest::PrivateSeal::Failed
+    }
+    fn unseal_private(&mut self, _: usize, _: usize) -> bool {
+        false
+    }
     fn write_watch(&mut self, _: usize, _: usize, _: &mut Vec<usize>) -> bool {
         false
     }
@@ -1464,6 +1560,18 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     if instr::on() {
         instr::readback(&s.readback_counts(&ranges));
     }
+    // Labels (2.8d): parts on sealed (card-only) tiles are not read back or
+    // compared; new card tiles are sealed where they can be.
+    let ranges = if labels_on() {
+        let fixed: Vec<(u64, u64)> = readback::fixed().iter().map(|r| (r.address, r.len)).collect();
+        let listed = move |t: u64| fixed.iter().any(|&(a, l)| a < t + TILE && t < a + l);
+        s.label(&ranges, &mut win::Win::new(), &listed)
+    } else {
+        ranges
+    };
+    if ranges.is_empty() {
+        return;
+    }
     let mut stage = CardStage { card: c, list: None };
     let before = out.readbacks.len();
     let narrow::Step { carried, lost } = narrow::read_back(s, epoch, &ranges, &mut stage, &mut out.readbacks, taken);
@@ -1592,6 +1700,25 @@ pub fn readback_done(index: ReadbackIndex) {
 pub fn compare_noref_bytes() -> u64 {
     instr::total(instr::N::RbNorefBytes)
 }
+
+/// Whether card tiles are labelled and sealed (2.8d): `VICTORY_SEAL=1`
+/// (off by default until the exit holds).
+pub fn labels_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_SEAL").is_ok_and(|v| v == "1");
+        if on {
+            tracing::warn!(target: "memory", "memory: VICTORY_SEAL=1: card tiles the title does not touch are sealed (no readback, no compare; the first touch fetches)");
+        }
+        on
+    })
+}
+
+/// Sealed card tiles now.
+pub fn sealed_tiles() -> u64 {
+    harvest::SEALED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 
 pub fn compare_state() -> Option<(u32, u32, u64)> {
     let s = spine();
@@ -1872,6 +1999,8 @@ pub fn bind_soon(address: u64, len: u64) {
 /// (`harvest::Spine::track`). `None` if no part of it is title memory the
 /// directory knows; else the token [`untrack`] takes back.
 pub fn track(address: u64, len: u64) -> Option<Tracked> {
+    // Subscribers read title memory of tracked tiles: none may be sealed.
+    fetch_range(address, len, FetchWhy::Track);
     spine().track(address, len).map(Tracked)
 }
 
@@ -2132,6 +2261,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 
 /// Title memory is about to be unmapped: it shows nothing from now on.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    // A sealed tile's bytes live only in the mirror: fetched while its
+    // address still shows the page (the page may be shown again elsewhere).
+    fetch_range(at as u64, len as u64, FetchWhy::Unmap);
     let s = spine();
     // forget_sent: the addresses show nothing from now on; a later view there
     // is other memory ("last sent" taken again when it goes up whole).
@@ -2159,6 +2291,19 @@ pub fn title_memory_section_gone(section: usize) {
 /// region (made at its first view), and the pages' aliases are noted.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     let s = spine();
+    // A sealed page shown at a second address: fetched first (at its own
+    // address), so the new one shows its bytes.
+    if harvest::SEALED.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        let olds: Vec<usize> = {
+            let p = s.physical();
+            (0..len.div_ceil(TILE as usize))
+                .filter_map(|k| p.page_at_section(section, offset + (k as u64) * TILE))
+                .collect()
+        };
+        for a in olds {
+            fetch_range(a as u64, TILE, FetchWhy::Unmap);
+        }
+    }
     #[cfg(windows)]
     {
         win::install();
@@ -2176,6 +2321,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// see (`pages`: a DMA into physical pages).
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     let _ = pages;
+    fetch_range(at as u64, len as u64, FetchWhy::Kernel);
     #[cfg(windows)]
     spine().physical().written(at, len, &mut protect());
     force_clipped(at, len, Src::Written);
@@ -2184,6 +2330,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
 /// The kernel is about to write title memory for the title: until the guard
 /// drops, its view pages are open (the kernel does not fault into us).
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    fetch_range(at as u64, len as u64, FetchWhy::Kernel);
     #[cfg(windows)]
     spine().physical().kernel_begin(at, len, &mut protect());
     KernelWrite(at, len)
@@ -2191,6 +2338,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
 
 /// The kernel will write title memory (no guard): its view pages are opened.
 pub fn writing(at: usize, len: usize) {
+    fetch_range(at as u64, len as u64, FetchWhy::Kernel);
     #[cfg(windows)]
     spine().physical().written(at, len, &mut protect());
     force_clipped(at, len, Src::Writing);

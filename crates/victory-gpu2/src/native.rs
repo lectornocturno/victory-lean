@@ -57,6 +57,9 @@ struct Table {
     views: BTreeMap<usize, usize>,
     /// Blocks of those views made read-only by our hand (the guards).
     readonly: BTreeSet<usize>,
+    /// Of `readonly`, the blocks that are no-access (a sealed card tile,
+    /// 2.8d): every place that clears `readonly` clears these too.
+    noaccess: BTreeSet<usize>,
 }
 
 static TABLE: RwLock<Table> = RwLock::new(Table {
@@ -64,6 +67,7 @@ static TABLE: RwLock<Table> = RwLock::new(Table {
     reserved: BTreeMap::new(),
     views: BTreeMap::new(),
     readonly: BTreeSet::new(),
+    noaccess: BTreeSet::new(),
 });
 
 fn table() -> std::sync::RwLockReadGuard<'static, Table> {
@@ -230,6 +234,7 @@ pub fn map(at: usize, len: usize, fd: i64, offset: u64) -> bool {
     let blocks: Vec<usize> = t.readonly.range(at / BLOCK..(at + len).div_ceil(BLOCK)).copied().collect();
     for b in blocks {
         t.readonly.remove(&b);
+        t.noaccess.remove(&b);
     }
     // The runtime unmaps a range before it maps there: no view of the table
     // overlaps it. Should one, it is cut (the mmap replaced those pages).
@@ -279,6 +284,7 @@ pub fn unmap(view: usize, view_len: usize, from: usize, to: usize) -> bool {
     let blocks: Vec<usize> = t.readonly.range(view / BLOCK..end.div_ceil(BLOCK)).copied().collect();
     for b in blocks {
         t.readonly.remove(&b);
+        t.noaccess.remove(&b);
     }
     t.views.remove(&view);
     if view < from {
@@ -304,6 +310,7 @@ pub fn released(from: usize, to: usize) {
     let blocks: Vec<usize> = t.readonly.range(from / BLOCK..to.div_ceil(BLOCK)).copied().collect();
     for b in blocks {
         t.readonly.remove(&b);
+        t.noaccess.remove(&b);
     }
     // Reservations overlapping the range keep what lies outside it.
     let hit: Vec<(usize, usize)> = t
@@ -328,6 +335,14 @@ pub fn released(from: usize, to: usize) {
 /// native view (a reserved block cannot be protected, as on the host);
 /// `None` for memory outside the pool, which the host protects.
 pub(crate) fn protect(from: usize, to: usize, readonly: bool) -> Option<bool> {
+    protect_as(from, to, if readonly { PROT_READ } else { PROT_READ | PROT_WRITE })
+}
+
+/// [`protect`] with the helper's `PROT_*` (0: no-access, 2.8d: a sealed card
+/// tile; such blocks count as read-only by our hand too, so every unmap and
+/// release opens them).
+fn protect_as(from: usize, to: usize, prot: i64) -> Option<bool> {
+    let readonly = prot != PROT_READ | PROT_WRITE;
     if !on() || from >= to {
         return None;
     }
@@ -339,7 +354,6 @@ pub(crate) fn protect(from: usize, to: usize, readonly: bool) -> Option<bool> {
     if !t.all_mapped(from, to) {
         return Some(false);
     }
-    let prot = if readonly { PROT_READ } else { PROT_READ | PROT_WRITE };
     if (t.ops().protect)(from, to - from, prot) != 0 {
         return Some(false);
     }
@@ -348,6 +362,11 @@ pub(crate) fn protect(from: usize, to: usize, readonly: bool) -> Option<bool> {
             t.readonly.insert(b);
         } else {
             t.readonly.remove(&b);
+        }
+        if prot == 0 {
+            t.noaccess.insert(b);
+        } else {
+            t.noaccess.remove(&b);
         }
     }
     Some(true)
@@ -369,6 +388,7 @@ pub(crate) fn open_forgotten(at: usize) -> bool {
         return false;
     }
     t.readonly.remove(&block);
+    t.noaccess.remove(&block);
     // Always: a write that faulted must not fault again for ever.
     (t.ops().protect)(block * BLOCK, BLOCK, PROT_READ | PROT_WRITE) == 0
 }
@@ -388,13 +408,10 @@ pub fn query(at: usize) -> Option<MEMORY_BASIC_INFORMATION> {
     if let Some((base, len)) = t.view(at) {
         // To the end of the view, or of the blocks with this block's
         // protection.
-        let ro = t.readonly.contains(&(at / BLOCK));
+        let class = |b: usize| (t.readonly.contains(&b), t.noaccess.contains(&b));
+        let (ro, none) = class(at / BLOCK);
         let mut stop = base + len;
-        let next_change = if ro {
-            (at / BLOCK + 1..(base + len).div_ceil(BLOCK)).find(|b| !t.readonly.contains(b))
-        } else {
-            t.readonly.range(at / BLOCK + 1..(base + len).div_ceil(BLOCK)).next().copied()
-        };
+        let next_change = (at / BLOCK + 1..(base + len).div_ceil(BLOCK)).find(|&b| class(b) != (ro, none));
         if let Some(b) = next_change {
             stop = stop.min(b * BLOCK);
         }
@@ -402,7 +419,13 @@ pub fn query(at: usize) -> Option<MEMORY_BASIC_INFORMATION> {
         info.AllocationProtect = PAGE_READWRITE;
         info.RegionSize = stop - page;
         info.State = MEM_COMMIT;
-        info.Protect = if ro { PAGE_READONLY } else { PAGE_READWRITE };
+        info.Protect = if none {
+            PAGE_NOACCESS
+        } else if ro {
+            PAGE_READONLY
+        } else {
+            PAGE_READWRITE
+        };
         info.Type = MEM_MAPPED;
     } else {
         let next_view = t.views.range(at..end).next().map_or(end, |(&a, _)| a);
@@ -444,13 +467,18 @@ pub(crate) unsafe fn VirtualProtect(
     old: *mut u32,
 ) -> windows_sys::core::BOOL {
     let from = at as usize;
-    if on() && matches!(prot, PAGE_READONLY | PAGE_READWRITE) && len != 0 {
+    if on() && matches!(prot, PAGE_READONLY | PAGE_READWRITE | PAGE_NOACCESS) && len != 0 {
         let was = query(from).map(|info| info.Protect);
         if let Some(was) = was {
-            return match protect(from & !(BLOCK - 1), (from + len).next_multiple_of(BLOCK), prot == PAGE_READONLY) {
+            let to = match prot {
+                PAGE_NOACCESS => 0,
+                PAGE_READONLY => PROT_READ,
+                _ => PROT_READ | PROT_WRITE,
+            };
+            return match protect_as(from & !(BLOCK - 1), (from + len).next_multiple_of(BLOCK), to) {
                 Some(true) => {
                     // SAFETY: the caller's out pointer.
-                    unsafe { *old = if was == PAGE_READONLY { PAGE_READONLY } else { PAGE_READWRITE } };
+                    unsafe { *old = if matches!(was, PAGE_READONLY | PAGE_NOACCESS) { was } else { PAGE_READWRITE } };
                     1
                 }
                 _ => 0,

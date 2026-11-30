@@ -41,6 +41,7 @@
 //! | `ReadbackCardNs` | budget | timestamps around the readback lists' copies (2.8b) |
 //! | `ScatterNs`, `ScatterRecords`, `ScatterWindows` | budget | the scatter pass in the sync lists: card time from after the barrier behind the copies to the end of its closing barrier, records applied, dispatches (one a 1 GiB mirror window with records) (2.8b, `VICTORY_SCATTER`) |
 //! | `CompareNs`, `CompareBytes`, `CompareBlocksFound`, `CompareBlocksOverflowed`, `CompareOverflows`, `CompareTiles`, `CompareTilesAgain` | budget | the card-side compare in the readback lists: card time of its dispatches (in `CardNs`), bytes of mirror compared, blocks found different and taken (read back; each block once), blocks found and left for a later compare because the out buffer was full (counted each time one is left), compares whose out buffer was too small (their ranges are compared again), tiles compared (once a harvest each) and those of them the harvest before compared too (2.8b step 7, `VICTORY_COMPARE`) |
+//! | `Fetches`, `FetchWaitNs` | total, budget | sealed card tiles fetched (2.8d, `VICTORY_SEAL`: a title thread's first touch of a card-only tile, an unmapping of its only address, a kernel write, a track) since the start, and the card wait in them per frame: a once-a-tile wait the PM asked to see (not a sync point of the line) |
 //! | `CompareFallbacks` | total | the compare was asked for and could not be made: whole ranges are read back (2.8b) |
 //! | `HarvestNs` | info | the harvest worker's time in the spine's harvest and the recording of its sync list (2.8b) |
 //! | `ScatterFallbacks` | total | the scatter pass was asked for and could not be made: copies are used (2.8b) |
@@ -127,6 +128,11 @@ pub enum Counter {
     /// cheaper than once a harvest could save).
     CompareTiles,
     CompareTilesAgain,
+    /// Sealed card tiles fetched (2.8d: a title thread's first touch of a
+    /// card-only tile, an unmapping, a kernel write, a track) and the time
+    /// waited for the card in them: a once-a-tile wait, shown to the PM.
+    Fetches,
+    FetchWaitNs,
     // Invariants (since the start; must read 0).
     PerDrawObjects,
     DeferredSteps,
@@ -218,6 +224,8 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::CompareOverflows, "compare_overflows", Kind::Budget, Unit::N),
     (Counter::CompareTiles, "compare_tiles", Kind::Budget, Unit::N),
     (Counter::CompareTilesAgain, "compare_tiles_again", Kind::Budget, Unit::N),
+    (Counter::Fetches, "first_touch_fetches", Kind::Total, Unit::N),
+    (Counter::FetchWaitNs, "fetch_wait_ms", Kind::Budget, Unit::Ns),
     (Counter::PerDrawObjects, "per_draw_objects", Kind::Invariant, Unit::N),
     (Counter::DeferredSteps, "deferred_steps", Kind::Invariant, Unit::N),
     (Counter::SubmitOtherNs, "submit_other_ms", Kind::Invariant, Unit::Ns),

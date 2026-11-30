@@ -1359,3 +1359,85 @@ impl RingMemory for CardRing {
 /// A log line at most once a second (`memory::Rare`; it lives there so that
 /// the platform-free parts can use it too).
 pub(crate) use super::Rare;
+
+/// The fetch of a sealed card tile (2.8d, `harvest::seal`): its own list,
+/// staging and fence on the host queue, one fetch at a time.
+struct FetchCtx {
+    alloc: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    staging: ID3D12Resource,
+    ptr: usize,
+    fence: ID3D12Fence,
+    value: u64,
+    event: windows::Win32::Foundation::HANDLE,
+}
+
+// SAFETY: used only under its mutex; the event handle is a plain handle.
+unsafe impl Send for FetchCtx {}
+
+static FETCH: Mutex<Option<FetchCtx>> = Mutex::new(None);
+
+impl Card {
+    /// Copies the mirror tile at mirror offset `mirror` to PC memory and
+    /// waits for the card (a sync point of the title thread that touched a
+    /// sealed tile, once a tile: counted by the caller). Behind everything
+    /// sent on the host queue so far. Holds no spine lock.
+    pub(crate) fn fetch_tile(&self, mirror: u64) -> R<Vec<u8>> {
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        if !super::inside(mirror, TILE, self.capacity) {
+            return Err("fetch outside the mirror".into());
+        }
+        let mut g = FETCH.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            // SAFETY: plain object creation on our device.
+            let alloc: ID3D12CommandAllocator = unsafe { self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.map_err(err)?;
+            // SAFETY: as above.
+            let list: ID3D12GraphicsCommandList =
+                unsafe { self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.map_err(err)?;
+            // SAFETY: a list just made, open.
+            unsafe { list.Close() }.map_err(err)?;
+            let staging = committed(&self.device, D3D12_HEAP_TYPE_READBACK, TILE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+            let ptr = map(&staging)?;
+            // SAFETY: plain object creation.
+            let fence: ID3D12Fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err)?;
+            // SAFETY: an auto-reset event.
+            let event = unsafe { CreateEventW(None, false, false, None) }.map_err(err)?;
+            *g = Some(FetchCtx { alloc, list, staging, ptr, fence, value: 0, event });
+        }
+        let f = g.as_mut().expect("made above");
+        // SAFETY: the last fetch's list finished (waited for below) before this one resets it.
+        unsafe { f.alloc.Reset() }.map_err(err)?;
+        // SAFETY: as above.
+        unsafe { f.list.Reset(&f.alloc, None) }.map_err(err)?;
+        before_copy(&f.list, &self.mirror)?;
+        // SAFETY: ranges inside both buffers (checked above).
+        unsafe { f.list.CopyBufferRegion(&f.staging, 0, &self.mirror, mirror, TILE) };
+        after_copy(&f.list, &self.mirror)?;
+        // SAFETY: an open list of ours.
+        unsafe { f.list.Close() }.map_err(err)?;
+        let l: ID3D12CommandList = f.list.cast().map_err(err)?;
+        f.value += 1;
+        // SAFETY: a closed list of this device on its queue; our fence.
+        unsafe {
+            self.queue.ExecuteCommandLists(&[Some(l)]);
+            self.queue.Signal(&f.fence, f.value).map_err(err)?;
+            f.fence.SetEventOnCompletion(f.value, f.event).map_err(err)?;
+        }
+        let started = std::time::Instant::now();
+        // SAFETY: a fence of ours.
+        while unsafe { f.fence.GetCompletedValue() } < f.value {
+            // SAFETY: our event.
+            unsafe { WaitForSingleObject(f.event, 1000) };
+            if started.elapsed().as_secs() >= 10 {
+                static T: Rare = Rare::new();
+                if let Some(n) = T.now() {
+                    tracing::error!(waited_s = started.elapsed().as_secs(), times = n, "fetch of a sealed tile: the card has not reached it");
+                }
+            }
+        }
+        let mut out = vec![0u8; TILE as usize];
+        // SAFETY: the mapped staging holds TILE bytes the card wrote (fence passed).
+        unsafe { std::ptr::copy_nonoverlapping(f.ptr as *const u8, out.as_mut_ptr(), TILE as usize) };
+        Ok(out)
+    }
+}

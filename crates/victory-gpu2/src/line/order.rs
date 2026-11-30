@@ -606,6 +606,7 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
             let refs: Vec<&super::HostList> = alone.iter().map(|x| x.as_ref()).collect();
             doing(1);
             let at = card.send(&refs);
+            crate::memory::harvests_sent();
             doing(0);
             crate::list::translate::checks::sent(at, &entries);
             SENT.fetch_max(at, Relaxed);
@@ -678,6 +679,7 @@ impl State {
         let wrote = written.iter().any(|w| !w.is_empty());
         crate::memory::narrow::handed(std::mem::take(written));
         let at = card.send(&refs);
+        crate::memory::harvests_sent();
         doing(0);
         // A harvest after this batch reads its results back, whether or not
         // the title submits again (sent alone if no batch takes it).

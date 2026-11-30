@@ -61,6 +61,9 @@ use super::instr::{self, By, Src};
 use super::physical::{Physical, Protect};
 use super::{PAGE, PageRun, TILE, TileParts};
 
+mod seal;
+pub(crate) use seal::{Label, PrivateSeal, SEALED};
+
 /// 4 KiB parts of a tile.
 const PARTS: u64 = TILE / PAGE;
 const WHOLE: u16 = u16::MAX;
@@ -79,6 +82,12 @@ pub(crate) trait Os: Protect {
     fn unwatched(&mut self, at: usize, len: usize) {
         let _ = (at, len);
     }
+    /// Seals private tile `[at, at + len)` (2.8d): committed read-write
+    /// private memory made no-access, then its write watch asked **without
+    /// reset**: a store not yet harvested opens it again ([`PrivateSeal`]).
+    fn seal_private(&mut self, at: usize, len: usize) -> PrivateSeal;
+    /// Opens a sealed private tile again (read-write); whether done.
+    fn unseal_private(&mut self, at: usize, len: usize) -> bool;
 }
 
 /// One copy of the sync list: ring bytes to mirror bytes.
@@ -664,6 +673,13 @@ impl Spine {
         [self.card.state(), self.physical.state()]
     }
 
+    /// Whether this thread holds the card lock or the physical lock (the
+    /// fault handler: such a thread must not take them again).
+    pub(crate) fn held_by_this_thread(&self) -> bool {
+        let me = super::held::thread();
+        self.lock_states().iter().any(|s| s.held.is_some_and(|(_, t, _)| t == me))
+    }
+
     /// Whether the spine's other locks are taken right now, by name (a look
     /// by the watch; nothing waits).
     pub(crate) fn busy_locks(&self) -> Vec<(&'static str, bool)> {
@@ -872,24 +888,23 @@ impl Spine {
             return;
         }
         let (first, last) = (at / TILE, at.saturating_add(len).div_ceil(TILE));
+        // The memory is gone or shows other pages (the callers that matter
+        // fetched a sealed tile first); any other reason leaves a sealed
+        // tile as it is: nothing of the title's is there to send, the mirror
+        // holds everything (2.8d).
+        let gone = matches!(why, Src::Freed | Src::Remapped | Src::Unmapping);
         // (Counted: tiles that had a "last sent" to drop.)
         let mut dropped = 0u64;
         if last - first > c.len() as u64 {
             for (t, s) in c.iter_mut() {
                 if (first..last).contains(&(t / TILE)) {
-                    dropped += u64::from(s.sent.is_some());
-                    s.sent = None;
-                    s.undo.clear();
-                    s.place.forget();
+                    dropped += u64::from(forget_tile(s, gone));
                 }
             }
         } else {
             for tile in first..last {
                 if let Some(s) = c.get_mut(&(tile * TILE)) {
-                    dropped += u64::from(s.sent.is_some());
-                    s.sent = None;
-                    s.undo.clear();
-                    s.place.forget();
+                    dropped += u64::from(forget_tile(s, gone));
                 }
             }
         }
@@ -979,6 +994,21 @@ impl Spine {
             if self.dir.mirror_of(tile).is_none() {
                 a = to;
                 continue;
+            }
+            match c.get(&tile) {
+                Some(ct) if ct.label == Label::Sealed => {
+                    // The mirror holds it; the title has not touched it.
+                    instr::add(instr::N::LandSkipSealedBytes, len as u64);
+                    a = to;
+                    continue;
+                }
+                Some(ct) if after < ct.fetched => {
+                    // A fetch after this readback's harvest was sent brought it.
+                    instr::add(instr::N::LandSkipFetchedBytes, len as u64);
+                    a = to;
+                    continue;
+                }
+                _ => {}
             }
             match c.get_mut(&tile) {
                 Some(CardTile { sent: Some(sent), undo, .. }) => {
@@ -1497,8 +1527,16 @@ impl Spine {
                 }
                 continue;
             }
+            if card.get(&tile).is_some_and(|ct| ct.label == Label::Sealed) {
+                // Sealed (2.8d): no title store can be there (it would have
+                // faulted and fetched first); a bind's or a forced range's
+                // mark is left alone, the mirror holds everything.
+                drop(card);
+                instr::add(instr::N::HarvestSkipSealed, 1);
+                continue;
+            }
             match card.get_mut(&tile) {
-                Some(CardTile { sent: Some(sent), undo, both, place }) => {
+                Some(CardTile { sent: Some(sent), undo, both, place, .. }) => {
                     plan.diffed += 1;
                     // The slot of `R` that takes our copies into this tile too.
                     let live = if compare_on { place.live() } else { None };
@@ -1948,6 +1986,21 @@ pub(crate) fn join(runs: &[(usize, usize)], mask: u16) -> Vec<(usize, usize)> {
     out
 }
 
+/// [`Spine::forget_sent`] of one tile; whether it had a "last sent" that went.
+fn forget_tile(s: &mut CardTile, gone: bool) -> bool {
+    if s.label == Label::Sealed && !gone {
+        return false;
+    }
+    if gone {
+        Spine::unseal_gone(s);
+    }
+    let had = s.sent.is_some();
+    s.sent = None;
+    s.undo.clear();
+    s.place.forget();
+    had
+}
+
 /// A card-written tile: "last sent", and what harvests changed in it since
 /// the oldest landing still to come ([`Spine::land`]).
 #[derive(Default)]
@@ -1959,6 +2012,11 @@ struct CardTile {
     /// Its slot of the compare's reference `R`, and whether a whole send
     /// filled it ([`TileRef`]). Not ready whenever `sent` is none.
     place: TileRef,
+    /// Its label (2.8d, [`seal`]): sealed tiles are not read back.
+    label: Label,
+    /// The newest harvest sent before its last fetch (0: never fetched):
+    /// landings of older harvests' readbacks skip it.
+    fetched: u64,
 }
 
 /// Per 4 KiB part of a card tile, the harvest (the spine's count of them,
@@ -2119,10 +2177,13 @@ pub(crate) mod tests {
         pub unwatchable: Vec<(u64, u64)>,
         /// A read of this tile panics (a harvest that dies half way).
         pub panic_read: Option<u64>,
+        /// Sealed tiles (no-access): a read or a title write there panics.
+        pub noaccess: HashSet<u64>,
     }
 
     impl FakeOs {
         pub fn write(&mut self, at: u64, bytes: &[u8]) {
+            assert!(!self.noaccess.contains(&(at / TILE * TILE)), "a title write to a sealed tile at {at:#x} (fetch first)");
             for (i, b) in bytes.iter().enumerate() {
                 let a = at + i as u64;
                 self.mem.entry(a / TILE * TILE).or_insert_with(|| vec![0; TILE as usize])[(a % TILE) as usize] = *b;
@@ -2132,7 +2193,13 @@ pub(crate) mod tests {
     }
 
     impl Protect for FakeOs {
+        fn noaccess(&mut self, at: usize, _len: usize) -> bool {
+            self.readonly.remove(&at);
+            self.noaccess.insert(at as u64);
+            true
+        }
         fn protect(&mut self, at: usize, _len: usize, readonly: bool) -> bool {
+            self.noaccess.remove(&(at as u64));
             if readonly {
                 self.readonly.insert(at);
             } else {
@@ -2155,8 +2222,21 @@ pub(crate) mod tests {
             }
             true
         }
+        fn seal_private(&mut self, at: usize, _len: usize) -> PrivateSeal {
+            let t = at as u64;
+            if self.watched.iter().any(|&p| p / TILE * TILE == t) {
+                return PrivateSeal::Dirty;
+            }
+            self.noaccess.insert(t);
+            PrivateSeal::Sealed
+        }
+        fn unseal_private(&mut self, at: usize, _len: usize) -> bool {
+            self.noaccess.remove(&(at as u64));
+            true
+        }
         fn read(&mut self, at: usize, dst: &mut [u8], _checked: bool) -> bool {
             assert!(self.panic_read != Some(at as u64 / TILE * TILE), "the test's read fault");
+            assert!(!self.noaccess.contains(&(at as u64 / TILE * TILE)), "a read of a sealed (no-access) tile at {at:#x}");
             for (i, d) in dst.iter_mut().enumerate() {
                 let a = at as u64 + i as u64;
                 *d = self.mem.get(&(a / TILE * TILE)).map_or(0, |t| t[(a % TILE) as usize]);

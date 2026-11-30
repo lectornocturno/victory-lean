@@ -67,12 +67,16 @@ pub(crate) enum At {
     Fault,
     /// A notification of the OS layer (views, unmappings, kernel writes), a bind.
     Notify,
+    /// Sealing card tiles (the readback step, 2.8d).
+    Seal,
+    /// A fetch of a sealed tile (its store into title memory).
+    Fetch,
     /// Tests.
     Test,
 }
 
 impl At {
-    const ALL: [At; 24] = [
+    const ALL: [At; 26] = [
         At::Nothing,
         At::Idle,
         At::Mapping,
@@ -96,6 +100,8 @@ impl At {
         At::CompareSplit,
         At::Fault,
         At::Notify,
+        At::Seal,
+        At::Fetch,
         At::Test,
     ];
 
@@ -128,6 +134,8 @@ impl At {
             At::CompareSplit => "compare-split",
             At::Fault => "write-fault",
             At::Notify => "notify",
+            At::Seal => "seal",
+            At::Fetch => "fetch",
             At::Test => "test",
         }
     }

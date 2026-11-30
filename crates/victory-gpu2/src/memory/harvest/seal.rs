@@ -1,0 +1,398 @@
+//! Card tile labels (session 2.8d, "shrink readback"): which card tiles are
+//! read back (and compared) at all. Platform-free; tested natively.
+//!
+//! A card tile ([`CardTile`]) is one of:
+//! - **New**: not decided yet; read back (or compared) like a shared one.
+//! - **Sealed** (card-only): the title's CPU has not touched it since the
+//!   card began to write it. Its title memory is made **no-access**; the
+//!   mirror is the truth. It is not read back and not compared, a landing
+//!   stores nothing there, and a harvest never reads it (a bind or a forced
+//!   range that names it is left alone: the mirror already holds
+//!   everything). The title's first touch faults and **fetches** the tile
+//!   (the mirror tile copied to title memory: a wait on the card, once a
+//!   tile, counted), and the tile is shared from then on.
+//! - **Shared**: read back (or compared) after every batch that writes it,
+//!   as before. Sticky.
+//! - **Listed**: on a fixed readback entry (value pages, the shader-result
+//!   buffers named at creation): never sealed.
+//!
+//! **Why a fetch is exact.** A tile is sealed only when no title store of it
+//! is unharvested (a view page guarded and clean; a private tile's write
+//! watch shows nothing once it is no-access), and from then on any title
+//! access faults first. So its title memory equals "last sent". The mirror
+//! holds every card result and every harvest's sync up to the newest one
+//! sent before the fetch's copy (`v`). Bytes a later harvest sent (undo
+//! entries above `v`: title stores harvested before the seal and not yet on
+//! the card) are left alone; every other byte of title memory and "last
+//! sent" takes the mirror's. That is what landing everything would store.
+//! A later title store of the old value differs from "last sent" and goes
+//! up (the same-value rewrite).
+//!
+//! **Landings after a fetch.** A readback whose harvest was sent before the
+//! fetch's copy (`after < fetched`) holds an older snapshot of the tile: the
+//! fetch brought its results already, and storing it could undo newer card
+//! results. Such landings skip the tile.
+//!
+//! Aliases: a view page shown at two or more addresses stays shared (card
+//! results must travel through title memory to the other mirror tiles).
+
+use super::*;
+
+/// A card tile's label (see the module notes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Label {
+    #[default]
+    New,
+    Sealed,
+    Shared,
+    Listed,
+}
+
+/// Sealed card tiles now (the memory line).
+pub(crate) static SEALED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What sealing a private (write-watched) tile found ([`Os::seal_private`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrivateSeal {
+    /// No-access now, and write watching shows no unharvested store.
+    Sealed,
+    /// A store not harvested yet: left read-write.
+    Dirty,
+    /// Not committed read-write private memory, or a call failed: left as it was.
+    Failed,
+}
+
+/// What a fetch did ([`Spine::fetch_apply`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Fetched {
+    /// The tile was sealed (and is shared now).
+    pub done: bool,
+    /// Bytes stored into title memory.
+    pub stored: u64,
+}
+
+impl Spine {
+    /// The readback step's labels (harvest worker): the parts of `ranges`
+    /// to read back (or compare). Parts on sealed tiles are left out
+    /// (counted); new card tiles are sealed where they can be (`listed`:
+    /// whether a title tile is on a fixed readback entry).
+    pub(crate) fn label(&self, ranges: &[(u64, u64)], os: &mut impl Os, listed: &dyn Fn(u64) -> bool) -> Vec<(u64, u64)> {
+        let seq = self.seq.load(std::sync::atomic::Ordering::Relaxed) as u32;
+        let mut keep = Vec::with_capacity(ranges.len());
+        for &(a, len) in ranges {
+            let end = a.saturating_add(len);
+            let mut at = a;
+            let mut from: Option<u64> = None;
+            while at < end {
+                let tile = at / TILE * TILE;
+                let to = (tile + TILE).min(end);
+                // The card lock a tile at a time: landings and faults wait
+                // for one tile's seal at most.
+                let sealed = {
+                    let mut c = self.card.lock(At::Seal);
+                    match c.get_mut(&tile) {
+                        Some(ct) => match ct.label {
+                            Label::Sealed => true,
+                            Label::Shared | Label::Listed => false,
+                            Label::New => self.try_seal(tile, ct, os, listed, seq),
+                        },
+                        None => false,
+                    }
+                };
+                if sealed {
+                    instr::add(instr::N::SealedSkipBytes, to - at);
+                    if let Some(f) = from.take() {
+                        keep.push((f, at - f));
+                    }
+                } else if from.is_none() {
+                    from = Some(at);
+                }
+                at = to;
+            }
+            if let Some(f) = from {
+                keep.push((f, end - f));
+            }
+        }
+        keep
+    }
+
+    /// Seals new card tile `tile` if it can be (card lock held; takes the
+    /// physical lock after it, the landing's order). Whether it is sealed.
+    fn try_seal(&self, tile: u64, ct: &mut CardTile, os: &mut impl Os, listed: &dyn Fn(u64) -> bool, seq: u32) -> bool {
+        use instr::{N, add};
+        add(N::SealTries, 1);
+        if listed(tile) {
+            ct.label = Label::Listed;
+            add(N::SealListed, 1);
+            return false;
+        }
+        // No harvest's bytes of the tile still to land: a put-back or an
+        // abandoned harvest could otherwise ask to send them again, which a
+        // sealed tile never does (with the RECENT rule below these are long
+        // gone for any tile the title left alone).
+        let landed_after = self.landed_after.load(std::sync::atomic::Ordering::Acquire);
+        ct.undo.retain(|u| u.epoch > landed_after);
+        if ct.sent.is_none() || !ct.undo.is_empty() {
+            add(N::SealNoSent, 1);
+            return false;
+        }
+        if self.dir.mirror_of(tile).is_some_and(|m| self.dir.is_tracked(m / TILE)) {
+            add(N::SealTracked, 1);
+            return false;
+        }
+        if ct.both.dirty.iter().any(|&d| within(d, seq, RECENT)) {
+            add(N::SealRecent, 1);
+            return false;
+        }
+        let mut p = self.physical_at(At::Seal);
+        if let Some(page) = p.page_at(tile as usize) {
+            match p.seal(page, os) {
+                Ok(_) => {}
+                Err(super::super::physical::NoSeal::Alias) => {
+                    add(N::SealAlias, 1);
+                    return false;
+                }
+                Err(super::super::physical::NoSeal::Busy) => {
+                    add(N::SealViewBusy, 1);
+                    return false;
+                }
+                Err(super::super::physical::NoSeal::Failed) => {
+                    add(N::SealFailed, 1);
+                    return false;
+                }
+            }
+        } else {
+            drop(p);
+            match os.seal_private(tile as usize, TILE as usize) {
+                PrivateSeal::Sealed => {}
+                PrivateSeal::Dirty => {
+                    add(N::SealDirty, 1);
+                    return false;
+                }
+                PrivateSeal::Failed => {
+                    add(N::SealFailed, 1);
+                    return false;
+                }
+            }
+        }
+        ct.label = Label::Sealed;
+        add(N::Sealed, 1);
+        SEALED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// Whether title address `at` is on a sealed card tile, and the tile's
+    /// mirror offset (the fault handler, a fetch).
+    pub(crate) fn sealed_at(&self, at: u64) -> Option<u64> {
+        let tile = at / TILE * TILE;
+        let c = self.card.lock(At::Fetch);
+        let sealed = c.get(&tile).is_some_and(|ct| ct.label == Label::Sealed);
+        drop(c);
+        if !sealed {
+            return None;
+        }
+        self.dir.mirror_of(tile)
+    }
+
+    /// Sealed tiles of `[at, at + len)` (title tile addresses).
+    pub(crate) fn sealed_in(&self, at: u64, len: u64) -> Vec<u64> {
+        if len == 0 || SEALED.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        let c = self.card.lock(At::Fetch);
+        (at / TILE..at.saturating_add(len).div_ceil(TILE))
+            .map(|t| t * TILE)
+            .filter(|t| c.get(t).is_some_and(|ct| ct.label == Label::Sealed))
+            .collect()
+    }
+
+    /// A fetch's second half: `bytes` is the mirror tile of sealed title
+    /// tile `tile` as the card held it after every harvest up to `v` (the
+    /// newest sent before the fetch's copy). Every byte of title memory and
+    /// "last sent" takes it except bytes a harvest above `v` sent; the tile
+    /// is opened (a view page guarded and clean again, private memory
+    /// read-write) and shared from now on. `store` writes title memory (it
+    /// is open when called). Nothing happens if the tile is not sealed any
+    /// more.
+    pub(crate) fn fetch_apply(&self, tile: u64, bytes: &[u8], v: u64, os: &mut impl Os, mut store: impl FnMut(u64, &[u8])) -> Fetched {
+        assert_eq!(bytes.len() as u64, TILE);
+        let mut c = self.card.lock(At::Fetch);
+        let Some(ct) = c.get_mut(&tile) else { return Fetched::default() };
+        if ct.label != Label::Sealed {
+            return Fetched::default();
+        }
+        let mut p = self.physical_at(At::Fetch);
+        let page = p.page_at(tile as usize);
+        let open = match page {
+            Some(page) => p.unseal_open(page, os).is_some(),
+            None => os.unseal_private(tile as usize, TILE as usize),
+        };
+        if !open {
+            instr::add(instr::N::FetchFailed, 1);
+            return Fetched::default();
+        }
+        // Bytes a harvest above `v` sent (not on the card yet when it was
+        // copied): title memory and "last sent" hold the title's store there.
+        let mut later = vec![false; TILE as usize];
+        for u in ct.undo.iter().filter(|u| u.epoch > v) {
+            for (f, old) in u.runs() {
+                later[f..f + old.len()].fill(true);
+            }
+        }
+        let sent = ct.sent.get_or_insert_with(|| vec![0; TILE as usize].into_boxed_slice());
+        let mut out = Fetched { done: true, stored: 0 };
+        let mut i = 0;
+        while i < TILE as usize {
+            if later[i] {
+                i += 1;
+                continue;
+            }
+            let j = (i..TILE as usize).find(|&k| later[k]).unwrap_or(TILE as usize);
+            store(tile + i as u64, &bytes[i..j]);
+            sent[i..j].copy_from_slice(&bytes[i..j]);
+            out.stored += (j - i) as u64;
+            i = j;
+        }
+        if let Some(page) = page {
+            p.fetched(page, os);
+        }
+        ct.label = Label::Shared;
+        ct.fetched = v;
+        SEALED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        out
+    }
+
+    /// The tile's memory is gone or shows other pages (a free, a remap):
+    /// a sealed tile's label goes with its "last sent" (nothing to fetch:
+    /// the caller fetched first where the bytes still matter).
+    pub(crate) fn unseal_gone(ct: &mut CardTile) {
+        if ct.label == Label::Sealed {
+            SEALED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        ct.label = Label::New;
+        ct.fetched = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{FakeCard, FakeOs, Mode, all_modes, nothing, setup_mode};
+    use super::*;
+
+    const T: u64 = 0x100_0000;
+
+    /// The fetch as `memory::fetch` makes it, with the fake platform: the
+    /// mirror tile's bytes at `v`; the stores land in title memory as the
+    /// title's code would see them (write watching notes them).
+    fn fetch(s: &Spine, card: &FakeCard, os: &mut FakeOs, v: u64) -> Fetched {
+        let m = s.sealed_at(T).expect("sealed") as usize;
+        let bytes = card.mirror[m..m + TILE as usize].to_vec();
+        let mut stores: Vec<(u64, Vec<u8>)> = Vec::new();
+        let f = s.fetch_apply(T, &bytes, v, os, |a, b| stores.push((a, b.to_vec())));
+        for (a, b) in stores {
+            os.write(a, &b);
+        }
+        f
+    }
+
+    fn sealed_card_tile(mode: Mode) -> (Spine, FakeOs, Mutex<Ring>, Vec<u8>, FakeCard) {
+        let (s, mut os, ring, mut mem) = setup_mode(mode);
+        let mut card = FakeCard::new();
+        s.dir.add(T, TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 1);
+        s.card_writes(T, TILE);
+        let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        card.apply(&mem, &p);
+        // Batches sent after harvest 1 landed: its undo entries go.
+        s.landed(1);
+        (s, os, ring, mem, card)
+    }
+
+    #[test]
+    fn a_card_only_tile_is_sealed_skipped_and_fetched_exactly() {
+        all_modes(a_card_only_tile_is_sealed_skipped_and_fetched_exactly_in);
+    }
+
+    fn a_card_only_tile_is_sealed_skipped_and_fetched_exactly_in(mode: Mode) {
+        let (s, mut os, ring, mut mem, mut card) = sealed_card_tile(mode);
+        // Batch 1 bumps a counter on the card; harvest 2's readback step seals the tile.
+        card.mirror[0..4].copy_from_slice(&[5, 0, 0, 0]);
+        let keep = s.label(&[(T, TILE)], &mut os, &|_| false);
+        assert!(keep.is_empty(), "nothing read back or compared, {mode:?}");
+        assert!(os.noaccess.contains(&T) && s.sealed_at(T).is_some());
+        // A readback taken before (an older snapshot) lands nothing there
+        // (`os.write` would panic on the sealed tile).
+        assert_eq!(s.land(T, &card.mirror[..TILE as usize], 1, |a, b| os.write(a, b)), 0);
+        // A bind's force names it: the harvest leaves it (a read would panic).
+        s.force(T, TILE, Src::Force);
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert!(nothing(&p), "{mode:?}");
+        // Batch 2 writes more; then the title touches it: fetched behind harvest 2.
+        card.mirror[8..12].copy_from_slice(&[9; 4]);
+        let f = fetch(&s, &card, &mut os, 2);
+        assert!(f.done && f.stored == TILE);
+        assert!(!os.noaccess.contains(&T) && s.sealed_at(T).is_none());
+        assert_eq!(os.mem[&T][0..4], [5, 0, 0, 0]);
+        assert_eq!(os.mem[&T][8..12], [9; 4]);
+        // A landing of a readback of harvest 2 or older brings an older snapshot: left alone.
+        let mut old = card.mirror[..TILE as usize].to_vec();
+        old[8..12].copy_from_slice(&[0; 4]);
+        assert_eq!(s.land(T, &old, 1, |a, b| os.write(a, b)), 0);
+        assert_eq!(os.mem[&T][8..12], [9; 4]);
+        // The fetch's own stores send nothing ("last sent" holds them).
+        let p = s.harvest(3, &mut os, &ring, &mut mem, || false);
+        card.apply(&mem, &p);
+        assert_eq!(card.mirror[0..4], [5, 0, 0, 0]);
+        // The same-value rewrite: the title resets the counter to what it held before the card.
+        os.write(T, &[0; 4]);
+        let p = s.harvest(4, &mut os, &ring, &mut mem, || false);
+        card.apply(&mem, &p);
+        assert_eq!(card.mirror[0..4], [0; 4], "the title's reset reaches the mirror, {mode:?}");
+        // Shared from now on: read back again.
+        assert_eq!(s.label(&[(T, TILE)], &mut os, &|_| false), vec![(T, TILE)]);
+    }
+
+    #[test]
+    fn a_tile_with_a_store_not_harvested_is_not_sealed() {
+        let (s, mut os, _ring, _mem, _card) = sealed_card_tile(Mode { scatter: true, compare: false });
+        os.write(T + 100, &[1]);
+        assert_eq!(s.label(&[(T, TILE)], &mut os, &|_| false), vec![(T, TILE)]);
+        assert!(!os.noaccess.contains(&T) && s.sealed_at(T).is_none());
+    }
+
+    #[test]
+    fn a_tile_the_title_wrote_lately_or_a_listed_one_is_not_sealed() {
+        let (s, mut os, ring, mut mem, _card) = sealed_card_tile(Mode { scatter: true, compare: false });
+        os.write(T + 100, &[1]);
+        s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert_eq!(s.label(&[(T, TILE)], &mut os, &|_| false), vec![(T, TILE)], "dirtied within RECENT harvests");
+        let (s, mut os, _ring, _mem, _card) = sealed_card_tile(Mode { scatter: true, compare: false });
+        assert_eq!(s.label(&[(T, TILE)], &mut os, &|t| t == T), vec![(T, TILE)], "on a fixed readback entry");
+        assert_eq!(s.label(&[(T, TILE)], &mut os, &|_| false), vec![(T, TILE)], "listed stays listed");
+    }
+
+    #[test]
+    fn a_sealed_tile_keeps_its_label_unless_its_memory_goes() {
+        let (s, mut os, _ring, _mem, _card) = sealed_card_tile(Mode { scatter: true, compare: false });
+        assert!(s.label(&[(T, TILE)], &mut os, &|_| false).is_empty());
+        // A resend (results unknowable): the mirror holds everything, nothing changes.
+        s.resend(T, TILE, Src::Resend);
+        assert!(s.sealed_at(T).is_some());
+        // Freed: the label goes with "last sent".
+        s.forget_sent(T, TILE, Src::Freed);
+        assert!(s.sealed_at(T).is_none());
+    }
+
+    #[test]
+    fn only_the_unsealed_parts_of_a_range_are_kept() {
+        let (s, mut os, ring, mut mem) = setup_mode(Mode { scatter: true, compare: false });
+        s.dir.add(T, 3 * TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 3);
+        s.card_writes(T, 3 * TILE);
+        s.harvest(1, &mut os, &ring, &mut mem, || false);
+        s.landed(1);
+        // The middle tile has a store waiting: only it stays.
+        os.write(T + TILE + 4, &[1]);
+        assert_eq!(s.label(&[(T + 16, 3 * TILE - 32)], &mut os, &|_| false), vec![(T + TILE, TILE)]);
+    }
+}

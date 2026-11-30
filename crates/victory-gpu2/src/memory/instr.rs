@@ -300,8 +300,48 @@ pub(crate) enum N {
     CopyBoundDest,
     CopyCpuFallback,
     CopyCpuFallbackBytes,
+    /// Card tile labels (2.8d, `harvest::Label`): seal attempts on new card
+    /// tiles of a harvest's readback ranges; tiles sealed (card-only); tiles
+    /// not sealed this time, by why (no "last sent" yet or a whole undo
+    /// entry, on a fixed readback entry, tracked, dirtied by the title within
+    /// RECENT harvests, a view page shown at two or more addresses, a view
+    /// page not clean (dirty, unguarded, the kernel's), a private tile dirty
+    /// when sealed, write watching or protection failed).
+    SealTries,
+    Sealed,
+    SealNoSent,
+    SealListed,
+    SealTracked,
+    SealRecent,
+    SealAlias,
+    SealViewBusy,
+    SealDirty,
+    SealFailed,
+    /// Bytes of readback ranges left out because their tile is sealed (no
+    /// readback, no compare).
+    SealedSkipBytes,
+    /// Landings: bytes on sealed tiles not stored; bytes on tiles fetched
+    /// since the landing's harvest was sent (the fetch brought them).
+    LandSkipSealedBytes,
+    LandSkipFetchedBytes,
+    /// Harvests: sealed tiles named dirty or forced and left alone (the
+    /// mirror holds everything there).
+    HarvestSkipSealed,
+    /// Fetches (a sealed tile unsealed: the mirror tile copied to title
+    /// memory, a wait on the card), by who asked: a title thread's access,
+    /// an unmapping of its only address, a kernel or DMA write, a track;
+    /// the wait in ns; fetches that failed (the tile stays sealed); accesses
+    /// of ours to a sealed tile (refused: a bug if not 0).
+    Fetches,
+    FetchFault,
+    FetchUnmap,
+    FetchKernel,
+    FetchTrack,
+    FetchNs,
+    FetchFailed,
+    SealedOurs,
 }
-const COUNT: usize = N::CopyCpuFallbackBytes as usize + 1;
+const COUNT: usize = N::SealedOurs as usize + 1;
 
 const NAMES: [&str; COUNT] = [
     "asks",
@@ -372,6 +412,28 @@ const NAMES: [&str; COUNT] = [
     "copy_bound_dest",
     "copy_cpu_fallback",
     "copy_cpu_fallback_bytes",
+    "seal_tries",
+    "sealed",
+    "seal_no_sent",
+    "seal_listed",
+    "seal_tracked",
+    "seal_recent",
+    "seal_alias",
+    "seal_view_busy",
+    "seal_dirty",
+    "seal_failed",
+    "sealed_skip_bytes",
+    "land_skip_sealed_bytes",
+    "land_skip_fetched_bytes",
+    "harvest_skip_sealed",
+    "fetches",
+    "fetch_fault",
+    "fetch_unmap",
+    "fetch_kernel",
+    "fetch_track",
+    "fetch_ns",
+    "fetch_failed",
+    "sealed_ours",
 ];
 
 /// Adds what a harvest's readback ranges cover to the line's counters.

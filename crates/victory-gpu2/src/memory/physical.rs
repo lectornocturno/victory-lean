@@ -33,6 +33,20 @@ pub(crate) type Page = (usize, u64);
 pub(crate) trait Protect {
     /// Makes `[at, at + len)` read-only or read-write; whether done.
     fn protect(&mut self, at: usize, len: usize, readonly: bool) -> bool;
+    /// Makes `[at, at + len)` no-access (a sealed card tile); whether done.
+    fn noaccess(&mut self, at: usize, len: usize) -> bool;
+}
+
+/// Why a view page could not be sealed ([`Physical::seal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoSeal {
+    /// Shown at two or more addresses (card results must travel through
+    /// title memory to the other tiles).
+    Alias,
+    /// Not clean: dirty, not guarded, or the kernel's now.
+    Busy,
+    /// Protection refused.
+    Failed,
 }
 
 #[derive(Default)]
@@ -47,10 +61,17 @@ pub(crate) struct Physical {
     dirty: HashSet<Page>,
     /// Ranges the kernel writes now (title addresses).
     kernel: Vec<(usize, usize)>,
+    /// Pages sealed (2.8d): a card-only tile's page, no-access at its one
+    /// address. Never guarded or dirty at the same time.
+    sealed: HashSet<Page>,
+    /// Sealed pages that lost their address without a fetch (must stay 0).
+    pub sealed_lost: u64,
     /// Write faults taken, pages guarded, pages too widely shown.
     pub faults: u64,
     pub guards: u64,
     pub many: u64,
+    /// Dirty marks on sealed pages dropped by the harvest.
+    pub sealed_skipped: u64,
 }
 
 impl Physical {
@@ -75,6 +96,10 @@ impl Physical {
         self.views.insert(at, (len, section, offset));
         for k in (0..len).step_by(TILE as usize) {
             let page = (section, offset + k as u64);
+            if self.sealed.remove(&page) {
+                // (`title_memory_view` fetches a sealed page before it is shown again.)
+                self.sealed_lost += 1;
+            }
             self.shown.entry(page).or_default().push(at + k);
             // Guarded no longer (the new address is writable), and the new
             // address's tile takes the page: dirty either way.
@@ -109,6 +134,9 @@ impl Physical {
                         self.shown.remove(&page);
                         self.guarded.remove(&page);
                         self.dirty.remove(&page);
+                        if self.sealed.remove(&page) {
+                            self.sealed_lost += 1;
+                        }
                     }
                 }
             }
@@ -205,6 +233,12 @@ impl Physical {
         let dirty: Vec<Page> = self.dirty.drain().collect();
         let mut again = Vec::new();
         for page in dirty {
+            if self.sealed.contains(&page) {
+                // Sealed: the mirror holds everything there, and the page
+                // stays no-access (a mark from a bind or a forced range).
+                self.sealed_skipped += 1;
+                continue;
+            }
             let addrs: Vec<usize> = self.aliases(page).to_vec();
             if addrs.is_empty() {
                 continue;
@@ -253,6 +287,75 @@ impl Physical {
         }
     }
 
+    /// Seals `page` (2.8d): shown at one address only, guarded and clean,
+    /// not the kernel's: it becomes no-access there.
+    pub fn seal(&mut self, page: Page, os: &mut impl Protect) -> Result<usize, NoSeal> {
+        let addrs = self.aliases(page);
+        if addrs.len() != 1 {
+            return Err(NoSeal::Alias);
+        }
+        let at = addrs[0];
+        if !self.guarded.contains(&page) || self.dirty.contains(&page) || self.kernel.iter().any(|&(k0, k1)| k0 < at + TILE as usize && at < k1) {
+            return Err(NoSeal::Busy);
+        }
+        if !os.noaccess(at, TILE as usize) {
+            // (Still read-only: the guard stands.)
+            os.protect(at, TILE as usize, true);
+            return Err(NoSeal::Failed);
+        }
+        self.guarded.remove(&page);
+        self.sealed.insert(page);
+        Ok(at)
+    }
+
+    /// Opens a sealed page for the fetch's store (read-write at its
+    /// address); [`Self::fetched`] guards it again. None: not sealed.
+    pub fn unseal_open(&mut self, page: Page, os: &mut impl Protect) -> Option<usize> {
+        if !self.sealed.contains(&page) {
+            return None;
+        }
+        let at = *self.aliases(page).first()?;
+        os.protect(at, TILE as usize, false).then_some(at)
+    }
+
+    /// The fetch stored a sealed page's bytes: it is guarded and clean
+    /// again (read-only at every address), so a write faults as usual.
+    pub fn fetched(&mut self, page: Page, os: &mut impl Protect) {
+        if !self.sealed.remove(&page) {
+            return;
+        }
+        let mut all = true;
+        for &a in self.aliases(page) {
+            all &= os.protect(a, TILE as usize, true);
+        }
+        if all {
+            self.guarded.insert(page);
+        } else {
+            for &a in self.aliases(page) {
+                os.protect(a, TILE as usize, false);
+            }
+            self.dirty.insert(page);
+        }
+    }
+
+    /// The address of sealed page `(section, offset)`, if it is one.
+    pub fn page_at_section(&self, section: usize, offset: u64) -> Option<usize> {
+        let page = (section, offset / TILE * TILE);
+        if !self.sealed.contains(&page) {
+            return None;
+        }
+        self.aliases(page).first().copied()
+    }
+
+    pub fn is_sealed(&self, page: Page) -> bool {
+        self.sealed.contains(&page)
+    }
+
+    /// Sealed pages now.
+    pub fn sealed_count(&self) -> usize {
+        self.sealed.len()
+    }
+
     pub fn is_guarded(&self, page: Page) -> bool {
         self.guarded.contains(&page)
     }
@@ -270,11 +373,21 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         readonly: HashSet<usize>,
+        noaccess: HashSet<usize>,
         refuse: HashSet<usize>,
     }
 
     impl Protect for Fake {
+        fn noaccess(&mut self, at: usize, _len: usize) -> bool {
+            if self.refuse.contains(&at) {
+                return false;
+            }
+            self.readonly.remove(&at);
+            self.noaccess.insert(at);
+            true
+        }
         fn protect(&mut self, at: usize, _len: usize, readonly: bool) -> bool {
+            self.noaccess.remove(&at);
             if self.refuse.contains(&at) {
                 return false;
             }
@@ -378,6 +491,35 @@ mod tests {
         assert_eq!(p.dirty_count(), 0);
         p.all_dirty(0x100_0000, T);
         assert_eq!(p.take_dirty(&mut os, |_| true).len(), 1, "a bind brings it back");
+    }
+
+    #[test]
+    fn a_clean_page_at_one_address_seals_and_the_fetch_guards_it_again() {
+        let (mut p, mut os) = (Physical::default(), Fake::default());
+        p.view(0x100_0000, T, 1, 0);
+        p.view(0x200_0000, T, 2, 0);
+        p.view(0x300_0000, T, 2, 0);
+        assert_eq!(p.seal((1, 0), &mut os), Err(NoSeal::Busy), "dirty: never harvested");
+        p.take_dirty(&mut os, |_| true);
+        assert_eq!(p.seal((2, 0), &mut os), Err(NoSeal::Alias));
+        assert_eq!(p.seal((1, 0), &mut os), Ok(0x100_0000));
+        assert!(os.noaccess.contains(&0x100_0000) && p.is_sealed((1, 0)) && !p.is_guarded((1, 0)));
+        // A bind marks it dirty: the harvest leaves it sealed and no-access.
+        p.all_dirty(0x100_0000, T);
+        assert!(p.take_dirty(&mut os, |_| true).is_empty());
+        assert!(os.noaccess.contains(&0x100_0000) && p.sealed_skipped == 1);
+        // The fetch: open, (store), guarded and clean again.
+        assert_eq!(p.unseal_open((1, 0), &mut os), Some(0x100_0000));
+        assert!(!os.noaccess.contains(&0x100_0000) && !os.readonly.contains(&0x100_0000));
+        p.fetched((1, 0), &mut os);
+        assert!(os.readonly.contains(&0x100_0000) && p.is_guarded((1, 0)) && !p.is_sealed((1, 0)));
+        assert_eq!(p.dirty_count(), 0);
+        assert!(p.write_fault(0x100_0000 + 8, &mut os), "a write after the fetch is an ordinary guard fault");
+        // Sealed again, then unmapped without a fetch: counted as lost.
+        p.take_dirty(&mut os, |_| true);
+        assert_eq!(p.seal((1, 0), &mut os), Ok(0x100_0000));
+        p.unmapping(0x100_0000, T);
+        assert_eq!((p.sealed_lost, p.sealed_count()), (1, 0));
     }
 
     #[test]

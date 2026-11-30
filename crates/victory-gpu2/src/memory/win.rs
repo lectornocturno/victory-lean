@@ -54,15 +54,67 @@ impl Protect for WinProtect {
         // SAFETY: title view memory; only its protection changes.
         unsafe { crate::native::VirtualProtect(at as *const _, len, prot, &mut old) != 0 }
     }
+
+    fn noaccess(&mut self, at: usize, len: usize) -> bool {
+        let mut old = 0;
+        // SAFETY: title memory; only its protection changes.
+        unsafe { crate::native::VirtualProtect(at as *const _, len, windows_sys::Win32::System::Memory::PAGE_NOACCESS, &mut old) != 0 }
+    }
 }
 
 impl Protect for Win {
     fn protect(&mut self, at: usize, len: usize, readonly: bool) -> bool {
         WinProtect.protect(at, len, readonly)
     }
+
+    fn noaccess(&mut self, at: usize, len: usize) -> bool {
+        WinProtect.noaccess(at, len)
+    }
 }
 
 impl Os for Win {
+    fn seal_private(&mut self, at: usize, len: usize) -> super::harvest::PrivateSeal {
+        use super::harvest::PrivateSeal;
+        use windows_sys::Win32::System::Memory::{MEM_PRIVATE, PAGE_NOACCESS, VirtualProtect, VirtualQuery};
+        if crate::native::query(at).is_some() {
+            return PrivateSeal::Failed;
+        }
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        let whole = (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at.saturating_add(len);
+        if n == 0 || info.State != MEM_COMMIT || info.Type != MEM_PRIVATE || info.Protect != PAGE_READWRITE || !whole {
+            return PrivateSeal::Failed;
+        }
+        let mut old = 0;
+        // SAFETY: committed title memory; only its protection changes.
+        if unsafe { VirtualProtect(at as *const _, len, PAGE_NOACCESS, &mut old) } == 0 {
+            return PrivateSeal::Failed;
+        }
+        // Write watching without reset: a store made before the protection
+        // and not harvested yet shows here.
+        let mut count = len.div_ceil(4096);
+        if self.found.len() < count {
+            self.found.resize(count, 0);
+        }
+        let mut granularity = 0;
+        // SAFETY: the answer buffer holds `count` entries.
+        let failed = unsafe { GetWriteWatch(0, at as *const _, len, self.found.as_mut_ptr().cast(), &mut count, &mut granularity) } != 0;
+        if failed || count != 0 {
+            // SAFETY: as above.
+            unsafe { VirtualProtect(at as *const _, len, PAGE_READWRITE, &mut old) };
+            return if failed { PrivateSeal::Failed } else { PrivateSeal::Dirty };
+        }
+        PrivateSeal::Sealed
+    }
+
+    fn unseal_private(&mut self, at: usize, len: usize) -> bool {
+        let mut old = 0;
+        // SAFETY: a sealed private tile (committed title memory).
+        unsafe { windows_sys::Win32::System::Memory::VirtualProtect(at as *const _, len, PAGE_READWRITE, &mut old) != 0 }
+    }
+
     fn write_watch(&mut self, at: usize, len: usize, out: &mut Vec<usize>) -> bool {
         if self.watch_one(at, len, out) {
             return true;
@@ -141,6 +193,27 @@ fn writable(at: usize) -> bool {
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
 }
 
+/// Whether `at` can be read (or written, `write`) now.
+fn accessible(at: usize, write: bool) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE};
+    let info = crate::native::query(at).or_else(|| {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { windows_sys::Win32::System::Memory::VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        (n != 0).then_some(info)
+    });
+    let Some(info) = info else { return false };
+    if info.State != MEM_COMMIT {
+        return false;
+    }
+    match info.Protect {
+        PAGE_READWRITE | PAGE_EXECUTE_READWRITE => true,
+        PAGE_READONLY | PAGE_EXECUTE_READ => !write,
+        _ => false,
+    }
+}
+
 /// The extent of the reservation (pool) holding `at`: (start, end).
 pub(crate) fn pool_extent(at: usize) -> Option<(usize, usize)> {
     if let Some(r) = crate::native::reservation_of(at) {
@@ -201,6 +274,34 @@ pub(crate) fn install() {
             unsafe { (*(*info).ContextRecord).Rip = exit as u64 };
             EXCEPTION_CONTINUE_EXECUTION
         };
+        // A sealed card tile (2.8d): any access by a title thread fetches it
+        // and goes on; an access of ours is refused (counted: a bug if not 0).
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && super::harvest::SEALED.load(std::sync::atomic::Ordering::Relaxed) != 0
+            && let Some(spine) = super::spine_if_made()
+        {
+            let at = r.ExceptionInformation[1];
+            // (A thread of ours holding the card or the physical lock cannot
+            // ask: it falls through to what it did before.)
+            if !spine.held_by_this_thread() {
+                if spine.sealed_at(at as u64).is_some() {
+                    if let Some(exit) = ours {
+                        super::instr::add(super::instr::N::SealedOurs, 1);
+                        return fail(exit);
+                    }
+                    if super::fetch(at as u64 / super::TILE * super::TILE, super::FetchWhy::Fault) {
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                    return pass();
+                }
+                // Sealed and opened again while this thread faulted (a seal
+                // that found a store, a fetch by another thread): go again.
+                if ours.is_none() && accessible(at, r.ExceptionInformation[0] == 1) {
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+            }
+        }
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != 1
