@@ -276,7 +276,8 @@ fn compare_and_make(maker: &mut super::host::Maker<'_>, heap: &TitleHeap, host: 
     // (Slot, the key read from its record.)
     let mut changed: Vec<(u32, u64)> = Vec::new();
     for &(a, b) in pieces {
-        let t = Instant::now();
+        // (The cheap clock: a grain is up to sixteen pieces now, one a run of dirty parts.)
+        let t = crate::clock::Instant::now();
         // Whole records, each in one piece only (title slots past the host
         // heap's cap have no host slot).
         let (first, end) = (u64::from(a), u64::from(b.min(host.count)));

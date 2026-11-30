@@ -75,11 +75,15 @@ impl Slots {
     pub fn put(&self, slot: u32) {
         let w = slot as usize / 64;
         if let Some(bits) = self.bits.get(w) {
-            // (Mostly in already where a slot is put at every make: a load,
-            // not three locked operations. Whoever set the bit sets, or has
-            // set, the summary bit; a taker that swaps the word meanwhile
-            // takes this slot with it.)
+            // (Mostly in already where a slot is put at every make: two
+            // loads, not three locked operations. The summary bit is looked
+            // at too: whoever set the slot's bit may not have set it yet,
+            // and a taker that comes after this put returns must find the
+            // slot. A taker that swaps the word meanwhile takes it.)
             if bits.load(Ordering::Acquire) & 1 << (slot % 64) != 0 {
+                if self.summary[w / 64].load(Ordering::Acquire) & 1 << (w % 64) == 0 {
+                    self.summary[w / 64].fetch_or(1 << (w % 64), Ordering::AcqRel);
+                }
                 return;
             }
             if bits.fetch_or(1 << (slot % 64), Ordering::AcqRel) & 1 << (slot % 64) == 0 {

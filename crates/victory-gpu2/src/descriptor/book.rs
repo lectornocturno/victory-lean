@@ -6,6 +6,24 @@
 //! device's; a test gives plain stores), so this part is tested and
 //! **measured natively** (`benchmark_slot_bookkeeping`, an ignored release
 //! benchmark).
+//!
+//! What holds here (the design panel's list for the descriptor sync):
+//! - Every host write of a slot is made with its **stripe's lock** held
+//!   ([`Session::begin`], [`Book::lock`] for the eviction's nulls), and
+//!   stores what the slot then shows under that lock: a typed null's code
+//!   and strides word, or unknown for anything else (a view copied from
+//!   the key cache, a make in place, an evicted texture's null). A null is
+//!   skipped only on an exact match of both.
+//! - The slot sets are changed by atomic and / or only (`heap::Slots`);
+//!   `evicted` is also put outside the lock (the eviction's waiting slots).
+//! - A cached view is copied under its cache shard's lock, or from the
+//!   memo with the shard's generation read before and after the copy
+//!   (`round::KeyTable::peek`); cache entries are keyed by heap kind and
+//!   stamped with the regions epoch read before the mirror was looked up.
+//! - No locked instruction lies between two slots' host writes of a job
+//!   (they are streaming stores); the job's thread fences before its job
+//!   is counted done (`sync::Fence`, a drop guard), so before the round's
+//!   join lets the harvest go on.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
