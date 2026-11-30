@@ -184,11 +184,6 @@ struct Presenter {
     /// The slot of the present being made.
     current: usize,
     composer: Option<crate::compose::Composer>,
-    /// Frames shown, and when the last second's count began (the window's
-    /// caption shows the rate).
-    frames: u32,
-    since: std::time::Instant,
-    hwnd: HWND,
 }
 
 impl Presenter {
@@ -228,9 +223,6 @@ impl Presenter {
                 slots: Vec::new(),
                 current: 0,
                 composer: None,
-                frames: 0,
-                since: std::time::Instant::now(),
-                hwnd,
             })
         }
     }
@@ -319,7 +311,6 @@ impl Presenter {
             host.queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
             let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
         }
-        self.count();
         Ok(())
     }
 
@@ -327,20 +318,6 @@ impl Presenter {
     fn flown(&mut self, value: u64) {
         if let Some(s) = self.slots.get_mut(self.current) {
             s.flown = value;
-        }
-    }
-
-    /// Counts a frame; the window's caption shows the rate each second.
-    fn count(&mut self) {
-        self.frames += 1;
-        let elapsed = self.since.elapsed();
-        if elapsed.as_secs() >= 1 {
-            let fps = f64::from(self.frames) / elapsed.as_secs_f64();
-            let caption: Vec<u16> = format!("VIctory (new core) - {fps:.1} fps\0").encode_utf16().collect();
-            // SAFETY: our window, or the title's; a terminated string.
-            let _ = unsafe { SetWindowTextW(self.hwnd, PCWSTR(caption.as_ptr())) };
-            self.frames = 0;
-            self.since = std::time::Instant::now();
         }
     }
 }
@@ -367,7 +344,9 @@ pub(crate) fn transition(
 }
 
 /// A visible top-level window of this process: the one the title made, if
-/// it made one.
+/// it made one. Nothing here may send that window a message: its thread is
+/// the title's, which can be waiting in `PresentX` for the submit thread
+/// (a caption update there deadlocked the line in session 2.3's first runs).
 fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
