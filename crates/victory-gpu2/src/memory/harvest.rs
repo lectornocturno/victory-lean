@@ -522,15 +522,39 @@ impl Spine {
     }
 
     /// The sync list of harvest `epoch` is never sent (its harvest panicked
-    /// or nobody took it): a slot its whole send would have filled holds
-    /// nothing to compare against. Not ready until the tile's next whole
-    /// send.
+    /// or nobody took it). What that harvest changed in card tiles' "last
+    /// sent" is for copies the mirror never got, so it is undone, as for a
+    /// plan put back ([`put_back`](Self::put_back)), on every card tile the
+    /// harvest visited (there is no plan to name them):
+    /// - its runs are put back from the undo log and the tile is forced, so
+    ///   the next harvest sends exactly those bytes again;
+    /// - its **whole send** leaves the tile with no "last sent" again, and
+    ///   its slot of the compare's reference not ready (the slot holds
+    ///   nothing to compare against): the tile goes up whole at the next
+    ///   harvest, by the normal path, and its slot is ready from the harvest
+    ///   after that one. (Before: only the slot's readiness was dropped and
+    ///   "last sent" kept, so the tile never went up whole again: its missed
+    ///   send was never repeated and it was never compared again.)
+    /// - where a later harvest visited the tile on top of this one (a
+    ///   harvest nobody took for a long time), the log cannot be unwound in
+    ///   order: "last sent" is dropped, and the tile goes up whole.
     pub fn sync_unsent(&self, epoch: u64) {
+        let mut again = Vec::new();
         let mut c = self.card.lock(At::PutBack);
-        for ct in c.values_mut() {
-            if ct.place.filled_in(epoch) {
+        let visited: Vec<u64> = c.iter().filter(|(_, ct)| ct.place.filled_in(epoch) || ct.undo.iter().any(|u| u.epoch == epoch)).map(|(&t, _)| t).collect();
+        for &tile in &visited {
+            undo_epoch(&mut c, tile, epoch);
+            let Some(ct) = c.get_mut(&tile) else { continue };
+            if ct.place.filled_in(epoch) || ct.undo.iter().any(|u| u.epoch == epoch) {
+                ct.sent = None;
+                ct.undo.clear();
                 ct.place.forget();
             }
+            again.push(tile);
+        }
+        drop(c);
+        for tile in again {
+            self.force(tile, TILE, Src::Abandon);
         }
     }
 
@@ -3026,6 +3050,91 @@ pub(crate) mod tests {
             assert_eq!(p.counts.card_first, 1);
             s.sync_unsent(4);
             assert!(!card.read_back(&s, 5, 0x100_0000, TILE).compared(), "filled by a list never sent: not ready");
+        });
+    }
+
+    /// Review of step 2: a harvest whose lists are never sent (it panicked,
+    /// or nobody took it) is undone like a plan put back. A card tile it
+    /// sent whole has no "last sent" again, so the next harvest sends it
+    /// whole by the normal path (before: "last sent" stayed, the missed send
+    /// was never repeated, and with the compare on the tile's slot was never
+    /// ready again); a card tile it sent runs of gets exactly those bytes
+    /// sent again.
+    #[test]
+    fn a_harvest_never_sent_is_undone_and_its_whole_send_repeated() {
+        all_modes(|mode| {
+            let (s, mut os, ring, mut mem) = setup_mode(mode);
+            let mut card = FakeCard::new();
+            let (a, b) = (0x100_0000u64, 0x100_0000 + TILE);
+            s.dir.add(a, 2 * TILE, RegionKind::Watched).unwrap();
+            s.dir.bind_mark(0, 2);
+            // Tile b is a card tile with "last sent" (harvest 1 ran).
+            os.write(b + 40, &[1; 4]);
+            s.card_writes(b, TILE);
+            let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+            card.apply(&mem, &p);
+            let b_sent = s.last_sent(b).expect("a card tile with last sent");
+            // The title stores into both; tile a becomes a card tile. Harvest
+            // 2 sends a whole and a run of b, and its lists are never sent.
+            os.write(a + 8, &[7; 4]);
+            os.write(b + 40, &[9; 4]);
+            s.card_writes(a, TILE);
+            let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+            assert_eq!(p.counts.card_first, 1, "{mode:?}");
+            assert!(s.last_sent(a).is_some() && s.last_sent(b).unwrap()[40..44] == [9; 4]);
+            s.sync_unsent(2);
+            assert!(s.last_sent(a).is_none(), "{mode:?}: the whole send never ran: no last sent");
+            assert_eq!(s.last_sent(b).unwrap(), b_sent, "{mode:?}: the run is put back");
+            assert!(s.is_forced(b), "{mode:?}: and the tile comes again");
+            assert!(!card.read_back(&s, 3, a, TILE).compared(), "{mode:?}: no slot is ready");
+            // Harvest 3 repeats both; this one runs.
+            let p = s.harvest(3, &mut os, &ring, &mut mem, || false);
+            assert_eq!(p.counts.card_first, 1, "{mode:?}: the missed whole send is repeated");
+            card.apply(&mem, &p);
+            for (k, t) in [a, b].into_iter().enumerate() {
+                assert_eq!(card.mirror[k * TILE as usize..(k + 1) * TILE as usize], os.mem[&t][..], "{mode:?}: the mirror holds title memory, tile {k}");
+            }
+            assert!(nothing(&s.harvest(4, &mut os, &ring, &mut mem, || false)), "{mode:?}");
+            // With the compare on, the tile is compared again from the
+            // harvest after its whole send.
+            card.mirror[50] = 8;
+            let back = card.read_back(&s, 5, a, TILE);
+            assert_eq!(back.compared(), mode.compare, "{mode:?}");
+            assert_eq!(back.land(&s, 4, &mut os), 1, "{mode:?}");
+            assert_eq!(os.mem[&a][50], 8);
+            assert!(!mode.compare || (card.settled(&s, a) && card.settled(&s, b)));
+        });
+    }
+
+    /// A harvest nobody took, found stale when later harvests have visited
+    /// its tiles on top of it: the undo log cannot be unwound in order, so
+    /// "last sent" goes and the tile is sent whole.
+    #[test]
+    fn an_unsent_harvest_under_later_ones_drops_last_sent() {
+        both_modes(|scatter| {
+            let (s, mut os, ring, mut mem) = setup_mode(Mode { scatter, compare: true });
+            let mut card = FakeCard::new();
+            let a = 0x100_0000u64;
+            s.dir.add(a, TILE, RegionKind::Watched).unwrap();
+            s.dir.bind_mark(0, 1);
+            os.write(a + 40, &[1; 4]);
+            s.card_writes(a, TILE);
+            let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+            card.apply(&mem, &p);
+            // Harvests 2 and 3 each send a run; neither list is ever sent.
+            os.write(a + 40, &[2; 4]);
+            assert!(!nothing(&s.harvest(2, &mut os, &ring, &mut mem, || false)));
+            os.write(a + 900, &[3; 4]);
+            assert!(!nothing(&s.harvest(3, &mut os, &ring, &mut mem, || false)));
+            s.sync_unsent(2);
+            assert!(s.last_sent(a).is_none(), "harvest 3's visit lies on top: last sent is dropped");
+            assert!(!card.read_back(&s, 4, a, TILE).compared(), "and the slot is not ready");
+            s.sync_unsent(3);
+            let p = s.harvest(4, &mut os, &ring, &mut mem, || false);
+            assert_eq!(p.counts.card_first, 1, "whole, from title memory");
+            card.apply(&mem, &p);
+            assert_eq!(card.mirror[..TILE as usize], os.mem[&a][..]);
+            assert!(card.settled(&s, a));
         });
     }
 

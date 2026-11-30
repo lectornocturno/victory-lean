@@ -451,12 +451,25 @@ void main(uint3 id : SV_DispatchThreadID) {
         /// tables and of `R` are in the heap's extra slots, and every table
         /// entry says "no slot" until a sync list writes it): from now on a
         /// dispatch through a window's table view stores into `R` too.
-        pub(in crate::memory) fn with_reference(&self, device: &ID3D12Device) -> R<()> {
-            if self.reference.get().is_none() {
-                let p = compile(device, WITH_REFERENCE, "scatter (with the reference)")?;
+        ///
+        /// In two steps, so that the caller can do everything that may fail
+        /// before it sends the list that sets the tables: the pipeline is
+        /// made first ([`reference_pipeline`](Self::reference_pipeline)),
+        /// and put in place here, which cannot fail.
+        pub(in crate::memory) fn with_reference(&self, pipeline: Option<Pipeline>) {
+            if let Some(p) = pipeline {
                 let _ = self.reference.set(p);
             }
-            Ok(())
+        }
+
+        /// The pipeline of the scatter with the reference, for
+        /// [`with_reference`](Self::with_reference); None: this pass has it
+        /// already.
+        pub(in crate::memory) fn reference_pipeline(&self, device: &ID3D12Device) -> R<Option<Pipeline>> {
+            if self.reference.get().is_some() {
+                return Ok(None);
+            }
+            compile(device, WITH_REFERENCE, "scatter (with the reference)").map(Some)
         }
 
         /// Whether dispatches through the windows' table views store into

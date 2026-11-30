@@ -737,8 +737,8 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         /// most `cap_max` found blocks) and the shader, and gives `scatter`
         /// its `R` store. `scatter` must be the pass whose window views the
         /// compares and the sync lists use. An error leaves the caller with
-        /// the whole-range readback (and `scatter` as it was, unless the
-        /// last step failed: then its `R` store finds only "no slot").
+        /// the whole-range readback and `scatter` as it was; nothing has
+        /// been sent to the queue then.
         pub fn new(card: &Card, scatter: &scatter::Pass, ref_bytes: u64, cap_max: u32) -> R<Pass> {
             let device = card.device().clone();
             let device = &device;
@@ -807,6 +807,13 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
                 }
                 pipelines.push(made);
             }
+            // Everything that can fail comes before the list is sent: an
+            // error return after it would drop the list, its allocator and
+            // the buffers it copies between while the queue may still hold
+            // them (review of step 2). From the send on nothing fails, and
+            // all of them live in the pass (for the life of the process:
+            // the pass is never dropped once made).
+            let with_reference = scatter.reference_pipeline(device)?;
             {
                 use windows::core::Interface;
                 let l: ID3D12CommandList = list.cast().map_err(err)?;
@@ -814,7 +821,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
                 unsafe { card.queue().ExecuteCommandLists(&[Some(l)]) };
             }
             // Last: from here on the scatter's dispatches look the slot up.
-            scatter.with_reference(device)?;
+            scatter.with_reference(with_reference);
             let first = first_variant();
             let variant = std::sync::atomic::AtomicUsize::new(if pipelines[first].is_ok() { first } else { 0 });
             Ok(Pass { twin, tables, found, init, _first: (alloc, list), pipelines, variant, slots, cap_max, windows })

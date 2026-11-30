@@ -158,11 +158,45 @@ pub(crate) trait Stage {
 /// The landing of a compare set's out buffer `out` (`readback::land`): the
 /// blocks the card found land whole (`Spine::land_compared`). When more
 /// differed than the buffer took (an **overflow**: the blocks not taken were
-/// left different in the reference), or the buffer cannot be read, the set's
-/// ranges are carried ([`carry`]): the next harvest compares them again,
-/// with its own `through`.
+/// left different in the reference), the set's ranges are carried
+/// ([`carry`]): the next harvest compares them again, with its own
+/// `through`.
+///
+/// **A buffer that cannot be trusted** (it cannot be read at all, or it
+/// names blocks outside its set; neither comes from a sound pass, and
+/// `Card::record_readbacks` refuses a staging piece of the wrong size) is
+/// not carried: the card set `R := mirror` for every block it reported, so
+/// a second compare of the same ranges would find nothing there, and the
+/// card's results in those blocks, which the buffer failed to name, would
+/// stay in the mirror and never reach title memory or "last sent". They are
+/// unknowable, on any tile of the set: the set's ranges are **resent**
+/// (`Spine::resend`: "last sent" dropped, each tile's slot not ready, the
+/// tiles sent whole from title memory at the next harvest; counted
+/// `compare_lost`), as for any range whose readback is lost.
 pub(crate) fn land_set(s: &Spine, set: &compare::Set, out: &[u8], after: u64, store: impl FnMut(u64, &[u8], bool)) -> SetLanded {
+    let lost = |why: &str| {
+        for &(a, len) in &set.ranges {
+            // resend: the reference took these blocks' card results and the
+            // buffer that should name them cannot be trusted.
+            s.resend(a, len, Src::CompareLost);
+        }
+        tracing::error!(why, ranges = set.ranges.len(), bytes = set.ranges.iter().map(|r| r.1).sum::<u64>(), "readback: a compare's out buffer cannot be trusted; the card results it took are lost and its ranges go up whole from title memory");
+    };
     match s.land_compared(set, out, after, store) {
+        Ok(c) if c.decoded.bad != 0 => {
+            // (What it did name soundly has landed; the rest is not known.)
+            lost("it names blocks outside its set");
+            SetLanded {
+                stored: c.landing.stored,
+                no_sent: c.landing.no_sent,
+                whole_undo: c.landing.whole_undo,
+                found: u64::from(c.decoded.count),
+                taken: u64::from(c.decoded.taken),
+                left: u64::from(c.decoded.left()),
+                overflow: c.decoded.overflow(),
+                lost: true,
+            }
+        }
         Ok(c) => {
             let overflow = c.decoded.overflow();
             if overflow {
@@ -172,9 +206,6 @@ pub(crate) fn land_set(s: &Spine, set: &compare::Set, out: &[u8], after: u64, st
                 carry(set.ranges.clone());
                 s.compare_owes(c.decoded.count);
             }
-            if c.decoded.bad != 0 {
-                tracing::error!(bad = c.decoded.bad, found = c.decoded.count, "readback: a compare's out buffer names blocks outside its set; they are skipped");
-            }
             SetLanded {
                 stored: c.landing.stored,
                 no_sent: c.landing.no_sent,
@@ -183,12 +214,12 @@ pub(crate) fn land_set(s: &Spine, set: &compare::Set, out: &[u8], after: u64, st
                 taken: u64::from(c.decoded.taken),
                 left: u64::from(c.decoded.left()),
                 overflow,
+                lost: false,
             }
         }
         Err(e) => {
-            tracing::error!(error = e, "readback: a compare's out buffer cannot be read; its ranges are compared again");
-            carry(set.ranges.clone());
-            SetLanded { overflow: true, ..SetLanded::default() }
+            lost(&e);
+            SetLanded { lost: true, ..SetLanded::default() }
         }
     }
 }
@@ -209,8 +240,12 @@ pub(crate) struct SetLanded {
     /// (`compare_blocks_overflowed`).
     pub taken: u64,
     pub left: u64,
-    /// The ranges were carried (compared again by the next harvest).
+    /// More blocks differed than the buffer took: the ranges were carried
+    /// (compared again by the next harvest), unless `lost`.
     pub overflow: bool,
+    /// The buffer could not be trusted: the ranges were resent (whole, from
+    /// title memory), not carried.
+    pub lost: bool,
 }
 
 /// The readback step of harvest `epoch` (the first card work it carries):
@@ -675,10 +710,75 @@ mod tests {
             assert!(card.settled(&s, BASE + k * TILE));
             assert_eq!(card.mirror[(k * TILE) as usize..((k + 1) * TILE) as usize], os.mem[&(BASE + k * TILE)][..], "mirror and title memory agree");
         }
-        // A buffer that cannot be read: nothing lands, the ranges are carried.
-        let l = land_set(&s, set, &out[..8], 3, |_, _, _| panic!("stored from a broken buffer"));
-        assert!(l.overflow && l.stored == 0);
-        handed_back(take_handed(), range);
+        // A buffer that cannot be read: nothing lands. The compare took the
+        // blocks it reported into the reference, so comparing the ranges
+        // again would find nothing there: they are not carried but resent
+        // (no "last sent", no ready slot, whole from title memory).
+        card.mirror[3 * 256 + 1] = 0x5A;
+        let back = card.read_back(&s, 6, range.0, range.1);
+        let (set, out) = back.set.as_ref().expect("compared");
+        assert!(card.settled(&s, BASE), "the reference took the block the buffer should have named");
+        let l = land_set(&s, set, &out[..8], 5, |_, _, _| panic!("stored from a broken buffer"));
+        assert!(l.lost && !l.overflow && l.stored == 0);
+        let handed = take_handed();
+        assert!(!union(&handed).contains(&range), "not carried: a second compare would find nothing");
+        handed_back(handed, range);
+        for k in 0..2u64 {
+            assert!(s.last_sent(BASE + k * TILE).is_none() && s.is_forced(BASE + k * TILE), "tile {k}: resent");
+        }
+        assert!(!card.read_back(&s, 6, range.0, range.1).compared(), "no slot is ready");
+        let p = s.harvest(6, &mut os, &ring, &mut mem, || false);
+        assert_eq!(p.counts.card_first, 2, "both tiles go up whole from title memory");
+        card.apply(&mem, &p);
+        for k in 0..2u64 {
+            assert!(card.settled(&s, BASE + k * TILE));
+            assert_eq!(card.mirror[(k * TILE) as usize..((k + 1) * TILE) as usize], os.mem[&(BASE + k * TILE)][..], "mirror and title memory agree again");
+        }
+        assert!(card.read_back(&s, 7, range.0, range.1).compared(), "compared again from the harvest after the whole send");
+    }
+
+    /// Review of step 2: an out buffer that names a block outside its set.
+    /// What it names soundly lands; the block the damaged record stood for
+    /// is in the reference already and no later compare reports it, so the
+    /// set's ranges are resent: the tiles lose "last sent" and their slots'
+    /// readiness and go up whole from title memory (the lost result is
+    /// overwritten in the mirror too: all three agree again).
+    #[test]
+    fn a_compare_buffer_that_cannot_be_trusted_is_resent_not_carried() {
+        let _alone = HAND_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let mode = Mode { scatter: true, compare: true };
+        let (s, mut os, ring, mut mem, mut card) = card_tiles_in(mode, 2);
+        // (The fake title memory holds a tile from its first store on.)
+        os.write(BASE + TILE + 9, &[0]);
+        // The card changes a byte in blocks 1 and 5 of the first tile.
+        card.mirror[256 + 3] = 0xA1;
+        card.mirror[5 * 256 + 3] = 0xA2;
+        let range = (BASE, 2 * TILE);
+        let back = card.read_back(&s, 2, range.0, range.1);
+        let (set, out) = back.set.as_ref().expect("compared");
+        assert!(card.settled(&s, BASE), "the reference took both blocks");
+        // The second record's entry id is damaged.
+        let mut out = out.clone();
+        out[(compare::HEADER + compare::ID_BYTES) as usize] = 0xEE;
+        let l = land_set(&s, set, &out, 1, |a, b, _| os.write(a, b));
+        assert!(l.lost, "not to be trusted");
+        assert_eq!((l.found, l.taken, l.stored), (2, 1, 1), "the sound record landed");
+        let handed = take_handed();
+        assert!(!union(&handed).contains(&range), "not carried");
+        handed_back(handed, range);
+        for k in 0..2u64 {
+            assert!(s.last_sent(BASE + k * TILE).is_none() && s.is_forced(BASE + k * TILE), "tile {k}: resent");
+        }
+        assert!(!card.read_back(&s, 2, range.0, range.1).compared(), "no slot is ready");
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert_eq!(p.counts.card_first, 2);
+        card.apply(&mem, &p);
+        assert_eq!((os.mem[&BASE][256 + 3], os.mem[&BASE][5 * 256 + 3]), (0xA1, 0), "the landed result is kept, the lost one is lost");
+        for k in 0..2u64 {
+            assert!(card.settled(&s, BASE + k * TILE));
+            assert_eq!(card.mirror[(k * TILE) as usize..((k + 1) * TILE) as usize], os.mem[&(BASE + k * TILE)][..], "mirror and title memory agree again");
+        }
+        assert!(card.read_back(&s, 3, range.0, range.1).compared(), "compared again from the harvest after the whole send");
     }
 
     /// The cap after an overflow: the carried set's compare takes everything

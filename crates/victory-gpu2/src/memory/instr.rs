@@ -101,6 +101,9 @@ pub(crate) enum Src {
     Unmapping,
     /// A card-side copy that was not recorded (drops "last sent" only).
     CopyFailed,
+    /// A compare's out buffer that cannot be trusted (`narrow::land_set`):
+    /// the card results it took into the reference are gone.
+    CompareLost,
     /// Tests and callers with no source of their own.
     Other,
 }
@@ -130,6 +133,7 @@ const SRC_NAMES: [&str; SOURCES] = [
     "freed",
     "unmapping",
     "copy_failed",
+    "compare_lost",
     "other",
 ];
 

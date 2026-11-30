@@ -44,10 +44,16 @@ pub(crate) enum From {
     Title(u64),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Entry {
     rb: Readback,
     from: Option<From>,
+    /// A harvest's compare set, when the entry is one ([`written_set`]). It
+    /// lives and dies with the entry, under the table's lock: kept in a map
+    /// of its own beside the table (as first built), a release that had
+    /// freed the slot could then remove the set of a new entry made in that
+    /// slot in between (review of step 2).
+    set: Option<std::sync::Arc<super::compare::Set>>,
 }
 
 struct Table {
@@ -63,9 +69,6 @@ pub(crate) static BYTES: AtomicU64 = AtomicU64::new(0);
 /// Of them, bytes the landings stored into title memory (2.8b).
 pub(crate) static STORED: AtomicU64 = AtomicU64::new(0);
 
-/// The compare sets of written entries made by [`written_set`], by index.
-static SETS: Mutex<Option<std::collections::HashMap<u16, std::sync::Arc<super::compare::Set>>>> = Mutex::new(None);
-
 /// A written entry for a harvest's compare set (`narrow::read_back`): its
 /// staging is the compare's out buffer (`compare::out_bytes` of its cap),
 /// copied by the harvest's readback list; its landing ([`land`]) lands the
@@ -73,14 +76,15 @@ static SETS: Mutex<Option<std::collections::HashMap<u16, std::sync::Arc<super::c
 pub(crate) fn written_set(set: super::compare::Set) -> Option<ReadbackIndex> {
     let len = super::compare::out_bytes(set.cap);
     let address = set.ranges.first().map_or(0, |r| r.0);
-    let index = put_copy(&mut table(), Entry { rb: Readback { address, len, kind: ReadbackKind::Written }, from: None })?;
-    SETS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(index.0, std::sync::Arc::new(set));
-    Some(index)
+    put_copy(&mut table(), Entry { rb: Readback { address, len, kind: ReadbackKind::Written }, from: None, set: Some(std::sync::Arc::new(set)) })
 }
 
 /// The compare set of entry `index`, if it is one.
 pub(crate) fn set_of(index: ReadbackIndex) -> Option<std::sync::Arc<super::compare::Set>> {
-    SETS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&index.0).cloned()
+    if index.0 < FIXED {
+        return None;
+    }
+    table().copies.get((index.0 - FIXED) as usize)?.as_ref()?.set.clone()
 }
 
 /// The title ranges entry `index` reads back: its own, or its compare
@@ -114,7 +118,7 @@ pub fn buffer(address: u64, len: u64) -> Option<ReadbackIndex> {
         tracing::warn!(len, "readback list: fixed entries used up");
         return None;
     }
-    t.fixed.push(Entry { rb: Readback { address, len, kind: ReadbackKind::Buffer }, from: None });
+    t.fixed.push(Entry { rb: Readback { address, len, kind: ReadbackKind::Buffer }, from: None, set: None });
     Some(ReadbackIndex(t.fixed.len() as u16 - 1))
 }
 
@@ -137,7 +141,7 @@ pub(crate) fn fixed() -> Vec<Readback> {
 /// records no readback and forces the range up whole instead.
 pub fn written(address: u64, len: u64) -> Option<ReadbackIndex> {
     let mut t = table();
-    put_copy(&mut t, Entry { rb: Readback { address, len, kind: ReadbackKind::Written }, from: None })
+    put_copy(&mut t, Entry { rb: Readback { address, len, kind: ReadbackKind::Written }, from: None, set: None })
 }
 
 /// An entry's staging (fixed or written), made at its first card copy
@@ -162,7 +166,7 @@ pub(crate) fn staging_of(index: ReadbackIndex, alloc: impl FnOnce() -> Option<u6
 /// again lands it again, from the same staging.
 pub(crate) fn copy_entry(dst: u64, len: u64, from: From) -> Option<ReadbackIndex> {
     let mut t = table();
-    put_copy(&mut t, Entry { rb: Readback { address: dst, len, kind: ReadbackKind::CopyDest }, from: Some(from) })
+    put_copy(&mut t, Entry { rb: Readback { address: dst, len, kind: ReadbackKind::CopyDest }, from: Some(from), set: None })
 }
 
 /// A free slot above the fixed entries for `e`; None if every one is live
@@ -196,11 +200,9 @@ pub fn release(index: ReadbackIndex) {
     if index.0 < FIXED {
         return;
     }
+    // (The entry and its compare set, if it is one, go together.)
     let e = table().copies.get_mut((index.0 - FIXED) as usize).and_then(Option::take);
-    if let Some(sets) = SETS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        sets.remove(&index.0);
-    }
-    if let Some(Entry { rb, from: Some(From::Staging(at)) }) = e
+    if let Some(Entry { rb, from: Some(From::Staging(at)), .. }) = e
         && let Some(c) = super::card::card()
     {
         c.readback.lock().unwrap_or_else(|e| e.into_inner()).free(at, rb.len);
@@ -213,7 +215,7 @@ pub(crate) fn entry(index: ReadbackIndex) -> Option<Readback> {
     if index.0 < FIXED {
         t.fixed.get(index.0 as usize).map(|e| e.rb)
     } else {
-        t.copies.get((index.0 - FIXED) as usize).copied().flatten().map(|e| e.rb)
+        t.copies.get((index.0 - FIXED) as usize).and_then(|e| e.as_ref()).map(|e| e.rb)
     }
 }
 
@@ -230,14 +232,14 @@ pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
     let e = {
         let t = table();
         if index.0 < FIXED {
-            t.fixed.get(index.0 as usize).copied()
+            t.fixed.get(index.0 as usize).cloned()
         } else {
-            t.copies.get((index.0 - FIXED) as usize).copied().flatten()
+            t.copies.get((index.0 - FIXED) as usize).cloned().flatten()
         }
     };
     let Some(e) = e else { return };
     let (dst, len) = (e.rb.address, e.rb.len);
-    if let Some(set) = set_of(index) {
+    if let Some(set) = e.set.clone() {
         // A harvest's compare: the blocks the card found, landed whole.
         let (Some(From::Staging(at)), Some(c)) = (e.from, super::card::card()) else { return };
         let l = super::narrow::land_set(super::spine(), &set, c.staging(at, len), after.0, |a, b, whole| {
