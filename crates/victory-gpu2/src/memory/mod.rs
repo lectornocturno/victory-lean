@@ -278,6 +278,19 @@ pub fn take_harvest(epoch: HarvestEpoch) -> Option<Harvest> {
 }
 
 
+/// The last epoch of the newest finished harvest no batch took that
+/// carries readback entries (2.8: the line sends such work on its own when
+/// it has nothing else to send, so card results land without a following
+/// batch).
+pub fn untaken_readbacks() -> Option<HarvestEpoch> {
+    let h = harvests();
+    h.ready
+        .iter()
+        .rev()
+        .find(|(_, (_, x))| x.as_ref().is_some_and(|x| !x.readbacks.is_empty()))
+        .map(|(_, (last, _))| HarvestEpoch(*last))
+}
+
 impl Harvests {
     fn take(&mut self, epoch: HarvestEpoch) -> Option<Harvest> {
         if self.done < epoch.0 {

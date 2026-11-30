@@ -115,7 +115,7 @@ fn line() {
         target: "translate",
         "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} \
          unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
-         | failed lists {} panics {} | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
+         | failed lists {} panics {} | readbacks sent alone {} | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
         d(C::Recordings),
         d(C::Pieces),
         d(C::Draws),
@@ -139,6 +139,7 @@ fn line() {
         d(C::TableUavs),
         d(C::Failed),
         c[C::Panics as usize],
+        crate::line::order::ALONE.load(Relaxed),
         v[0],
         v[1],
         v[2],

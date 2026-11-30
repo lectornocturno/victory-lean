@@ -488,6 +488,8 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
         // What the pieces taken write (handed to the spine at send).
         let mut written: Vec<Arc<Vec<(u64, u64)>>> = Vec::new();
         let mut polling = false;
+        // Whether this look sent anything.
+        let mut moved = false;
         loop {
             // The queue whose first entry came in first and may go.
             let mut order: Vec<(u64, usize)> =
@@ -567,12 +569,43 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
             if !went {
                 break;
             }
+            moved = true;
         }
         s.flush(card, &mut lists, &mut landing, &mut keep, &mut queues, &mut written);
+        // Nothing else to send: a finished harvest whose readbacks no batch
+        // took goes on its own (its card work, then a signal; its landing:
+        // the readbacks, then `Harvested`), so card results reach title
+        // memory without waiting for the title's next submission.
+        if !moved
+            && let Some(epoch) = crate::memory::untaken_readbacks()
+            && let Some(mut h) = crate::memory::take_harvest(epoch)
+        {
+            crate::list::translate::checks::took();
+            let mut alone: Vec<Arc<super::HostList>> = Vec::new();
+            #[cfg(windows)]
+            for list in std::mem::take(&mut h.work.host) {
+                alone.push(Arc::new(super::HostList { list, allocator: None }));
+            }
+            alone.extend(std::mem::take(&mut h.work.lists).into_iter().map(Arc::new));
+            let l = batch_landing(&h, Vec::new());
+            let entries: Vec<u16> = l.iter().filter_map(|x| if let Landing::ReadbackOnce(i, _) = x { Some(i.0) } else { None }).collect();
+            let refs: Vec<&super::HostList> = alone.iter().map(|x| x.as_ref()).collect();
+            doing(1);
+            let at = card.send(&refs);
+            doing(0);
+            crate::list::translate::checks::sent(at, &entries);
+            SENT.fetch_max(at, Relaxed);
+            s.signalled(at);
+            ALONE.fetch_add(1, Relaxed);
+            super::landing::put_keeping(at, l, vec![Box::new(alone)]);
+        }
         LINE.moved.notify_all();
         (s, polling)
     }
 }
+
+/// Harvests whose readbacks were sent alone (no batch took them).
+pub(crate) static ALONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A batch's landing once it took harvest `h`: the harvests' readback
 /// entries first, each with its own `through` (`memory::narrow`: before
@@ -612,9 +645,15 @@ impl State {
         // BEFORE the send: from here until its readback lands the ranges count
         // as in flight, so no harvest joins sync copies over them; after the
         // send the batch could land and its recording drop first.
+        let wrote = written.iter().any(|w| !w.is_empty());
         crate::memory::narrow::handed(std::mem::take(written));
         let at = card.send(&refs);
         doing(0);
+        // A harvest after this batch reads its results back, whether or not
+        // the title submits again (sent alone if no batch takes it).
+        if wrote {
+            crate::memory::request_harvest();
+        }
         // The readback protocol's checks: what this batch names.
         let entries: Vec<u16> = landing
             .iter()
