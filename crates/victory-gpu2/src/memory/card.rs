@@ -291,24 +291,49 @@ pub(super) fn barrier(
     sync: (D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC),
     access: (D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS),
 ) -> R<()> {
+    barriers(l, &[(res, sync, access)])
+}
+
+/// One buffer's part of a barrier ([`barriers`]): the buffer, its sync
+/// before and after, its access before and after.
+pub(super) type Step<'a> = (&'a ID3D12Resource, (D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC), (D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS));
+
+/// Enhanced barriers on the whole of several buffers, as **one** barrier
+/// call (one group): every buffer a step of a list reads or writes is named
+/// with the access it goes to, at no more barrier calls than naming one.
+///
+/// vkd3d-proton turns any buffer barrier into a global memory barrier, so on
+/// this stack a barrier that names only the mirror also orders the copies
+/// and stores of the buffers beside it. Naming each one is what D3D12 asks
+/// for, and what keeps the lists right if that ever narrows (review of
+/// compare step 2).
+pub(super) fn barriers(l: &ID3D12GraphicsCommandList, steps: &[Step]) -> R<()> {
+    if steps.is_empty() {
+        return Ok(());
+    }
     let l7: ID3D12GraphicsCommandList7 = l.cast().map_err(err)?;
-    let b = D3D12_BUFFER_BARRIER {
-        SyncBefore: sync.0,
-        SyncAfter: sync.1,
-        AccessBefore: access.0,
-        AccessAfter: access.1,
-        pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
-        Offset: 0,
-        Size: u64::MAX,
-    };
+    let b: Vec<D3D12_BUFFER_BARRIER> = steps
+        .iter()
+        .map(|&(res, sync, access)| D3D12_BUFFER_BARRIER {
+            SyncBefore: sync.0,
+            SyncAfter: sync.1,
+            AccessBefore: access.0,
+            AccessAfter: access.1,
+            pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+            Offset: 0,
+            Size: u64::MAX,
+        })
+        .collect();
     let g = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
-        NumBarriers: 1,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &b },
+        NumBarriers: b.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: b.as_ptr() },
     };
-    // SAFETY: the barrier lives through the call.
+    // SAFETY: the barriers live through the call.
     unsafe { l7.Barrier(&[g]) };
-    drop(std::mem::ManuallyDrop::into_inner(b.pResource));
+    for b in b {
+        drop(std::mem::ManuallyDrop::into_inner(b.pResource));
+    }
     Ok(())
 }
 
@@ -732,7 +757,27 @@ impl Card {
         };
         let mut rec = self.open(epoch)?;
         let (i, list) = (rec.i, rec.list.clone());
-        before_copy(&list, &self.mirror)?;
+        // The compare's reference `R` and its slot tables are part of this
+        // list whenever it copies into them (`refs`) or dispatches records
+        // (with the compare made, the scatter's shader reads the tables and
+        // loads and stores `R`): then every barrier of the list names them
+        // beside the mirror, in the same call, each with the access it goes
+        // to. Copies into both, then the shader's reads and stores, then
+        // all later work (the next compare's dispatches among it).
+        let beside = self.compare.get().filter(|_| !refs.is_empty() || !pieces.is_empty());
+        type Access = (D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS);
+        let group = |sync: (D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC), mirror: Access, tables: Access, twin: Access| -> R<()> {
+            match beside {
+                Some(c) => barriers(&list, &[(&self.mirror, sync, mirror), (c.tables(), sync, tables), (c.reference(), sync, twin)]),
+                None => barrier(&list, &self.mirror, sync, mirror),
+            }
+        };
+        const COMMON: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_COMMON;
+        const DEST: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_COPY_DEST;
+        const STORES: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        const READS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        // All earlier work, then the copies (the mirror's: `before_copy`).
+        group((D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY), (COMMON, COPY_ACCESS), (COMMON, DEST), (COMMON, DEST))?;
         // SAFETY: an open list; the heap holds the slot's stamps.
         unsafe { list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 1) };
         for c in copies {
@@ -757,13 +802,17 @@ impl Card {
         }
         match pass {
             None => {
-                after_copy(&list, &self.mirror)?;
+                // The copies, then all later work (the mirror's: `after_copy`).
+                group((D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL), (COPY_ACCESS, COMMON), (DEST, COMMON), (DEST, COMMON))?;
                 // SAFETY: an open list; the heap holds the slot's stamps.
                 unsafe { list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 2) };
             }
             Some((pass, root)) => {
-                // The copies, then the stores.
-                pass.after_copies(&list)?;
+                // The copies, then the stores (the mirror's:
+                // `scatter::Pass::after_copies`): the shader reads the
+                // tables the copies wrote, and loads and stores `R` over
+                // what the copies put there.
+                group((D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING), (COPY_ACCESS, STORES), (DEST, READS), (DEST, STORES))?;
                 // SAFETY: as above.
                 unsafe { list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 2) };
                 for p in pieces {
@@ -775,7 +824,8 @@ impl Card {
                     let target = if *root { scatter::Target::RootWindow(p.window) } else { scatter::Target::Window(p.window) };
                     pass.record_to(&list, target, self.ring_address(p.ring), p.count);
                 }
-                pass.after(&list)?;
+                // The stores, then all later work (the mirror's: `scatter::Pass::after`).
+                group((D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL), (STORES, COMMON), (READS, COMMON), (STORES, COMMON))?;
             }
         }
         // SAFETY: as above.
@@ -888,7 +938,10 @@ impl Card {
             (Some((set, at, ring_at)), Some(cmp), Some(views)) => {
                 // All earlier work, the counter zeroed, [stamp] the compares
                 // (one dispatch a window), a barrier, [stamp] the out buffer
-                // and the whole ranges to staging, the closing barrier.
+                // and the whole ranges to staging, the closing barrier. The
+                // barriers name the out buffer, the mirror (read by the
+                // dispatches, then by the whole ranges' copies) and `R`,
+                // each as it is used (`compare::Pass::before`).
                 cmp.before(&list)?;
                 stamp(1);
                 cmp.record(&list, views, self.ring_address(*ring_at), set)?;

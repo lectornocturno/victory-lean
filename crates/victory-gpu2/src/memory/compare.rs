@@ -693,6 +693,8 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
     /// the shader. Made once ([`Pass::new`]); it adds the `R` store to the
     /// scatter pass it is made on (`scatter::Pass::with_reference`).
     pub struct Pass {
+        /// The mirror the compares read (named in the list's barriers).
+        mirror: ID3D12Resource,
         twin: ID3D12Resource,
         tables: ID3D12Resource,
         found: ID3D12Resource,
@@ -824,7 +826,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             scatter.with_reference(with_reference);
             let first = first_variant();
             let variant = std::sync::atomic::AtomicUsize::new(if pipelines[first].is_ok() { first } else { 0 });
-            Ok(Pass { twin, tables, found, init, _first: (alloc, list), pipelines, variant, slots, cap_max, windows })
+            Ok(Pass { mirror: card.mirror.clone(), twin, tables, found, init, _first: (alloc, list), pipelines, variant, slots, cap_max, windows })
         }
 
         /// The shader's variants, by number: what each reads.
@@ -888,8 +890,28 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 
         /// Opens the compare in a list: all earlier work, then the counter
         /// set to zero, then the dispatches.
+        ///
+        /// **Every buffer the list touches is named** (review of step 2;
+        /// `card::barriers`: one call a step). The out buffer: copy
+        /// destination (its counter), the shader's, copy source, common. The
+        /// mirror: the shader's from here (the dispatches read it through
+        /// the windows' views, which are unordered-access views, after all
+        /// earlier work: the batches whose results they look for), copy
+        /// source after the dispatches (the whole ranges read back beside
+        /// the compare), common at the end. `R`: the shader's from here
+        /// (loaded, and stored where a block is taken), common after the
+        /// dispatches. The slot tables are not touched by a compare.
         pub fn before(&self, l: &ID3D12GraphicsCommandList) -> R<()> {
-            card::barrier(l, &self.found, (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY), (D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST))?;
+            let shader = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+            let stores = (D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+            card::barriers(
+                l,
+                &[
+                    (&self.found, (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY), (D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST)),
+                    (&self.mirror, shader, stores),
+                    (&self.twin, shader, stores),
+                ],
+            )?;
             // SAFETY: inside both buffers.
             unsafe { l.CopyBufferRegion(&self.found, 0, &self.init, TABLE_BYTES, HEADER) };
             card::barrier(
@@ -955,13 +977,18 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         }
 
         /// Closes the dispatches: the compares, then copies (the out buffer
-        /// to staging; the caller's other copies).
+        /// to staging; the caller's other copies, out of the mirror). `R` is
+        /// done with: all later work.
         pub fn after_compares(&self, l: &ID3D12GraphicsCommandList) -> R<()> {
-            card::barrier(
+            let copies = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY);
+            let source = (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+            card::barriers(
                 l,
-                &self.found,
-                (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY),
-                (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE),
+                &[
+                    (&self.found, copies, source),
+                    (&self.mirror, copies, source),
+                    (&self.twin, (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL), (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COMMON)),
+                ],
             )
         }
 
@@ -975,7 +1002,8 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 
         /// Closes the list's copies: then all later work.
         pub fn after(&self, l: &ID3D12GraphicsCommandList) -> R<()> {
-            card::barrier(l, &self.found, (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL), (D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON))
+            let (later, common) = ((D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL), (D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON));
+            card::barriers(l, &[(&self.found, later, common), (&self.mirror, later, common)])
         }
     }
 }
