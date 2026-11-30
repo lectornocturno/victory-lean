@@ -488,7 +488,7 @@ pub fn card_writes(address: u64, len: u64) {
 ///
 /// shortcut: true for all view memory (page pools). Session 2.2's read trap
 /// covered only private memory (~40 % of the card-result bytes) and 2.4's
-/// view trap could not be made safe in its timebox (digest section 12), so
+/// view trap could not be made safe in its timebox (digest section 15), so
 /// what the title's CPU reads of card results in views is unknown, and they
 /// stay on the readback side, as in the old core. Private memory: false
 /// (the title's CPU does not read card results there, beyond the fixed

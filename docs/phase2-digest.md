@@ -512,3 +512,83 @@ Files: `/mnt/M.2/gta6/victory-lean/t1/m3/` (knob patch, sets, `regions.py`), rep
 - **What is left (M):** the approximate per-wave form runs the two at 0.19 / 0.10 ms, now ~0.22 ms below. That is the
   console's own granularity (a wave of 64 walks a body when any lane needs it) against 32. Only an approximate form
   removes it, so the T1 lane stops here. The lane total is 2.57 → 1.46 ms in the six shaders, ~1.2 ms of frame.
+
+## 15. Session 2.4: memory spine, and the view trap (2026-11-29)
+
+### First task: the read trap over view memory (M; not safe, fallback taken)
+- Built into the old core's diag trap (`readtrap.rs`): a card result landing in view memory closes every address of its
+  physical 64 KiB page at once, and the first touch at any of them opens all. All guard protection changes pass through
+  `native::VirtualProtect`, which keeps a trapped block closed and remembers what the guards asked. Reviewed by a fresh
+  agent before the first run (3 crash paths and 1 medium fixed, then confirmed by a re-review).
+- **4 of 4 headless house runs crashed the title** (`s24-trap1`, `s24-trap2` on `lean-s24trap3`; `s24-trap3`,
+  `s24-trap4` on `lean-s24trap4`; 38-127 s in). Each was an access violation on a title write into a view block, at a
+  different place each time. The block's real protection disagreed with what the guards or the native table held for it.
+  Each fix closed one path and the next run found another. No card loss (Xid 0). Timebox spent: stopped there.
+- What the runs did show before they crashed (M, `s24-trap2`, house, in the scene): ~170 card-written view pages a
+  frame were trapped, at ~1,090 addresses: **each such physical page is shown at ~6.4 addresses on average**. Of 64 KiB
+  view pages with card results, ~5 % could not be trapped (shown in more than 64 places, or a remap under way).
+- The view part is now behind its own switch (`VICTORY_READTRAP_VIEWS=1`, not safe). `VICTORY_READTRAP=1` alone is 2.2's
+  clean private-memory trap again.
+- **Readback list: unchanged from section 10**, plus a rule: card results written into view memory stay on the readback
+  side (`memory::must_read_back`, ledger), as in the old core. 2.2 measured ~12 of ~19 MB a frame of card results landing
+  in views at the house. No PM desk run was asked for: the trap was not safe headless.
+
+### What was built (R; `crates/victory-gpu2/src/memory/`)
+- `directory.rs`: title address → mirror place, lock-free lookups (a two-level table over 64 KiB tiles, regions
+  published once, never freed). A region (allocation, pool, upload arena) gets a contiguous mirror range when it is
+  added and keeps it. A freed region stops answering and comes back with its bound tiles if the same range is allocated
+  again. Bound bits per mirror tile.
+- `physical.rs`: views, physical pages and their aliases; view guards (all addresses of a page read-only, one fault
+  opens all, the page is dirty); kernel writes keep pages open until done. Only pages some bound tile holds are guarded.
+- `harvest.rs`: one harvest = kernel write watching (asked and reset per bound run) + guarded view pages + forced tiles,
+  read into the upload ring as copies. Tiles the card writes keep "last sent" (only differing byte runs go up). The ring's
+  space comes back at landing. A first-fit staging allocator for readback.
+- `win.rs`/`safe.rs`: write watching, protection (native helper in pools), and every read or store of title memory by a
+  copy that fails instead of faulting (forked from the old core's `safecopy`). One vectored handler takes guard writes and
+  sends a failing copy to its exit.
+- `card.rs`: one reserved buffer (`VICTORY_MIRROR_GIB`, default 128, at most 256), 64 KiB tiles bound once from 256 MiB
+  card heaps, each bound run contiguous in one heap, found and marked under one lock (never rebound). A 256 MiB upload
+  ring. Sync lists with an enhanced buffer barrier before and after, timed (two timestamps: `page_copy_ms`). Card-side
+  title copies (mirror → mirror at list position, barriers both ways; a copy into memory nothing mirrors goes to readback
+  staging, or is a CPU copy at landing when neither side is mirrored). Readback staging.
+- `readback.rs`: fixed entries (buffers named at creation) and copy entries (live with their translation).
+- `upload.rs`: `AllocateUploadX` from one 64 MiB write-watched, mirrored arena in [4 GiB, 2^37) that wraps.
+- `mod.rs`: the 14 notifications with the same guard types, the harvest worker (asynchronous; requests made before a
+  harvest begins share it; a batch takes every untaken harvest up to its epoch, oldest first, so batches of different
+  queues may go in any order), `locate`, `make_resident`, `card_writes`, `must_read_back`, `landed`.
+
+### Exit evidence
+- Harness (`scripts/p2/selftest.sh <run> --only spine`, real stack, synthetic memory, `crates/victory-proof/src/proofs/spine.rs`):
+  `s24-spine1` (before the closing review): alias, remap, mixed page, copy order (16 iterations, 32 reads), value write
+  seen by the next list (100 rounds, plain and card-written tile): all PASS, 0 driver lines.
+  After the review's fixes, `s24-spine4` and `s24-spine5` (build `lean-s24spine4`): the same checks plus alias
+  sending exactly the written page at both addresses (131,072 bytes), harvests handed out of order (the later batch
+  brings both, the earlier gets nothing), and a decommit of half a bound allocation during harvests (no fault, the
+  rest goes up). All PASS in both runs, 0 driver lines.
+- Native unit tests: `cargo test -p victory-gpu2` (directory, aliases and guards, harvest with a fake OS, last-sent diff,
+  ring, staging, harvest hand-over order).
+- **Budget line:** `page_copy_mb` and `page_copy_ms` are fed by the harvest (bytes into the ring; card time of the sync
+  lists from timestamps). In the harness they read 37.5 MB and 1.26-1.27 ms of card time over 228 harvests (synthetic load, not a frame). **In the game they read 0:**
+  nothing binds mirror tiles there yet, and the line does not take harvests (ledger, 2.8). Expected in the game, from 2.2:
+  31-54 MB a frame.
+
+### Risks and open questions (for the PM and the sessions after)
+- **Same-value rewrites on card-written tiles are invisible to "last sent"** (design, I): if the card changed a value
+  and the title then stores the value last sent (a counter reset to 0 each frame, a memset of an append buffer), the diff
+  sees no change and the mirror keeps the card's value. Needs a decision before 2.8 calls `card_writes`, or a count of
+  4 KiB pages both the title and the card write (2.2: 44-49 % of card-written 64 KiB pages are also CPU-written within ~5 s).
+- **Faults on title threads:** guards are re-armed at every harvest (per batch, 17-26 a frame), against the old core's
+  3 ms rest after a write fault. A hot view page can fault once per batch. Not measured.
+- **The harvest is one serial worker** at the last gate (ledger). The view-memory readback rule adds ~12 MB a frame of
+  card → PC copies at the house.
+- Barriers: `COPY_SOURCE|COPY_DEST` in one access mask and `AccessBefore=COMMON` after UAV writes were not checked
+  under the debug layer. As in 2.1, vkd3d-proton makes every buffer barrier global, so the harness cannot catch a missing
+  copy → read barrier.
+
+### Learned
+- Session 2.3's line already asks `request_harvest`/`harvested` on the submit thread. It does not take harvests yet, so
+  finished harvests are dropped after 4,096 epochs. With the spine merged, 2.3's `allocate_upload` gets the spine's arena.
+- The title never gives `AllocateUploadX` memory back: a block allocator leaks. Use a wrapping arena.
+- Harness tests passed on the first run before the review found six blocking bugs: hand-over order, the first "last
+  sent", concurrent binds, reads during a free, an unsent sync list, readback staging. None of the first tests could fail on
+  them. Tests for hand-over order and a decommit during a harvest were added after.

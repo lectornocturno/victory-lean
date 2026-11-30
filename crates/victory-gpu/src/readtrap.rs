@@ -62,7 +62,7 @@ const KINDS: [&str; 5] = ["copyback", "inplace", "cardmerge", "value", "other"];
 static ON: AtomicBool = AtomicBool::new(false);
 /// The view part (`VICTORY_READTRAP_VIEWS=1` as well). Not safe: the title
 /// crashed in 4 of 4 headless house runs with it (session 2.4, digest
-/// section 14), at writes to view blocks whose real protection and the
+/// section 15), at writes to view blocks whose real protection and the
 /// guards' or native table's view of it had come apart.
 static VIEWS_ON: AtomicBool = AtomicBool::new(false);
 static ASKED: std::sync::Once = std::sync::Once::new();
@@ -74,7 +74,7 @@ pub(crate) fn on() -> bool {
             crate::watch::install();
             if std::env::var("VICTORY_READTRAP_VIEWS").is_ok_and(|v| v == "1") {
                 VIEWS_ON.store(true, Ordering::SeqCst);
-                tracing::warn!("read trap: view memory too (not safe: digest section 14)");
+                tracing::warn!("read trap: view memory too (not safe: digest section 15)");
             }
             ON.store(true, Ordering::SeqCst);
             tracing::warn!("read trap on: pages the card wrote are made no-access to the title (diagnostics; timing changes)");
