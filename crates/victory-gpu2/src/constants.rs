@@ -5,9 +5,13 @@
 //! offset reads right (2.1, M), against the rules. The new core uses that (**off-spec CBVs**) where
 //! the stack it runs on still allows it, and only there:
 //!
-//! - [`decide`] runs at host device creation, before any translation: it makes a constant buffer
-//!   view at +16 bytes in a table and a root constant buffer at +16 bytes, has a compute shader read
-//!   their first and last rows, and compares with what was written. It logs what the stack is
+//! - [`decide`] runs at host device creation, before any translation: a console program
+//!   ([`probe_program`]), translated as the title's are and bound with the new core's root layout,
+//!   reads the first and last rows of a constant buffer view at +16 bytes (picked from the heap
+//!   through a table, as title shaders do) and of a root constant buffer at +16 bytes, both in card
+//!   memory, and the result is compared with what was written. (A first probe written as an SM 5.1
+//!   shader with a descriptor table read the table view wrong on this stack; it was not the path
+//!   title shaders take.) It logs what the stack is
 //!   (adapter, driver version as DXGI reports it, the `d3d12.dll` loaded) beside the result.
 //! - Pass: [`Constants::OffSpecCbv`]. The translator reads constant buffers as constant buffers
 //!   (`victory_shader::emit::set_raw_constants(false)`), root constant buffers stay root CBVs;
@@ -85,34 +89,94 @@ pub(crate) fn decide(
     })
 }
 
+/// The probe's console program (wave32, one thread): the table at `s0` (user data 0) holds a constant
+/// buffer at entry 0 and a raw UAV at entry 1; a root constant buffer's address is in `s[4:5]` (root
+/// parameter 1). It reads rows 0 and 15 of each constant buffer and stores them at bytes 0, 16 (table)
+/// and 32, 48 (root) of the UAV. Hand-built GFX10 words, no title data.
+pub(crate) fn probe_program() -> victory_shader::native::NativeProgram {
+    use victory_shader::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    let s_mov = |d: u32, s: u32| 0xBE80_0300 | d << 16 | s;
+    let s_load_x4 = |d: u32, base: u32, at: u32| [0xF408_0000 | d << 6 | base >> 1, 0xFA00_0000 | at];
+    let s_buffer_load_x4 = |d: u32, base: u32, at: u32| [0xF428_0000 | d << 6 | base >> 1, 0xFA00_0000 | at];
+    let v_mov = |d: u32, s: u32| 0x7E00_0200 | d << 17 | s;
+    // buffer_store_dwordx4 v[d:d+3], off, s[12:15], 0 offset:at
+    let store_x4 = |d: u32, at: u32| [0xE078_0000 | at, 0x8003_0000 | d << 8];
+    let mut w = vec![s_mov(2, 0), s_mov(3, 0x80)];
+    w.extend(s_load_x4(8, 2, 0));
+    w.extend(s_load_x4(12, 2, 32));
+    // The root constant buffer's descriptor in s[24:27], built around s[4:5].
+    w.extend([0x8819_FF05, 0x0010_0000, s_mov(24, 4), s_mov(26, 0xC1), s_mov(27, 0xFF), 0x1101_4FAC]);
+    w.extend(s_buffer_load_x4(16, 8, 0));
+    w.extend(s_buffer_load_x4(20, 8, 240));
+    w.extend(s_buffer_load_x4(28, 24, 0));
+    w.extend(s_buffer_load_x4(32, 24, 240));
+    for i in 0..8 {
+        w.push(v_mov(4 + i, 16 + i));
+        w.push(v_mov(12 + i, 28 + i));
+    }
+    for (n, at) in [0, 16, 32, 48].into_iter().enumerate() {
+        w.extend(store_x4(4 + 4 * n as u32, at));
+    }
+    w.push(0xBF81_0000); // s_endpgm
+    let param = |root, sgprs, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot };
+    let used = |kind, root, table_offset_dwords, user_data| UsedResource {
+        kind,
+        root,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data,
+        slot: 0,
+    };
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 32,
+        layout: vec![param(RootType::Table, 1, 0, 0), param(RootType::Descriptor, 2, 4, 1)],
+        used: vec![
+            used(ResourceType::Cbv, RootType::Table, 0, 0),
+            used(ResourceType::Uav, RootType::Table, 8, 0),
+            used(ResourceType::Cbv, RootType::Descriptor, 0, 4),
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: 2 << 1, threads: [1, 1, 1] }),
+        code: w.iter().flat_map(|x| x.to_le_bytes()).collect(),
+    }
+}
+
+/// [`probe_program`] translated as the title's programs are, with constant buffers read as constant
+/// buffers.
+pub(crate) fn probe_shader() -> Result<victory_shader::emit::HostShader, String> {
+    use victory_shader::{emit, io, resource, spill, structure};
+    let native = probe_program();
+    let c = victory_shader::Container { digest: [0; 16], version: (1, 0), parts: Vec::new() };
+    let was = victory_shader::emit::raw_constants();
+    victory_shader::emit::set_raw_constants(false);
+    let out = (|| {
+        let p = spill::build(&native)?;
+        let st = structure::structure(&p)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native)?;
+        emit::emit(&c, &native, &p, &st, &io, &res)
+    })();
+    victory_shader::emit::set_raw_constants(was);
+    out.map_err(|e| format!("the probe does not translate: {e}"))
+}
+
 #[cfg(windows)]
 mod probe {
-    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-    use windows::Win32::Graphics::Direct3D::ID3DBlob;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-    use windows::core::{Interface, s};
+    use windows::core::Interface;
 
-    /// Reads rows 0 and 15 of a table CBV (`t`) and a root CBV (`r`), each 256 bytes at +16.
-    const SOURCE: &str = r"
-struct Rows { uint4 row[16]; };
-ConstantBuffer<Rows> t : register(b0);
-ConstantBuffer<Rows> r : register(b1);
-RWByteAddressBuffer o : register(u0);
-[numthreads(1, 1, 1)]
-void main() {
-    o.Store4(0, t.row[0]);
-    o.Store4(16, t.row[15]);
-    o.Store4(32, r.row[0]);
-    o.Store4(48, r.row[15]);
-}
-";
+    use super::Constants;
+    use crate::pipeline::root_layout;
 
     /// Bytes of the source buffer; dword `i` holds [`word`]`(i)`.
     const SIZE: u64 = 8192;
-    /// Where the table's and the root's views begin: 16 bytes past a 256-byte boundary.
+    /// Where the table's and the root's constant buffers begin: 16 bytes past a 256-byte boundary.
     const TABLE_AT: u64 = 16;
     const ROOT_AT: u64 = 4096 + 16;
 
@@ -120,7 +184,7 @@ void main() {
         0x7E57_0000 ^ i as u32
     }
 
-    /// What the shader must store: rows 0 and 15 of each view.
+    /// What the program must store: rows 0 and 15 of each constant buffer.
     fn expected() -> [u32; 16] {
         let mut out = [0; 16];
         for (n, at) in [TABLE_AT, TABLE_AT + 240, ROOT_AT, ROOT_AT + 240].into_iter().enumerate() {
@@ -150,9 +214,25 @@ void main() {
         made.ok_or_else(windows::core::Error::empty)
     }
 
-    /// The probe: Ok if both views read right.
+    fn transition(res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: a borrowed interface pointer, alive while the barrier is recorded.
+                    pResource: unsafe { std::mem::transmute_copy(res) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        }
+    }
+
+    /// The probe: Ok if both constant buffers read right.
     pub(super) fn run(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<(), String> {
-        let got = read(device, queue).map_err(|e| format!("the probe failed to run: {e}"))?;
+        let got = read(device, queue)?;
         let want = expected();
         let wrong: Vec<&str> = ["table row 0", "table row 15", "root row 0", "root row 15"]
             .into_iter()
@@ -163,78 +243,51 @@ void main() {
         if wrong.is_empty() { Ok(()) } else { Err(format!("wrong: {}", wrong.join(", "))) }
     }
 
-    fn read(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> windows::core::Result<[u32; 16]> {
+    fn read(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<[u32; 16], String> {
+        let e = |e: windows::core::Error| format!("the probe failed to run: {e}");
+        let shader = super::probe_shader()?;
+        let layout = root_layout::layout(&[(&shader, D3D12_SHADER_VISIBILITY_ALL.0)], Constants::OffSpecCbv)?;
+        let user = layout.stages[0].user_data.map(|(p, _)| p);
+        let cbv = layout.stages[0].cbvs.first().map(|&(_, p)| p).ok_or("the probe has no root constant buffer")?;
+        let blob = root_layout::serialize(&layout, &[], true).map_err(e)?;
         // SAFETY: D3D12 calls on objects made here, with valid descriptions; the mapped ranges are
         // inside the buffers; the event and fence live through the wait.
         unsafe {
-            let mut code: Option<ID3DBlob> = None;
-            D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("constants"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None)?;
-            let code = code.ok_or_else(windows::core::Error::empty)?;
-            let ranges = [
-                D3D12_DESCRIPTOR_RANGE {
-                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
-                    NumDescriptors: 1,
-                    BaseShaderRegister: 0,
-                    RegisterSpace: 0,
-                    OffsetInDescriptorsFromTableStart: 0,
-                },
-                D3D12_DESCRIPTOR_RANGE {
-                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-                    NumDescriptors: 1,
-                    BaseShaderRegister: 0,
-                    RegisterSpace: 0,
-                    OffsetInDescriptorsFromTableStart: 1,
-                },
-            ];
-            let params = [
-                D3D12_ROOT_PARAMETER {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                    Anonymous: D3D12_ROOT_PARAMETER_0 {
-                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 2, pDescriptorRanges: ranges.as_ptr() },
-                    },
-                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-                },
-                D3D12_ROOT_PARAMETER {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
-                    Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 } },
-                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-                },
-            ];
-            let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: params.as_ptr(), ..Default::default() };
-            let mut blob: Option<ID3DBlob> = None;
-            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
-            let blob = blob.ok_or_else(windows::core::Error::empty)?;
-            let root: ID3D12RootSignature = device
-                .CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()))?;
-            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
-                ..Default::default()
-            })?;
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &blob).map_err(e)?;
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.dxil.as_ptr().cast(), BytecodeLength: shader.dxil.len() },
+                    ..Default::default()
+                })
+                .map_err(e)?;
 
-            let source = buffer(device, D3D12_HEAP_TYPE_UPLOAD, SIZE, false, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+            // The constants in card memory, as the mirror holds them.
+            let upload = buffer(device, D3D12_HEAP_TYPE_UPLOAD, SIZE, false, D3D12_RESOURCE_STATE_GENERIC_READ).map_err(e)?;
             let mut at = std::ptr::null_mut();
-            source.Map(0, None, Some(&mut at))?;
-            let words = std::slice::from_raw_parts_mut(at.cast::<u32>(), (SIZE / 4) as usize);
-            for (i, w) in words.iter_mut().enumerate() {
+            upload.Map(0, None, Some(&mut at)).map_err(e)?;
+            for (i, w) in std::slice::from_raw_parts_mut(at.cast::<u32>(), (SIZE / 4) as usize).iter_mut().enumerate() {
                 *w = word(i as u64);
             }
-            source.Unmap(0, None);
-            let out = buffer(device, D3D12_HEAP_TYPE_DEFAULT, 256, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
-            let back = buffer(device, D3D12_HEAP_TYPE_READBACK, 256, false, D3D12_RESOURCE_STATE_COPY_DEST)?;
+            upload.Unmap(0, None);
+            let source = buffer(device, D3D12_HEAP_TYPE_DEFAULT, SIZE, false, D3D12_RESOURCE_STATE_COMMON).map_err(e)?;
+            let out = buffer(device, D3D12_HEAP_TYPE_DEFAULT, 256, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS).map_err(e)?;
+            let back = buffer(device, D3D12_HEAP_TYPE_READBACK, 256, false, D3D12_RESOURCE_STATE_COPY_DEST).map_err(e)?;
 
-            let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 2,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                NodeMask: 0,
-            })?;
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(e)?;
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let cpu = heap.GetCPUDescriptorHandleForHeapStart();
             let va = source.GetGPUVirtualAddress();
-            // The off-spec view: an address 16 bytes past a 256-byte boundary.
+            // The off-spec view: 16 bytes past a 256-byte boundary, size 256.
             device.CreateConstantBufferView(
-                Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: va + TABLE_AT, SizeInBytes: 256 }),
+                Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: va + TABLE_AT, SizeInBytes: super::view_size(256) }),
                 cpu,
             );
             device.CreateUnorderedAccessView(
@@ -250,41 +303,43 @@ void main() {
                 D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step },
             );
 
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &pso)?;
+            // User data: the table at heap slot 0 (its byte offset in 32-byte console records).
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                if u.root == victory_shader::native::RootType::Table {
+                    ud[u.index as usize] = 0;
+                }
+            }
+
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(e)?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &pso).map_err(e)?;
+            list.ResourceBarrier(&[transition(&source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.CopyBufferRegion(&source, 0, &upload, 0, SIZE);
+            list.ResourceBarrier(&[transition(&source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
             list.SetComputeRootSignature(&root);
-            list.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
-            list.SetComputeRootConstantBufferView(1, va + ROOT_AT);
+            if let Some(p) = user {
+                list.SetComputeRoot32BitConstants(p, ud.len() as u32, ud.as_ptr().cast(), 0);
+            }
+            // The off-spec root constant buffer: 16 bytes past a 256-byte boundary.
+            list.SetComputeRootConstantBufferView(cbv, va + ROOT_AT);
             list.Dispatch(1, 1, 1);
-            let barrier = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                        pResource: std::mem::transmute_copy(&out),
-                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    }),
-                },
-            };
-            list.ResourceBarrier(&[barrier]);
+            list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             list.CopyResource(&back, &out);
-            list.Close()?;
-            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-            queue.Signal(&fence, 1)?;
-            let event = CreateEventW(None, false, false, None)?;
-            fence.SetEventOnCompletion(1, event)?;
+            list.Close().map_err(e)?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(e)?)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(e)?;
+            queue.Signal(&fence, 1).map_err(e)?;
+            let event = CreateEventW(None, false, false, None).map_err(e)?;
+            fence.SetEventOnCompletion(1, event).map_err(e)?;
             // A probe that has not finished in 10 s counts as failed.
             WaitForSingleObject(event, 10_000);
             let _ = windows::Win32::Foundation::CloseHandle(event);
             if fence.GetCompletedValue() < 1 {
-                return Err(windows::core::Error::empty());
+                return Err("the probe did not finish in 10 s".into());
             }
             let mut at = std::ptr::null_mut();
-            back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 64 }), Some(&mut at))?;
+            back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 64 }), Some(&mut at)).map_err(e)?;
             let mut got = [0u32; 16];
             got.copy_from_slice(std::slice::from_raw_parts(at.cast::<u32>(), 16));
             back.Unmap(0, Some(&D3D12_RANGE::default()));
@@ -339,6 +394,18 @@ mod tests {
         // Anything but `raw` does not skip the probe's verdict.
         assert_eq!(choose(Err("x".into()), Some("cbv")).0, Constants::Raw);
         assert!(choose(Err("wrong: table row 0".into()), None).1.contains("table row 0"));
+    }
+
+    /// The probe program translates with constant buffers read as constant buffers: one root CBV
+    /// (root parameter 1), the table through the heap, user data for the table.
+    #[test]
+    fn the_probe_program_translates_as_title_programs_do() {
+        let s = probe_shader().expect("translates");
+        assert_eq!(s.root_cbvs, vec![1]);
+        assert!(s.root_srvs.is_empty());
+        assert!(s.user_data_dwords() > 0);
+        let l = crate::pipeline::root_layout::layout(&[(&s, 0)], Constants::OffSpecCbv).unwrap();
+        assert_eq!(l.stages[0].cbvs.len(), 1);
     }
 
     #[test]
