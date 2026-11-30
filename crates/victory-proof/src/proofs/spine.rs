@@ -2,8 +2,8 @@
 //! allocations and section views), told to the spine as the OS layer would tell it, harvested in
 //! "batches" (`cycle`), and read back from the mirror. No title data.
 //!
-//! Tests: `alias`, `remap`, `mixed_page`, `copy_order`, `value_later_list`, `out_of_order`, `decommit`,
-//! `budget`.
+//! Tests: `alias`, `remap`, `mixed_page`, `same_value_rewrite`, `copy_order`, `value_later_list`,
+//! `out_of_order`, `decommit`, `budget`.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -41,10 +41,11 @@ pub fn run(gpu: &Gpu, _o: &Options) -> Report {
             return r;
         }
     };
-    let tests: [(&str, fn(&Gpu, &Program, &Card, &mut Report) -> R<()>); 7] = [
+    let tests: [(&str, fn(&Gpu, &Program, &Card, &mut Report) -> R<()>); 8] = [
         ("alias", alias),
         ("remap", remap),
         ("mixed_page", mixed_page),
+        ("same_value_rewrite", same_value_rewrite),
         ("copy_order", copy_order),
         ("value_later_list", value_later_list),
         ("out_of_order", out_of_order),
@@ -322,6 +323,64 @@ fn mixed_page(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()> {
     expect[..128].copy_from_slice(&want(0xB3, 0, 128));
     expect[256..512].copy_from_slice(&c);
     verify(r, "mixed_page: B at [0,512), C at [1024,2048), A elsewhere", &mirror(gpu, prog, card, o, DW)?, &expect);
+    Ok(())
+}
+
+/// A card-written tile the title resets each "frame" to the bytes it held before the card wrote them
+/// (a counter back to its old value, a memset): the next list must read the title's store, not the
+/// card's. A diff against the bytes last sent cannot see such a store (2.4's open risk). Known to
+/// FAIL on the spine as it is (digest section 17): a FAIL here alone is not a regression.
+fn same_value_rewrite(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()> {
+    const DW: u32 = (TILE / 4) as u32;
+    const ROUNDS: u32 = 8;
+    let at = watched(TILE)?;
+    put(at, 0xA4, 0, DW);
+    cycle(gpu, |_| Ok(()))?;
+    card_writes(at as u64, TILE as u64);
+    cycle(gpu, |_| Ok(()))?;
+    let (mut bad, mut first) = (0, String::new());
+    for round in 0..ROUNDS {
+        // The card writes a "counter" (dword 0) and a run (bytes 1024..2048, page 0) and one dword of
+        // page 3, in the mirror only.
+        let counter = [round + 1];
+        let run = want(0xC4 + round, 256, 256);
+        let lone = [0xDEAD_0000 | round];
+        let (up0, up1, up2) = (gpu.upload(&counter)?, gpu.upload(&run)?, gpu.upload(&lone)?);
+        let o = offset(at, TILE)?;
+        cycle(gpu, |l| {
+            // SAFETY: live resources, in range (from common-state buffers: promoted).
+            unsafe {
+                l.CopyBufferRegion(card.mirror(), o, &up0, 0, 4);
+                l.CopyBufferRegion(card.mirror(), o + 1024, &up1, 0, 1024);
+                l.CopyBufferRegion(card.mirror(), o + 3 * 4096 + 64, &up2, 0, 4);
+            }
+            Ok(())
+        })?;
+        // The title stores back exactly what it held: the counter's reset value, the run, the dword.
+        put(at, 0xA4, 0, 1);
+        put(at, 0xA4, 256, 256);
+        put(at, 0xA4, 3 * 1024 + 16, 1);
+        // The next list reads the tile.
+        let o = offset(at, TILE)?;
+        let rd = Reader::new(gpu, card, 0, o, DW)?;
+        cycle(gpu, |l| {
+            rd.record(gpu, prog, l);
+            Ok(())
+        })?;
+        let got = rd.get(gpu)?;
+        let (n, detail) = compare(&got, &want(0xA4, 0, DW));
+        if n != 0 {
+            bad += 1;
+            if first.is_empty() {
+                first = format!("round {round}: {detail}");
+            }
+        }
+    }
+    r.check(
+        "same_value_rewrite: the title's same-value stores win over the card's",
+        bad == 0,
+        if bad == 0 { format!("{ROUNDS} rounds ok") } else { format!("{bad} of {ROUNDS} rounds read the card's bytes (known open, digest 17); {first}") },
+    );
     Ok(())
 }
 

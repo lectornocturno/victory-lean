@@ -641,6 +641,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[ignore = "known open: the \"last sent\" blind spot (digest section 17); fails until the PM decides the fix"]
+    fn a_same_value_rewrite_reaches_the_mirror() {
+        let (s, mut os, ring, mut mem) = setup();
+        let mut mirror = vec![0u8; 64 * TILE as usize];
+        s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 1);
+        s.card_writes(0x100_0000, TILE);
+        let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        apply(&mut mirror, &mem, &p);
+        // The card bumps a counter at 0 (mirror only); the title resets it to 0.
+        mirror[0..4].copy_from_slice(&[5, 0, 0, 0]);
+        os.write(0x100_0000, &[0; 4]);
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        apply(&mut mirror, &mem, &p);
+        assert_eq!(mirror[0..4], [0; 4], "the title's reset is the last store");
+    }
+
+    #[test]
     fn aliases_take_the_page_at_every_bound_address() {
         let (s, mut os, ring, mut mem) = setup();
         let mut mirror = vec![0u8; 64 * TILE as usize];
