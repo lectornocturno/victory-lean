@@ -317,3 +317,100 @@ trap there needs every alias of the physical page closed at once (the guards' `c
 writes). Until that check is done, the new core keeps card results that land in view memory on the readback side,
 or a session adds the view trap. Identify the three 128 KiB buffers at start-up (by their creation, not by address)
 for the readback list.
+
+## 11. Session 2.1: mechanism proofs, and the two decisions (2026-11-29)
+
+Harness: crate `victory-proof` (the new core's test bed, kept), `victory selftest`, `scripts/p2/selftest.sh <name> [options]`
+(card lock, 4070 only, `heavy.sh` class test, own prefix `victory-selftest-4070`, kernel log from launch to exit + 25 s).
+Hand-built console programs translated by our translator, run on Wine + vkd3d-proton (build 2576c0b4) + 4070 Ti,
+driver 615.78. No title data. Outputs: `/mnt/M.2/gta6/victory-lean/p2/selftest/<run>.txt` and `<run>.kernel.txt`. Each
+pass was put to a fresh reviewer agent with the code and output. Their findings were fixed and rerun before being recorded here.
+
+### Decision 1: mirror shape = one reserved buffer, 64 KiB tiles bound once from card heaps
+
+| What | Result | Runs |
+|---|---|---|
+| Driver lines, bind-churn soak: 30 rounds × ~4.5 GiB in bursts of 128 mapping calls (16 regions of 64 KiB-4 MiB each), fresh mirror per round, beside committed-region soaks of the same shape | **0** in 3 processes | `r5a/b/c-soak` (M) |
+| Driver lines, session soak: one 64 GiB mirror for the process, 3-6 GiB bound in small paced bursts (1-4 calls, ~190 calls in all) over 4-12 min while shaders stream a hot range of the same mirror, 2-4 GiB of other card buffers, exit with the mirror live / killed / released | **0** in 4 processes | `r9-session-live`, `r10-session-kill`, `r11-session-clean`, `r13-session-kill` (M) |
+| Data: a stamp in every tile naming its mirror tile and heap tile, checked through the mirror and directly through each heap (placed buffer over it); shader probes during the session | all right (98-99 k tiles per session) | same (M) |
+| Aliases (two mirror tiles on one heap tile), reads of tiles never bound (zeros, device stays) | right | `r3-mirror`, `r8-mirror` (M) |
+| Streaming shader reads, 128 MiB: reserved/committed | 1.000 (in order), 1.017 (shuffled tiles) | `r8-mirror` (M) |
+| **Random reads**, one dependent load per thread, reserved/committed | over 2 GiB: **3.3 only when a region's tiles are scattered** over heaps; 0.99-1.01 for tiles in order, in order but off the 2 MiB grid, packed 1-64-tile regions (aligned or not), one 2 GiB heap, a placed buffer. Over 1 GiB, 512 MiB and 256 MiB every shape is 1.00-1.04 | `r14-randread`, `r16-randread` (M) |
+| Largest reserved buffer | 256 GiB made (38 ms); the card's range is 0x4000000-0xdfffffffff (~896 GiB), 40 VA bits per resource | `r3-mirror` (M) |
+| Bind cost (CPU, in the calling thread) | ~0.47 ms per mapping call of 16 regions; the next list waited up to 45 ms behind a burst of 128 calls (vkd3d-proton sends a burst's binds as one sparse submission before the next list) | `r5a-soak` (M) |
+
+Rules for 2.4 that come with it:
+- **Keep each region's tiles contiguous in its heap** (a cursor allocator does this anyway). No 2 MiB alignment rule is
+  needed: off-grid and unaligned packed layouts read like committed (M). Only scattered tiles (one tile here, the next
+  there) cost more, 3.3× on random reads over 2 GiB and nothing at 1 GiB or less (M). The cause is not measured. The
+  loads measure throughput with many reads in flight, so pure latency may differ (I).
+- **Never ask for a reserved buffer beyond the card's range.** A 1 TiB request is refused, and it logs 3 NVRM lines
+  plus 2 more at process exit ("virtmemDestruct ... memmgrFree failed", a `gpu_vaspace` assert), reproduced alone in
+  `r6-cap1t` (M). It is a different signature from Gate 1's ("Failed to insert new mapping node") and the only
+  source of driver lines in this session. A mirror of 64-256 GiB is fine.
+- Bind from a worker before the gate, not from the submit thread: a burst of mapping calls costs tens of ms (M).
+
+How sure: high for correctness and for zero driver lines under these loads. Low as evidence that Gate 1's fault class
+stays away in the game. That fault came in 7 of 572 real runs (M), late in the run or at exit, and Gate 1's own churn
+repro never produced it. Seven clean soak processes with one fixed bind pattern are **"no regression seen"**, not
+proof that it is absent (I). The soaks only add mappings. They never unmap, remap or free a heap while it is mapped,
+because the design never rebinds; teardown at exit is the only unmapping, and it was clean (live, killed, released).
+2.11's city soak is the real test. Fallback if that soak shows driver lines traced to binds: committed regions
+(soaked here too, 0 lines, `r5a/b/c`).
+
+### Decision 2: constants = raw views at the title's 16-byte offsets, read with raw loads (as planned; needs T2)
+
+| What | Result | Runs |
+|---|---|---|
+| Raw SRV at +0/16/32/48/272/4112/65648, scalar buffer loads (x4, x4, x1) translated to raw loads | right on committed, on a reserved buffer (tile 9000) and at 4.27 GiB in a 64 GiB reserved buffer; views made in place and copied in from a CPU-only heap at slot 60000 | `r12-quick` (M) |
+| Raw view at +4 (off 16), same loads | right (the translator reads constants a dword at a time) | `r12-quick` (M, on record) |
+| CBV at +16 and +64 (D3D12 forbids: 256-byte rule) | **reads right** on this stack: vkd3d-proton passes the address through, and the card accepts it | `r12-quick` (M, on record) |
+| CBV whose size is not a multiple of 256 | the new view does not take: the slot reads as before or null (the test cannot tell which; vkd3d-proton refuses such a view, R) | `r12-quick` (M) |
+
+What it rests on: today's translator reads a CBV-kind descriptor with constant-buffer loads (R, `lower.rs`
+~6170-6215). The proof used SRV-kind descriptors, which the translator reads raw. So the raw-view design needs **T2**
+(constant loads become raw loads) as planned. The fact the PM may want: **CBVs at the title's 16-byte offsets work on
+this stack** (size rounded up to 256). That would avoid T2's card-time risk. But it is outside D3D12's rules and depends
+on vkd3d-proton and the NVIDIA card both letting it through, so it is a fallback for the PM only, not the plan.
+
+### (c) Buffer views off their element
+
+- The translator reads **indexed (structured) loads as raw loads at index × stride**, with a raw handle (R,
+  `lower.rs` ~11574). The host view's stride is ignored: a structured view with a wrong stride read the same (M,
+  `r12-quick`). So a structured view whose start is not a multiple of its stride needs no structured view at all:
+  **a raw view at the title's byte address** serves it (M).
+- **Raw views at any 4-byte start work for dword loads and stores** (+4, +8, +12, +20, +36, +4100; to the buffer's
+  last byte; at 4.27 GiB; made or copied) (M). This holds only because vkd3d-proton sets NVIDIA's storage-buffer
+  alignment to 4 (R). D3D12 itself asks for 16.
+- **Wide loads do not**: an 8-byte load through a view not on 8 bytes, or a 16-byte load through a view not on 16, reads
+  from the boundary below the view's start (exactly; M, `r12-quick`). The title's code uses x2/x4 loads, so **the new
+  core must not hand a translated shader a raw view that is off 16 bytes**. The options for 2.6/T2:
+  (1) the translator splits x2/x4 raw loads from heap views into dword loads (cost of splitting: 0.99 of 16-byte loads
+  on streaming reads, M; not measured on the replay); (2) views made at the 16-byte boundary below, plus a per-slot
+  byte bias the shader adds (the old core already does this for root UAVs, `USER_VIEW_BIAS`); (3) per-view copies
+  (the old core's way, not allowed without the PM). How many of the title's views are off 16 is not counted yet.
+  Session 2.2's tooling could count it, or 2.6 can count it when it makes views.
+- Alias windows (a second reserved buffer on the same heap tiles, shifted by whole tiles) work, but give nothing
+  beyond a raw view (M, on record).
+
+### (d) Card-side copies at list position: yes, with barriers
+
+- Per iteration: upload → mirror A, A → B (same buffer), dispatch reads B, dispatch writes C (UAV into the mirror),
+  C → D (same buffer), dispatch reads D. 4 lists × 16 iterations of 1 MiB and 4 × 4 of 8 MiB, committed and reserved.
+  With enhanced (buffer) barriers: **all reads right** (M, `r12-quick`).
+- Controls: with no barriers at all, 116-119 of 128 reads were wrong (1 MiB; M). Those errors are the next iteration
+  overwriting data before it was read (write after read), so the test sees a missing barrier in that direction. A
+  read recorded before its copy sees exactly the previous iteration's data (M).
+- **Limit: copy → read order held on this stack even without a barrier**: 0 of 12 reads of a 64 MiB copy's last
+  1 MiB saw old data (M, `r15-copies`). Removing only the copy barriers also changed nothing. vkd3d-proton inserts
+  barriers between copy writes itself (R, `command.c` `mark_copy_buffer_write`: any write to a reserved buffer counts as
+  overlapping) and turns every buffer barrier into a global one (R). So the harness cannot show that a missing or
+  misplaced copy→read barrier in the core would be caught. The core places D3D12's barriers anyway. The 8 MiB rows see
+  nothing even without barriers, so they are not sensitive. Legacy transitions on a single buffer (which D3D12 cannot
+  legally express for a same-buffer copy) also read right here (on record). Only the direct queue was tested.
+
+### Learned (for whoever uses the harness)
+- GFX10 numbers x4 before x3: `buffer_store_dwordx4` is 0x1E and `buffer_load_dwordx4` 0x0E (0x1F/0x0F are x3).
+- `selftest.sh` exits 3 when the run window has kernel lines. Run `--only session` (paced, minutes long) through
+  the gamelab queue: it holds the card while it looks idle (~4 % card use).
+- A dispatch can have at most 65535 groups: views of 16 MiB read by 64-thread groups at 4 bytes per thread are too big for one dispatch.
