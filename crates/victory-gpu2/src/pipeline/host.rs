@@ -920,6 +920,9 @@ fn constants_path() -> crate::constants::Constants {
 
 /// The host root signature of `layout` with `samplers`, and its blob: one
 /// object per distinct blob (most pipelines share theirs), kept for the run.
+/// Keyed by blob alone, as the feature answers below are asked once: a
+/// process makes pipelines on one device ([`super::device`]: the harness's
+/// card side, or the game's host; from 2.8 those are one).
 fn root_signature(
     device: &ID3D12Device,
     layout: &root_layout::Layout,

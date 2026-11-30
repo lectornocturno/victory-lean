@@ -266,7 +266,7 @@ fn give_up(p: &Pending) -> bool {
         return true;
     }
     if !p.counted_out.swap(true, Ordering::Relaxed) {
-        count_out();
+        count_out(false);
     }
     let kinds: Vec<&str> = p.shaders.iter().map(|s| s.stage).collect();
     tracing::warn!(
@@ -280,10 +280,13 @@ fn give_up(p: &Pending) -> bool {
 }
 
 /// One pipeline less waiting: the workers ran out of work when it was the last.
-fn count_out() {
-    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+/// `on_worker`: called by a worker, which may save the library (seconds for a
+/// large one); a give-up runs on the thread that asked for the pipeline (list
+/// translation), which must not.
+fn count_out(on_worker: bool) {
+    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 && on_worker {
         drained();
-    } else {
+    } else if on_worker {
         super::library::save(false);
     }
 }
@@ -525,6 +528,8 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     if !workers() {
+        // shortcut: (carried over) no worker thread could be started: the
+        // pipeline is made on the calling thread (2.12: fail instead).
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
             p.make();
         }
@@ -601,7 +606,7 @@ fn workers() -> bool {
                             AVAILABLE.notify_all();
                         }
                         if !p.counted_out.swap(true, Ordering::Relaxed) {
-                            count_out();
+                            count_out(true);
                         }
                     }
                 });

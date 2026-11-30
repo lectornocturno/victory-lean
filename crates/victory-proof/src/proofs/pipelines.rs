@@ -16,6 +16,9 @@ use super::Options;
 use crate::Report;
 use crate::gpu::Gpu;
 
+/// The library's file in the cache folder (`pipeline::library`).
+const LIBRARY: &str = "host-pipelines.bin";
+
 pub fn run(gpu: &Gpu, _o: &Options) -> Report {
     let mut r = Report::new("pipelines");
     if let Err(e) = card::init(&gpu.dev, &gpu.queue, 1 << 30) {
@@ -23,6 +26,8 @@ pub fn run(gpu: &Gpu, _o: &Options) -> Report {
         return r;
     }
     let dir = std::env::var_os("PROOF_PIPELINE_CACHE").map(std::path::PathBuf::from);
+    // Whether an earlier run left a library in the folder (this run must load from it).
+    let earlier = dir.as_ref().is_some_and(|d| std::fs::metadata(d.join(LIBRARY)).is_ok_and(|m| m.len() > 0));
     if let Some(dir) = &dir {
         let _ = std::fs::create_dir_all(dir);
         pipeline::use_pipeline_cache(dir.clone());
@@ -56,10 +61,17 @@ pub fn run(gpu: &Gpu, _o: &Options) -> Report {
     };
     r.check("root shared", first.root == second.root, "the second pipeline's root signature is the first's object");
     let (compiled, loaded) = pipeline::library_counts();
-    if dir.is_some() {
+    if let Some(dir) = &dir {
         pipeline::save_pipeline_cache();
-        r.say(format!("library: {compiled} compiled, {loaded} loaded (a second run with the same folder should load all)"));
-        r.check("library", compiled + loaded >= 2, format!("{compiled} compiled, {loaded} loaded"));
+        let saved = std::fs::metadata(dir.join(LIBRARY)).map_or(0, |m| m.len());
+        if earlier {
+            // Reloaded: the pipeline comes from the file an earlier process saved.
+            r.check("library reloads", loaded >= 1 && saved > 0, format!("{compiled} compiled, {loaded} loaded; file {saved} bytes"));
+        } else {
+            // Saved: the file exists, holding what this run compiled (the second, same pipeline loads
+            // from the library in memory).
+            r.check("library saves", compiled >= 1 && loaded >= 1 && saved > 0, format!("{compiled} compiled, {loaded} loaded; file {saved} bytes"));
+        }
     } else {
         r.say(format!("library: none (PROOF_PIPELINE_CACHE not set); {compiled} compiled"));
     }

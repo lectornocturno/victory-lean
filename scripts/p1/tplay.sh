@@ -26,7 +26,7 @@ if [ "$BASE" = 0x140000000 ]; then echo "tplay.sh: $EXE_DIR/victory.exe is linke
 exec 9>>/mnt/M.2/gta6/.gpu-run.lock
 flock -x 9; echo "tplay-$NAME pid $$" > /mnt/M.2/gta6/.gpu-run.lock; trap ': > /mnt/M.2/gta6/.gpu-run.lock' EXIT
 export DXVK_FILTER_DEVICE_NAME=4070 VKD3D_FILTER_DEVICE_NAME=4070
-STATE=${TPLAY_STATE:-/mnt/M.2/gta6/victory-lean/p1/play/state}
+STATE=$(realpath "${TPLAY_STATE:-/mnt/M.2/gta6/victory-lean/p1/play/state}") || { echo "tplay.sh: no state folder ${TPLAY_STATE:-}" >&2; exit 2; }
 export VICTORY_CACHE_DIR="Z:$(echo "$STATE/cache" | tr / '\\')"
 export VICTORY_DATA_DIR="Z:$(echo "$STATE/data" | tr / '\\')"
 export VICTORY_GAME_DIR='Z:\mnt\M.2\gta6\game'

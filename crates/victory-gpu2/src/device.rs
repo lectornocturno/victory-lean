@@ -401,14 +401,35 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
 
 /// The first 16 words of an unknown pipeline description, for the log.
 fn words(desc: *const u8) -> String {
-    if desc.is_null() || !(desc as usize).is_multiple_of(8) {
+    if desc.is_null() || !(desc as usize).is_multiple_of(8) || !readable(desc, 128) {
         return "-".into();
     }
-    // SAFETY: the title passes its description, a local of its own: its
-    // size is not known, but past its end lies more of the calling thread's
-    // stack, which is mapped (the calls are made from deep frames).
+    // SAFETY: `readable` found the 128 bytes committed and readable.
     let w = unsafe { std::slice::from_raw_parts(desc.cast::<u64>(), 16) };
     w.iter().map(|x| format!("{x:#x}")).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether `len` bytes from `at` are committed and readable (one region).
+fn readable(at: *const u8, len: usize) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::*;
+        // SAFETY: a plain old data structure, all zero is valid.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a plain query into our own structure.
+        let got = unsafe { VirtualQuery(at.cast(), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        let readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
+        got != 0
+            && info.State == MEM_COMMIT
+            && info.Protect & readable != 0
+            && info.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
+            && (info.BaseAddress as usize + info.RegionSize) >= at as usize + len
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (at, len);
+        false
+    }
 }
 
 /// The host device's state: the console's device is removed when the host's

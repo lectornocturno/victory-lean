@@ -213,6 +213,7 @@ impl Shader {
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC};
+    settle_translator();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
@@ -220,6 +221,21 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     };
     let host = crate::shader_cache::host_shader(container)?;
     Ok(translated(host, &programs))
+}
+
+/// Before any translation: what the translator is told of the host is
+/// settled, since a translation is kept in memory for the run. In a title
+/// run that is the host device's creation (`crate::constants::decide`: how
+/// constants are read); the harness makes its own card side and sets the
+/// translator itself. shortcut: the view heap limit (2.6's
+/// `descriptor::start`) is set at title device creation, before the title
+/// can create a pipeline; whichever of 2.6 and 2.7 merges second calls it
+/// here too.
+#[cfg(windows)]
+fn settle_translator() {
+    if crate::constants::chosen().is_none() && crate::memory::card::card().is_none() {
+        let _ = crate::host::host();
+    }
 }
 
 /// A host shader with what its console `programs` read and store.
@@ -368,13 +384,44 @@ pub(crate) fn bound(this: This) {
 /// within the frame's budget (passes over the screen; every pipeline when
 /// the player asked, [`wait_for_every_pipeline`]). `None` if one of its
 /// shaders does not translate, the host refuses it, it is left out, or it is
-/// still being made (it is queued then). Never made on the calling thread.
+/// still being made (it is queued then). Never made on the calling thread,
+/// but it **waits** (up to 10 s for a pass over the screen, 20 s in the
+/// player): translation workers only, never the submit thread.
+///
+/// For 2.8: the title may release a pipeline once its list is recorded, so
+/// a recording must keep what it binds alive: take [`hold`] at
+/// `SetPipelineState`/reset time and ask the [`Held`], not the address,
+/// after the title's call returns.
 #[cfg(windows)]
 pub fn info(pipeline_ref: PipelineRef) -> Option<Arc<PipelineInfo>> {
     if pipeline_ref.0 == 0 {
         return None;
     }
     make::ready(&pipeline(pipeline_ref.0 as This).host)
+}
+
+/// A title pipeline's host side, kept alive past the title's release (see
+/// [`info`]).
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct Held(Arc<make::Pending>);
+
+/// The host side of the title pipeline `this`, held (at record time).
+#[cfg(windows)]
+pub fn hold(this: This) -> Option<Held> {
+    (!this.is_null()).then(|| Held(pipeline(this).host.clone()))
+}
+
+#[cfg(windows)]
+impl Held {
+    /// As [`info`].
+    pub fn info(&self) -> Option<Arc<PipelineInfo>> {
+        make::ready(&self.0)
+    }
+    /// As [`made`].
+    pub fn made(&self) -> Option<Arc<PipelineInfo>> {
+        make::made(&self.0)
+    }
 }
 
 /// The host pipeline of `pipeline` if it is made; never waits or queues.
@@ -674,7 +721,8 @@ pub(crate) fn thread_id() -> u32 {
     0
 }
 
-/// Test-only: a host pipeline made at once, on the calling thread, from
+/// Test-only (public for the harness crate; nothing in the title's path
+/// calls it): a host pipeline made at once, on the calling thread, from
 /// hand-built console programs (the harness, `victory-proof`; never the
 /// title's path). `programs` are (stage, program): one `"compute"`, or a
 /// `"vertex"` or `"mesh"` program with an optional `"pixel"` one and the

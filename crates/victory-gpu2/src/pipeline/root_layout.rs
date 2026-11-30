@@ -22,7 +22,7 @@
 //! [`layout`] is plain data (tested anywhere); [`serialize`] makes the blob on
 //! the host.
 //!
-//! Nothing uses this module yet (2.7).
+//! Used by `pipeline::host` (every host pipeline) and the constants probe.
 
 use victory_shader::emit::HostShader;
 

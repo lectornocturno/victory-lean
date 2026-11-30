@@ -90,6 +90,7 @@ pub fn keys(dir: &Path) -> Vec<String> {
 /// the DXGI device interface); 0 when it cannot be asked.
 fn driver() -> i64 {
     use windows::Win32::Graphics::Dxgi::*;
+    // SAFETY: a plain query.
     let luid = unsafe { crate::pipeline::device().GetAdapterLuid() };
     // SAFETY: plain DXGI queries on live objects.
     unsafe {
