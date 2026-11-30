@@ -64,7 +64,10 @@ Decided now (from the code review); items marked **[proof]** are settled by sess
 - **Constants [proof]:** constant buffers become **raw views at the title's own slot** read with raw loads (console
   constants sit on 16 bytes, which raw views accept; the 256-byte rule only binds CBVs). Root CBVs become root SRVs.
   ~150-300 translator lines; precedent exists (`raw_twin`, `constant_at`). The risk is card time, so it is measured
-  on the capture C replay first. Fallback, PM only: parallel fills at the gate.
+  on the capture C replay first. Fallbacks, PM only: (1) **off-spec CBVs**: on this stack, ordinary constant-buffer
+  views at 16-byte offsets read correctly although D3D12 forbids them (2.1, M). That would make T2 unnecessary, but
+  it can break silently with a driver or vkd3d-proton update. Held in reserve, used only if T2 costs card time and the
+  PM agrees. (2) Parallel fills at the gate.
 - **Textures:** state follows the title's own barriers plus a stitch at submission; uploads are triggered by dirty
   pages of live texture memory, not by draws walking tables. Card memory used by textures must not exceed the old
   core's on the same run.
