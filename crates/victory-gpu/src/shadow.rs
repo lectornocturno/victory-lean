@@ -2439,6 +2439,8 @@ impl Shadow {
         for (from, to) in joined {
             #[cfg(feature = "diagnostics")]
             crate::tcapture::card_wrote(from, to - from);
+            #[cfg(feature = "diagnostics")]
+            crate::census::card_wrote(crate::census::CardKind::InPlace, from, to - from);
             crate::watch::writing(from, to - from);
         }
     }
@@ -2678,6 +2680,8 @@ impl Shadow {
                 // in: only the dwords that differ are written.
                 let was: Vec<u8> = title.iter().zip(&mask).map(|(now, changed)| now ^ changed).collect();
                 if !runs.is_empty() {
+                    #[cfg(feature = "diagnostics")]
+                    crate::census::card_wrote(crate::census::CardKind::CopyBack, start + at + first, n);
                     written += put_changed(start + at + first, &was[..n], &title[..n]);
                 }
             }
@@ -3555,6 +3559,8 @@ impl Shadow {
                 *o = merged;
             }
             if differs != 0 {
+                #[cfg(feature = "diagnostics")]
+                crate::census::card_wrote(crate::census::CardKind::CardMerge, start + at, was.len());
                 written = put_changed(start + at, &was, title);
             }
         } else {
@@ -4154,6 +4160,13 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // With whole windows there is one window to a cell and nothing to
     // choose: exactly `find`.
     find(address, len)
+}
+
+/// Census (diagnostics): every registered title buffer as (start, end,
+/// has a host copy), taken under the read lock and let go again.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn census_extents() -> Vec<(u64, u64, bool)> {
+    buffers_read().iter().map(|(&(start, _), e)| (start, e.end, e.shadow.is_some())).collect()
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.

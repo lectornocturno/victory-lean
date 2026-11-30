@@ -631,6 +631,8 @@ impl Written {
         // results, timestamps): the capture's points name them.
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::tcapture::card_wrote(at as usize, bytes);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::census::value_written(at as usize, bytes);
         let value = match self {
             Written::Value(v) => v,
             Written::GpuTimestamp => {

@@ -521,6 +521,8 @@ pub(crate) unsafe fn piece(
         let opening = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::tcapture::card_wrote(from, to - from);
+        #[cfg(feature = "diagnostics")]
+        crate::census::card_wrote(crate::census::CardKind::Land, from, to - from);
         crate::watch::writing(from, to - from);
         spent(stat::NOTES, opening);
     }

@@ -1,0 +1,614 @@
+//! Diagnostics (Phase 2 session 2.2): the read trap. Which title memory the
+//! card wrote does a CPU then touch, and whose code is it?
+//!
+//! On only in diagnostics builds with `VICTORY_READTRAP=1`; otherwise every
+//! entry point returns after one relaxed load. It changes timing (every first
+//! touch of a trapped page is a fault), so it runs in runs of its own.
+//!
+//! How: what the card wrote into title memory is told here as it lands
+//! ([`card_wrote`]); once a landing is over ([`flush`]) its 4 KiB pages are
+//! made no-access, where that is safe: committed private (write-watched)
+//! memory that is plain read-write. Views (one physical page at several
+//! addresses, guarded by `crate::watch`) are left alone and counted. The
+//! first touch of a trapped page faults into `crate::watch`'s vectored
+//! handler, which asks [`on_fault`] first: the page is made read-write again
+//! (the data there is what the card wrote, so the access goes on with it),
+//! and the address, the faulting instruction and whether it was one of our
+//! safe copies go into a ring the presenter drains once a second
+//! ([`line`]). Read-write again keeps the kernel's write watching as it was:
+//! Wine keeps a page's watch bit across protection changes.
+//!
+//! The handler takes no lock: the trap's bits are atomics, the ring is
+//! atomics, and it calls only `VirtualProtect`/`VirtualQuery`. Two threads
+//! faulting on one page: the one that claims it opens it, the other waits
+//! for the trap bit to go. A page made no-access while another thread
+//! opened it, or one left no-access with no trap bit by a race with
+//! [`forget`], is opened by the fallback for pages ever trapped.
+//!
+//! Before the kernel writes into title memory (file reads) or we write a
+//! landing, the trapped pages of the range are opened ([`release`]): the
+//! kernel does not fault into our handler.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualProtect,
+};
+
+const KP: usize = 4096;
+
+/// What landed.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub(crate) enum Kind {
+    /// Shader writes copied back from a host copy.
+    CopyBack = 0,
+    /// Written in place (in-place copies, card copies landed in title memory).
+    InPlace = 1,
+    /// Merged pieces of card-memory copies.
+    CardMerge = 2,
+    /// Bottom-of-pipe values, timestamps.
+    Value = 3,
+    /// Other card results (copies the title asked for, landed by us).
+    Other = 4,
+}
+
+const KINDS: [&str; 5] = ["copyback", "inplace", "cardmerge", "value", "other"];
+
+static ON: AtomicBool = AtomicBool::new(false);
+static ASKED: std::sync::Once = std::sync::Once::new();
+
+/// Whether the trap is on (reads `VICTORY_READTRAP` once).
+pub(crate) fn on() -> bool {
+    ASKED.call_once(|| {
+        if std::env::var("VICTORY_READTRAP").is_ok_and(|v| v == "1") {
+            crate::watch::install();
+            ON.store(true, Ordering::SeqCst);
+            tracing::warn!("read trap on: pages the card wrote are made no-access to the title (diagnostics; timing changes)");
+        }
+    });
+    ON.load(Ordering::Relaxed)
+}
+
+/// A bit per 4 KiB page of the address space, in pieces made when first
+/// needed and never freed (as `crate::watch`'s bits, at 4 KiB).
+struct Bits([AtomicPtr<Piece>; Bits::PIECES]);
+
+type Piece = [AtomicU64; Bits::WORDS];
+
+impl Bits {
+    /// 4 GiB a piece.
+    const WORDS: usize = 1 << 14;
+    /// 128 TiB.
+    const PIECES: usize = 1 << 15;
+
+    const fn new() -> Bits {
+        Bits([const { AtomicPtr::new(std::ptr::null_mut()) }; Bits::PIECES])
+    }
+
+    fn piece(&self, word: usize) -> Option<&Piece> {
+        let p = self.0.get(word / Bits::WORDS)?.load(Ordering::Acquire);
+        // SAFETY: null or a piece made by `set`, never freed.
+        unsafe { p.as_ref() }
+    }
+
+    fn word(&self, page: usize) -> Option<&AtomicU64> {
+        self.piece(page / 64).map(|p| &p[page / 64 % Bits::WORDS])
+    }
+
+    /// Sets the bit; whether it was set.
+    fn set(&self, page: usize) -> bool {
+        let word = page / 64;
+        let Some(place) = self.0.get(word / Bits::WORDS) else {
+            return true;
+        };
+        if place.load(Ordering::Acquire).is_null() {
+            let piece = Box::into_raw(Box::new([const { AtomicU64::new(0) }; Bits::WORDS]));
+            if place.compare_exchange(std::ptr::null_mut(), piece, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                // SAFETY: made just now; another thread's is there.
+                drop(unsafe { Box::from_raw(piece) });
+            }
+        }
+        self.word(page).is_some_and(|w| w.fetch_or(1 << (page % 64), Ordering::SeqCst) & 1 << (page % 64) != 0)
+    }
+
+    /// Clears the bit; whether it was set.
+    fn clear(&self, page: usize) -> bool {
+        self.word(page).is_some_and(|w| w.fetch_and(!(1 << (page % 64)), Ordering::SeqCst) & 1 << (page % 64) != 0)
+    }
+
+    fn test(&self, page: usize) -> bool {
+        self.word(page).is_some_and(|w| w.load(Ordering::SeqCst) & 1 << (page % 64) != 0)
+    }
+
+    /// The set bits of `[first, last)`, in order (pieces never made are skipped whole).
+    fn each(&self, first: usize, last: usize, mut f: impl FnMut(usize)) {
+        let mut page = first;
+        while page < last {
+            let word = page / 64;
+            match self.piece(word) {
+                None => page = (word / Bits::WORDS + 1) * Bits::WORDS * 64,
+                Some(p) => {
+                    let until = ((word + 1) * 64).min(last);
+                    let mut bits = p[word % Bits::WORDS].load(Ordering::SeqCst);
+                    bits &= u64::MAX << (page % 64);
+                    if until % 64 != 0 {
+                        bits &= u64::MAX >> (64 - until % 64);
+                    }
+                    while bits != 0 {
+                        f(word * 64 + bits.trailing_zeros() as usize);
+                        bits &= bits - 1;
+                    }
+                    page = until;
+                }
+            }
+        }
+    }
+}
+
+/// Pages no-access by the trap now.
+static TRAPPED: Bits = Bits::new();
+/// Pages a thread is opening right now (the claim on a trapped page).
+static CLAIMED: Bits = Bits::new();
+/// Pages ever trapped (the fallback opens only these).
+static EVER: Bits = Bits::new();
+
+/// Counters since the last line.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum N {
+    /// Pages made no-access, and the calls that did it.
+    Armed,
+    ArmCalls,
+    /// Bytes of card results not trapped: in views; not plain read-write
+    /// private memory; protection refused.
+    SkipView,
+    SkipOther,
+    ArmFailed,
+    /// Faults that opened a trapped page; that waited for another thread's
+    /// opening; that met a page opened since; orphans opened.
+    Opened,
+    Waited,
+    Late,
+    Orphan,
+    /// Opening failed (the page went): the fault is not ours.
+    OpenFailed,
+    /// Pages opened before a kernel write or our landing; forgotten at a free or remap.
+    Released,
+    Forgotten,
+    /// Events lost to a full ring.
+    Dropped,
+    /// Bytes landed (all kinds).
+    Landed,
+}
+const COUNTERS: usize = 14;
+static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
+
+fn add(n: N, v: u64) {
+    COUNT[n as usize].fetch_add(v, Ordering::Relaxed);
+}
+
+/// The fault ring: address, instruction, flags (bit 0 write, bit 1 one of
+/// our safe copies, bit 2 present) and the thread, written by the handler,
+/// drained by [`line`].
+const RING: usize = 1 << 16;
+struct Event {
+    at: AtomicU64,
+    rip: AtomicU64,
+    tid: AtomicU64,
+    /// `seq << 3 | flags`: the slot is full when `seq` is the writer's turn.
+    tag: AtomicU64,
+}
+static EVENTS: [Event; RING] = [const {
+    Event { at: AtomicU64::new(0), rip: AtomicU64::new(0), tid: AtomicU64::new(0), tag: AtomicU64::new(0) }
+}; RING];
+static WRITTEN: AtomicU64 = AtomicU64::new(0);
+static READ: AtomicU64 = AtomicU64::new(0);
+
+fn log_event(at: usize, rip: usize, write: bool, ours: bool) {
+    let n = WRITTEN.fetch_add(1, Ordering::Relaxed);
+    if n.wrapping_sub(READ.load(Ordering::Relaxed)) >= RING as u64 {
+        add(N::Dropped, 1);
+        return;
+    }
+    let e = &EVENTS[n as usize % RING];
+    e.at.store(at as u64, Ordering::Relaxed);
+    e.rip.store(rip as u64, Ordering::Relaxed);
+    // SAFETY: no arguments.
+    e.tid.store(u64::from(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }), Ordering::Relaxed);
+    e.tag.store((n + 1) << 3 | 4 | u64::from(ours) << 1 | u64::from(write), Ordering::Release);
+}
+
+/// Card results that landed and are not yet trapped.
+static PENDING: Mutex<Vec<(usize, usize, Kind)>> = Mutex::new(Vec::new());
+/// Serializes arming.
+static ARMING: Mutex<()> = Mutex::new(());
+/// Of each page ever trapped, what landed there last (for the list).
+static OWNERS: Mutex<Option<HashMap<usize, Kind>>> = Mutex::new(None);
+
+/// The card's results landed in title memory `[at, at + len)` (after the
+/// bytes are there, or before: they are trapped only at the next [`flush`]).
+pub(crate) fn card_wrote(kind: Kind, at: usize, len: usize) {
+    if !on() || len == 0 {
+        return;
+    }
+    add(N::Landed, len as u64);
+    let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if p.len() < 1 << 20 {
+        p.push((at, len, kind));
+    } else {
+        add(N::Dropped, 1);
+    }
+}
+
+/// A landing is over: what landed since the last one is made no-access.
+pub(crate) fn flush() {
+    if !on() {
+        return;
+    }
+    let mut runs = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+    if runs.is_empty() {
+        return;
+    }
+    let _arming = ARMING.lock().unwrap_or_else(|e| e.into_inner());
+    // Whole pages, merged.
+    for r in &mut runs {
+        let end = r.0.saturating_add(r.1).div_ceil(KP) * KP;
+        r.0 = r.0 / KP * KP;
+        r.1 = end - r.0;
+    }
+    runs.sort_unstable_by_key(|r| r.0);
+    let mut merged: Vec<(usize, usize, Kind)> = Vec::with_capacity(runs.len());
+    for (at, len, kind) in runs {
+        match merged.last_mut() {
+            Some(last) if at <= last.0 + last.1 => last.1 = last.1.max(at + len - last.0),
+            _ => merged.push((at, len, kind)),
+        }
+    }
+    let mut owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+    let owners = owners.get_or_insert_with(HashMap::new);
+    for (start, len, kind) in merged {
+        let end = start + len;
+        let mut at = start;
+        while at < end {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            if unsafe { crate::native::VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0 {
+                add(N::SkipOther, (end - at) as u64);
+                break;
+            }
+            let to = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end).max(at + KP);
+            if crate::native::is_native_view(info.AllocationBase as usize)
+                || crate::native::in_pool(at, to - at)
+                || info.Type != MEM_PRIVATE
+            {
+                add(N::SkipView, (to - at) as u64);
+            } else if info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE {
+                for page in at / KP..to / KP {
+                    TRAPPED.set(page);
+                    EVER.set(page);
+                    if owners.len() < 1 << 22 {
+                        owners.insert(page, kind);
+                    }
+                }
+                let mut old = 0;
+                // SAFETY: committed private memory of the title, read-write a moment ago.
+                if unsafe { VirtualProtect(at as *const _, to - at, PAGE_NOACCESS, &mut old) } == 0 {
+                    for page in at / KP..to / KP {
+                        TRAPPED.clear(page);
+                    }
+                    add(N::ArmFailed, (to - at) as u64);
+                } else {
+                    add(N::Armed, ((to - at) / KP) as u64);
+                    add(N::ArmCalls, 1);
+                }
+            } else if !(info.State == MEM_COMMIT && info.Protect == PAGE_NOACCESS) {
+                add(N::SkipOther, (to - at) as u64);
+            }
+            at = to;
+        }
+    }
+}
+
+/// Opens trapped page `page` if this thread can claim it; whether it is open.
+fn open(page: usize) -> bool {
+    if CLAIMED.set(page) {
+        // Another thread opens it: wait for its trap bit to go.
+        for _ in 0..1 << 20 {
+            if !TRAPPED.test(page) {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        add(N::Waited, 1);
+        return true;
+    }
+    let mut old = 0;
+    // SAFETY: a page the trap made no-access.
+    let ok = unsafe { VirtualProtect((page * KP) as *const _, KP, PAGE_READWRITE, &mut old) } != 0;
+    TRAPPED.clear(page);
+    CLAIMED.clear(page);
+    if !ok {
+        add(N::OpenFailed, 1);
+    }
+    ok
+}
+
+/// From `crate::watch`'s vectored handler, first: an access violation at
+/// `at` (`write`) by the instruction at `rip` (`ours`: one of our safe
+/// copies). Whether it was the trap's, and the access can go on.
+pub(crate) fn on_fault(at: usize, write: bool, rip: usize, ours: bool) -> bool {
+    if !ON.load(Ordering::Relaxed) {
+        return false;
+    }
+    let page = at / KP;
+    if TRAPPED.test(page) {
+        if open(page) {
+            add(N::Opened, 1);
+            log_event(at, rip, write, ours);
+            return true;
+        }
+        return false;
+    }
+    if !EVER.test(page) {
+        return false;
+    }
+    // Opened since this thread faulted; or left no-access by a race.
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    if unsafe { crate::native::VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0
+        || info.State != MEM_COMMIT
+        || info.Type != MEM_PRIVATE
+    {
+        return false;
+    }
+    match info.Protect {
+        PAGE_READWRITE => {
+            add(N::Late, 1);
+            true
+        }
+        PAGE_READONLY if !write => {
+            add(N::Late, 1);
+            true
+        }
+        PAGE_NOACCESS => {
+            let mut old = 0;
+            // SAFETY: a page the trap made no-access before.
+            let ok = unsafe { VirtualProtect((page * KP) as *const _, KP, PAGE_READWRITE, &mut old) } != 0;
+            if ok {
+                add(N::Orphan, 1);
+                log_event(at, rip, write, ours);
+            }
+            ok
+        }
+        _ => false,
+    }
+}
+
+/// Before the kernel or we write `[at, at + len)`: its trapped pages are opened.
+pub(crate) fn release(at: usize, len: usize) {
+    if !ON.load(Ordering::Relaxed) || len == 0 {
+        return;
+    }
+    let (first, last) = (at / KP, at.saturating_add(len).div_ceil(KP));
+    let mut pages = Vec::new();
+    TRAPPED.each(first, last, |p| pages.push(p));
+    for p in pages {
+        if open(p) {
+            add(N::Released, 1);
+        }
+    }
+}
+
+/// The title frees or remaps `[at, at + len)`: its trap bits go (the
+/// protection goes with the memory).
+pub(crate) fn forget(at: usize, len: usize) {
+    if !ON.load(Ordering::Relaxed) || len == 0 {
+        return;
+    }
+    let (first, last) = (at / KP, at.saturating_add(len).div_ceil(KP));
+    let mut pages = Vec::new();
+    TRAPPED.each(first, last, |p| pages.push(p));
+    for p in pages {
+        if TRAPPED.clear(p) {
+            add(N::Forgotten, 1);
+        }
+    }
+}
+
+/// Who touched it, by the faulting instruction.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Who {
+    /// Our safe copies (the core reading or writing title memory).
+    CoreCopy,
+    /// Other code of our executable (the core, or the runtime on a title thread).
+    Ours,
+    /// Code in no module: the title's.
+    Title,
+    /// Another module (Wine, the driver).
+    Other,
+}
+const WHO: [&str; 4] = ["core", "ours", "title", "other"];
+
+/// The module holding `rip`: its base and whether it is our executable; none: no module.
+fn module_of(rip: usize) -> Option<(usize, bool, String)> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+        GetModuleHandleExW, GetModuleHandleW,
+    };
+    let mut module = std::ptr::null_mut();
+    // SAFETY: an out pointer; the address is only looked up.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            rip as *const u16,
+            &mut module,
+        )
+    } != 0;
+    if !found || module.is_null() {
+        return None;
+    }
+    // SAFETY: no name: our executable.
+    let exe = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let mut name = [0u16; 260];
+    // SAFETY: a buffer of that length.
+    let n = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
+    let name = String::from_utf16_lossy(&name[..n.min(name.len())]);
+    let base = name.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+    Some((module as usize, module == exe, base))
+}
+
+/// What the list keeps of each owner.
+#[derive(Default)]
+struct Entry {
+    reads: u64,
+    writes: u64,
+    pages: std::collections::HashSet<usize>,
+    who: [u64; 4],
+}
+
+#[derive(Default)]
+struct Report {
+    /// (kind, owner start, owner length) to what touched it.
+    list: HashMap<(Kind, u64, u64), Entry>,
+    /// Faulting places outside safe copies: (module, offset) to count, by who.
+    places: HashMap<(String, usize), (u64, Who)>,
+    /// Faults by who and read/write since the last line.
+    who: [[u64; 2]; 4],
+    /// Per thread: faults by who.
+    threads: HashMap<u64, [u64; 4]>,
+    lines: u64,
+}
+
+static REPORT: Mutex<Option<Report>> = Mutex::new(None);
+
+/// Once a second on the presenter thread: the trap's line, and every 30th
+/// time the readback list so far.
+pub(crate) fn line(frames: f64) {
+    if !ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let frames = frames.max(1.0);
+    let mut report = REPORT.lock().unwrap_or_else(|e| e.into_inner());
+    let report = report.get_or_insert_with(Report::default);
+    let mut events = Vec::new();
+    let end = WRITTEN.load(Ordering::Acquire);
+    let mut n = READ.load(Ordering::Relaxed);
+    while n < end {
+        let e = &EVENTS[n as usize % RING];
+        let tag = e.tag.load(Ordering::Acquire);
+        if tag >> 3 != n + 1 {
+            // Not written yet (the writer is between its count and its store).
+            break;
+        }
+        events.push((e.at.load(Ordering::Relaxed) as usize, e.rip.load(Ordering::Relaxed) as usize, e.tid.load(Ordering::Relaxed), tag & 7));
+        n += 1;
+    }
+    READ.store(n, Ordering::Relaxed);
+    let kinds: Vec<Option<Kind>> = {
+        let owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+        events.iter().map(|&(at, ..)| owners.as_ref().and_then(|o| o.get(&(at / KP)).copied())).collect()
+    };
+    let mut modules: HashMap<usize, Option<(usize, bool, String)>> = HashMap::new();
+    for (&(at, rip, tid, flags), kind) in events.iter().zip(kinds) {
+        let write = flags & 1 != 0;
+        let who = if flags & 2 != 0 {
+            Who::CoreCopy
+        } else {
+            let m = modules.entry(rip).or_insert_with(|| module_of(rip)).clone();
+            let who = match &m {
+                None => Who::Title,
+                Some((_, true, _)) => Who::Ours,
+                Some(_) => Who::Other,
+            };
+            let place = match m {
+                None => ("title".to_string(), rip),
+                Some((base, _, name)) => (name, rip - base),
+            };
+            let p = report.places.entry(place).or_insert((0, who));
+            p.0 += 1;
+            who
+        };
+        report.who[who as usize][usize::from(write)] += 1;
+        report.threads.entry(tid).or_default()[who as usize] += 1;
+        let kind = kind.unwrap_or(Kind::Other);
+        let (start, len) = match crate::shadow::peek(at as u64, 1) {
+            Some(s) => s.span(),
+            None => match crate::inplace::shown_bytes(at, 1) {
+                Some(n) if n > 0 => (u64::MAX, 0),
+                _ => ((at / (64 << 10) * (64 << 10)) as u64, 64 << 10),
+            },
+        };
+        let entry = report.list.entry((kind, start, len)).or_default();
+        if write {
+            entry.writes += 1;
+        } else {
+            entry.reads += 1;
+        }
+        entry.pages.insert(at / KP);
+        entry.who[who as usize] += 1;
+    }
+    let c: Vec<u64> = COUNT.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+    let w = std::mem::take(&mut report.who);
+    tracing::info!(
+        "readtrap: armed_pg={:.1} arm_calls={:.1} landed_mb={:.3} skip_view_mb={:.3} skip_other_mb={:.3} arm_failed_mb={:.3} opened={:.1} waited={} late={} orphan={} open_failed={} released={:.1} forgotten={} dropped={} title_r={:.2} title_w={:.2} ours_r={:.2} ours_w={:.2} core_r={:.2} core_w={:.2} other_r={:.2} other_w={:.2}",
+        c[N::Armed as usize] as f64 / frames,
+        c[N::ArmCalls as usize] as f64 / frames,
+        c[N::Landed as usize] as f64 / frames / 1e6,
+        c[N::SkipView as usize] as f64 / frames / 1e6,
+        c[N::SkipOther as usize] as f64 / frames / 1e6,
+        c[N::ArmFailed as usize] as f64 / frames / 1e6,
+        c[N::Opened as usize] as f64 / frames,
+        c[N::Waited as usize],
+        c[N::Late as usize],
+        c[N::Orphan as usize],
+        c[N::OpenFailed as usize],
+        c[N::Released as usize] as f64 / frames,
+        c[N::Forgotten as usize],
+        c[N::Dropped as usize],
+        w[Who::Title as usize][0] as f64 / frames,
+        w[Who::Title as usize][1] as f64 / frames,
+        w[Who::Ours as usize][0] as f64 / frames,
+        w[Who::Ours as usize][1] as f64 / frames,
+        w[Who::CoreCopy as usize][0] as f64 / frames,
+        w[Who::CoreCopy as usize][1] as f64 / frames,
+        w[Who::Other as usize][0] as f64 / frames,
+        w[Who::Other as usize][1] as f64 / frames,
+    );
+    report.lines += 1;
+    if report.lines % 30 != 0 {
+        return;
+    }
+    let mut list: Vec<_> = report.list.iter().collect();
+    list.sort_by_key(|(_, e)| std::cmp::Reverse(e.who[Who::Title as usize] + e.who[Who::Ours as usize] + e.who[Who::Other as usize]));
+    tracing::info!("readtrap-list: {} owners touched so far (top 40 by faults outside our safe copies)", list.len());
+    for ((kind, start, len), e) in list.iter().take(40) {
+        tracing::info!(
+            "readtrap-list: kind={} owner={} len={} pages={} reads={} writes={} core={} ours={} title={} other={}",
+            KINDS[*kind as usize],
+            if *start == u64::MAX { "view".to_string() } else { format!("{start:#x}") },
+            len,
+            e.pages.len(),
+            e.reads,
+            e.writes,
+            e.who[0],
+            e.who[1],
+            e.who[2],
+            e.who[3]
+        );
+    }
+    let mut places: Vec<_> = report.places.iter().collect();
+    places.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+    for ((module, offset), (n, who)) in places.iter().take(30) {
+        tracing::info!("readtrap-place: who={} module={module} offset={offset:#x} faults={n}", WHO[*who as usize]);
+    }
+    let mut threads: Vec<_> = report.threads.iter().collect();
+    threads.sort_by_key(|(_, w)| std::cmp::Reverse(w.iter().sum::<u64>()));
+    for (tid, w) in threads.iter().take(20) {
+        tracing::info!("readtrap-thread: tid={tid} core={} ours={} title={} other={}", w[0], w[1], w[2], w[3]);
+    }
+}

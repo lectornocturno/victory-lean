@@ -2782,6 +2782,8 @@ pub(crate) fn bench_drop(lists: Vec<crate::list::Detached>, order: Vec<usize>) {
             what.write(at as *mut u8, bytes);
         }
     }
+    #[cfg(feature = "diagnostics")]
+    crate::readtrap::flush();
     crate::list::recycle(lists, &order);
 }
 
@@ -4312,6 +4314,8 @@ impl Host {
                 }
             };
         }
+        #[cfg(feature = "diagnostics")]
+        crate::readtrap::flush();
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
             bury(last);
@@ -4958,6 +4962,9 @@ impl Host {
                 what.write(at as *mut u8, bytes);
             }
         }
+        // (Diagnostics: what this submission landed is trapped now.)
+        #[cfg(feature = "diagnostics")]
+        crate::readtrap::flush();
         submitting(0, 0);
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_ends(lock);
@@ -7072,6 +7079,8 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         // The kernel writes the destination: it must not be guarded.
         #[cfg(feature = "diagnostics")]
         crate::tcapture::card_wrote(dst as usize, len);
+        #[cfg(feature = "diagnostics")]
+        crate::census::card_wrote(crate::census::CardKind::Other, dst as usize, len);
         crate::watch::writing(dst as usize, len);
     }
     #[cfg(feature = "diagnostics")]
@@ -7633,6 +7642,8 @@ impl Meter {
                     put[1] / 1e6
                 );
                 traffic::line(self.copy_stats_frames as f64);
+                crate::census::line(self.copy_stats_frames as f64);
+                crate::readtrap::line(self.copy_stats_frames as f64);
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
                 for (why, n) in drops.iter().take(40) {
                     tracing::info!(

@@ -311,6 +311,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 _ => pages.push((page, part)),
             }
         }
+        #[cfg(feature = "diagnostics")]
+        crate::census::asked(first, last, &pages);
         Some(pages)
     })
 }
@@ -1138,6 +1140,8 @@ impl Guards {
 
     /// A write fault opened `block`.
     fn opened(&mut self, block: usize) {
+        #[cfg(feature = "diagnostics")]
+        crate::census::guard_opened(block);
         const MANY: usize = 1 << 13;
         if self.opened.len() >= MANY {
             self.opened.retain(|_, at| at.elapsed().as_millis() < 50);
@@ -1210,6 +1214,8 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
     #[cfg(feature = "diagnostics")]
     for &(at, len) in spans {
         crate::tcapture::card_wrote(at, len);
+        #[cfg(feature = "diagnostics")]
+        crate::census::card_wrote(crate::census::CardKind::Land, at, len);
     }
     let mut before = Vec::with_capacity(spans.len());
     let noted;
@@ -1634,6 +1640,8 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 pub fn writing(at: usize, len: usize) {
     #[cfg(feature = "diagnostics")]
     crate::tcapture::note(crate::tcapture::Note::KernelWillWrite, at as u64, len as u64, 0, 0);
+    #[cfg(feature = "diagnostics")]
+    crate::readtrap::release(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if PROTECTED.any(at / BLOCK, last) {
@@ -1660,6 +1668,8 @@ pub struct KernelWrite(usize, usize);
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     #[cfg(feature = "diagnostics")]
     crate::tcapture::note(crate::tcapture::Note::KernelWriting, at as u64, len as u64, 0, 0);
+    #[cfg(feature = "diagnostics")]
+    crate::readtrap::release(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -2008,6 +2018,10 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 pub fn title_memory_remapped(at: usize, len: usize) {
     #[cfg(feature = "diagnostics")]
     crate::tcapture::note(crate::tcapture::Note::Remapped, at as u64, len as u64, 0, 0);
+    #[cfg(feature = "diagnostics")]
+    crate::readtrap::forget(at, len);
+    #[cfg(feature = "diagnostics")]
+    crate::census::remapped(at, len, true);
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -2020,6 +2034,10 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 pub fn title_memory_unmapping(at: usize, len: usize) {
     #[cfg(feature = "diagnostics")]
     crate::tcapture::note(crate::tcapture::Note::Unmapping, at as u64, len as u64, 0, 0);
+    #[cfg(feature = "diagnostics")]
+    crate::readtrap::forget(at, len);
+    #[cfg(feature = "diagnostics")]
+    crate::census::remapped(at, len, false);
     crate::texback::remapped(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -2046,6 +2064,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 pub fn title_memory_freed(at: usize, len: usize) {
     #[cfg(feature = "diagnostics")]
     crate::tcapture::note(crate::tcapture::Note::Freed, at as u64, len as u64, 0, 0);
+    #[cfg(feature = "diagnostics")]
+    crate::readtrap::forget(at, if len != 0 { len } else { allocation_end(at, at) - at });
     // Nothing stays in place over it (the address may be other memory's
     // the moment it is free).
     crate::inplace::title_memory_freeing(at, len);
@@ -2146,6 +2166,20 @@ pub(crate) fn install() {
         // A fault of our own copies (`crate::safecopy`): whatever it is, if
         // it is not a block we guard, the copy fails and goes on from there.
         let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize);
+        // Diagnostics: a page the read trap made no-access (`crate::readtrap`).
+        #[cfg(feature = "diagnostics")]
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && r.ExceptionInformation[0] <= WRITE
+            && crate::readtrap::on_fault(
+                r.ExceptionInformation[1],
+                r.ExceptionInformation[0] == WRITE,
+                r.ExceptionAddress as usize,
+                ours.is_some(),
+            )
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // SAFETY: as above.
         let context = unsafe { (*info).ContextRecord };
         let fail = move |exit: usize| {
