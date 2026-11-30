@@ -999,35 +999,40 @@ impl Recorder {
             // SAFETY: an open list; the view is in the mirror.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
-        let topology = match self.t.topology {
-            RECTANGLES if p.rects || expanded => 4,
-            RECTANGLES => {
-                count(C::Rects, 1);
-                once!(pipeline = p.name, "translate: an indexed rectangle list without the rectangle stage is left out (counted)");
-                return false;
+        // A mesh pipeline has no input assembly: the topology the list last
+        // set is not its (2.8c review: a rectangle topology left over from an
+        // earlier draw must not leave a mesh dispatch out).
+        if !p.mesh {
+            let topology = match self.t.topology {
+                RECTANGLES if p.rects || expanded => 4,
+                RECTANGLES => {
+                    count(C::Rects, 1);
+                    once!(pipeline = p.name, "translate: an indexed rectangle list without the rectangle stage is left out (counted)");
+                    return false;
+                }
+                LINE_LOOP | QUADS | QUAD_STRIP => {
+                    count(C::Quads, 1);
+                    once!(topology = self.t.topology, "translate: a console topology with no host form (line loop, quads, quad strip) is left out (counted on `quads`)");
+                    return false;
+                }
+                // Not set (D3D12's default is undefined): triangles.
+                u32::MAX => 4,
+                // D3D's: points, lines, strips, fans, the adjacency ones, patches.
+                t @ (1..=6 | 10..=13 | 33..=64) => t,
+                t => {
+                    // A value the host does not know is never sent (the host
+                    // layer would draw something else on a pipeline made for
+                    // another kind: 2.8c).
+                    count(C::UnknownTopology, 1);
+                    once!(topology = t, "translate: a draw with a topology the host does not know is left out (counted)");
+                    return false;
+                }
+            };
+            if self.set.topology != Some(topology) {
+                // SAFETY: an open list.
+                unsafe { l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topology as i32)) };
+                self.set.topology = Some(topology);
             }
-            LINE_LOOP | QUADS | QUAD_STRIP => {
-                count(C::Quads, 1);
-                once!(topology = self.t.topology, "translate: a console topology with no host form (line loop, quads, quad strip) is left out (counted on `quads`)");
-                return false;
-            }
-            // Not set (D3D12's default is undefined): triangles.
-            u32::MAX => 4,
-            // D3D's: points, lines, strips, fans, the adjacency ones, patches.
-            t @ (1..=6 | 10..=13 | 33..=64) => t,
-            t => {
-                // A value the host does not know is never sent (the host
-                // layer would draw something else on a pipeline made for
-                // another kind: 2.8c).
-                count(C::UnknownTopology, 1);
-                once!(topology = t, "translate: a draw with a topology the host does not know is left out (counted)");
-                return false;
-            }
-        };
-        if self.set.topology != Some(topology) {
-            // SAFETY: an open list.
-            unsafe { l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topology as i32)) };
-            self.set.topology = Some(topology);
         }
         if !self.set.fixed {
             self.fixed(l);
@@ -1368,8 +1373,17 @@ impl Recorder {
     fn draw(&mut self, indexed: bool, w: &[u64]) {
         let word = |i: usize| w.get(i).copied().unwrap_or(0);
         let Some((l, p)) = self.prepare(false, false, None) else { return };
-        // Rectangles without the pipeline's rectangle stage: expanded here.
-        let expand = !indexed && self.t.topology == RECTANGLES && !p.rects;
+        // Rectangles without the pipeline's rectangle stage. shortcut: left
+        // out, counted on `rects` (ledger, 2.8c): the CPU expansion
+        // ([`Self::rectangles`]) reads the vertices when the list is closed,
+        // not when it is submitted, so a list sent again with new vertices
+        // would draw old ones; it moves to submission before it is used.
+        if !p.mesh && !indexed && self.t.topology == RECTANGLES && !p.rects {
+            count(C::Rects, 1);
+            once!(pipeline = p.name, "translate: a rectangle list without the rectangle stage is left out (counted; CPU expansion is off until it reads at submission)");
+            return;
+        }
+        let expand = false;
         if !self.graphics(&l, &p, indexed, expand) {
             return;
         }

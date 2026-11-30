@@ -61,7 +61,7 @@ impl Chunks {
             let mut i = 0;
             while i + n <= PER_ARENA {
                 let at = *base + i * CHUNK;
-                if at % align != 0 {
+                if !at.is_multiple_of(align) {
                     i += 1;
                     continue;
                 }
@@ -85,7 +85,7 @@ impl Chunks {
             return false;
         };
         let i = (at - *base) / CHUNK;
-        if (at - *base) % CHUNK != 0 || i + n > PER_ARENA || !taken[i..i + n].iter().all(|&t| t) {
+        if !(at - *base).is_multiple_of(CHUNK) || i + n > PER_ARENA || !taken[i..i + n].iter().all(|&t| t) {
             return false;
         }
         taken[i..i + n].iter_mut().for_each(|t| *t = false);

@@ -64,56 +64,86 @@ pub(crate) fn watch() {
     if now.saturating_sub(SINCE.load(Ordering::Relaxed)) < CARD_STUCK.as_nanos() as u64 || TOLD.load(Ordering::Relaxed) == done {
         return;
     }
-    let Ok(i) = ITEMS.try_lock() else { return };
-    let waiting: Vec<_> = i.by_value.iter().filter(|(k, _)| k.0 > done).take(3).collect();
-    if waiting.is_empty() {
+    // What to say is collected under the lock (taken only if free; no call
+    // that can wait), then said with it let go.
+    struct Rec {
+        value: u64,
+        list: usize,
+        number: u64,
+        kind: u32,
+        calls: u64,
+        pieces: usize,
+        pipelines: Vec<String>,
+    }
+    let (total, batches, recs) = {
+        let Ok(i) = ITEMS.try_lock() else { return };
+        let mut batches = Vec::new();
+        let mut recs = Vec::new();
+        for (key, (landing, keep)) in i.by_value.iter().filter(|(k, _)| k.0 > done).take(3) {
+            let mut seen: Vec<*const crate::list::Recorded> = Vec::new();
+            let mut host_lists = 0;
+            for k in keep {
+                if let Some(lists) = k.downcast_ref::<Vec<std::sync::Arc<super::HostList>>>() {
+                    host_lists += lists.len();
+                }
+                let Some(r) = k.downcast_ref::<std::sync::Arc<crate::list::Recorded>>() else { continue };
+                if seen.contains(&std::sync::Arc::as_ptr(r)) {
+                    continue;
+                }
+                seen.push(std::sync::Arc::as_ptr(r));
+                // `made`: never waits for or asks for a pipeline.
+                #[cfg(windows)]
+                let pipelines: Vec<String> = {
+                    let mut names: Vec<String> = r.held.0.iter().filter_map(|h| h.made()).map(|p| p.name.clone()).collect();
+                    names.sort();
+                    names.dedup();
+                    names
+                };
+                #[cfg(not(windows))]
+                let pipelines: Vec<String> = Vec::new();
+                recs.push(Rec {
+                    value: key.0,
+                    list: r.list,
+                    number: r.number,
+                    kind: r.kind,
+                    calls: r.calls,
+                    pieces: r.translated().map_or(0, |t| t.pieces.len()),
+                    pipelines,
+                });
+            }
+            batches.push((key.0, landing.len(), seen.len(), host_lists));
+        }
+        (i.by_value.len(), batches, recs)
+    };
+    if batches.is_empty() {
         return;
     }
     TOLD.store(done, Ordering::Relaxed);
     let secs = now.saturating_sub(SINCE.load(Ordering::Relaxed)) / 1_000_000_000;
     tracing::error!(
         completed = done,
-        waiting = i.by_value.len(),
+        waiting = total,
         secs,
         landing = doing_now(),
         frame = crate::frame::current(),
         "card stuck: its completed value has not moved while sent work waits; the oldest waiting batches follow"
     );
-    for (key, (landing, keep)) in waiting {
-        let mut seen: Vec<*const crate::list::Recorded> = Vec::new();
-        let mut host_lists = 0;
-        for k in keep {
-            if let Some(lists) = k.downcast_ref::<Vec<std::sync::Arc<super::HostList>>>() {
-                host_lists += lists.len();
-            }
-            let Some(r) = k.downcast_ref::<std::sync::Arc<crate::list::Recorded>>() else { continue };
-            if seen.contains(&std::sync::Arc::as_ptr(r)) {
-                continue;
-            }
-            seen.push(std::sync::Arc::as_ptr(r));
-            #[cfg(windows)]
-            let pipelines: Vec<String> = {
-                let mut names: Vec<String> = r.held.0.iter().filter_map(|h| h.info()).map(|p| p.name.clone()).collect();
-                names.sort();
-                names.dedup();
-                names
-            };
-            #[cfg(not(windows))]
-            let pipelines: Vec<String> = Vec::new();
-            tracing::error!(
-                value = key.0,
-                list = format_args!("{:#x}", r.list),
-                recording = r.number,
-                kind = r.kind,
-                calls = r.calls,
-                pieces = r.translated().map_or(0, |t| t.pieces.len()),
-                pipelines = pipelines.len(),
-                "card stuck: batch {} holds recording; pipelines: {}",
-                key.0,
-                pipelines.join(" ; ")
-            );
-        }
-        tracing::error!(value = key.0, landings = landing.len(), recordings = seen.len(), host_lists, "card stuck: batch {} in all", key.0);
+    for r in &recs {
+        tracing::error!(
+            value = r.value,
+            list = format_args!("{:#x}", r.list),
+            recording = r.number,
+            kind = r.kind,
+            calls = r.calls,
+            pieces = r.pieces,
+            pipelines = r.pipelines.len(),
+            "card stuck: batch {} holds recording; pipelines: {}",
+            r.value,
+            r.pipelines.join(" ; ")
+        );
+    }
+    for (value, landings, recordings, host_lists) in batches {
+        tracing::error!(value, landings, recordings, host_lists, "card stuck: batch {value} in all");
     }
 }
 
