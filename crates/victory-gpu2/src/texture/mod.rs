@@ -1,0 +1,775 @@
+//! Textures (session 2.5, with [`crate::resource`]): host-texture making and
+//! the room policy, the state model, uploads by dirty page, depth and colour
+//! twins.
+//!
+//! Design (`docs/PHASE2-PLAN.md` section 2, "Textures"; risk 3 of section 5):
+//! - **One host texture per (title address, description)** ([`desc::key_words`]),
+//!   whoever asks for it: a resource object, or a view placed in memory (2.6,
+//!   [`at`]). Two asks with the same key share it, as two views of one texture
+//!   on the console share its memory.
+//! - **When it is made.** A texture the card writes (render target, depth,
+//!   unordered access) when the title creates it ([`for_card_written`]): its
+//!   contents exist only on the card. A texture the title fills when something
+//!   first asks for its host copy ([`at`], [`of_resource`]): the title creates
+//!   thousands it never shows in a frame (the old core counted 3,871 textures,
+//!   9.2 GB on the host, before the world's first frame, of which a frame
+//!   names some hundreds). Asking is a view's making (2.6) or a list's
+//!   translation (2.8), never the submit thread.
+//! - **Uploads by dirty page, not by draws.** A filled texture's title memory
+//!   is *tracked* by the memory spine (`memory::track`: write watching and view
+//!   guards, without mirroring it), and its tracked tiles are dirty at once, so
+//!   the next harvest uploads it whole. From then on [`UploadTrigger`] (a
+//!   harvest subscriber, on the harvest worker) re-detiles only the
+//!   subresources whose bytes lie in dirty tiles ([`desc::dirty_spans`]) and
+//!   records their copies into the harvest's card work, which the line sends
+//!   before the batch (the harvest is the last gate). See [`upload`].
+//! - **State** follows the title's own barriers plus the line's stitch at
+//!   submission ([`state`]: pure; the line and translation use it from 2.8).
+//!   Outside lists a host texture rests in [`HostTexture::state`]: a filled
+//!   texture in shader-resource state after its first upload, a written one in
+//!   the state the title created it in.
+//! - **Room.** Host texture bytes are counted (budget line `texture_card_mb`)
+//!   against a room ([`room`]). A filled texture nothing holds (no resource
+//!   object, slot, list or present: only this registry) and that nothing asked
+//!   for in [`IDLE`] is let go: it can be made again from title memory. Past
+//!   the room a filled texture is refused (its views stay empty); a written one
+//!   is made all the same (counted, said).
+//! - **Twins.** A depth texture the title also writes as unordered access
+//!   gets colour twins at its making ([`Twin`], [`desc::twin_plan`]); keeping
+//!   the two sides alike happens in lists (2.8).
+//!
+//! What it hands out: [`HostTexture`] (by `Arc`: holders keep it alive),
+//! [`at`], [`of_resource`], [`by_serial`], [`presentable`] (the present path),
+//! and the bench's texture access.
+
+pub(crate) mod desc;
+pub mod state;
+#[cfg(windows)]
+pub mod upload;
+
+/// One subresource of a resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Subresource {
+    pub resource: crate::resource::ResourceRef,
+    pub index: u32,
+}
+
+/// A subresource's state as the title's barriers left it (the host's
+/// resource state bits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureState(pub u32);
+
+/// The upload trigger: subscribed to the harvest at device creation
+/// ([`subscribe`]). See [`upload`].
+pub(crate) struct UploadTrigger;
+
+/// Subscribes the upload trigger to the harvest (once; device creation, or
+/// a harness that has no title device).
+pub fn subscribe() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::memory::subscribe(&UploadTrigger));
+}
+
+#[cfg(not(windows))]
+impl crate::memory::DirtySubscriber for UploadTrigger {
+    fn dirty(&self, epoch: crate::memory::HarvestEpoch, runs: &[crate::memory::PageRun], into: &mut crate::memory::CardWork) {
+        let _ = (epoch, runs, into);
+    }
+}
+
+/// How long a filled texture nothing holds may stay unasked before it is
+/// let go.
+pub const IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(windows)]
+pub use host::*;
+
+#[cfg(windows)]
+mod host {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+    use super::desc::{self, Span, state};
+    use crate::budget::{self, Counter};
+    use crate::resource::sizes::{self, ResourceDesc};
+    use crate::resource::{HostResource, ResourceRef};
+
+    /// A texture's key: title address and description words.
+    pub(crate) type Key = (u64, [u32; 14]);
+
+    /// A title texture's host copy.
+    pub struct HostTexture {
+        pub texture: ID3D12Resource,
+        /// Tells host copies apart (one key can have several over a run).
+        pub serial: u32,
+        /// Title address of its memory.
+        pub address: u64,
+        pub(crate) title: ResourceDesc,
+        pub(crate) host: ResourceDesc,
+        /// The title fills it ([`desc::fills`]): uploaded from title memory.
+        pub filled: bool,
+        /// Card bytes the host gives it (its twins included).
+        pub bytes: u64,
+        /// The host state it rests in outside lists (uploads, presents and the
+        /// bench move it and put it back; from 2.8 the line's stitch keeps it).
+        pub state: AtomicU32,
+        pub twin: Option<Twin>,
+        pub(crate) key: Key,
+        /// Milliseconds since the start when last asked for.
+        used: AtomicU64,
+        /// Its first upload is recorded (a filled texture).
+        pub(crate) uploaded: AtomicBool,
+        /// The first level asked for (views show it and the smaller ones; the
+        /// memory of the larger ones may be another texture's).
+        pub(crate) first: AtomicU32,
+        /// The title range tracked for it, if any.
+        tracked: Mutex<Option<(u64, u64)>>,
+        /// Filled: its console layout (plane 0), subresource spans, and host
+        /// copy footprints (plane 0, by subresource index).
+        pub(crate) layout: Option<victory_formats::texture::Layout>,
+        pub(crate) spans: Vec<Span>,
+        pub(crate) footprints: Vec<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32)>,
+    }
+
+    // SAFETY: D3D12 resources are free-threaded; the rest is plain data.
+    unsafe impl Send for HostTexture {}
+    unsafe impl Sync for HostTexture {}
+
+    /// The colour twins of a depth texture shaders also write: the colour
+    /// texture shaders write instead, and for a depth format with a stencil
+    /// plane, the twin of its depth plane (`colour` then stands for the
+    /// stencil plane). shortcut: made, not yet kept alike with the depth
+    /// texture (lists, 2.8).
+    pub struct Twin {
+        pub colour: ID3D12Resource,
+        pub plane: Option<ID3D12Resource>,
+    }
+
+    impl HostTexture {
+        /// Notes a use now (it is not idle).
+        pub fn touch(&self) {
+            self.used.store(now_ms(), Relaxed);
+        }
+
+        /// Whether its first upload is recorded (a filled texture).
+        pub fn uploaded(&self) -> bool {
+            self.uploaded.load(Relaxed)
+        }
+
+        /// The title description.
+        pub(crate) fn title_desc(&self) -> &ResourceDesc {
+            &self.title
+        }
+
+        /// Subresources of plane 0 (mips × array slices, or mips for 3D).
+        pub fn subresources(&self) -> u32 {
+            let mips = u32::from(self.host.mip_levels).max(1);
+            let slices = if self.host.dimension == 4 { 1 } else { u32::from(self.host.depth_or_array_size).max(1) };
+            mips * slices
+        }
+
+        /// Tracks the title memory a filled texture shows from level `first`
+        /// on (untracking what it tracked before): its tiles are dirty at the
+        /// next harvest, so the subresources there are uploaded.
+        fn track_from(&self, first: u32) {
+            let Some(layout) = self.layout.as_ref() else { return };
+            let len = layout.bytes_from(first);
+            let mut t = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
+            let want = (self.address, len);
+            if *t == Some(want) {
+                return;
+            }
+            if let Some((a, l)) = t.take() {
+                crate::memory::untrack(a, l);
+            }
+            if crate::memory::track(want.0, want.1) {
+                *t = Some(want);
+            } else {
+                once_warn("a filled texture's memory is not title memory the spine knows: it is not uploaded");
+            }
+        }
+    }
+
+    impl Drop for HostTexture {
+        fn drop(&mut self) {
+            if let Some((a, l)) = self.tracked.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                crate::memory::untrack(a, l);
+            }
+            budget::sub(Counter::TextureCardBytes, self.bytes);
+            LIVE.fetch_sub(1, Relaxed);
+        }
+    }
+
+    /// Host textures alive.
+    static LIVE: AtomicU64 = AtomicU64::new(0);
+    /// Filled textures refused for want of room; let go as idle.
+    pub static REFUSED: AtomicU64 = AtomicU64::new(0);
+    pub static LET_GO: AtomicU64 = AtomicU64::new(0);
+
+    fn once_warn(what: &'static str) {
+        static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        let mut s = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.contains(&what) {
+            s.push(what);
+            tracing::warn!("{what}");
+        }
+    }
+
+    fn now_ms() -> u64 {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    }
+
+    #[derive(Default)]
+    struct Registry {
+        by_key: HashMap<Key, Arc<HostTexture>>,
+        by_serial: HashMap<u32, Weak<HostTexture>>,
+        /// Filled textures by (address, serial), and the longest one's bytes.
+        filled: BTreeMap<(u64, u32), Weak<HostTexture>>,
+        longest: u64,
+        /// Keys the host refused to make (not tried again).
+        refused: HashSet<Key>,
+        serial: u32,
+        swept: u64,
+    }
+
+    static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
+
+    fn registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
+        let mut r = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        f(r.get_or_insert_with(Registry::default))
+    }
+
+    /// The device textures are made on: the card side's if it is made (the
+    /// harness), else the line's host device (the game; from 2.8 both are one).
+    pub(crate) fn device() -> ID3D12Device {
+        match crate::memory::card::card() {
+            Some(c) => c.device().clone(),
+            None => crate::host::host().device.clone(),
+        }
+    }
+
+    /// Whether the host refuses render target or typed unordered access for
+    /// `format` (asked once per format).
+    fn refused(format: u32) -> bool {
+        static ASKED: Mutex<Option<HashMap<u32, bool>>> = Mutex::new(None);
+        let mut a = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        *a.get_or_insert_with(HashMap::new).entry(format).or_insert_with(|| {
+            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: DXGI_FORMAT(format as i32), ..Default::default() };
+            // SAFETY: a plain query into our own structure.
+            let asked = unsafe {
+                device().CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
+            };
+            let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
+            let no = asked.is_err() || support.Support1.0 & both != both;
+            if no {
+                tracing::info!(format, "the host does not render to this format: a stand-in is used");
+            }
+            no
+        })
+    }
+
+    /// Card bytes host textures may take: `VICTORY_TEXTURE_ROOM_MB`, default
+    /// 7 GiB (study C: 5.0-5.3 GB of host textures in the city on the old
+    /// core, of a ~9.5 GB budget). shortcut: a fixed room; the residency
+    /// policy that shares the card between textures and the mirror is 2.11's.
+    pub fn room() -> u64 {
+        static ROOM: OnceLock<u64> = OnceLock::new();
+        *ROOM.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_ROOM_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(7 << 10) << 20
+        })
+    }
+
+    fn d3d(d: &ResourceDesc) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION(d.dimension as i32),
+            Alignment: 0,
+            Width: d.width,
+            Height: d.height,
+            DepthOrArraySize: d.depth_or_array_size,
+            MipLevels: d.mip_levels,
+            Format: DXGI_FORMAT(d.format as i32),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: d.sample_count.max(1), Quality: d.sample_quality },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAGS(d.flags as i32),
+        }
+    }
+
+    fn committed(device: &ID3D12Device, d: &ResourceDesc, state: u32, clear: Option<[u32; 5]>) -> Option<(ID3D12Resource, u64)> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = d3d(d);
+        let mut texture: Option<ID3D12Resource> = None;
+        // A clear value: format, then colour or depth and stencil (5 words),
+        // as D3D12_CLEAR_VALUE.
+        let clear_ptr = clear.as_ref().map(|c| std::ptr::from_ref(c).cast::<D3D12_CLEAR_VALUE>());
+        // SAFETY: valid descriptions; the out pointer is ours.
+        let made = unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATES(state as i32), clear_ptr, &mut texture)
+        };
+        if let Err(e) = made {
+            // Said for the first few (a format the host lacks repeats for
+            // every texture of it).
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Relaxed) < 16 {
+                tracing::warn!(error = %e, desc = ?d, "no host texture");
+            }
+            return None;
+        }
+        // SAFETY: a plain query.
+        let bytes = unsafe { device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
+        texture.map(|t| (t, bytes))
+    }
+
+    /// Makes the host copy for `key` (title address, description words), or
+    /// gives the one there is. `state`/`clear`: the title's at creation.
+    fn make(address: u64, title: &ResourceDesc, title_state: u32, clear: Option<[u32; 5]>) -> Option<Arc<HostTexture>> {
+        let key: Key = (address, desc::key_words(title));
+        if let Some(t) = registry(|r| if r.refused.contains(&key) { Some(None) } else { r.by_key.get(&key).map(|t| Some(t.clone())) }) {
+            if let Some(t) = &t {
+                t.touch();
+            }
+            return t;
+        }
+        let filled = desc::fills(title);
+        let host_desc = desc::host_desc(title, refused)?;
+        let device = device();
+        // Room: let idle ones go first; a filled texture past it is refused.
+        let wanted = {
+            let d = d3d(&host_desc);
+            // SAFETY: a plain query.
+            unsafe { device.GetResourceAllocationInfo(0, &[d]) }.SizeInBytes
+        };
+        if budget::total(Counter::TextureCardBytes) + wanted > room() {
+            let_go_idle(true);
+            if budget::total(Counter::TextureCardBytes) + wanted > room() {
+                if filled {
+                    REFUSED.fetch_add(1, Relaxed);
+                    once_warn("texture room used up: filled textures are refused (their views stay empty)");
+                    return None;
+                }
+                once_warn("texture room used up: textures the card writes are made all the same");
+            }
+        }
+        let initial = if filled { state::COPY_DEST } else { desc::initial_state(host_desc.flags, title_state) };
+        let clear = clear.filter(|_| host_desc.flags & (desc::RENDER_TARGET | desc::DEPTH) != 0).map(|c| desc::host_clear(c, title, &host_desc));
+        let Some((texture, mut bytes)) = committed(&device, &host_desc, initial, clear) else {
+            registry(|r| r.refused.insert(key));
+            return None;
+        };
+        let twin = match desc::twin_plan(title) {
+            Ok(Some(plan)) => {
+                let colour = committed(&device, &desc::twin_desc(title, plan.colour), state::UNORDERED_ACCESS, None);
+                let plane = plan.plane.and_then(|f| committed(&device, &desc::twin_desc(title, f), state::UNORDERED_ACCESS, None));
+                colour.map(|(colour, b)| {
+                    bytes += b + plane.as_ref().map_or(0, |p| p.1);
+                    Twin { colour, plane: plane.map(|p| p.0) }
+                })
+            }
+            Ok(None) => None,
+            Err(()) => {
+                once_warn("a depth texture with unordered access has no twin (multisampled, or another family)");
+                None
+            }
+        };
+        let (layout, spans, footprints) = if filled { filled_parts(&device, title, &host_desc) } else { (None, Vec::new(), Vec::new()) };
+        let t = Arc::new(HostTexture {
+            texture,
+            serial: 0,
+            address,
+            title: *title,
+            host: host_desc,
+            filled,
+            bytes,
+            state: AtomicU32::new(initial),
+            twin,
+            key,
+            used: AtomicU64::new(now_ms()),
+            uploaded: AtomicBool::new(false),
+            first: AtomicU32::new(u32::MAX),
+            tracked: Mutex::new(None),
+            layout,
+            spans,
+            footprints,
+        });
+        // Under the lock: another thread may have made the same key meanwhile
+        // (then this one goes, and that one is given).
+        let t = registry(|r| {
+            if let Some(there) = r.by_key.get(&key) {
+                return there.clone();
+            }
+            r.serial = r.serial.wrapping_add(1).max(1);
+            let mut t = t;
+            Arc::get_mut(&mut t).expect("not shared yet").serial = r.serial;
+            r.by_serial.insert(t.serial, Arc::downgrade(&t));
+            if t.filled {
+                r.filled.insert((address, t.serial), Arc::downgrade(&t));
+                r.longest = r.longest.max(t.layout.as_ref().map_or(0, |l| l.size));
+            }
+            r.by_key.insert(key, t.clone());
+            budget::add(Counter::TextureCardBytes, t.bytes);
+            LIVE.fetch_add(1, Relaxed);
+            t
+        });
+        Some(t)
+    }
+
+    /// A filled texture's console layout (plane 0), spans and the host copy's
+    /// footprints (with row counts), when the two agree on the levels.
+    #[allow(clippy::type_complexity)]
+    fn filled_parts(
+        device: &ID3D12Device,
+        title: &ResourceDesc,
+        host: &ResourceDesc,
+    ) -> (Option<victory_formats::texture::Layout>, Vec<Span>, Vec<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32)>) {
+        let Some(t) = sizes::texture_layout(title) else {
+            once_warn("a filled texture has no console layout here: it is not uploaded");
+            return (None, Vec::new(), Vec::new());
+        };
+        let layout = t.planes[0].layout.clone();
+        if !layout.addressable() {
+            once_warn("a filled texture's console layout has no addressing here (XOR modes): it is not uploaded");
+            return (None, Vec::new(), Vec::new());
+        }
+        let spans: Vec<Span> = desc::spans(title).unwrap_or_default().into_iter().filter(|s| s.plane == 0).collect();
+        let n = spans.len();
+        let mut fps = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
+        let mut rows = vec![0u32; n];
+        let d = d3d(host);
+        // SAFETY: room for `n` of each.
+        unsafe { device.GetCopyableFootprints(&d, 0, n as u32, 0, Some(fps.as_mut_ptr()), Some(rows.as_mut_ptr()), None, None) };
+        let mips = layout.desc.mips;
+        // SAFETY: a description we made.
+        let host_mips = u32::from(d.MipLevels);
+        if host_mips != 0 && host_mips != mips {
+            once_warn("a filled texture's host copy has other levels than its console layout: it is not uploaded");
+            return (None, Vec::new(), Vec::new());
+        }
+        (Some(layout), spans, fps.into_iter().zip(rows).collect())
+    }
+
+    /// The host copy of a texture the card writes, made when the title
+    /// creates the resource (`resource::hand_out_resource`).
+    pub(crate) fn for_card_written(address: u64, title: &ResourceDesc, state: u32, clear: Option<[u32; 5]>) -> Option<Arc<HostTexture>> {
+        make(address, title, state, clear)
+    }
+
+    /// The host copy of the texture at title `address` described by `desc`
+    /// (56 bytes, as a view placed in memory gives it), shown from level
+    /// `first` on: made now if there is none (a filled texture is then
+    /// tracked and uploaded before the next batch). For views (2.6) and lists
+    /// (2.8); never the submit thread.
+    pub fn at(address: u64, desc_words: &[u32; 14], first: u32) -> Option<Arc<HostTexture>> {
+        let title = desc::from_words(desc_words);
+        if title.dimension == sizes::BUFFER || address == 0 {
+            return None;
+        }
+        let t = make(address, &title, 0, None)?;
+        if t.filled {
+            let was = t.first.fetch_min(first, Relaxed);
+            if first < was {
+                t.track_from(first.min(t.layout.as_ref().map_or(0, |l| l.desc.mips.saturating_sub(1))));
+                if was != u32::MAX {
+                    // Larger levels now shown: what they hold goes up.
+                    t.uploaded.store(false, Relaxed);
+                }
+            }
+        }
+        t.touch();
+        Some(t)
+    }
+
+    /// The host copy of resource `r`'s texture, shown from level `first` on:
+    /// the one made at creation (written textures), else [`at`].
+    pub fn of_resource(r: ResourceRef, first: u32) -> Option<Arc<HostTexture>> {
+        let res = crate::resource::of(r)?;
+        if let Some(h) = &res.host {
+            h.touch();
+            return Some(h.clone());
+        }
+        if res.desc.dimension == sizes::BUFFER {
+            return None;
+        }
+        at(res.data() as u64, &desc::key_words(&res.desc), first)
+    }
+
+    /// The host texture with serial `h` while something holds it.
+    pub fn by_serial(h: HostResource) -> Option<Arc<HostTexture>> {
+        registry(|r| r.by_serial.get(&h.0).and_then(Weak::upgrade))
+    }
+
+    /// Filled textures alive whose tracked memory overlaps any of `runs`
+    /// (title address, length).
+    pub(crate) fn filled_in(runs: &[(u64, u64)]) -> Vec<Arc<HostTexture>> {
+        registry(|r| {
+            let mut out: Vec<Arc<HostTexture>> = Vec::new();
+            for &(a, len) in runs {
+                let from = a.saturating_sub(r.longest);
+                for ((start, _), w) in r.filled.range((from, 0)..(a + len, 0)) {
+                    let Some(t) = w.upgrade() else { continue };
+                    let end = start + t.layout.as_ref().map_or(0, |l| l.size);
+                    if *start < a + len && a < end && !out.iter().any(|o| Arc::ptr_eq(o, &t)) {
+                        out.push(t);
+                    }
+                }
+            }
+            out
+        })
+    }
+
+    /// Lets go of host textures only the registry holds, unasked for
+    /// [`super::IDLE`] (`now`: whatever their age, for room). At most once a
+    /// second unless `now`.
+    pub fn let_go_idle(now: bool) {
+        let t = now_ms();
+        let gone: Vec<Arc<HostTexture>> = registry(|r| {
+            if !now && t.saturating_sub(r.swept) < 1000 {
+                return Vec::new();
+            }
+            r.swept = t;
+            let idle = super::IDLE.as_millis() as u64;
+            let keys: Vec<Key> = r
+                .by_key
+                .iter()
+                .filter(|(_, h)| Arc::strong_count(h) == 1 && (now || t.saturating_sub(h.used.load(Relaxed)) >= idle))
+                // A written texture is let go only when its resource is gone
+                // (the resource holds it: the count says so) and it is idle.
+                .map(|(k, _)| *k)
+                .collect();
+            let mut gone = Vec::new();
+            for k in keys {
+                if let Some(h) = r.by_key.remove(&k) {
+                    r.by_serial.remove(&h.serial);
+                    r.filled.remove(&(h.address, h.serial));
+                    gone.push(h);
+                }
+            }
+            gone
+        });
+        LET_GO.fetch_add(gone.len() as u64, Relaxed);
+        // Released outside the registry's lock (untracking takes the spine's).
+        drop(gone);
+    }
+
+    /// (host textures alive, their card bytes, filled refused, let go).
+    pub fn stats() -> (u64, u64, u64, u64) {
+        (LIVE.load(Relaxed), budget::total(Counter::TextureCardBytes), REFUSED.load(Relaxed), LET_GO.load(Relaxed))
+    }
+
+    /// A title texture's host copy and the state it rests in, for a present
+    /// to show.
+    pub(crate) fn presentable(resource: ResourceRef) -> Option<(ID3D12Resource, u32)> {
+        let t = of_resource(resource, 0)?;
+        Some((t.texture.clone(), t.state.load(Relaxed)))
+    }
+
+    // ---- The bench's texture access (`crate::bench`) ----
+
+    /// One command list on a queue of its own, run to completion: for the
+    /// bench and the harness, never the game's line.
+    struct Runner {
+        queue: ID3D12CommandQueue,
+        fence: ID3D12Fence,
+        value: u64,
+        alloc: ID3D12CommandAllocator,
+        list: ID3D12GraphicsCommandList,
+    }
+
+    // SAFETY: D3D12 objects are free-threaded; used under a lock.
+    unsafe impl Send for Runner {}
+
+    fn run(f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<(), String> {
+        static RUNNER: Mutex<Option<Runner>> = Mutex::new(None);
+        let mut r = RUNNER.lock().unwrap_or_else(|e| e.into_inner());
+        if r.is_none() {
+            let device = device();
+            // SAFETY: plain object creation.
+            let made = (|| unsafe {
+                let queue: ID3D12CommandQueue =
+                    device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })?;
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)?;
+                list.Close()?;
+                windows::core::Result::Ok(Runner { queue, fence, value: 0, alloc, list })
+            })();
+            *r = Some(made.map_err(|e| format!("texture runner: {e}"))?);
+        }
+        let r = r.as_mut().expect("made above");
+        // SAFETY: the last run finished (waited below); our objects.
+        unsafe {
+            r.alloc.Reset().map_err(|e| e.to_string())?;
+            r.list.Reset(&r.alloc, None).map_err(|e| e.to_string())?;
+            f(&r.list);
+            r.list.Close().map_err(|e| e.to_string())?;
+            r.queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&r.list).map_err(|e: windows::core::Error| e.to_string())?)]);
+            r.value += 1;
+            r.queue.Signal(&r.fence, r.value).map_err(|e| e.to_string())?;
+            r.fence.SetEventOnCompletion(r.value, windows::Win32::Foundation::HANDLE::default()).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn buffer(kind: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES) -> Result<ID3D12Resource, String> {
+        let mut b: Option<ID3D12Resource> = None;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes.max(256),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        // SAFETY: valid descriptions; out pointer.
+        unsafe {
+            device().CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                state,
+                None,
+                &mut b,
+            )
+        }
+        .map_err(|e| format!("staging buffer: {e}"))?;
+        b.ok_or_else(|| "no staging buffer".into())
+    }
+
+    /// The footprint of subresource `index` of `t`'s host copy.
+    fn footprint(t: &HostTexture, index: u32) -> (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64) {
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let (mut rows, mut total) = (0u32, 0u64);
+        // SAFETY: a description of a live texture; room for one.
+        unsafe {
+            let d = t.texture.GetDesc();
+            device().GetCopyableFootprints(&d, index, 1, 0, Some(&mut fp), Some(&mut rows), None, Some(&mut total));
+        }
+        (fp, rows, total)
+    }
+
+    fn texture_of(resource: usize) -> Result<Arc<HostTexture>, String> {
+        of_resource(ResourceRef(resource), 0).ok_or_else(|| "no host texture for this resource".to_string())
+    }
+
+    fn index(t: &HostTexture, level: u32, slice: u32, plane: u32) -> u32 {
+        let mips = u32::from(t.host.mip_levels).max(1);
+        let slices = if t.host.dimension == 4 { 1 } else { u32::from(t.host.depth_or_array_size).max(1) };
+        level + slice * mips + plane * mips * slices
+    }
+
+    fn copy_location_texture(t: &ID3D12Resource, index: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+        D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed interface pointer, not released by the location.
+            pResource: unsafe { std::mem::transmute_copy(t) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+        }
+    }
+
+    pub(crate) fn copy_location_buffer(b: &ID3D12Resource, fp: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> D3D12_TEXTURE_COPY_LOCATION {
+        D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(b) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+        }
+    }
+
+    pub(crate) fn copy_texture(list: &ID3D12GraphicsCommandList, dst: &D3D12_TEXTURE_COPY_LOCATION, src: &D3D12_TEXTURE_COPY_LOCATION) {
+        // SAFETY: valid locations of live resources.
+        unsafe { list.CopyTextureRegion(dst, 0, 0, 0, src, None) };
+    }
+
+    /// Reads subresource (`level`, `slice`, `plane`) of `resource`'s host
+    /// copy back: (row pitch, width, height, bytes: rows × pitch × depth).
+    pub fn read_texture(resource: usize, level: u32, slice: u32, plane: u32) -> Result<(usize, u32, u32, Vec<u8>), String> {
+        let t = texture_of(resource)?;
+        let i = index(&t, level, slice, plane);
+        let (fp, rows, total) = footprint(&t, i);
+        let rb = buffer(D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let rest = t.state.load(Relaxed);
+        run(|l| {
+            let src = state::COPY_SOURCE;
+            if rest != src {
+                // SAFETY: a live texture.
+                unsafe { l.ResourceBarrier(&[crate::host::transition(&t.texture, D3D12_RESOURCE_STATES(rest as i32), D3D12_RESOURCE_STATES(src as i32))]) };
+            }
+            copy_texture(l, &copy_location_buffer(&rb, fp), &copy_location_texture(&t.texture, i));
+            if rest != src {
+                // SAFETY: as above.
+                unsafe { l.ResourceBarrier(&[crate::host::transition(&t.texture, D3D12_RESOURCE_STATES(src as i32), D3D12_RESOURCE_STATES(rest as i32))]) };
+            }
+        })?;
+        let mut out = vec![0u8; total as usize];
+        let mut p = std::ptr::null_mut();
+        // SAFETY: a readback buffer of `total` bytes the card wrote and finished.
+        unsafe {
+            rb.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+            std::ptr::copy_nonoverlapping(p.cast::<u8>(), out.as_mut_ptr(), total as usize);
+            rb.Unmap(0, None);
+        }
+        let _ = rows;
+        Ok((fp.Footprint.RowPitch as usize, fp.Footprint.Width, fp.Footprint.Height, out))
+    }
+
+    /// Puts linear rows (`row_bytes` each, `rows` per depth slice, `depth`
+    /// slices) into subresource (`level`, `slice`, `plane`) of `resource`'s
+    /// host copy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn preload_texture(
+        resource: usize,
+        level: u32,
+        slice: u32,
+        plane: u32,
+        row_bytes: usize,
+        rows: u32,
+        depth: u32,
+        data: &[u8],
+    ) -> Result<(), String> {
+        let t = texture_of(resource)?;
+        let i = index(&t, level, slice, plane);
+        let (fp, fp_rows, total) = footprint(&t, i);
+        let pitch = fp.Footprint.RowPitch as usize;
+        if row_bytes > pitch || rows > fp_rows || depth > fp.Footprint.Depth || data.len() < row_bytes * rows as usize * depth as usize {
+            return Err(format!("preload: {row_bytes}x{rows}x{depth} does not fit the subresource ({pitch}x{fp_rows})"));
+        }
+        let up = buffer(D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        let mut p = std::ptr::null_mut();
+        // SAFETY: an upload buffer of `total` bytes; rows within it.
+        unsafe {
+            up.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+            for z in 0..depth as usize {
+                for y in 0..rows as usize {
+                    let from = (z * rows as usize + y) * row_bytes;
+                    let to = (z * fp_rows as usize + y) * pitch;
+                    std::ptr::copy_nonoverlapping(data.as_ptr().add(from), p.cast::<u8>().add(to), row_bytes);
+                }
+            }
+            up.Unmap(0, None);
+        }
+        let rest = t.state.load(Relaxed);
+        run(|l| {
+            let dst = state::COPY_DEST;
+            if rest != dst {
+                // SAFETY: a live texture.
+                unsafe { l.ResourceBarrier(&[crate::host::transition(&t.texture, D3D12_RESOURCE_STATES(rest as i32), D3D12_RESOURCE_STATES(dst as i32))]) };
+            }
+            copy_texture(l, &copy_location_texture(&t.texture, i), &copy_location_buffer(&up, fp));
+            if rest != dst {
+                // SAFETY: as above.
+                unsafe { l.ResourceBarrier(&[crate::host::transition(&t.texture, D3D12_RESOURCE_STATES(dst as i32), D3D12_RESOURCE_STATES(rest as i32))]) };
+            }
+        })
+    }
+
+    /// The card copy of a texture: (host format, width, height, card bytes, serial).
+    pub fn card_texture_stats(resource: usize) -> Option<(u32, u32, u32, u64, u64)> {
+        let t = of_resource(ResourceRef(resource), 0)?;
+        Some((t.host.format, t.host.width as u32, t.host.height, t.bytes, u64::from(t.serial)))
+    }
+}

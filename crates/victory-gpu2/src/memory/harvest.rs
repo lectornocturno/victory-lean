@@ -10,6 +10,10 @@
 //!    with every bound address that shows them (`super::physical`).
 //! 3. Tiles forced dirty (bound just now, remapped, written by the kernel or
 //!    a DMA, our own landings): whole.
+//!
+//! Steps 1-3 also look at **tracked** tiles ([`Spine::track`]: texture
+//! memory, whose card copy is a host texture, not the mirror): their dirty
+//! tiles are handed to the subscribers in [`Plan::runs`] and never copied.
 //! 4. Each tile's dirty 4 KiB parts are read into the ring as copies to its
 //!    mirror place. A tile the card writes ([`Spine::card_writes`]) keeps the
 //!    bytes last sent to the mirror ("last sent"): only the byte runs that
@@ -197,6 +201,9 @@ pub(crate) struct Spine {
     /// Title tiles the card writes → the bytes last sent to the mirror
     /// (none yet: taken at the next harvest).
     card: Mutex<HashMap<u64, Option<Box<[u8]>>>>,
+    /// Title tiles tracked ([`Spine::track`]) → how many ask (their mirror
+    /// tiles carry the directory's tracked bit while any does).
+    tracked: Mutex<HashMap<u64, u32>>,
     /// Held to read by a harvest's reads of title memory, to write by a free
     /// (`title_memory_freeing`): nothing is freed under a read.
     pub freeing: RwLock<()>,
@@ -209,6 +216,7 @@ impl Spine {
             physical: Mutex::new(Physical::default()),
             forced: Mutex::new(BTreeSet::new()),
             card: Mutex::new(HashMap::new()),
+            tracked: Mutex::new(HashMap::new()),
             freeing: RwLock::new(()),
         }
     }
@@ -226,6 +234,57 @@ impl Spine {
         for tile in at / TILE..at.saturating_add(len).div_ceil(TILE) {
             f.insert(tile * TILE);
         }
+    }
+
+    /// Tracks the tiles of `[at, at + len)`: the harvest finds their dirty
+    /// pages (write watching, view guards) and hands them to the subscribers
+    /// in [`Plan::runs`] like bound tiles, but copies nothing to the mirror
+    /// for them unless they are bound too. Counted: each `track` is undone by
+    /// one [`untrack`](Self::untrack) of the same range. Their pages are dirty
+    /// at the next harvest (the subscriber takes what they hold now). Tiles
+    /// outside any live region are left out (false if none was in one).
+    pub fn track(&self, at: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let mut any = false;
+        let mut t = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
+        for tile in at / TILE..at.saturating_add(len).div_ceil(TILE) {
+            let Some(m) = self.dir.mirror_of(tile * TILE) else { continue };
+            any = true;
+            let n = t.entry(tile * TILE).or_insert(0);
+            *n += 1;
+            if *n == 1 {
+                self.dir.set_tracked(m / TILE, true);
+            }
+        }
+        drop(t);
+        if any {
+            let (a, b) = (at / TILE * TILE, at.saturating_add(len).div_ceil(TILE) * TILE);
+            self.force(a, b - a);
+            self.physical().all_dirty(a as usize, (b - a) as usize);
+        }
+        any
+    }
+
+    /// Undoes one [`track`](Self::track) of the same range.
+    pub fn untrack(&self, at: u64, len: u64) {
+        let mut t = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
+        for tile in at / TILE..at.saturating_add(len).div_ceil(TILE) {
+            let Some(n) = t.get_mut(&(tile * TILE)) else { continue };
+            *n -= 1;
+            if *n == 0 {
+                t.remove(&(tile * TILE));
+                if let Some(m) = self.dir.mirror_of(tile * TILE) {
+                    self.dir.set_tracked(m / TILE, false);
+                }
+            }
+        }
+    }
+
+    /// Title tiles tracked now.
+    pub fn tracked_tiles(&self) -> usize {
+        self.tracked.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// The card writes `[at, at + len)` (a UAV, a copy destination, a
@@ -303,6 +362,11 @@ impl Spine {
         self.dir.is_bound(m / TILE).then_some(m)
     }
 
+    /// Whether the harvest looks at title tile `tile`: bound or tracked.
+    fn watched(&self, tile: u64) -> bool {
+        self.dir.mirror_of(tile).is_some_and(|m| self.dir.is_watched(m / TILE))
+    }
+
     /// One harvest into `ring` / `memory`. `room` is called when the ring is
     /// full: it waits for landings and says whether to try again (false: the
     /// rest of the harvest is put back for the next one).
@@ -317,7 +381,7 @@ impl Spine {
         let _reads = self.freeing.read().unwrap_or_else(|e| e.into_inner());
         // Tile → dirty parts.
         let mut tiles: BTreeMap<u64, u16> = BTreeMap::new();
-        // 1. Write-watched regions, their bound runs.
+        // 1. Write-watched regions, their bound (or tracked) runs.
         let mut pages = Vec::new();
         for r in self.dir.live() {
             if r.kind != RegionKind::Watched {
@@ -326,12 +390,12 @@ impl Spine {
             let (m0, m1) = (r.mirror / TILE, r.mirror_of(r.end()) / TILE);
             let mut t = m0;
             while t < m1 {
-                if !self.dir.is_bound(t) {
+                if !self.dir.is_watched(t) {
                     t += 1;
                     continue;
                 }
                 let s = t;
-                while t < m1 && self.dir.is_bound(t) {
+                while t < m1 && self.dir.is_watched(t) {
                     t += 1;
                 }
                 let at = r.start + (s - m0) * TILE;
@@ -352,7 +416,7 @@ impl Spine {
         // 2. View memory (guard, then read below).
         let views = {
             let mut p = self.physical();
-            p.take_dirty(os, |a| self.bound_mirror(a as u64).is_some())
+            p.take_dirty(os, |a| self.watched(a as u64))
         };
         for (_, addrs) in &views {
             for &a in addrs {
@@ -363,7 +427,7 @@ impl Spine {
         // hold pages never committed).
         let mut checked: BTreeSet<u64> = BTreeSet::new();
         for t in std::mem::take(&mut *self.forced.lock().unwrap_or_else(|e| e.into_inner())) {
-            if self.bound_mirror(t).is_some() {
+            if self.watched(t) {
                 tiles.insert(t, WHOLE);
                 checked.insert(t);
             }
@@ -444,7 +508,9 @@ impl Spine {
             f.extend(put_back.iter().map(|&(t, _)| t));
         }
         ring.lock().unwrap_or_else(|e| e.into_inner()).close(epoch);
-        plan.runs = runs_of(tiles.iter().filter(|&(&t, &m)| m != 0 && self.bound_mirror(t).is_some()).map(|(&t, _)| t));
+        // Tracked tiles that are not bound were never copied: they are
+        // handed out here alone (for the subscribers).
+        plan.runs = runs_of(tiles.iter().filter(|&(&t, &m)| m != 0 && self.watched(t)).map(|(&t, _)| t));
         plan
     }
 
@@ -613,6 +679,41 @@ pub(crate) mod tests {
         assert_eq!(plan.runs, vec![PageRun { address: 0x100_0000, tiles: 1 }]);
         let again = s.harvest(2, &mut os, &ring, &mut mem, || false);
         assert!(again.copies.is_empty(), "reset by the first");
+    }
+
+    #[test]
+    fn tracked_tiles_are_handed_out_and_never_copied() {
+        let (s, mut os, ring, mut mem) = setup();
+        s.dir.add(0x100_0000, 4 * TILE, RegionKind::Watched).unwrap();
+        // Tile 2 tracked (a texture), tile 0 bound, tile 3 neither.
+        assert!(s.track(0x100_0000 + 2 * TILE, TILE));
+        s.dir.bind_mark(0, 1);
+        // Tracking forces the tiles: the first harvest hands them out whole.
+        let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        assert!(p.copies.is_empty(), "nothing bound was written: {:?}", p.copies);
+        assert_eq!(p.runs, vec![PageRun { address: 0x100_0000 + 2 * TILE, tiles: 1 }]);
+        os.write(0x100_0000 + 2 * TILE + 8, &[5]);
+        os.write(0x100_0000 + 3 * TILE, &[6]);
+        os.write(0x100_0000, &[7]);
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert_eq!(p.copies.len(), 1, "only the bound tile goes up");
+        assert_eq!(p.copies[0].mirror, 0);
+        assert_eq!(
+            p.runs,
+            vec![PageRun { address: 0x100_0000, tiles: 1 }, PageRun { address: 0x100_0000 + 2 * TILE, tiles: 1 }]
+        );
+        // Two asked, one let go: still tracked; both let go: not.
+        assert!(s.track(0x100_0000 + 2 * TILE, 16));
+        s.untrack(0x100_0000 + 2 * TILE, TILE);
+        let _ = s.harvest(3, &mut os, &ring, &mut mem, || false);
+        os.write(0x100_0000 + 2 * TILE, &[1]);
+        assert_eq!(s.harvest(4, &mut os, &ring, &mut mem, || false).runs.len(), 1);
+        s.untrack(0x100_0000 + 2 * TILE, 16);
+        os.write(0x100_0000 + 2 * TILE, &[2]);
+        assert!(s.harvest(5, &mut os, &ring, &mut mem, || false).runs.is_empty());
+        assert_eq!(s.tracked_tiles(), 0);
+        // Outside every region: refused.
+        assert!(!s.track(0x900_0000, TILE));
     }
 
     #[test]

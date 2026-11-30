@@ -7,9 +7,9 @@
 //!
 //! ```text
 //! new core budget: t 12 s, frames 30 (+30) | per frame: submit_ms 0.00 title_wait_ms 0.00 card_ms 0.00
-//!   page_copy_mb 0.0 page_copy_ms 0.00 heap_sync_slots 0 heap_sync_ms 0.00 | invariants (since start):
-//!   per_draw_objects 0 deferred_steps 0 submit_other_ms 0.00 find_passes 0 copyback_bytes 0 sync_points 0
-//!   | missing_calls 0 pace_wait_ms 0.00 stuck_waits 0
+//!   page_copy_mb 0.0 page_copy_ms 0.00 heap_sync_slots 0 heap_sync_ms 0.00 texture_upload_mb 0.0 | invariants
+//!   (since start): per_draw_objects 0 deferred_steps 0 submit_other_ms 0.00 find_passes 0 copyback_bytes 0
+//!   sync_points 0 | missing_calls 0 pace_wait_ms 0.00 stuck_waits 0 texture_card_mb 0.0
 //! ```
 //!
 //! (one line in the log; wrapped here). Budgets are per frame over the last
@@ -29,6 +29,8 @@
 //! | `CardNs` | budget | timestamps around our own card work: copies, stitch, passes (2.3/2.4) |
 //! | `PageCopyBytes`, `PageCopyNs` | budget | the dirty harvest and sync list (2.4) |
 //! | `HeapSyncSlots`, `HeapSyncNs` | budget | the descriptor diff worker (2.6) |
+//! | `TextureUploadBytes` | budget | texture uploads by dirty page (2.5) |
+//! | `TextureCardBytes` | gauge (total) | card bytes of host textures now (2.5) |
 //! | `PerDrawObjects` | invariant | any host object or descriptor made while translating a draw (2.5-2.8) |
 //! | `DeferredSteps` | invariant | a CPU step moved from a draw to submission (2.8) |
 //! | `SubmitOtherNs` | invariant | submit-thread time that is not order, gates, stitch or send (2.3) |
@@ -56,6 +58,8 @@ pub enum Counter {
     PageCopyNs,
     HeapSyncSlots,
     HeapSyncNs,
+    /// Texture bytes detiled and uploaded by the harvest's trigger (2.5).
+    TextureUploadBytes,
     // Invariants (since the start; must read 0).
     PerDrawObjects,
     DeferredSteps,
@@ -68,9 +72,12 @@ pub enum Counter {
     /// Waits that stood over 2 s: a title thread on a fence, or an entry of
     /// the line at its gates (2.3's exit: none).
     StuckWaits,
+    /// Card bytes host textures take now (a gauge: added at making, taken
+    /// off when one goes, `sub`) (2.5).
+    TextureCardBytes,
 }
 
-const COUNT: usize = Counter::StuckWaits as usize + 1;
+const COUNT: usize = Counter::TextureCardBytes as usize + 1;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -101,6 +108,7 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::PageCopyNs, "page_copy_ms", Kind::Budget, Unit::Ns),
     (Counter::HeapSyncSlots, "heap_sync_slots", Kind::Budget, Unit::N),
     (Counter::HeapSyncNs, "heap_sync_ms", Kind::Budget, Unit::Ns),
+    (Counter::TextureUploadBytes, "texture_upload_mb", Kind::Budget, Unit::Mb),
     (Counter::PerDrawObjects, "per_draw_objects", Kind::Invariant, Unit::N),
     (Counter::DeferredSteps, "deferred_steps", Kind::Invariant, Unit::N),
     (Counter::SubmitOtherNs, "submit_other_ms", Kind::Invariant, Unit::Ns),
@@ -109,6 +117,7 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::SyncPoints, "sync_points", Kind::Invariant, Unit::N),
     (Counter::PaceWaitNs, "pace_wait_ms", Kind::Info, Unit::Ns),
     (Counter::StuckWaits, "stuck_waits", Kind::Total, Unit::N),
+    (Counter::TextureCardBytes, "texture_card_mb", Kind::Total, Unit::Mb),
 ];
 const _: () = {
     let mut i = 0;
@@ -124,6 +133,12 @@ static TOTALS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 #[inline]
 pub fn add(counter: Counter, n: u64) {
     TOTALS[counter as usize].fetch_add(n, Relaxed);
+}
+
+/// Takes `n` off a gauge (`TextureCardBytes`).
+#[inline]
+pub fn sub(counter: Counter, n: u64) {
+    TOTALS[counter as usize].fetch_sub(n, Relaxed);
 }
 
 /// Adds the time since `since` to a nanosecond counter.

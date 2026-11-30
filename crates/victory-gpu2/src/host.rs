@@ -4,8 +4,9 @@
 //! queue.
 //!
 //! A present shows the title's scene plane (and on Series S composes the
-//! interface plane over it, [`crate::compose`]) once textures have host
-//! copies (`texture::presentable`, session 2.5); until then it shows black.
+//! interface plane over it, [`crate::compose`]) from its host copy
+//! (`texture::presentable`, session 2.5): black until lists draw (2.8), and
+//! black when the scene is not the swap chain's shape (`same_shape`).
 //! The swap chain takes the display size the console reports
 //! (`dxgi::display_size`).
 //!
@@ -290,7 +291,7 @@ impl Presenter {
                     ]);
                     self.composer = Some(composer);
                 }
-                (Some((scene, scene_state)), None) => {
+                (Some((scene, scene_state)), None) if same_shape(scene, &back) => {
                     let ss = D3D12_RESOURCE_STATES(*scene_state as i32);
                     let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
                     list.ResourceBarrier(&[
@@ -322,6 +323,33 @@ impl Presenter {
             s.flown = value;
         }
     }
+}
+
+/// Whether `scene` can be copied whole into the swap chain's buffer `back`
+/// (same size, same format family). A scene that cannot is shown black,
+/// said once. shortcut: no scaled single-plane present yet (the composer
+/// draws two planes); 2.8 or 2.10 adds one if the title's scene is not the
+/// display's size and format.
+fn same_shape(scene: &ID3D12Resource, back: &ID3D12Resource) -> bool {
+    // SAFETY: plain queries on live resources.
+    let (a, b) = unsafe { (scene.GetDesc(), back.GetDesc()) };
+    let same = a.Width == b.Width
+        && a.Height == b.Height
+        && a.SampleDesc.Count == 1
+        && a.MipLevels == 1
+        && a.DepthOrArraySize == 1
+        && crate::texture::desc::family(a.Format.0 as u32) == crate::texture::desc::family(b.Format.0 as u32);
+    if !same {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                scene = ?(a.Width, a.Height, a.Format.0, a.MipLevels),
+                swap_chain = ?(b.Width, b.Height, b.Format.0),
+                "present: the scene plane is not the swap chain's shape; presents stay black"
+            );
+        });
+    }
+    same
 }
 
 pub(crate) fn transition(

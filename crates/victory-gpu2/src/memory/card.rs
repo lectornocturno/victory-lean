@@ -7,7 +7,9 @@
 //! Made by whoever owns the host device and queue ([`init`]: the line at
 //! device creation; the harness in tests). Binding is a queue call
 //! (`UpdateTileMappings`) made on the caller's thread, which is never the
-//! submit thread: resources and views bind when they are made (2.5, 2.6).
+//! submit thread: resources bind through the bind worker
+//! (`memory::bind_soon`, many ranges in one call per heap), views and
+//! translation through `memory::make_resident` when they need it now.
 //!
 //! Barriers: every card-side copy has one before it (all earlier work →
 //! copy) and one after (copy → all later work), as D3D12's enhanced buffer
@@ -80,6 +82,9 @@ unsafe impl Send for Card {}
 unsafe impl Sync for Card {}
 
 static CARD: std::sync::OnceLock<Card> = std::sync::OnceLock::new();
+
+/// Tile-mapping calls made so far (one per card heap per batch of binds).
+pub static BIND_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// The card side, once [`init`] made it.
 pub fn card() -> Option<&'static Card> {
@@ -265,79 +270,120 @@ impl Card {
     /// heap. Their contents go up at the next harvest. False if the range is
     /// not in one region, or the room is used up.
     pub fn bind(&self, at: u64, len: u64) -> bool {
+        self.bind_many(&[(at, len)]) == 1
+    }
+
+    /// [`bind`](Self::bind) for many ranges at once, in **one** tile-mapping
+    /// call per card heap the runs land in (session 2.1: each call costs
+    /// ~0.5 ms on the calling thread, and a burst of calls holds up the next
+    /// list). How many of the ranges are bound now (in the order given: a
+    /// range past the room, and those after it, are not).
+    pub fn bind_many(&self, ranges: &[(u64, u64)]) -> usize {
         let spine = super::spine();
-        let Some((_, r)) = spine.dir.lookup(at) else { return false };
-        let r = *r;
-        let end = at.saturating_add(len).min(r.end());
-        let (m0, m1) = (r.mirror_of(at / TILE * TILE) / TILE, r.mirror_of(end.div_ceil(TILE) * TILE) / TILE);
         // The unbound runs are found and marked bound under the heaps' lock:
         // two threads binding overlapping ranges must not both bind a tile
         // (that would be a rebind).
         let mut h = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
-        let runs = spine.dir.unbound_runs(m0, m1);
-        if runs.is_empty() {
-            return true;
-        }
-        let need: u64 = runs.iter().map(|r| r.1 * TILE).sum();
-        if h.bound_bytes + need > self.room {
-            tracing::warn!(need, bound = h.bound_bytes, room = self.room, "mirror: room used up, range not bound");
-            return false;
-        }
-        for (first, count) in runs {
-            let fits = h.list.last().is_some_and(|(_, tiles)| h.next + count <= *tiles);
-            if !fits {
-                let tiles = count.max(HEAP_TILES);
-                let mut heap: Option<ID3D12Heap> = None;
-                // SAFETY: valid description; out pointer.
-                let made = unsafe {
-                    self.device.CreateHeap(
-                        &D3D12_HEAP_DESC {
-                            SizeInBytes: tiles * TILE,
-                            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                            Alignment: TILE,
-                            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-                        },
-                        &mut heap,
-                    )
-                };
-                let Some(heap) = made.ok().and(heap) else {
-                    tracing::warn!(tiles, "mirror: card heap not made");
-                    return false;
-                };
-                h.list.push((heap, tiles));
-                h.next = 0;
+        // Per heap: (mirror tile, count, heap tile) of each run.
+        let mut calls: Vec<(ID3D12Heap, Vec<(u64, u64, u64)>)> = Vec::new();
+        let mut done = Vec::new();
+        let mut claimed = std::collections::HashSet::new();
+        let mut bound = 0;
+        'ranges: for &(at, len) in ranges {
+            let Some((_, r)) = spine.dir.lookup(at) else { break };
+            let r = *r;
+            let end = at.saturating_add(len).min(r.end());
+            let (m0, m1) = (r.mirror_of(at / TILE * TILE) / TILE, r.mirror_of(end.div_ceil(TILE) * TILE) / TILE);
+            // Tiles met already in this batch (overlapping ranges) are not
+            // bound twice: the marks come after the calls.
+            let mut runs: Vec<(u64, u64)> = Vec::new();
+            for (f, n) in spine.dir.unbound_runs(m0, m1) {
+                for t in f..f + n {
+                    if !claimed.insert(t) {
+                        continue;
+                    }
+                    match runs.last_mut() {
+                        Some((g, k)) if *g + *k == t => *k += 1,
+                        _ => runs.push((t, 1)),
+                    }
+                }
             }
-            let (heap, _) = h.list.last().expect("a heap is there").clone();
-            let start = h.next;
-            h.next += count;
-            h.bound_bytes += count * TILE;
-            let coord = D3D12_TILED_RESOURCE_COORDINATE { X: first as u32, Y: 0, Z: 0, Subresource: 0 };
-            let size = D3D12_TILE_REGION_SIZE { NumTiles: count as u32, ..Default::default() };
-            let flags = D3D12_TILE_RANGE_FLAG_NONE;
-            let (start32, count32) = (start as u32, count as u32);
-            // SAFETY: one region and one range, living through the call.
+            let need: u64 = runs.iter().map(|r| r.1 * TILE).sum();
+            if h.bound_bytes + need > self.room {
+                tracing::warn!(need, bound = h.bound_bytes, room = self.room, "mirror: room used up, range not bound");
+                break 'ranges;
+            }
+            for (first, count) in runs {
+                let fits = h.list.last().is_some_and(|(_, tiles)| h.next + count <= *tiles);
+                if !fits {
+                    let tiles = count.max(HEAP_TILES);
+                    let mut heap: Option<ID3D12Heap> = None;
+                    // SAFETY: valid description; out pointer.
+                    let made = unsafe {
+                        self.device.CreateHeap(
+                            &D3D12_HEAP_DESC {
+                                SizeInBytes: tiles * TILE,
+                                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                                Alignment: TILE,
+                                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                            },
+                            &mut heap,
+                        )
+                    };
+                    let Some(heap) = made.ok().and(heap) else {
+                        tracing::warn!(tiles, "mirror: card heap not made");
+                        break 'ranges;
+                    };
+                    h.list.push((heap, tiles));
+                    h.next = 0;
+                }
+                let (heap, _) = h.list.last().expect("a heap is there").clone();
+                let start = h.next;
+                h.next += count;
+                h.bound_bytes += count * TILE;
+                match calls.last_mut() {
+                    Some((last, rs)) if *last == heap => rs.push((first, count, start)),
+                    _ => calls.push((heap, vec![(first, count, start)])),
+                }
+            }
+            done.push((at / TILE * TILE, end.div_ceil(TILE) * TILE));
+            bound += 1;
+        }
+        for (heap, runs) in &calls {
+            let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
+                runs.iter().map(|&(f, _, _)| D3D12_TILED_RESOURCE_COORDINATE { X: f as u32, Y: 0, Z: 0, Subresource: 0 }).collect();
+            let sizes: Vec<D3D12_TILE_REGION_SIZE> =
+                runs.iter().map(|&(_, n, _)| D3D12_TILE_REGION_SIZE { NumTiles: n as u32, ..Default::default() }).collect();
+            let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
+            let starts: Vec<u32> = runs.iter().map(|&(_, _, s)| s as u32).collect();
+            let counts: Vec<u32> = runs.iter().map(|&(_, n, _)| n as u32).collect();
+            // SAFETY: as many regions as ranges, living through the call.
             unsafe {
                 self.queue.UpdateTileMappings(
                     &self.mirror,
-                    1,
-                    Some(&coord),
-                    Some(&size),
-                    &heap,
-                    1,
-                    Some(&flags),
-                    Some(&start32),
-                    Some(&count32),
+                    runs.len() as u32,
+                    Some(coords.as_ptr()),
+                    Some(sizes.as_ptr()),
+                    heap,
+                    runs.len() as u32,
+                    Some(flags.as_ptr()),
+                    Some(starts.as_ptr()),
+                    Some(counts.as_ptr()),
                     D3D12_TILE_MAPPING_FLAG_NONE,
                 );
             }
-            spine.dir.bind_mark(first, count);
+            for &(f, n, _) in runs {
+                spine.dir.bind_mark(f, n);
+            }
         }
+        BIND_CALLS.fetch_add(calls.len() as u64, Ordering::Relaxed);
         drop(h);
         // What the title holds there goes up at the next harvest.
-        let (a, b) = (at / TILE * TILE, end.div_ceil(TILE) * TILE);
-        spine.force(a, b - a);
-        spine.physical().all_dirty(a as usize, (b - a) as usize);
-        true
+        for (a, b) in done {
+            spine.force(a, b - a);
+            spine.physical().all_dirty(a as usize, (b - a) as usize);
+        }
+        bound
     }
 
     fn slot(&self, epoch: u64) -> R<usize> {

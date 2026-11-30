@@ -74,6 +74,9 @@ pub(crate) struct Directory {
     regions: Box<[AtomicPtr<Region>]>,
     /// One bit per mirror tile: bound to card memory.
     bound: Box<[AtomicU64]>,
+    /// One bit per mirror tile: tracked (its dirtiness is wanted by a
+    /// subscriber, the texture uploads, though no card memory holds it).
+    tracked: Box<[AtomicU64]>,
     /// The mirror's size in bytes.
     capacity: u64,
     pub change: Mutex<Changes>,
@@ -113,6 +116,7 @@ impl Directory {
             map: (0..PIECES).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
             regions: (0..MAX_REGIONS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
             bound: (0..tiles.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            tracked: (0..tiles.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             capacity,
             change: Mutex::new(Changes::default()),
         }
@@ -309,6 +313,29 @@ impl Directory {
         for t in first..first + count {
             if let Some(w) = self.bound.get((t / 64) as usize) {
                 w.fetch_or(1 << (t % 64), Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Whether mirror tile `mirror_tile` is tracked ([`Directory::set_tracked`]).
+    pub fn is_tracked(&self, mirror_tile: u64) -> bool {
+        self.tracked.get((mirror_tile / 64) as usize).is_some_and(|w| w.load(Ordering::Acquire) & 1 << (mirror_tile % 64) != 0)
+    }
+
+    /// Whether the harvest looks at mirror tile `mirror_tile`: bound or tracked.
+    pub fn is_watched(&self, mirror_tile: u64) -> bool {
+        self.is_bound(mirror_tile) || self.is_tracked(mirror_tile)
+    }
+
+    /// Marks mirror tile `mirror_tile` tracked or not (the spine counts who
+    /// asks, `Spine::track`).
+    pub fn set_tracked(&self, mirror_tile: u64, on: bool) {
+        if let Some(w) = self.tracked.get((mirror_tile / 64) as usize) {
+            let bit = 1 << (mirror_tile % 64);
+            if on {
+                w.fetch_or(bit, Ordering::AcqRel);
+            } else {
+                w.fetch_and(!bit, Ordering::AcqRel);
             }
         }
     }

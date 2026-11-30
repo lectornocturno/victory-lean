@@ -164,7 +164,7 @@ pub extern "system" fn create(
 fn subscribe_once() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        crate::memory::subscribe(&crate::texture::UploadTrigger);
+        crate::texture::subscribe();
         crate::memory::subscribe(&crate::descriptor::DiffWorker);
     });
 }

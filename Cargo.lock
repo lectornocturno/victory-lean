@@ -770,6 +770,7 @@ dependencies = [
 name = "victory-proof"
 version = "0.1.0"
 dependencies = [
+ "victory-formats",
  "victory-gpu2",
  "victory-shader",
  "windows",

@@ -155,8 +155,8 @@ mod tests {
     fn every_slot_is_filled_in_its_layout() {
         // (table, family, layout, whether its session wrote it yet)
         let tables: [(&[*const ()], usize, u8, bool); 10] = [
-            (&resource::HEAP.0, K_HEAP, OLD, false),
-            (&resource::RESOURCE.0, K_RESOURCE, OLD, false),
+            (&resource::HEAP.0, K_HEAP, OLD, true),
+            (&resource::RESOURCE.0, K_RESOURCE, OLD, true),
             (&line::FENCE.0, K_FENCE, OLD, true),
             (&line::QUEUE.0, K_QUEUE, OLD, true),
             (&line::NEWER_QUEUE.0, K_QUEUE, L_NEWER_QUEUE, true),

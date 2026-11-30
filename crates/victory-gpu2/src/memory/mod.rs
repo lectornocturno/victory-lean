@@ -64,7 +64,7 @@ use std::sync::{Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGu
 #[cfg(windows)]
 pub mod card;
 mod directory;
-mod harvest;
+pub(crate) mod harvest;
 mod physical;
 #[cfg(windows)]
 pub mod readback;
@@ -148,6 +148,11 @@ pub struct Harvest {
 /// work for the runs it cares about to `into`.
 pub trait DirtySubscriber: Send + Sync {
     fn dirty(&self, epoch: HarvestEpoch, runs: &[PageRun], into: &mut CardWork);
+    /// Batches up to harvest `epoch` have landed (the card work a
+    /// subscriber added to them is done): its staging can come back.
+    fn landed(&self, epoch: HarvestEpoch) {
+        let _ = epoch;
+    }
 }
 
 static SUBSCRIBERS: std::sync::Mutex<Vec<&'static dyn DirtySubscriber>> = std::sync::Mutex::new(Vec::new());
@@ -432,7 +437,10 @@ pub fn landed(epoch: HarvestEpoch) {
     if let Some(c) = card::card() {
         c.landed(epoch.0);
     }
-    let _ = epoch;
+    let subscribers: Vec<&'static dyn DirtySubscriber> = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for sub in subscribers {
+        sub.landed(epoch);
+    }
 }
 
 // ---- What others ask ----
@@ -472,6 +480,77 @@ pub fn make_resident(address: u64, len: u64) -> bool {
         let _ = (address, len);
         false
     }
+}
+
+/// Binds the mirror tiles of `[address, address + len)` soon, on the bind
+/// worker, batched with every other range asked for meanwhile into one
+/// tile-mapping call per card heap ([`card::Card::bind_many`]). Resources
+/// ask at creation (2.5): binding where they are made, never per draw, and
+/// not on the title's thread. A caller that needs the range located now
+/// (translation) calls [`make_resident`], which binds at once.
+pub fn bind_soon(address: u64, len: u64) {
+    #[cfg(windows)]
+    {
+        if card::card().is_none() || len == 0 {
+            return;
+        }
+        static WORK: (Mutex<(Vec<(u64, u64)>, bool)>, Condvar) = (Mutex::new((Vec::new(), false)), Condvar::new());
+        let mut w = WORK.0.lock().unwrap_or_else(|e| e.into_inner());
+        w.0.push((address, len));
+        if !w.1 {
+            w.1 = true;
+            let spawned = std::thread::Builder::new().name("victory-bind".into()).spawn(|| {
+                loop {
+                    {
+                        let mut w = WORK.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while w.0.is_empty() {
+                            w = WORK.1.wait(w).unwrap_or_else(|e| e.into_inner());
+                        }
+                    }
+                    // A short pause gathers the ranges of a burst of creations
+                    // into one call.
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    let batch = std::mem::take(&mut WORK.0.lock().unwrap_or_else(|e| e.into_inner()).0);
+                    if let Some(c) = card::card() {
+                        // A range refused (not title memory, or no room) must
+                        // not keep the rest from being bound.
+                        let mut rest = &batch[..];
+                        while !rest.is_empty() {
+                            let n = c.bind_many(rest);
+                            rest = &rest[(n + 1).min(rest.len())..];
+                        }
+                    }
+                }
+            });
+            if spawned.is_err() {
+                w.1 = false;
+                tracing::warn!("mirror: bind worker not started");
+            }
+        }
+        WORK.1.notify_one();
+    }
+    #[cfg(not(windows))]
+    let _ = (address, len);
+}
+
+/// Tracks the title memory of `[address, address + len)` (a texture's): the
+/// harvest hands its dirty runs to the subscribers without mirroring it
+/// (`harvest::Spine::track`). Counted; undone by [`untrack`]. False if no
+/// part of it is title memory the directory knows.
+pub fn track(address: u64, len: u64) -> bool {
+    spine().track(address, len)
+}
+
+/// Undoes one [`track`] of the same range.
+pub fn untrack(address: u64, len: u64) {
+    spine().untrack(address, len);
+}
+
+/// Forces the tiles of `[address, address + len)` dirty at the next harvest
+/// (a subscriber that could not take what a harvest handed it: it comes
+/// again).
+pub fn force(address: u64, len: u64) {
+    force_clipped(address as usize, len as usize);
 }
 
 /// The card writes `[address, address + len)` in a list being translated
@@ -522,7 +601,7 @@ pub fn free_upload(address: u64, bytes: u64) {
 
 /// Reads title memory (what is not there reads as zeros).
 #[cfg(windows)]
-fn read_title(at: u64, dst: &mut [u8]) {
+pub(crate) fn read_title(at: u64, dst: &mut [u8]) {
     let _ = spine();
     safe::read(at as usize, dst);
 }

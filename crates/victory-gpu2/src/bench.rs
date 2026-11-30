@@ -12,9 +12,9 @@
 //! | [`take_presents`] | get every presented frame read back: `(frame, width, height, format, row pitch, bytes)` | 2.8 (first frame) |
 //! | [`view_faults`] | count (table entries a shader used that held no view, constant views refused for alignment) | 2.6 |
 //! | [`wait_for_every_pipeline`] | wait until pipelines being made are made | 2.7 |
-//! | [`preload_texture`] | put a captured texture's subresource straight onto the card copy | 2.5 |
-//! | [`read_texture`] | read a texture's subresource back: (row pitch, width, height, bytes) | 2.5 |
-//! | [`card_texture_stats`] | the card copy of a texture: (format, width, height, bytes, generation) | 2.5 |
+//! | [`preload_texture`] | put a captured texture's subresource straight onto the card copy | 2.5 (done) |
+//! | [`read_texture`] | read a texture's subresource back: (row pitch, width, height, bytes) | 2.5 (done) |
+//! | [`card_texture_stats`] | the card copy of a texture: (format, width, height, bytes, generation) | 2.5 (done) |
 //! | [`waitlog_note`] | put a line of its own in the wait log (the debug log on the new core) | 2.3 (done) |
 //!
 //! Plus, outward already: `resource::use_allocator` (the player's own
@@ -69,8 +69,8 @@ pub fn view_faults() -> (u64, u64) {
 /// Waits until every pipeline being made is made. shortcut: none are (2.7).
 pub fn wait_for_every_pipeline() {}
 
-/// Puts a captured texture subresource onto the card copy of `resource`.
-/// shortcut: no textures yet (2.5).
+/// Puts a captured texture subresource onto the card copy of `resource`
+/// (rows of `row_bytes`, `rows` per depth slice, `depth` slices).
 #[allow(clippy::too_many_arguments)]
 pub fn preload_texture(
     resource: usize,
@@ -82,22 +82,41 @@ pub fn preload_texture(
     depth: u32,
     data: &[u8],
 ) -> Result<(), String> {
-    let _ = (resource, level, slice, plane, row_bytes, rows, depth, data);
-    Err("new core: textures not written yet (session 2.5)".into())
+    #[cfg(windows)]
+    {
+        crate::texture::preload_texture(resource, level, slice, plane, row_bytes, rows, depth, data)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (resource, level, slice, plane, row_bytes, rows, depth, data);
+        Err("new core: textures need the host GPU".into())
+    }
 }
 
 /// Reads a texture subresource back: (row pitch, width, height, bytes).
-/// shortcut: no textures yet (2.5).
 pub fn read_texture(resource: usize, level: u32, slice: u32, plane: u32) -> Result<(usize, u32, u32, Vec<u8>), String> {
-    let _ = (resource, level, slice, plane);
-    Err("new core: textures not written yet (session 2.5)".into())
+    #[cfg(windows)]
+    {
+        crate::texture::read_texture(resource, level, slice, plane)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (resource, level, slice, plane);
+        Err("new core: textures need the host GPU".into())
+    }
 }
 
 /// The card copy of a texture: (format, width, height, bytes, generation).
-/// shortcut: no textures yet (2.5).
 pub fn card_texture_stats(resource: usize) -> Option<(u32, u32, u32, u64, u64)> {
-    let _ = resource;
-    None
+    #[cfg(windows)]
+    {
+        crate::texture::card_texture_stats(resource)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = resource;
+        None
+    }
 }
 
 /// A line of the caller's in the wait log. The new core keeps no wait log
