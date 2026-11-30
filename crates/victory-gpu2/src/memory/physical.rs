@@ -67,6 +67,8 @@ pub(crate) struct Physical {
     sealed: HashMap<Page, usize>,
     /// Sealed pages that lost their address without a fetch (must stay 0).
     pub sealed_lost: u64,
+    /// Addresses to open again ([`Self::open_lost`]).
+    reopen: Vec<usize>,
     /// Write faults taken, pages guarded, pages too widely shown.
     pub faults: u64,
     pub guards: u64,
@@ -93,9 +95,9 @@ impl Physical {
     /// guarded at every address (the new one is writable), so it is dirty.
     pub fn view(&mut self, at: usize, len: usize, section: usize, offset: u64) {
         let (at, len) = (at / TILE as usize * TILE as usize, len.div_ceil(TILE as usize) * TILE as usize);
-        // (A sealed page whose card address is shown anew here was fetched
-        // by `title_memory_view` first; what is left to open is gone with it.)
-        let _ = self.drop_views(at, len);
+        // (A sealed page whose card address is mapped over here without an
+        // unmapping: its other addresses wait in `reopen`.)
+        self.drop_views(at, len);
         self.views.insert(at, (len, section, offset));
         for k in (0..len).step_by(TILE as usize) {
             let page = (section, offset + k as u64);
@@ -114,18 +116,28 @@ impl Physical {
     /// The runtime unmaps `[at, at + len)`: those addresses show nothing now
     /// (their protection goes with the mapping). The page's other addresses
     /// keep theirs.
-    /// Returns addresses to open again: those still showing a sealed page
-    /// whose card tile's address went here without a fetch (counted
-    /// `sealed_lost`; their bytes are what title memory holds).
-    #[must_use]
-    pub fn unmapping(&mut self, at: usize, len: usize) -> Vec<usize> {
-        self.drop_views(at / TILE as usize * TILE as usize, len.div_ceil(TILE as usize) * TILE as usize)
+    /// Addresses still showing a sealed page whose card tile's address went
+    /// here without a fetch (counted `sealed_lost`) wait for
+    /// [`Self::open_lost`].
+    pub fn unmapping(&mut self, at: usize, len: usize) {
+        self.drop_views(at / TILE as usize * TILE as usize, len.div_ceil(TILE as usize) * TILE as usize);
+    }
+
+    /// Opens the addresses [`Self::unmapping`] or [`Self::view`] left
+    /// no-access with nothing to fetch them from (call under the same
+    /// lock); whether any.
+    pub fn open_lost(&mut self, os: &mut impl Protect) -> bool {
+        let any = !self.reopen.is_empty();
+        for a in std::mem::take(&mut self.reopen) {
+            os.protect(a, TILE as usize, false);
+        }
+        any
     }
 
     /// Removes the views over `[at, at + len)`, keeping the parts outside.
-    /// Returns the addresses still showing a sealed page that lost its card
-    /// address here (to be opened by the caller).
-    fn drop_views(&mut self, at: usize, len: usize) -> Vec<usize> {
+    /// Addresses still showing a sealed page that lost its card address
+    /// here wait in `reopen` ([`Self::open_lost`]).
+    fn drop_views(&mut self, at: usize, len: usize) {
         let mut lost_pages: Vec<Page> = Vec::new();
         let end = at + len;
         let first = self.views.range(..=at).next_back().filter(|(b, v)| **b + v.0 > at).map(|(b, _)| *b);
@@ -162,7 +174,8 @@ impl Physical {
                 self.views.insert(end, (base + vlen - end, section, offset + (end - base) as u64));
             }
         }
-        lost_pages.iter().flat_map(|p| self.aliases(*p).to_vec()).collect()
+        let lost: Vec<usize> = lost_pages.iter().flat_map(|p| self.aliases(*p).to_vec()).collect();
+        self.reopen.extend(lost);
     }
 
     /// A section is gone: nothing of it is shown any more.
@@ -170,7 +183,7 @@ impl Physical {
         let views: Vec<(usize, usize)> =
             self.views.iter().filter(|(_, v)| v.1 == section).map(|(&b, v)| (b, v.0)).collect();
         for (b, l) in views {
-            let _ = self.drop_views(b, l);
+            self.drop_views(b, l);
         }
     }
 
@@ -461,7 +474,7 @@ mod tests {
         p.view(0x100_0000, T, 1, 0);
         p.take_dirty(&mut os, |_| true);
         // The title maps another page at the same address.
-        let _ = p.unmapping(0x100_0000, T);
+        p.unmapping(0x100_0000, T);
         p.view(0x100_0000, T, 2, 0);
         let d = p.take_dirty(&mut os, |_| true);
         assert_eq!(d, vec![((2, 0), vec![0x100_0000])]);
@@ -505,7 +518,7 @@ mod tests {
         let (mut p, mut os) = (Physical::default(), Fake::default());
         p.view(0x100_0000, 4 * T, 3, 0);
         p.take_dirty(&mut os, |_| true);
-        let _ = p.unmapping(0x100_0000 + T, T);
+        p.unmapping(0x100_0000 + T, T);
         assert_eq!(p.page_at(0x100_0000 + 2 * T), Some((3, 2 * T as u64)));
         assert_eq!(p.page_at(0x100_0000 + T), None);
         assert_eq!(p.page_at(0x100_0000), Some((3, 0)));
@@ -556,7 +569,8 @@ mod tests {
         // Sealed again, then unmapped without a fetch: counted as lost.
         p.take_dirty(&mut os, |_| true);
         assert_eq!(p.seal((1, 0), 0x100_0000, &mut os, all), Ok(1));
-        assert!(p.unmapping(0x100_0000, T).is_empty(), "no other address to open");
+        p.unmapping(0x100_0000, T);
+        assert!(!p.open_lost(&mut os), "no other address to open");
         assert_eq!((p.sealed_lost, p.sealed_count()), (1, 0));
     }
 

@@ -291,15 +291,17 @@ impl Spine {
     }
 
     /// [`fetch_apply`](Self::fetch_apply), leaving title memory in `keep`
-    /// (title addresses: what a DMA that does not fault wrote while the tile
-    /// was sealed) as it is; it goes up as a title store (the tile is
-    /// forced, diffed against "last sent").
+    /// (byte offsets `[from, to)` in the tile's page: what a DMA that does not
+    /// fault wrote while the tile was sealed, through whichever address) as
+    /// it is. "Last sent" takes the card's bytes there too (what the mirror
+    /// holds), so the forced diff that follows sends exactly the bytes where
+    /// the DMA's differ from the card's.
     pub(crate) fn fetch_keeping(
         &self,
         tile: u64,
         bytes: &[u8],
         v: u64,
-        keep: Option<(u64, u64)>,
+        keep: Option<(usize, usize)>,
         os: &mut impl Os,
         mut store: impl FnMut(u64, &[u8]),
     ) -> Fetched {
@@ -327,15 +329,19 @@ impl Spine {
                 later[f..f + old.len()].fill(true);
             }
         }
-        // (Kept bytes are the title's: neither stored nor taken into "last
-        // sent", so the forced diff below sends them.)
-        if let Some((a, n)) = keep {
-            let (f, t) = (a.max(tile), a.saturating_add(n).min(tile + TILE));
-            if f < t {
-                later[(f - tile) as usize..(t - tile) as usize].fill(true);
+        let sent = ct.sent.get_or_insert_with(|| vec![0; TILE as usize].into_boxed_slice());
+        // Kept bytes are the title's: not stored. "Last sent" takes the
+        // card's bytes there (the mirror's), unless a later harvest sent
+        // them, so the forced diff below sends the DMA's where they differ.
+        if let Some((f, t)) = keep {
+            let (f, t) = (f.min(TILE as usize), t.min(TILE as usize));
+            for i in f..t {
+                if !later[i] {
+                    sent[i] = bytes[i];
+                    later[i] = true;
+                }
             }
         }
-        let sent = ct.sent.get_or_insert_with(|| vec![0; TILE as usize].into_boxed_slice());
         let mut out = Fetched { done: true, stored: 0 };
         let mut i = 0;
         while i < TILE as usize {
@@ -361,6 +367,7 @@ impl Spine {
         drop(p);
         drop(c);
         if keep.is_some() {
+            instr::add(instr::N::SealedOverwritten, 1);
             self.force(tile, TILE, Src::Written);
         }
         out
@@ -530,13 +537,16 @@ mod tests {
         let (s, mut os, ring, mut mem, mut card) = sealed_card_tile(Mode { scatter: true, compare: false });
         assert!(s.label(&[(T, TILE)], &mut os, &|_| false).is_empty());
         card.mirror[0..4].copy_from_slice(&[5; 4]);
-        // A DMA writes 100..104 behind the protection (no fault), then the hook fetches keeping them.
+        // The card also wrote 104..108 (9s); a DMA then writes 100..104 (7s) and
+        // 104..108 back to zeros, the value "last sent" held there before:
+        // behind the protection (no fault). The hook fetches keeping 100..108.
+        card.mirror[104..108].copy_from_slice(&[9; 4]);
         os.mem.entry(T).or_insert_with(|| vec![0; TILE as usize])[100..104].copy_from_slice(&[7; 4]);
         let m = s.sealed_at(T).unwrap() as usize;
         let bytes = card.mirror[m..m + TILE as usize].to_vec();
         let mut stores: Vec<(u64, Vec<u8>)> = Vec::new();
-        let f = s.fetch_keeping(T, &bytes, 1, Some((T + 100, 4)), &mut os, |a, b| stores.push((a, b.to_vec())));
-        assert!(f.done && f.stored == TILE - 4);
+        let f = s.fetch_keeping(T, &bytes, 1, Some((100, 108)), &mut os, |a, b| stores.push((a, b.to_vec())));
+        assert!(f.done && f.stored == TILE - 8);
         for (a, b) in stores {
             os.write(a, &b);
         }
@@ -545,6 +555,7 @@ mod tests {
         let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
         card.apply(&mem, &p);
         assert_eq!(card.mirror[100..104], [7; 4], "and they go up");
+        assert_eq!(card.mirror[104..108], [0; 4], "a DMA byte equal to the old last sent goes up too (the card's 9s are gone)");
         assert_eq!(card.mirror[0..4], [5; 4]);
     }
 }

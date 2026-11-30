@@ -429,7 +429,7 @@ pub(crate) fn fetch(tile: u64, why: FetchWhy) -> bool {
 
 /// [`fetch`], leaving title memory in `keep` as it is (a DMA's bytes).
 #[cfg(windows)]
-fn fetch_keeping(tile: u64, why: FetchWhy, keep: Option<(u64, u64)>) -> bool {
+fn fetch_keeping(tile: u64, why: FetchWhy, keep: Option<(usize, usize)>) -> bool {
     use instr::{N, add};
     // One at a time: a second thread that touched the same tile finds it
     // fetched when it gets here.
@@ -2338,15 +2338,13 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     // forget_sent: the addresses show nothing from now on; a later view there
     // is other memory ("last sent" taken again when it goes up whole).
     s.forget_sent(at as u64, len as u64, Src::Unmapping);
-    #[cfg(windows)]
     {
-        let reopen = s.physical().unmapping(at, len);
-        for a in reopen {
-            physical::Protect::protect(&mut protect(), a, TILE as usize, false);
-        }
+        let mut p = s.physical();
+        p.unmapping(at, len);
+        // (Opened under the same lock: no fault finds it half done.)
+        #[cfg(windows)]
+        p.open_lost(&mut protect());
     }
-    #[cfg(not(windows))]
-    let _ = s.physical().unmapping(at, len);
 }
 
 /// A view is about to be split (the unmapping and the new views follow).
@@ -2392,7 +2390,10 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             }
         }
     }
-    s.physical().view(at, len, section, offset);
+    let mut p = s.physical();
+    p.view(at, len, section, offset);
+    #[cfg(windows)]
+    p.open_lost(&mut protect());
 }
 
 /// Title memory was written by a path write watching and the guards do not
@@ -2400,20 +2401,24 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     let _ = pages;
     // Written already (a DMA that does not fault): a sealed tile is
-    // fetched with the written bytes kept, which then go up as a title
-    // store (2.8d review: neither the DMA's bytes nor the card's are lost).
+    // fetched with the written bytes kept (offsets in its page, whichever
+    // address the DMA went through), which then go up as a title store
+    // (2.8d reviews: neither the DMA's bytes nor the card's are lost).
     #[cfg(windows)]
     {
         let s = spine();
-        let tiles = s.sealed_in(at as u64, len as u64);
-        if !tiles.is_empty() && s.held_by_this_thread() {
-            instr::add(instr::N::SealedOurs, tiles.len() as u64);
-        } else {
-            for t in tiles {
-                if fetch_keeping(t, FetchWhy::Kernel, Some((at as u64, len as u64))) {
-                    instr::add(instr::N::SealedOverwritten, 1);
+        let (a0, a1) = (at as u64, at as u64 + len as u64);
+        let mut b = a0 / TILE * TILE;
+        while b < a1 {
+            let keep = ((a0.max(b) - b) as usize, (a1.min(b + TILE) - b) as usize);
+            for t in s.sealed_in(b, TILE) {
+                if s.held_by_this_thread() || !fetch_keeping(t, FetchWhy::Kernel, Some(keep)) {
+                    // The tile stays sealed: the next fetch stores the card's
+                    // bytes over the DMA's (counted).
+                    instr::add(instr::N::SealedDmaLost, 1);
                 }
             }
+            b += TILE;
         }
     }
     #[cfg(windows)]

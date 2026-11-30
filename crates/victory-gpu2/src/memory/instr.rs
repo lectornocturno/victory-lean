@@ -349,8 +349,11 @@ pub(crate) enum N {
     /// Tiles a harvest put back because their page is sealed for another
     /// tile (fetched by the worker before the next harvest).
     SealedPutBack,
+    /// DMA writes into a sealed tile whose fetch failed or could not be
+    /// asked (the card's bytes will be stored over them at the next fetch).
+    SealedDmaLost,
 }
-const COUNT: usize = N::SealedPutBack as usize + 1;
+const COUNT: usize = N::SealedDmaLost as usize + 1;
 
 const NAMES: [&str; COUNT] = [
     "asks",
@@ -446,6 +449,7 @@ const NAMES: [&str; COUNT] = [
     "sealed_aliased",
     "sealed_overwritten",
     "sealed_put_back",
+    "sealed_dma_lost",
 ];
 
 /// Adds what a harvest's readback ranges cover to the line's counters.
