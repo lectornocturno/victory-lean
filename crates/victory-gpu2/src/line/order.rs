@@ -496,7 +496,16 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
                 match s.step(q) {
                     Step::Blocked { value } => polling |= value,
                     Step::Unfolded => went = true,
-                    Step::Dropped => {
+                    Step::Dropped { after } => {
+                        if after == u64::MAX {
+                            // Its signal is in the batch being taken: this
+                            // queue goes with that batch's host value.
+                            if !queues.contains(&q) {
+                                queues.push(q);
+                            }
+                        } else {
+                            s.queues[q].last_card = s.queues[q].last_card.max(after);
+                        }
                         s.sent += 1;
                         went = true;
                     }
@@ -718,7 +727,22 @@ impl State {
             What::Piece { host, landing, keep } => Step::Piece { host, landing, keep, harvest: e.harvest },
             What::Signal(l) => Step::Signal(l),
             What::Present(job) => Step::Present(job),
-            What::Wait => Step::Dropped,
+            What::Wait => {
+                // A wait met by order only (the fence's signal is sent, not
+                // landed) ties the queue to that signal: what this queue
+                // lands later (a signal of its own) must not land before it.
+                let mut after = 0u64;
+                for g in &e.gates {
+                    if let Gate::Fence { fence, value } = *g {
+                        if super::fence::completed(fence.0 as *const _) < value {
+                            if let Some(p) = self.pending_fences.get(&fence.0).filter(|p| p.value >= value) {
+                                after = after.max(p.card);
+                            }
+                        }
+                    }
+                }
+                Step::Dropped { after }
+            }
             What::Submit(_) => unreachable!("unfolded above"),
         }
     }
@@ -727,7 +751,9 @@ impl State {
 enum Step {
     Blocked { value: bool },
     Unfolded,
-    Dropped,
+    /// A fence wait went; `after`: the host value its queue's later landings
+    /// must not come before (`u64::MAX`: a signal in the batch being taken).
+    Dropped { after: u64 },
     Piece {
         host: Option<Arc<super::HostList>>,
         landing: Vec<Landing>,
