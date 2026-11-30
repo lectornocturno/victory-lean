@@ -490,6 +490,19 @@ mod take_tests {
         let l = stall_line(&idle);
         assert!(l.contains("stage 0 (between harvests)") && l.contains("waiting on the idle condvar (no harvest asked) for 3009 ms"), "{l}");
         assert!(l.contains("THE WORKER IS IDLE WITH A HARVEST ASKED: A BUG"), "{l}");
+        // A pre-round that stands with a harvest asked is named a pre-round,
+        // never an idle worker: with nothing marked (the idle marker covers
+        // the condvar waits only), and even if the marker read idle.
+        let pre = view(5, held::WorkerWait { what: held::At::Nothing, at: held::At::Nothing, ms: 0 });
+        assert!(!pre.idle_bug());
+        let l = stall_line(&pre);
+        assert!(l.contains("stage 5 (pre-round) for 3010 ms, waiting on nothing we mark") && !l.contains("subscriber") && !l.contains("A BUG"), "{l}");
+        let pre = view(5, held::WorkerWait { what: held::At::Idle, at: held::At::Nothing, ms: 3009 });
+        assert!(!pre.idle_bug(), "stage 5 is a pre-round, not an idle worker");
+        assert!(!stall_line(&pre).contains("A BUG"));
+        // On a watched lock inside a pre-round: the lock is named.
+        let pre = view(5, held::WorkerWait { what: held::At::Card, at: held::At::HarvestTile, ms: 2500 });
+        assert!(stall_line(&pre).contains("stage 5 (pre-round) for 3010 ms, waiting on the card lock at harvest-tile for 2500 ms"), "{}", stall_line(&pre));
         // In a call of the host's (nothing we mark): said as such, not as idle.
         let host = view(13, held::WorkerWait { what: held::At::Nothing, at: held::At::Nothing, ms: 0 });
         assert!(!host.idle_bug());
@@ -557,16 +570,25 @@ fn worker() {
     loop {
         let upto = {
             let mut h = harvests();
-            let _idle = held::waiting(held::At::Idle);
             loop {
                 if h.asked != h.done {
                     break h.asked;
                 }
                 // Idle: an untimed wait when pre-rounds are off or nobody
-                // wants one, else a timed one until the next is due.
+                // wants one, else a timed one until the next is due. The
+                // idle marker covers the two waits **only**: held across a
+                // pre-round too (as it was), a pre-round that stood with a
+                // harvest asked was said to be an idle worker with a lost
+                // wake-up, the one thing it was not (2.8b review 2).
                 match pre.left() {
-                    None => h = HARVESTS.1.wait(h).unwrap_or_else(|e| e.into_inner()),
-                    Some(left) if !left.is_zero() => h = HARVESTS.1.wait_timeout(h, left).unwrap_or_else(|e| e.into_inner()).0,
+                    None => {
+                        let _idle = held::waiting(held::At::Idle);
+                        h = HARVESTS.1.wait(h).unwrap_or_else(|e| e.into_inner());
+                    }
+                    Some(left) if !left.is_zero() => {
+                        let _idle = held::waiting(held::At::Idle);
+                        h = HARVESTS.1.wait_timeout(h, left).unwrap_or_else(|e| e.into_inner()).0;
+                    }
                     Some(_) => {
                         let done = h.done;
                         drop(h);
@@ -1034,6 +1056,7 @@ fn stage_name(n: u64) -> String {
         2 => "2 (spine)".into(),
         3 => "3 (sync list)".into(),
         4 => "4 (readback list)".into(),
+        5 => "5 (pre-round)".into(),
         n => format!("{n} (subscriber {})", n.saturating_sub(10)),
     }
 }
@@ -1066,9 +1089,12 @@ struct StallView {
 
 impl StallView {
     /// The worker sits at its idle wait with a harvest asked: nothing will
-    /// ever do it (a lost request or wake-up).
+    /// ever do it (a lost request or wake-up). Only between harvests (stage
+    /// 0): a worker inside a pre-round (stage 5) is not idle, whatever its
+    /// marker reads (the idle marker no longer covers a pre-round; this is
+    /// the second guard against saying so).
     fn idle_bug(&self) -> bool {
-        self.wait.what == held::At::Idle
+        self.wait.what == held::At::Idle && self.stage == 0
     }
 }
 
@@ -1416,12 +1442,15 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     let _ = started;
 }
 
-/// The readback list of harvest `epoch` (the first card work it carries):
-/// one written entry per range the batches sent since the last harvest
-/// wrote (unioned, with what earlier harvests carried), copied mirror →
-/// staging ([`narrow::read_back`]). A range that finds no staging room, no
-/// entry, or whose list is not recorded is carried to the next harvest:
-/// nothing is forced for it.
+/// The readback list of harvest `epoch` (the first card work it carries),
+/// for the ranges the batches sent since the last harvest wrote (unioned,
+/// with what earlier harvests carried): one written entry a range, copied
+/// mirror → staging whole; or, with the card-side compare on, one entry for
+/// the compare set of the parts on tiles with a ready slot of the reference
+/// (compared on the card, only the changed blocks copied to staging) and
+/// whole entries for the rest ([`narrow::read_back`]). A range that finds
+/// no staging room, no entry, or whose list is not recorded is carried to
+/// the next harvest: nothing is forced for it.
 #[cfg(windows)]
 fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     let ranges = narrow::union(&narrow::take_handed());
@@ -1661,6 +1690,33 @@ pub fn readback_list() -> Vec<Readback> {
     #[cfg(not(windows))]
     {
         Vec::new()
+    }
+}
+
+/// A log line at most once a second: `now` gives the times it was asked
+/// since the last line it let through (that one included). For lines on a
+/// path that can repeat at every harvest (about 30 a frame) for as long as a
+/// condition lasts.
+pub(crate) struct Rare {
+    last_ms: std::sync::atomic::AtomicU64,
+    asked: std::sync::atomic::AtomicU64,
+}
+
+impl Rare {
+    pub(crate) const fn new() -> Rare {
+        Rare { last_ms: std::sync::atomic::AtomicU64::new(0), asked: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    pub(crate) fn now(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = self.asked.fetch_add(1, Relaxed) + 1;
+        let t = crate::line::now_ns() / 1_000_000 + 1000;
+        let last = self.last_ms.load(Relaxed);
+        if t >= last + 1000 && self.last_ms.compare_exchange(last, t, Relaxed, Relaxed).is_ok() {
+            self.asked.store(0, Relaxed);
+            return Some(n);
+        }
+        None
     }
 }
 

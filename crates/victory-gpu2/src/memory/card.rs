@@ -371,6 +371,12 @@ pub enum CopyRoute {
     /// card-written, so it is read back right after the copy (its written
     /// entry: land it with the batch, release it with the translation).
     Card(super::ReadbackIndex),
+    /// Mirror to mirror on the card as [`Card`](Self::Card), with no
+    /// readback entry of its own (no staging room, or no entry left, when
+    /// it was recorded): the destination is card-written and comes back
+    /// through the harvest's readback of the piece's written ranges, which
+    /// is carried while the staging is full. Nothing to land or release.
+    Carried,
     /// The destination is not mirrored: the source went to readback staging
     /// at list position; the landing stores it (readback list entry).
     Readback(super::ReadbackIndex),
@@ -878,9 +884,12 @@ impl Card {
         Ok(rec)
     }
 
-    /// Records the readback copies (mirror → staging) of written entries
-    /// `entries` as one host list for harvest `epoch` (2.8's narrow readback:
-    /// the first card work of the harvest). How each entry's copy went: one
+    /// Records the readback of written entries `entries` as one host list
+    /// for harvest `epoch` (2.8's narrow readback: the first card work of
+    /// the harvest): a whole copy mirror → staging for each plain entry,
+    /// and for the entry that is a compare set (at most one a harvest) the
+    /// compare's dispatches and the copy of its out buffer to staging,
+    /// ahead of the whole copies. How each entry's copy went: one
     /// with no staging room now gets none and is carried by the caller
     /// (`NoRoom`); one whose range is not one wholly bound piece of the
     /// mirror cannot be read back at all (`Lost`). `Err`: no list (the
@@ -1024,8 +1033,9 @@ impl Card {
     /// Batches up to harvest `epoch` have landed (the line, after their host
     /// fence): ring space and the lists come back, and their card time is
     /// counted: a sync list's copies `PageCopyNs` and its scatter pass
-    /// `ScatterNs`, a readback list's `ReadbackCardNs`, all three `CardNs`
-    /// (our own passes); the time the card
+    /// `ScatterNs`, a readback list's compare `CompareNs` and its copies to
+    /// staging `ReadbackCardNs`, all four `CardNs` (our own passes); the
+    /// time the card
     /// took to reach the end of each one's opening barrier (the work before
     /// it draining) `SyncDrainNs` / `ReadbackDrainNs`, in no budget.
     pub fn landed(&self, epoch: u64) {
@@ -1097,51 +1107,48 @@ impl Card {
             }
         }
         match (d, s) {
-            (Some((dm, _)), Some((sm, _))) => {
-                // The destination's readback staging first: nothing is
-                // recorded if there is none.
-                let Some(index) = super::readback::written(dst, len) else {
-                    return Err("readback list full".into());
-                };
-                // (No room: the copy is refused before anything is told to
-                // the spine. Nothing is forced and no "last sent" is dropped.)
-                if super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(len)).is_none() {
-                    super::readback::release(index);
-                    static T: Rare = Rare::new();
-                    if let Some(n) = T.now() {
-                        tracing::error!(len, times = n, "readback staging full: a card-side copy is refused");
-                    }
-                    return Err("readback staging full".into());
-                }
-                spine.card_writes(dst, len);
-                let recorded = (|| {
-                    before_copy(list, &self.mirror)?;
-                    // SAFETY: ranges inside the mirror (located).
-                    unsafe { list.CopyBufferRegion(&self.mirror, dm, &self.mirror, sm, len) };
-                    after_copy(list, &self.mirror)?;
-                    self.record_readback(list, index)
-                })();
-                if let Err(e) = recorded {
-                    // Nothing of this copy reaches the card in a usable list:
-                    // the entry goes, and the destination is not left marked
-                    // card-written with no readback ("last sent" taken again).
-                    super::readback::release(index);
-                    // forget_sent: the caller's list may hold the copy into
-                    // these tiles (the failure can come after it) with no
-                    // readback behind it, and still run. Its results would
-                    // never reach "last sent": unknowable, so the tiles go
-                    // up whole from title memory at their next harvest (a
-                    // card tile with no "last sent" does) and it is taken
-                    // again.
-                    spine.forget_sent(dst, len, super::instr::Src::CopyFailed);
-                    return Err(e);
-                }
-                Ok(CopyRoute::Card(index))
-            }
+            (Some((dm, _)), Some((sm, _))) => self.copy_on_card(list, dst, dm, sm, len),
             (None, Some((sm, _))) => {
                 // Staging of its own for as long as the translation lives (a
                 // list submitted again copies to the same place each time).
-                let at = self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(len).ok_or("readback staging full")?;
+                let room = self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(len);
+                let Some(at) = room else {
+                    // No staging room now (2.8b review 2: the copy was
+                    // dropped here, on the card and in title memory, and
+                    // with the harvests filling the staging and carrying
+                    // the rest that is an ordinary state). The destination
+                    // is bound instead, so that the copy runs on the card
+                    // and its result comes back through the harvest's
+                    // readback, which waits for room (`copy_on_card`). Its
+                    // tiles go up with this batch's harvest, ahead of the
+                    // copy, as a source bound above does.
+                    use super::instr::{N, add};
+                    if self.bind(dst, len)
+                        && let Some((dm, _)) = spine.dir.locate(dst, len)
+                        && super::inside(dm, len, self.capacity)
+                    {
+                        add(N::CopyBoundDest, 1);
+                        return self.copy_on_card(list, dst, dm, sm, len);
+                    }
+                    // The destination cannot be bound (no region there, or
+                    // the mirror's room is used up): a CPU copy at the
+                    // landing, from title memory, as when neither side is
+                    // mirrored. Exact unless the card wrote the source and
+                    // those results have not landed by then: said loudly.
+                    add(N::CopyCpuFallback, 1);
+                    add(N::CopyCpuFallbackBytes, len);
+                    static T: Rare = Rare::new();
+                    if let Some(n) = T.now() {
+                        let card_written = spine.card_written(src, len);
+                        tracing::error!(
+                            len,
+                            card_written,
+                            times = n,
+                            "readback staging full and the destination cannot be bound: a title copy from mirrored memory is made by the CPU at the landing (card results in its source that have not landed by then are missed)"
+                        );
+                    }
+                    return super::readback::copy_entry(dst, len, super::readback::From::Title(src)).map(CopyRoute::Cpu).ok_or_else(|| "readback list full".into());
+                };
                 if !super::inside(at, len, self.rb_bytes) {
                     self.refused("title copy staging", at, len);
                     return Err("a title copy outside the staging".into());
@@ -1163,6 +1170,68 @@ impl Card {
                 .map(CopyRoute::Cpu)
                 .ok_or_else(|| "readback list full".into()),
         }
+    }
+
+    /// A title copy with both sides mirrored: mirror to mirror at its place
+    /// in `list` (`dm`, `sm`: the mirror offsets). The destination is told
+    /// card-written, and read back right after the copy by an entry of its
+    /// own when there is one to be had ([`CopyRoute::Card`]).
+    ///
+    /// **No staging room, or no entry left, for that readback: the copy is
+    /// made all the same** ([`CopyRoute::Carried`]; before 2.8b's second
+    /// review it was refused, and the title's copy then happened neither on
+    /// the card nor in title memory). Its destination is one of the piece's
+    /// written ranges like any card write (the translation adds every
+    /// card-route copy's), so the next harvest's readback reads it back and
+    /// carries it for as long as the staging is full (`narrow::read_back`):
+    /// the result reaches title memory that much later, and is not lost.
+    fn copy_on_card(&self, list: &ID3D12GraphicsCommandList, dst: u64, dm: u64, sm: u64, len: u64) -> R<CopyRoute> {
+        let spine = super::spine();
+        let index = super::readback::written(dst, len).and_then(|index| {
+            let room = super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(len));
+            if room.is_none() {
+                super::readback::release(index);
+            }
+            room.map(|_| index)
+        });
+        if index.is_none() {
+            use super::instr::{N, add};
+            add(N::CopyCarried, 1);
+            add(N::CopyCarriedBytes, len);
+            static T: Rare = Rare::new();
+            if let Some(n) = T.now() {
+                tracing::warn!(len, times = n, "readback staging full (or no entry left): a card-side copy goes without a readback of its own; the harvest's readback brings its result back when there is room");
+            }
+        }
+        spine.card_writes(dst, len);
+        let recorded = (|| {
+            before_copy(list, &self.mirror)?;
+            // SAFETY: ranges inside the mirror (located).
+            unsafe { list.CopyBufferRegion(&self.mirror, dm, &self.mirror, sm, len) };
+            after_copy(list, &self.mirror)?;
+            match index {
+                Some(index) => self.record_readback(list, index),
+                None => Ok(()),
+            }
+        })();
+        if let Err(e) = recorded {
+            // Nothing of this copy reaches the card in a usable list:
+            // the entry goes, and the destination is not left marked
+            // card-written with no readback ("last sent" taken again).
+            if let Some(index) = index {
+                super::readback::release(index);
+            }
+            // forget_sent: the caller's list may hold the copy into
+            // these tiles (the failure can come after it) with no
+            // readback behind it, and still run. Its results would
+            // never reach "last sent": unknowable, so the tiles go
+            // up whole from title memory at their next harvest (a
+            // card tile with no "last sent" does) and it is taken
+            // again.
+            spine.forget_sent(dst, len, super::instr::Src::CopyFailed);
+            return Err(e);
+        }
+        Ok(index.map_or(CopyRoute::Carried, CopyRoute::Card))
     }
 
     /// Records the card-side part of a fixed or written readback entry (a
@@ -1273,26 +1342,6 @@ impl RingMemory for CardRing {
     }
 }
 
-/// A log line at most once a second: `now` gives the times it was asked
-/// since the last line it let through (that one included).
-pub(crate) struct Rare {
-    last_ms: AtomicU64,
-    asked: AtomicU64,
-}
-
-impl Rare {
-    pub(crate) const fn new() -> Rare {
-        Rare { last_ms: AtomicU64::new(0), asked: AtomicU64::new(0) }
-    }
-
-    pub(crate) fn now(&self) -> Option<u64> {
-        let n = self.asked.fetch_add(1, Ordering::Relaxed) + 1;
-        let t = crate::line::now_ns() / 1_000_000 + 1000;
-        let last = self.last_ms.load(Ordering::Relaxed);
-        if t >= last + 1000 && self.last_ms.compare_exchange(last, t, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            self.asked.store(0, Ordering::Relaxed);
-            return Some(n);
-        }
-        None
-    }
-}
+/// A log line at most once a second (`memory::Rare`; it lives there so that
+/// the platform-free parts can use it too).
+pub(crate) use super::Rare;

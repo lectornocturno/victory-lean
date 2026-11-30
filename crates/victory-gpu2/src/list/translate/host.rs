@@ -10,8 +10,10 @@
 //! by (host texture, view) ([`Targets`]): a view is made the first time a
 //! texture is drawn to with that description, never per draw. Root views a
 //! shader writes, unordered views its tables name, and copy destinations are
-//! told to the spine (`memory::card_writes`) and read back at the end of the
-//! piece (`readback::written`, `Card::record_readback`).
+//! told to the spine (`memory::card_writes`) and kept as the piece's written
+//! ranges: they are handed over when the piece is sent and read back once
+//! by the next harvest (`memory::narrow`; no readback copy is recorded
+//! here, but a card-route title copy's own: `Card::record_copy`).
 //!
 //! What is left out, counted on the translate line (target `translate`,
 //! every 10 s while lists are translated) and said once each:
@@ -121,7 +123,7 @@ fn line() {
         target: "translate",
         "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} \
          unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
-         | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} | readbacks sent alone {} | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
+         | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} | readbacks sent alone {} (harvests asked for carried ranges {}) | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
         d(C::Recordings),
         d(C::Pieces),
         d(C::Draws),
@@ -149,6 +151,7 @@ fn line() {
         d(C::FallbackHeap),
         d(C::UnknownTopology),
         crate::line::order::ALONE.load(Relaxed),
+        crate::line::order::CARRIED_ASKS.load(Relaxed),
         v[0],
         v[1],
         v[2],
@@ -673,8 +676,9 @@ impl Recorder {
     }
 
     /// The draw or dispatch just prepared is recorded: what it writes is
-    /// told to the spine and read back at the end of the piece. (A draw left
-    /// out after its writes were found tells nothing.)
+    /// told to the spine and added to the piece's written ranges, which the
+    /// next harvest after the piece is sent reads back. (A draw left out
+    /// after its writes were found tells nothing.)
     fn commit(&mut self) {
         // (The vectors keep their room: no allocation a draw.)
         let mut pending = std::mem::take(&mut self.pending);
@@ -1204,10 +1208,16 @@ impl Recorder {
         crate::descriptor::count_over_heap_copy(dst, src, len);
         match card.record_copy(&l, dst, src, len) {
             Ok(route) => {
+                use crate::memory::card::CopyRoute;
                 let index = match route {
                     // (Card: the copy told the spine and recorded its own
-                    // readback; its entry covers the destination.)
-                    crate::memory::card::CopyRoute::Card(i) => {
+                    // readback; its entry covers the destination. Carried:
+                    // the same copy with no entry of its own, for want of
+                    // staging room. Either way the destination is one of
+                    // the piece's written ranges (`copied`, `end_piece`), so
+                    // the next harvest's readback reads it back, and carries
+                    // it while the staging is full.)
+                    CopyRoute::Card(_) | CopyRoute::Carried => {
                         if self.instr {
                             crate::memory::instr::add(crate::memory::instr::N::DeclCopy, 1);
                             crate::memory::instr::add(crate::memory::instr::N::DeclCopyBytes, len);
@@ -1215,12 +1225,17 @@ impl Recorder {
                         crate::memory::writes_alive(dst, len, true);
                         self.told.push((dst, len));
                         self.copied.push((dst, len));
-                        i
+                        match route {
+                            CopyRoute::Card(i) => Some(i),
+                            _ => None,
+                        }
                     }
-                    crate::memory::card::CopyRoute::Readback(i) | crate::memory::card::CopyRoute::Cpu(i) => i,
+                    CopyRoute::Readback(i) | CopyRoute::Cpu(i) => Some(i),
                 };
-                self.piece.push(index);
-                self.entries.push(index);
+                if let Some(index) = index {
+                    self.piece.push(index);
+                    self.entries.push(index);
+                }
             }
             Err(e) => once!(%e, "translate: a title copy could not be recorded"),
         }

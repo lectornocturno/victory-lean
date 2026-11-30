@@ -926,8 +926,9 @@ impl Spine {
     /// the old value differs and goes up. The other dwords are not stored, so
     /// a title store made to them while the batch ran is kept (and goes up
     /// with the next harvest). Where a tile has no "last sent" (not said to
-    /// be card-written, or not taken yet), everything is stored. Returns the
-    /// bytes stored.
+    /// be card-written, or not taken yet), a written entry stores nothing
+    /// and a copy destination everything (below). Returns what was stored
+    /// and what was not ([`Landing`]).
     ///
     /// `after`: the newest harvest whose sync list ran before the batch
     /// ([`super::Harvest::through`] of the batch's own take). A later

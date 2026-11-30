@@ -288,8 +288,20 @@ pub(crate) enum N {
     /// whole because their tile has no ready slot of the reference (no room
     /// in it, its whole send not yet on the card, "last sent" dropped).
     RbNorefBytes,
+    /// Title copies that found no readback staging room when they were
+    /// recorded (`Card::record_copy`; before 2.8b's second review they were
+    /// dropped). Card-route copies made with no readback entry of their own
+    /// (the harvest's readback brings the result back), and their bytes;
+    /// copies whose unmirrored destination was bound so that they could go
+    /// that way; copies that fell back to a CPU copy at the landing because
+    /// the destination could not be bound, and their bytes.
+    CopyCarried,
+    CopyCarriedBytes,
+    CopyBoundDest,
+    CopyCpuFallback,
+    CopyCpuFallbackBytes,
 }
-const COUNT: usize = N::RbNorefBytes as usize + 1;
+const COUNT: usize = N::CopyCpuFallbackBytes as usize + 1;
 
 const NAMES: [&str; COUNT] = [
     "asks",
@@ -355,6 +367,11 @@ const NAMES: [&str; COUNT] = [
     "rb_view_bytes",
     "rb_view_alias_bytes",
     "rb_noref_bytes",
+    "copy_carried",
+    "copy_carried_bytes",
+    "copy_bound_dest",
+    "copy_cpu_fallback",
+    "copy_cpu_fallback_bytes",
 ];
 
 /// Adds what a harvest's readback ranges cover to the line's counters.
@@ -459,8 +476,10 @@ pub(crate) fn compare_ticks(stamps: [u64; 4]) -> [u64; 3] {
 
 /// The budget line's `card_ms` of [`list_ticks`]' sums: the card time of all
 /// our own passes (page copies from after the opening barrier, the scatter
-/// pass, readback copies). The drains are in no budget (`sync_drain_ms` and
-/// `readback_drain_ms` are printed beside it).
+/// pass, readback copies). `Card::landed` adds the compare's card time
+/// (`compare_ms`, [`compare_ticks`]) to it, so `card_ms` holds that too. The
+/// drains are in no budget (`sync_drain_ms` and `readback_drain_ms` are
+/// printed beside it).
 pub(crate) fn own_card(sums: &[u64; 5]) -> u64 {
     sums[0] + sums[2] + sums[4]
 }
@@ -698,6 +717,8 @@ mod tests {
         assert_eq!(compare_ticks([500, 400, 600, 700]), [0; 3]);
         assert_eq!(compare_ticks([500, 600, 550, 700]), [0; 3]);
         assert_eq!(NAMES[N::RbNorefBytes as usize], "rb_noref_bytes");
+        assert_eq!(NAMES[N::CopyCarried as usize], "copy_carried");
+        assert_eq!(NAMES[N::CopyCpuFallbackBytes as usize], "copy_cpu_fallback_bytes");
     }
 
     #[test]

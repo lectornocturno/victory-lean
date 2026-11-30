@@ -1,7 +1,9 @@
 //! The title ranges a host list writes on the card (UAV root views, UAV
 //! views reached through tables, copy destinations), gathered per piece on
-//! the translation worker and deduplicated: each becomes one
-//! `readback::written` entry, read back at the end of the piece.
+//! the translation worker and deduplicated: the piece's written ranges,
+//! handed over when it is sent and read back by the next harvest
+//! (`memory::narrow`: a written entry each, or a part of that harvest's
+//! compare).
 //! Platform-free, tested natively.
 //!
 //! Only ranges that overlap are merged: each range lies in one region of

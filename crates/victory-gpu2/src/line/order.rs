@@ -613,10 +613,26 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
             ALONE.fetch_add(1, Relaxed);
             super::landing::put_keeping(at, l, vec![Box::new(alone)]);
         }
+        // Ranges a harvest could not read back for want of room, or whose
+        // compare overflowed, wait in the hand-over for the next harvest
+        // (`memory::narrow`: carried). With nothing sent in this look and no
+        // submission waiting, no harvest is coming for them: one is asked
+        // for, as `flush` asks one behind a batch that wrote (the harvest's
+        // readbacks then go alone, above). Once per landing that came while
+        // they were carried, so a range that still finds no room does not
+        // keep the harvest worker turning. Here: one atomic looked at when
+        // the line is otherwise idle.
+        if !moved && s.queues.iter().all(|q| q.entries.is_empty()) && crate::memory::narrow::carried_wants_harvest() {
+            CARRIED_ASKS.fetch_add(1, Relaxed);
+            crate::memory::request_harvest();
+        }
         LINE.moved.notify_all();
         (s, polling)
     }
 }
+
+/// Harvests asked for carried ranges alone (no submission was coming).
+pub(crate) static CARRIED_ASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Harvests whose readbacks were sent alone (no batch took them).
 pub(crate) static ALONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

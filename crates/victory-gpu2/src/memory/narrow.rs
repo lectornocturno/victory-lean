@@ -8,11 +8,25 @@
 //!   clone each, under one lock, with no per-range work on the submit thread.
 //! - The next harvest worker takes everything handed over since the last
 //!   one ([`take_handed`]) and unions it ([`union`]: overlapping ranges
-//!   merged, so each stays in one region). It takes a written entry per
-//!   range and records **one** readback list (mirror → staging) as the
-//!   **first** card work of its harvest, ahead of its own sync list. On the
-//!   one host queue that list runs after the batches that wrote and before
-//!   any sync list of this harvest or later ones changes mirror bytes.
+//!   merged, so each stays in one region). It records **one** readback list
+//!   as the **first** card work of its harvest, ahead of its own sync list:
+//!   a written entry per range, copied mirror → staging whole; or, with the
+//!   card-side compare on (`VICTORY_COMPARE`, [`super::compare`]), **one
+//!   entry for a compare set** ([`Stage::set_entry`]) that stands for the
+//!   parts of all the ranges on card tiles with a ready slot of the
+//!   reference: the list then compares those tiles' blocks with the
+//!   reference on the card and copies only the blocks found changed (the
+//!   compare's out buffer) to staging; the parts on other tiles are still
+//!   read back whole. On the one host queue that list runs after the
+//!   batches that wrote and before any sync list of this harvest or later
+//!   ones changes mirror bytes.
+//! - **A compare set's landing** ([`land_set`]): each block found lands
+//!   whole, like a written entry's bytes (only what differs from "last
+//!   sent" as it was at `through` is stored). If more blocks differed than
+//!   the out buffer took (an **overflow**), the blocks not taken stayed
+//!   different in the reference: the set's ranges are carried, the next
+//!   harvest compares them again and its cap is at least what the card
+//!   reported, so their results land one harvest later (shortcut, ledger).
 //! - **`through`.** The readback list of harvest `H` (numbered by the first
 //!   epoch it serves) runs after the sync lists of every harvest numbered
 //!   below `H`: the line sends harvests' card work in epoch order, oldest
@@ -27,8 +41,9 @@
 //! - Each entry is its own (one harvest, one landing), so two submissions
 //!   of one list never share staging (rule 4b gone for written ranges).
 //! - shortcut: the title sees card results one batch later than with a
-//!   readback per piece. If no batch follows for a while, the readback waits
-//!   for the next harvest.
+//!   readback per piece. If no batch follows, the line asks a harvest behind
+//!   a batch that wrote and sends that harvest's readbacks alone
+//!   (`line::order`), so they land without the title's next submission.
 //! - **Writes in flight** ([`InFlight`]): a card tile is "in flight" from the
 //!   harvest that takes a range covering it until that range's readback
 //!   lands. A tile with nothing in flight has the card's results in "last
@@ -60,8 +75,19 @@
 //!   shortcut: nothing bounds how long a range is carried (ledger): its card
 //!   results reach title memory when it finds room, and `rb_carried` counts
 //!   it at every harvest until then.
+//!   **Who asks for the harvest that takes a carried range** (2.8b review
+//!   2: before, only the title's next submission did): when a batch's
+//!   harvest entries have landed (their staging room is back; a compare
+//!   that overflowed has just carried its ranges) the landing thread says
+//!   so ([`entries_landed`]), and the line, in a look that sends nothing
+//!   and with no submission waiting, asks a harvest for them
+//!   ([`carried_wants_harvest`]): once per such landing, so a range that
+//!   still finds no room does not keep the harvest worker turning. Still
+//!   waiting for the next submission: a range carried when no harvest entry
+//!   is out to land (no entry left, or a list that could not be recorded).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::compare;
@@ -100,16 +126,58 @@ pub(crate) fn pending_tiles() -> std::collections::HashSet<u64> {
 
 /// Everything handed over since the last take (the harvest worker).
 pub(crate) fn take_handed() -> Vec<Arc<Vec<(u64, u64)>>> {
-    std::mem::take(&mut *HANDED.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut h = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+    // (Whatever was carried is in this harvest's hands now.)
+    CARRIED.store(false, Ordering::Release);
+    AGAIN.store(false, Ordering::Release);
+    std::mem::take(&mut *h)
 }
 
-/// Ranges a harvest could not read back now ([`read_back`]): back into the
-/// hand-over, for the next harvest's readback step. Until then their tiles
-/// count as in flight ([`pending_tiles`]).
+/// Ranges a harvest could not read back now ([`read_back`]), or whose
+/// compare overflowed ([`land_set`]): back into the hand-over, for the next
+/// harvest's readback step. Until then their tiles count as in flight
+/// ([`pending_tiles`]).
 pub(crate) fn carry(ranges: Vec<(u64, u64)>) {
     if !ranges.is_empty() {
-        HANDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(ranges));
+        let mut h = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+        h.push(Arc::new(ranges));
+        CARRIED.store(true, Ordering::Release);
     }
+}
+
+/// Carried ranges lie in the hand-over ([`carry`]; until a harvest takes
+/// them).
+static CARRIED: AtomicBool = AtomicBool::new(false);
+/// A landing came since they were carried ([`entries_landed`]): the harvest
+/// that tries them again has something new to find.
+static AGAIN: AtomicBool = AtomicBool::new(false);
+
+/// The landing thread, once a batch's harvest readback entries have landed
+/// and been released (`line::landing`): if ranges are carried, a harvest for
+/// them is worth asking now. Their staging room has come back (a range
+/// carried for want of room), or their set has just overflowed and been
+/// carried by this very landing (the blocks left wait in the mirror).
+/// Nothing is asked here: the line does, when it has nothing else coming
+/// ([`carried_wants_harvest`]).
+pub(crate) fn entries_landed() {
+    if CARRIED.load(Ordering::Acquire) {
+        AGAIN.store(true, Ordering::Release);
+    }
+}
+
+/// The line, in a look that sent nothing and with no submission waiting
+/// (`line::order`): whether to ask for a harvest for the carried ranges, as
+/// it does behind a batch that wrote. True once per landing that came while
+/// ranges were carried: a harvest that carries them again is not asked for
+/// again until the next landing, so a range that finds no room does not
+/// keep the harvest worker turning. (When a submission waits, its own
+/// harvest takes the carried ranges, and [`take_handed`] clears this.)
+///
+/// What still waits for the title's next submission: a range carried with
+/// no landing to come (no entry left, or a readback list that could not be
+/// recorded, while no harvest entry is out).
+pub(crate) fn carried_wants_harvest() -> bool {
+    AGAIN.swap(false, Ordering::AcqRel) && CARRIED.load(Ordering::Acquire)
 }
 
 /// How the copy of one readback entry went ([`Stage::record`]).
@@ -250,7 +318,9 @@ pub(crate) struct SetLanded {
 
 /// The readback step of harvest `epoch` (the first card work it carries):
 /// one written entry per range of `ranges` (the union of what was handed
-/// over), split at [`Stage::piece`], copied mirror → staging by one list.
+/// over), split at [`Stage::piece`], copied mirror → staging by one list;
+/// with the compare on ([`Stage::compares`]), one entry for the compare set
+/// of the parts on tiles with a ready slot, and whole entries for the rest.
 /// The entries read are added to `out` with this harvest's `through`
 /// ([`through_of`]) and their tiles counted in flight. Returns ([`Step`])
 /// what must be carried to the next harvest ([`carry`]): ranges with no entry
@@ -346,7 +416,14 @@ pub(super) fn read_back(
     let got = match stage.record(epoch, &entries) {
         Ok(got) => got,
         Err(e) => {
-            tracing::error!(error = e, entries = entries.len(), "harvest: readback list not recorded; its ranges are carried to the next harvest");
+            // At most once a second, with the count since the last line:
+            // while the condition lasts (every list slot in flight, say)
+            // this is every harvest, about 30 a frame, on the worker every
+            // batch waits for (2.8b review 2).
+            static T: super::Rare = super::Rare::new();
+            if let Some(n) = T.now() {
+                tracing::error!(error = e, entries = entries.len(), times = n, "harvest: readback list not recorded; its ranges are carried to the next harvest");
+            }
             vec![Copied::NoRoom; entries.len()]
         }
     };
@@ -835,6 +912,45 @@ mod tests {
         for k in 0..2u64 {
             assert!(card.settled(&s, BASE + k * TILE));
         }
+    }
+
+    /// 2.8b review 2: a carried range was read back only if the title
+    /// submitted again. Now the line asks a harvest for carried ranges when
+    /// nothing else is coming, once per landing that came while they were
+    /// carried: not before a landing (a harvest then would find the same
+    /// full staging and carry again, for ever), and not again until the
+    /// next one.
+    #[test]
+    fn carried_ranges_want_a_harvest_once_per_landing() {
+        let _alone = HAND_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = (0x7_1100_0000u64, 64u64);
+        let others = take_handed();
+        assert!(!carried_wants_harvest(), "nothing carried");
+        entries_landed();
+        assert!(!carried_wants_harvest(), "a landing with nothing carried asks nothing");
+        // A harvest carries a range (no staging room).
+        carry(vec![mine]);
+        assert!(!carried_wants_harvest(), "no landing yet: a harvest now would only carry it again");
+        // A batch's harvest entries land: room is back.
+        entries_landed();
+        assert!(carried_wants_harvest(), "the line asks a harvest");
+        assert!(!carried_wants_harvest(), "once");
+        // That harvest takes the range and carries it again: nothing is
+        // asked until the next landing.
+        assert!(union(&take_handed()).contains(&mine));
+        carry(vec![mine]);
+        assert!(!carried_wants_harvest());
+        entries_landed();
+        // A submission's own harvest takes it first: nothing left to ask for.
+        assert!(union(&take_handed()).contains(&mine));
+        assert!(!carried_wants_harvest(), "taken by a harvest that came anyway");
+        // An overflow carried by the landing itself (`land_set`), then the
+        // landing's end: asked.
+        carry(vec![mine]);
+        entries_landed();
+        assert!(carried_wants_harvest());
+        handed_back(take_handed(), mine);
+        handed(others);
     }
 
     /// Gives back to the hand-over what a test took that is not its own.

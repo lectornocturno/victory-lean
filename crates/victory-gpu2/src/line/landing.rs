@@ -258,9 +258,17 @@ fn serve() {
         doing(6);
         crate::list::translate::checks::landed(key.0, &landed);
         // A harvest's readback entries go once landed (after the checks).
+        let had_once = !once.is_empty();
         for i in once {
             crate::list::translate::checks::released(i.0);
             crate::memory::readback_done(i);
+        }
+        if had_once {
+            // Their staging room is back, and a compare that overflowed has
+            // carried its ranges: if ranges are carried, the line may ask a
+            // harvest for them when nothing else is coming (the `wake`
+            // below makes it look).
+            crate::memory::narrow::entries_landed();
         }
         drop(keep);
         // Everything below the next item's value has landed.

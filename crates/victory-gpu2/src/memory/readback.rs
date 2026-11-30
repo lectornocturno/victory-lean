@@ -3,8 +3,8 @@
 //! **Every range the card writes is on it** ([`written`], PM decision after
 //! digest section 17): without its card results in title memory, "last
 //! sent" cannot see a title store of the value a tile held before the card
-//! changed it. The landing stores only the dwords the card changed
-//! (`Spine::land`).
+//! changed it. The landing stores only the bytes the card changed against
+//! "last sent" (`Spine::land_as`); a written entry never stores whole.
 //!
 //! Session 2.2's read trap (and 2.4's view trap) say what the title's CPU
 //! reads of the card's writes:
@@ -20,9 +20,24 @@
 //!   copy when the source is not mirrored either, as the old core did).
 //!
 //! - every other range the card writes (UAVs, copy destinations, storing root
-//!   views): **written entries**, made per range at translation by whoever
-//!   tells [`super::card_writes`] (2.8), copied mirror → staging at the end of
-//!   the list (`Card::record_readback`) and stored by the landing.
+//!   views): **written entries**. Translation records no readback for them:
+//!   a piece keeps the ranges it writes, the line hands them over when the
+//!   piece is sent, and the **next harvest's readback step** makes the
+//!   entries and records one readback list for all of them
+//!   (`narrow::read_back`, `Card::record_readbacks`): one entry a range,
+//!   copied mirror → staging whole, or, with the card-side compare on
+//!   (`VICTORY_COMPARE`), one entry for the harvest's **compare set**
+//!   ([`written_set`]), whose staging is the compare's out buffer (the
+//!   256-byte blocks the card found changed) and whose landing lands those
+//!   blocks. A range that finds no staging room, no entry or no list is
+//!   **carried** to the next harvest; nothing is sent whole for it. An entry
+//!   lands once, at the landing of the batch that took its harvest, and is
+//!   released there (`memory::readback_done`).
+//! - a title copy with both sides mirrored (`Card::record_copy`, the card
+//!   route) still makes a written entry of its own at translation and
+//!   records its readback in the list, right after the copy; with no staging
+//!   room it goes without one, and its destination comes back as a written
+//!   range like the others.
 //!
 //! Every byte read back here counts `ReadbackBytes`; nothing else in the core
 //! copies card results back (`budget::Counter::CopybackBytes` stays 0).
@@ -127,18 +142,25 @@ pub(crate) fn fixed() -> Vec<Readback> {
     table().fixed.iter().map(|e| e.rb).collect()
 }
 
-/// A range the card writes in a list being translated (said with
-/// [`super::card_writes`], for which [`super::must_read_back`] is true): its
-/// written entry. The range must lie in one region (split it where
-/// [`super::locate`] would). Record its card part at the end of the list
-/// (`Card::record_readback`), land it after the batch's host fence ([`land`],
-/// with the batch's [`super::Harvest::through`]),
-/// and [`release`] it with the translation. Its staging is made at the first
-/// record and lives with the entry (a list submitted again copies to the
-/// same place).
+/// A written entry for `[address, address + len)`, a range the card writes
+/// (said with [`super::card_writes`], for which [`super::must_read_back`]
+/// is true). The range must lie in one region (split it where
+/// [`super::locate`] would). Two makers:
+/// - the harvest's readback step (`narrow::read_back`), one a range handed
+///   over since the last harvest: its copy is recorded by that harvest's
+///   readback list (`Card::record_readbacks`), it lands with the harvest's
+///   own `through` at the landing of the batch that takes the harvest
+///   ([`land`]), and is released there;
+/// - a card-route title copy (`Card::record_copy`), at translation: its copy
+///   is recorded in the list right after the title's (`Card::record_readback`),
+///   it lands with the batch and is [`release`]d with the translation (a list
+///   submitted again copies to the same staging place).
 ///
-/// None when every copy and written entry is taken (logged): the caller
-/// records no readback and forces the range up whole instead.
+/// Its staging is made at its first record and lives with the entry.
+///
+/// None when every copy and written entry is taken (logged once): the
+/// harvest carries the range to its next readback step, and a card-route
+/// copy goes without an entry of its own. Nothing is sent whole for it.
 pub fn written(address: u64, len: u64) -> Option<ReadbackIndex> {
     let mut t = table();
     put_copy(&mut t, Entry { rb: Readback { address, len, kind: ReadbackKind::Written }, from: None, set: None })
@@ -186,7 +208,11 @@ fn put_copy(t: &mut Table, e: Entry) -> Option<ReadbackIndex> {
     }
     if t.copies[i].is_some() {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::error!("readback list: copy entries used up (translations not released): ranges go up whole instead"));
+        ONCE.call_once(|| {
+            tracing::error!(
+                "readback list: copy and written entries used up (translations not released, or harvests' entries not landed): written ranges are carried to the next harvest, a card-route copy goes without a readback of its own, a copy into unmirrored memory is refused"
+            )
+        });
         return None;
     }
     t.copies[i] = Some(e);
@@ -194,8 +220,10 @@ fn put_copy(t: &mut Table, e: Entry) -> Option<ReadbackIndex> {
     Some(ReadbackIndex(FIXED + i as u16))
 }
 
-/// The translation that made copy or written entry `index` is gone (its
-/// list was reset or freed: 2.8 calls it): the entry and its staging go.
+/// Copy or written entry `index` is done with: the translation that made it
+/// is gone (its list was reset or freed), or it is a harvest's entry and has
+/// landed, was carried, or its harvest was abandoned. The entry and its
+/// staging go.
 pub fn release(index: ReadbackIndex) {
     if index.0 < FIXED {
         return;
@@ -224,10 +252,16 @@ pub(crate) fn entry(index: ReadbackIndex) -> Option<Readback> {
 /// into title memory. `after` is the [`super::Harvest::through`] of the
 /// batch's own take.
 ///
-/// Limit: one staging place per entry, so two submissions of the same list
-/// in flight at once share it; the host queue runs them in order, but the
-/// first one's landing may read after the second one's copy (2.8 decides
-/// whether that can happen for the resubmitted list).
+/// A compare set's entry lands the blocks its out buffer names
+/// (`narrow::land_set`); any other entry its whole staging, of which only
+/// what differs from "last sent" is stored.
+///
+/// Limit, for the entries translations make (copy entries, a card-route
+/// copy's written entry; a harvest's entries are each one harvest's and one
+/// landing's): one staging place per entry, so two submissions of the same
+/// list in flight at once share it; the host queue runs them in order, but
+/// the first one's landing may read after the second one's copy (ledger:
+/// rule 4b, counted `shared-staging`).
 pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
     let e = {
         let t = table();
