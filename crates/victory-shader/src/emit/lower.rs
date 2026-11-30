@@ -359,8 +359,9 @@ struct Lower<'a> {
     once_slots: Option<(u32, u32, u32, u32)>,
     /// With `exchange`: twice this thread's console wave in the group (made in the entry block).
     wave2: Option<V>,
-    /// With `once_slots`: per IR block, whether it can run more than once ([`super::split::loop_blocks`]).
-    loops: Vec<bool>,
+    /// With `once_slots`: per IR block, whether every thread runs it exactly once
+    /// ([`super::split::once_blocks`]).
+    once: Vec<bool>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -1509,9 +1510,10 @@ impl<'a> Lower<'a> {
                                 if group > 32 && !LOCAL_WAVES.get() {
                                     // and, for exchanges that run once, dwords of their own: at
                                     // most 128 (512 bytes)
+                                    // (while the whole stays within the host's 32 KB)
                                     let per = 2 * group.div_ceil(64);
                                     let n = 128 / per;
-                                    if n > 0 {
+                                    if n > 0 && (s.lds_dwords + n * per + 1) * 4 <= 32768 {
                                         once_slots = Some((s.lds_dwords, per, n, 0));
                                         s.lds_dwords += n * per;
                                     }
@@ -1670,7 +1672,7 @@ impl<'a> Lower<'a> {
             clane: None,
             pair: None,
             wave2: None,
-            loops: if once_slots.is_some() { super::split::loop_blocks(p, x.st) } else { Vec::new() },
+            once: if once_slots.is_some() { super::split::once_blocks(p, x.st) } else { Vec::new() },
             once_slots,
             halves,
             wave_base: None,
@@ -4153,9 +4155,10 @@ impl<'a> Lower<'a> {
         self.exchange_many(at, &[mine])[0]
     }
 
-    /// Whether code in DXIL block `at` runs at most once in a thread: the entry block, or a block
-    /// of an IR block on no cycle ([`Self::loops`]). The lowering makes no loop of its own around
-    /// an exchange.
+    /// Whether code in DXIL block `at` runs exactly once in every thread: the entry block, or a
+    /// block of an IR block every thread runs once ([`Self::once`]; so a once-run exchange changes
+    /// the group barriers on every thread's way alike). The lowering makes no loop of its own
+    /// around an exchange.
     fn runs_once(&self, at: usize) -> bool {
         if at == self.s.entry {
             return true;
@@ -4165,7 +4168,7 @@ impl<'a> Lower<'a> {
         } else {
             self.tail.iter().position(|t| *t == Some(at))
         };
-        ir.is_some_and(|b| !self.loops.get(b).copied().unwrap_or(true))
+        ir.is_some_and(|b| self.once.get(b).copied().unwrap_or(false))
     }
 
     /// [`Self::exchange_halves`] for several values at once. Where the exchange runs once

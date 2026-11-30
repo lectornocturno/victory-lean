@@ -15,7 +15,17 @@
 //! proved only one way: the lane condition of the access (its block's `reach` or its guard)
 //! implies `thread id x == k` for a constant `k`, in a group that is one row of threads
 //! (`[x, 1, 1]`), where that names exactly one thread. Every other access counts as made by any
-//! thread. Addresses are not looked at.
+//! thread. Addresses are not looked at. A guard proves it only for writes: the lowering
+//! predicates writes by their guard, but every thread that reaches a read performs it (only the
+//! register write is masked), so a read counts as one thread's only by its block's `reach`.
+//! Instructions inside whole-wave sections ([`super::wave::sections`]) are not emitted as
+//! themselves (no LDS access, no barrier there), so the plan passes over them.
+//!
+//! Barriers are left out only in blocks every thread runs exactly once ([`once_blocks`]). The
+//! console waves of a group need not take the same way through the program (a branch the same in
+//! every lane of a console wave can differ between console waves), and a host matches group
+//! barriers by count; changing the count only on ways every thread takes changes it the same for
+//! every wave, so whatever matching held before still holds.
 //!
 //! [`loop_blocks`] finds the IR blocks that can run more than once (they sit on a cycle), for
 //! the exchanges between the halves: an exchange that runs once can use dwords of its own and
@@ -129,6 +139,42 @@ fn successors(p: &Program, st: &Structured, b: usize) -> Option<Vec<usize>> {
     s.sort_unstable();
     s.dedup();
     Some(s)
+}
+
+/// Per IR block, whether every thread runs it exactly once: on no cycle ([`loop_blocks`]), and on
+/// every way from the entry to an end (removing it cuts the entry off from every block that
+/// ends the program). None with an indirect exit.
+pub(super) fn once_blocks(p: &Program, st: &Structured) -> Vec<bool> {
+    let n = p.blocks.len();
+    let Some(succ) = (0..n).map(|b| successors(p, st, b)).collect::<Option<Vec<_>>>() else {
+        return vec![false; n];
+    };
+    let loops = loop_blocks(p, st);
+    let ends: Vec<bool> = succ.iter().map(|s| s.is_empty()).collect();
+    // the entry is block 0 (the IR refuses branches to it)
+    let reaches_end_without = |cut: Option<usize>| -> bool {
+        if cut == Some(0) {
+            return false;
+        }
+        let mut seen = vec![false; n];
+        let mut work = vec![0usize];
+        seen[0] = true;
+        while let Some(x) = work.pop() {
+            if ends[x] {
+                return true;
+            }
+            for &t in &succ[x] {
+                if t < n && Some(t) != cut && !std::mem::replace(&mut seen[t], true) {
+                    work.push(t);
+                }
+            }
+        }
+        false
+    };
+    if n == 0 || !reaches_end_without(None) {
+        return vec![false; n];
+    }
+    (0..n).map(|b| !loops[b] && !reaches_end_without(Some(b))).collect()
 }
 
 /// Per IR block, whether it can run more than once in a thread (it is on a cycle of the CFG,
@@ -278,7 +324,9 @@ pub(super) fn lds_plan(
     let mut who = |b: usize, i: usize| -> Who {
         let Some(tid_x) = tid_x else { return Who::Any };
         let mut only = only_thread(st, &defs, tid_x, st.reach[b], &mut memo);
-        if let Some(Some(g)) = st.guards.get(b).and_then(|g| g.get(i)) {
+        let writes = lds_access(&p.blocks[b].insts[i]) == Some(true);
+        // (a guard holds back writes only: a read is made by every thread that gets there)
+        if writes && let Some(Some(g)) = st.guards.get(b).and_then(|g| g.get(i)) {
             // both hold: one thread if either says so
             only = match (only, only_thread(st, &defs, tid_x, *g, &mut memo)) {
                 (Only::Thread(k), _) | (_, Only::Thread(k)) => Only::Thread(k),
@@ -296,6 +344,15 @@ pub(super) fn lds_plan(
         .map(|(b, i)| ((b, i), who(b, i)))
         .collect();
     let all_lanes = |b: usize| all.is_none_or(|a| a.get(b).copied().unwrap_or(false));
+    // instructions inside whole-wave sections, which the lowering does not emit as themselves
+    let inside: HashSet<(usize, usize)> = (0..n)
+        .flat_map(|b| {
+            super::wave::sections(p, b)
+                .into_iter()
+                .flat_map(move |(start, sec)| (start + 1..sec.end).map(move |i| (b, i)))
+        })
+        .collect();
+    let once = once_blocks(p, st);
     let met = |b: usize| meet.and_then(|m| m.get(b).copied()).unwrap_or((false, false));
     // one block: the state at its exit, and its accesses that need a barrier
     let run = |b: usize, mut s: Pending, needs: &mut Vec<(usize, usize)>| -> Pending {
@@ -303,6 +360,9 @@ pub(super) fn lds_plan(
             s = Pending::default();
         }
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            if inside.contains(&(b, i)) {
+                continue;
+            }
             if inst.name() == "s_barrier" {
                 s = Pending::default();
             } else if let Some(writes) = lds_access(inst) {
@@ -351,7 +411,7 @@ pub(super) fn lds_plan(
     }
     let needs: HashSet<(usize, usize)> = needs.into_iter().collect();
     whos.keys()
-        .filter(|&&(b, _)| all_lanes(b))
+        .filter(|&&(b, i)| all_lanes(b) && once[b] && !inside.contains(&(b, i)))
         .filter(|k| !needs.contains(k))
         .copied()
         .collect()

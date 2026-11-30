@@ -96,6 +96,8 @@ mod rect;
 mod sampler;
 mod shader;
 mod split;
+#[cfg(test)]
+mod split_tests;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
