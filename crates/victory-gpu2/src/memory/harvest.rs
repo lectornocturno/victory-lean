@@ -333,6 +333,12 @@ impl Spine {
         }
     }
 
+    /// Whether title tile `tile` is forced dirty (tests).
+    #[cfg(test)]
+    pub fn is_forced(&self, tile: u64) -> bool {
+        self.forced.lock().unwrap_or_else(|e| e.into_inner()).contains(&(tile / TILE * TILE))
+    }
+
     /// A write over `[at, at + len)` is in flight (`true`: from a live
     /// translation or a readback taken; `false`: it went or landed).
     pub fn in_flight(&self, at: u64, len: u64, add: bool) {

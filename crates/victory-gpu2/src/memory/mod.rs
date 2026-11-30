@@ -305,6 +305,17 @@ impl Harvests {
 mod take_tests {
     use super::*;
 
+    /// A harvest that panicked after taking ranges for readback: they go up
+    /// whole (forced), so their card results are not left stale.
+    #[test]
+    fn an_abandoned_harvest_forces_what_it_took() {
+        let at = 0x7_7700_0000u64;
+        assert!(!spine().is_forced(at));
+        abandon(&[], &Taken { ranges: vec![(at + 8, 16), (at + 3 * TILE, 1)], entries: Vec::new() });
+        assert!(spine().is_forced(at) && spine().is_forced(at + 3 * TILE));
+        assert!(!spine().is_forced(at + TILE));
+    }
+
     fn done(h: &mut Harvests, first: u64, last: u64, bytes: u64) {
         let mut x = Harvest::default();
         x.work.bytes = bytes;
@@ -346,12 +357,16 @@ fn worker() {
             h.asked
         };
         let first = harvests().done + 1;
-        let harvest = match std::panic::catch_unwind(|| harvest_now(first)) {
-            Ok(h) => h,
+        let mut out = Harvest { epoch: HarvestEpoch(first), ..Harvest::default() };
+        let mut taken = Taken::default();
+        let harvest = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| harvest_now(first, &mut out, &mut taken))) {
+            Ok(()) => out,
             Err(_) => {
                 // The line must not wait for ever; what this harvest held is
-                // lost (said loudly).
+                // lost (said loudly). The ranges it took for readback go up
+                // whole, and its entries go.
                 tracing::error!(epoch = first, "harvest worker panicked: this harvest is empty, title writes may be missing from the mirror");
+                abandon(&out.readbacks, &taken);
                 Harvest { epoch: HarvestEpoch(first), ..Harvest::default() }
             }
         };
@@ -362,7 +377,10 @@ fn worker() {
         // are let go after a while.
         let stale: Vec<u64> = h.ready.range(..first.saturating_sub(4096)).map(|(&f, _)| f).collect();
         for f in stale {
-            h.ready.remove(&f);
+            // Its readbacks never land: their ranges go up whole.
+            if let Some((_, Some(x))) = h.ready.remove(&f) {
+                abandon(&x.readbacks, &Taken::default());
+            }
         }
         HARVESTS.1.notify_all();
         drop(h);
@@ -397,16 +415,51 @@ pub(crate) fn watch() {
     }
 }
 
-/// One harvest, numbered by the first epoch it serves.
-fn harvest_now(epoch: u64) -> Harvest {
-    let out = harvest_staged(epoch);
-    stage(0);
-    out
+/// What a harvest's readback step took, for [`abandon`] if it panics: the
+/// ranges taken from the hand-over, and the entries made and not given back.
+#[derive(Default)]
+struct Taken {
+    ranges: Vec<(u64, u64)>,
+    entries: Vec<ReadbackIndex>,
 }
 
-fn harvest_staged(epoch: u64) -> Harvest {
+/// A harvest that will never be sent (it panicked, or nobody took it): the
+/// ranges it took go up whole, its readback entries go and their writes are
+/// no longer in flight (`readbacks`: the entries it carries; `taken`: what a
+/// panicked readback step had).
+fn abandon(readbacks: &[(ReadbackIndex, HarvestEpoch)], taken: &Taken) {
+    let s = spine();
+    for &(a, len) in &taken.ranges {
+        s.force(a, len);
+    }
+    #[cfg(windows)]
+    {
+        for &(i, _) in readbacks {
+            if let Some(e) = readback::entry(i) {
+                s.force(e.address, e.len);
+            }
+            readback_done(i);
+        }
+        for &i in &taken.entries {
+            if !readbacks.iter().any(|&(r, _)| r == i) {
+                readback::release(i);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = readbacks;
+}
+
+/// One harvest, numbered by the first epoch it serves, into `out`.
+fn harvest_now(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
+    harvest_staged(epoch, out, taken);
+    stage(0);
+}
+
+fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     let started = std::time::Instant::now();
-    let mut out = Harvest { epoch: HarvestEpoch(epoch), ..Harvest::default() };
+    #[cfg(not(windows))]
+    let _ = (epoch, &taken);
     #[cfg(windows)]
     {
         let s = spine();
@@ -419,7 +472,7 @@ fn harvest_staged(epoch: u64) -> Harvest {
             // The narrow readback, first: the card's results of the batches
             // sent since the last harvest (see `narrow`).
             stage(4);
-            readbacks(c, epoch, &mut out);
+            readbacks(c, epoch, out, taken);
             stage(2);
             let mut memory = c.ring_memory();
             let plan = s.harvest(epoch, &mut os, &c.ring, &mut memory, || {
@@ -464,7 +517,6 @@ fn harvest_staged(epoch: u64) -> Harvest {
         sub.dirty(out.epoch, &out.runs, &mut out.work);
     }
     let _ = started;
-    out
 }
 
 /// The readback list of harvest `epoch` (the first card work it carries):
@@ -472,11 +524,12 @@ fn harvest_staged(epoch: u64) -> Harvest {
 /// wrote (unioned), copied mirror → staging. Ranges that get no copy go up
 /// whole at the next harvest ("last sent" would go stale).
 #[cfg(windows)]
-fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest) {
+fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     let ranges = narrow::union(&narrow::take_handed());
     if ranges.is_empty() {
         return;
     }
+    taken.ranges.clone_from(&ranges);
     let s = spine();
     let mut entries = Vec::new();
     let mut of = Vec::new();
@@ -486,6 +539,7 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest) {
         }
         match readback::written(a, len) {
             Some(i) => {
+                taken.entries.push(i);
                 entries.push(i);
                 of.push((a, len));
             }
@@ -506,6 +560,7 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest) {
             out.readbacks.push((i, narrow::through_of(epoch)));
             covered.push((a, len));
         } else {
+            taken.entries.retain(|&t| t != i);
             readback::release(i);
             s.force(a, len);
             covered.push((a, len));
