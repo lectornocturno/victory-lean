@@ -31,6 +31,9 @@ struct Job {
 // SAFETY: `f` is used only between `run`'s start and its wait for `active == 0`.
 unsafe impl Send for Job {}
 
+/// Times the helpers were woken (job sets of more than one job), since the start.
+pub(crate) static WAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn pool() -> &'static Pool {
     static POOL: std::sync::OnceLock<&'static Pool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
@@ -91,6 +94,7 @@ impl Pool {
             return;
         }
         let _one = self.one.lock().unwrap_or_else(|e| e.into_inner());
+        WAKES.fetch_add(1, Ordering::Relaxed);
         let next = Arc::new(AtomicUsize::new(0));
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());

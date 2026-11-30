@@ -154,6 +154,10 @@ pub(crate) struct TitleHeap {
     /// Whether the title placed it in its own memory (then the mirror binds
     /// it, so the harvest sees records the title copies as bytes).
     pub placed: bool,
+    /// What the spine held the heap's memory as when it was made (the
+    /// descriptor line: private write-watched memory has 4 KiB dirty pages,
+    /// view memory whole 64 KiB tiles; its start modulo 64 KiB is `start`'s).
+    pub region: &'static str,
     /// Slots written by a view method or a descriptor copy since the diff
     /// worker last took them.
     pub asked: Slots,
@@ -208,6 +212,9 @@ static RETIRED: std::sync::Mutex<Vec<(u64, Arc<TitleHeap>)>> = std::sync::Mutex:
 /// Slot writes by API since the start (view methods and copies into heaps
 /// shaders read): [`super::synced`] compares against it.
 pub(crate) static WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// View methods called (any heap, any thread), since the start.
+pub(crate) static VIEW_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// The shader-visible heaps now.
 pub(crate) fn visible_heaps() -> Vec<Arc<TitleHeap>> {
@@ -286,6 +293,7 @@ pub(crate) extern "system" fn create_heap(_: This, desc_ptr: *const HeapDesc, ii
         }
     };
     super::subscribe();
+    let region = if placed { crate::memory::region_kind_name(start) } else { "ours" };
     let heap = Arc::new(TitleHeap {
         desc,
         start,
@@ -293,11 +301,12 @@ pub(crate) extern "system" fn create_heap(_: This, desc_ptr: *const HeapDesc, ii
         step,
         _memory: Owned(memory),
         placed,
+        region,
         asked: Slots::new(desc.count as usize),
         #[cfg(windows)]
         host: std::sync::OnceLock::new(),
     });
-    tracing::info!(kind = desc.kind, count = desc.count, flags = desc.flags, placed, "descriptor heap");
+    tracing::info!(kind = desc.kind, count = desc.count, flags = desc.flags, placed, region, start_mod_64k = start % crate::memory::TILE, "descriptor heap");
     if heap.visible() {
         // Bound into the mirror at creation, so records the title copies as
         // bytes reach the diff worker through the harvest.
@@ -346,6 +355,7 @@ fn put(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    VIEW_CALLS.fetch_add(1, Ordering::Relaxed);
     super::bind_for(&view);
     record::write(handle, view);
     asked(handle);

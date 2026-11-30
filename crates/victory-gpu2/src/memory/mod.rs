@@ -709,6 +709,16 @@ pub fn region_rest(address: u64) -> Option<u64> {
     Some(r.end() - address)
 }
 
+/// What the region holding `address` is, in words (the descriptor line: how
+/// the dirtiness of a descriptor heap's memory is found).
+pub(crate) fn region_kind_name(address: u64) -> &'static str {
+    match spine().dir.lookup(address).map(|(_, r)| r.kind) {
+        Some(RegionKind::Watched) => "private write-watched",
+        Some(RegionKind::Pool) => "view memory",
+        None => "no region",
+    }
+}
+
 /// Binds the mirror tiles of `[address, address + len)` (once, never
 /// rebound) so that it can be [`locate`]d after the next harvest brings its
 /// contents up. False if it is not title memory the directory knows, there

@@ -16,6 +16,7 @@ use super::heap::Slots;
 use super::make::{self, Made};
 use super::plan::{self, ObjectInfo, Plan};
 use super::record;
+use super::round;
 
 /// The host's limit for shader-visible view heaps on resource binding tiers
 /// 1 and 2 (NVIDIA here); hosts that take more get [`UNCAPPED_VIEWS`].
@@ -71,6 +72,11 @@ pub(crate) struct HostHeap {
     /// The record key (`record::key_of`) each slot was last made from; 0:
     /// null. What the diff worker compares a record against.
     made: Box<[AtomicU64]>,
+    /// What each host slot is known to show: [`round::UNKNOWN`], or a typed
+    /// null with its strides word ([`round::shown`]). Written under the
+    /// slot's lock by every host write: a write that is not such a null
+    /// stores unknown.
+    shown: Box<[AtomicU64]>,
     locks: [Mutex<()>; LOCKS],
     /// View heaps: the bytes per element of the buffer view at each slot,
     /// for shaders that pick buffers by a computed index
@@ -169,6 +175,7 @@ impl HostHeap {
             count,
             sampler,
             made: (0..count).map(|_| AtomicU64::new(0)).collect(),
+            shown: (0..count).map(|_| AtomicU64::new(round::UNKNOWN)).collect(),
             locks: [const { Mutex::new(()) }; LOCKS],
             strides,
             kept: (0..KEPT).map(|_| Mutex::new(Default::default())).collect(),
@@ -180,8 +187,15 @@ impl HostHeap {
             fast: super::fast::Fast::new(device, sampler),
         };
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(device, kind, size) {
-            tracing::warn!(error = %e, "host descriptor heap not made null");
+        match h.fill_null(device, kind, size) {
+            // Every slot shows the null view (the plain sampler), strides word 0.
+            Ok(()) => {
+                let null = round::shown(if sampler { round::NullKind::Sampler } else { round::NullKind::VIEW }, 0);
+                for s in h.shown.iter() {
+                    s.store(null, Ordering::Relaxed);
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "host descriptor heap not made null"),
         }
         tracing::info!(size, count, sampler, ms = started.elapsed().as_millis() as u64, "host descriptor heap");
         Some(h)
@@ -239,6 +253,7 @@ impl HostHeap {
         if index >= self.count {
             return false;
         }
+        let started = crate::clock::Instant::now();
         let _lock = self.locks[index as usize % LOCKS].lock().unwrap_or_else(|e| e.into_inner());
         let mut words = [0u8; 12];
         crate::memory::read_title(handle, &mut words);
@@ -270,9 +285,12 @@ impl HostHeap {
             if !self.sampler {
                 self.write_stride(index, stride);
             }
+            // A view: no typed null.
+            self.show(index, round::UNKNOWN);
             if let Some(k) = self.made.get(index as usize) {
                 k.store(key, Ordering::Release);
             }
+            MAKE_NS[HIT].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return true;
         }
         // (The resource object stays held while the slot is made.)
@@ -280,13 +298,26 @@ impl HostHeap {
         // A sampler heap holds samplers only; a view heap no samplers.
         let view = held.as_ref().map(|(v, _)| v.clone()).filter(|v| v.is_sampler() == self.sampler);
         let plan = plan::plan(view.as_ref(), info, raw_constants);
-        count(&plan);
+        let class = count(&plan);
+        if matches!(plan, Plan::Nothing) {
+            // Why the slot holds no view: data in the slot, a view that is
+            // gone, or a view of the other heap kind.
+            let why = if key == 0 {
+                NONE_KEY0
+            } else if held.is_none() {
+                NONE_STALE
+            } else {
+                NONE_WRONG_KIND
+            };
+            NONE[why].fetch_add(1, Ordering::Relaxed);
+        }
         let made = if self.sampler && matches!(plan, Plan::Nothing) {
             make::null_sampler(device, self.cpu(index));
             Made::Null
         } else {
             make::make(device, &plan, view.as_ref(), self.cpu(index))
         };
+        let null = round::null_kind(&plan, matches!(made, Made::View(_)), self.sampler);
         let waiting = matches!(made, Made::Texture);
         let kept = match made {
             Made::View(kept) => {
@@ -326,6 +357,13 @@ impl HostHeap {
         if !self.sampler {
             self.write_stride(index, stride);
         }
+        // What the slot shows now: a typed null with this strides word, or
+        // (a view) unknown. Counted when it showed exactly that null before
+        // (the write changed nothing).
+        let shows = null.map_or(round::UNKNOWN, |kind| round::shown(kind, stride));
+        if self.show(index, shows) == shows && shows != round::UNKNOWN {
+            NONE[NULL_ALREADY].fetch_add(1, Ordering::Relaxed);
+        }
         if cacheable && key != 0 && let Some(fast) = &self.fast {
             fast.put(key, stride, |to| {
                 make::make(device, &plan, view.as_ref(), to);
@@ -334,7 +372,13 @@ impl HostHeap {
         if let Some(k) = self.made.get(index as usize) {
             k.store(key, Ordering::Release);
         }
+        MAKE_NS[class].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         true
+    }
+
+    /// Notes what slot `index` shows now (under its lock); what it showed.
+    fn show(&self, index: u32, shows: u64) -> u64 {
+        self.shown.get(index as usize).map_or(round::UNKNOWN, |s| s.swap(shows, Ordering::Relaxed))
     }
 
     /// The slots that waited for the first upload of the textures with these
@@ -417,6 +461,9 @@ impl HostHeap {
             } else {
                 make::null_texture(device, dimension, self.cpu(index));
             }
+            // A host write that is not one of the sync's typed nulls (the
+            // strides word is the texture view's): unknown, under the lock.
+            self.show(index, round::UNKNOWN);
             self.evicted.put(index);
             nulled += 1;
         }
@@ -504,9 +551,26 @@ pub(crate) static NULLED: AtomicU64 = AtomicU64::new(0);
 /// plan kind, and views off their element.
 pub(crate) static KINDS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
+/// Thread nanoseconds of the makes, since the start: by plan kind as
+/// [`KINDS`] (slots 0-8, the plan path), and slot [`HIT`] the makes that
+/// were one copy from the record-key cache (`fast`).
+pub(crate) static MAKE_NS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+pub(crate) const HIT: usize = 9;
+
+/// "made: none" split, since the start: the slot held data (key 0), a view
+/// that is gone (stale), a view of the other heap kind; and null makes of
+/// any kind (none, refused, texture not shown, unmirrored) whose slot
+/// already showed exactly that null and strides word.
+pub(crate) static NONE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(crate) const NONE_KEY0: usize = 0;
+pub(crate) const NONE_STALE: usize = 1;
+pub(crate) const NONE_WRONG_KIND: usize = 2;
+pub(crate) const NULL_ALREADY: usize = 3;
+
 /// The [`KINDS`] slots: nothing, constants, constants off 256 (CBV form),
 /// buffers, raw off 16, structured off stride, textures, samplers, refused.
-fn count(plan: &Plan) {
+/// The slot counted.
+fn count(plan: &Plan) -> usize {
     let i = match plan {
         Plan::Nothing => 0,
         Plan::Constant { .. } if plan.off_spec() => 2,
@@ -519,4 +583,5 @@ fn count(plan: &Plan) {
         Plan::Refused { .. } => 8,
     };
     KINDS[i].fetch_add(1, Ordering::Relaxed);
+    i
 }

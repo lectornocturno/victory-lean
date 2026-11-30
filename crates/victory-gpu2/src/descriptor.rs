@@ -44,6 +44,7 @@ mod make;
 pub mod plan;
 mod pool;
 pub mod record;
+mod round;
 #[cfg(windows)]
 mod sync;
 #[cfg(windows)]
@@ -304,33 +305,66 @@ pub fn view_faults() -> (u64, u64) {
 fn line() {
     use std::sync::Mutex;
     use std::sync::atomic::Ordering::Relaxed;
-    static LAST: Mutex<Option<(std::time::Instant, [u64; 9], [u64; 10], [u64; 4], u64)>> = Mutex::new(None);
+    /// The counters a line takes differences of (since the start).
+    #[derive(Clone, Copy)]
+    struct More {
+        fast: [u64; 2],
+        none: [u64; 4],
+        make_ns: [u64; 10],
+        view_calls: u64,
+        api_slot_writes: u64,
+        pool_wakes: u64,
+        regions_epoch: u64,
+    }
+    static LAST: Mutex<Option<(std::time::Instant, [u64; 9], [u64; 10], [u64; 4], u64, More)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
+    if last.as_ref().is_some_and(|l| now.duration_since(l.0).as_secs() < 10) {
+        return;
+    }
     let done = sync::DONE.each_ref().map(|c| c.load(Relaxed));
     let kinds = host::KINDS.each_ref().map(|c| c.load(Relaxed));
     let cache = make::STATS.each_ref().map(|c| c.load(Relaxed));
+    let more = More {
+        fast: fast::STATS.each_ref().map(|c| c.load(Relaxed)),
+        none: host::NONE.each_ref().map(|c| c.load(Relaxed)),
+        make_ns: host::MAKE_NS.each_ref().map(|c| c.load(Relaxed)),
+        view_calls: heap::VIEW_CALLS.load(Relaxed),
+        api_slot_writes: heap::WRITTEN.load(Relaxed),
+        pool_wakes: pool::WAKES.load(Relaxed),
+        regions_epoch: crate::memory::REGIONS_EPOCH.load(Relaxed),
+    };
     let frame = crate::frame::current();
-    let Some((at, d0, k0, c0, f0)) = *last else {
-        *last = Some((now, done, kinds, cache, frame));
+    let Some((_, d0, k0, c0, f0, m0)) = last.replace((now, done, kinds, cache, frame, more)) else {
         return;
     };
-    if now.duration_since(at).as_secs() < 10 {
-        return;
-    }
-    *last = Some((now, done, kinds, cache, frame));
     drop(last);
     let frames = (frame - f0).max(1) as f64;
     let d = |i: usize| (done[i] - d0[i]) as f64 / frames;
     let k = |i: usize| (kinds[i] - k0[i]) as f64 / frames;
     let c = |i: usize| (cache[i] - c0[i]) as f64 / frames;
     let syncs = (done[sync::SYNCS] - d0[sync::SYNCS]).max(1) as f64;
+    // Thread nanoseconds a make, by class: the plan kinds of `host::KINDS`
+    // (their slots summed), and the record-key cache's hits.
+    let per_make = |ns: &[usize], n: f64| ns.iter().map(|&i| more.make_ns[i] - m0.make_ns[i]).sum::<u64>() as f64 / n.max(1.0);
+    let kind_ns = |slots: &[usize]| per_make(slots, slots.iter().map(|&i| kinds[i] - k0[i]).sum::<u64>() as f64);
+    let fast_hits = (more.fast[0] - m0.fast[0]) as f64;
+    let looked = (done[sync::LOOKED] - d0[sync::LOOKED]).max(1) as f64;
+    let (wall_p50, wall_p90, wall_n) = sync::walls();
+    let heaps: Vec<String> = heap::visible_heaps()
+        .iter()
+        .map(|h| format!("{} slots {} {} start_mod_64k {:#x}", if h.samplers() { "samplers" } else { "views" }, h.desc.count, h.region, h.start % crate::memory::TILE))
+        .collect();
     tracing::info!(
         target: "descriptor",
         "descriptor: per frame (over {frames:.0}) syncs {:.1}, slots made by API {:.0}, by byte copies {:.0} (of {:.0} looked at), retried {:.0}; \
          sync {:.3} ms a frame, {:.1} us a sync | made: none {:.0} constants {:.0} constants off 256 {:.0} buffers {:.0} raw off 16 {:.0} \
          structured off stride {:.0} textures {:.0} samplers {:.0} refused {:.0} | typed off element {} | cache calls {:.0} copies {:.0} \
-         uncached {:.0} clears {:.1} | unmirrored now {}",
+         uncached {:.0} clears {:.1} | unmirrored now {} | fast_hits {:.0} fast_puts {:.0} | none_key0 {:.0} none_stale {:.0} \
+         none_wrong_kind {:.0} null_already {:.0} | thread ms a frame: compare_ms {:.3} make_ms {:.3}; compare_ns_a_record {:.1}; ns a make: \
+         hit_ns {:.0} none_ns {:.0} constants_ns {:.0} buffers_ns {:.0} textures_ns {:.0} samplers_ns {:.0} refused_ns {:.0} | \
+         view_calls {:.0} api_slot_writes {:.0} | pool_wakes_a_sync {:.2} | sync_wall_p50_us {:.1} sync_wall_p90_us {:.1} (last second, {} syncs) | \
+         regions_epoch_moves {} ({:.2} a frame) | heaps: {}",
         d(sync::SYNCS),
         d(sync::BY_API),
         d(sync::BY_BYTES),
@@ -353,6 +387,31 @@ fn line() {
         c(2),
         c(3),
         view_faults().0,
+        fast_hits / frames,
+        (more.fast[1] - m0.fast[1]) as f64 / frames,
+        (more.none[host::NONE_KEY0] - m0.none[host::NONE_KEY0]) as f64 / frames,
+        (more.none[host::NONE_STALE] - m0.none[host::NONE_STALE]) as f64 / frames,
+        (more.none[host::NONE_WRONG_KIND] - m0.none[host::NONE_WRONG_KIND]) as f64 / frames,
+        (more.none[host::NULL_ALREADY] - m0.none[host::NULL_ALREADY]) as f64 / frames,
+        d(sync::COMPARE_NS) / 1e6,
+        d(sync::MAKE_NS) / 1e6,
+        (done[sync::COMPARE_NS] - d0[sync::COMPARE_NS]) as f64 / looked,
+        per_make(&[host::HIT], fast_hits),
+        kind_ns(&[0]),
+        kind_ns(&[1, 2]),
+        kind_ns(&[3, 4, 5]),
+        kind_ns(&[6]),
+        kind_ns(&[7]),
+        kind_ns(&[8]),
+        (more.view_calls - m0.view_calls) as f64 / frames,
+        (more.api_slot_writes - m0.api_slot_writes) as f64 / frames,
+        (more.pool_wakes - m0.pool_wakes) as f64 / syncs,
+        wall_p50 as f64 / 1e3,
+        wall_p90 as f64 / 1e3,
+        wall_n,
+        more.regions_epoch - m0.regions_epoch,
+        (more.regions_epoch - m0.regions_epoch) as f64 / frames,
+        heaps.join("; "),
     );
 }
 

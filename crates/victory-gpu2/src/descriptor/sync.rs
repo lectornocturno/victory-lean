@@ -46,6 +46,14 @@ pub(crate) const RANGES: usize = 6;
 pub(crate) const COMPARE_NS: usize = 7;
 pub(crate) const MAKE_NS: usize = 8;
 
+/// The walls of the last second's syncs (the descriptor line's p50 and p90).
+static WALLS: std::sync::Mutex<super::round::Walls> = std::sync::Mutex::new(super::round::Walls::new());
+
+/// (p50, p90, how many) of the walls of the syncs of the last second, nanoseconds.
+pub(crate) fn walls() -> (u64, u64, usize) {
+    WALLS.lock().unwrap_or_else(|e| e.into_inner()).percentiles(crate::line::now_ns())
+}
+
 /// Slots made per job of the pool.
 const PER_JOB: usize = 512;
 /// Bytes of dirty heap compared per job.
@@ -123,6 +131,7 @@ pub(crate) fn sync(runs: &[PageRun]) {
         crate::budget::add(crate::budget::Counter::HeapSyncSlots, made_bytes + made_api + retried);
     }
     let nanos = started.elapsed().as_nanos() as u64;
+    WALLS.lock().unwrap_or_else(|e| e.into_inner()).push(crate::line::now_ns(), nanos);
     DONE[SYNCS].fetch_add(1, Ordering::Relaxed);
     DONE[NANOS].fetch_add(nanos, Ordering::Relaxed);
     crate::budget::add(crate::budget::Counter::HeapSyncNs, nanos);
