@@ -26,7 +26,7 @@ pub mod program;
 mod proofs;
 
 #[cfg(windows)]
-pub use proofs::{Options, run};
+pub use proofs::{Exit, Options, run};
 
 /// What one proof found.
 #[derive(Debug, Default)]

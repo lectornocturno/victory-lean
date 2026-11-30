@@ -20,14 +20,16 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::{LIMIT, Options, Rng, compare, copy_out, fill, median, pattern, probe};
 use crate::Report;
 use crate::gpu::{Bind, Gpu, Program, R, TILE, transition, uav_barrier};
-use crate::program::{Read, SUM_GROUP_BYTES, copy, sum};
+use crate::program::{GROUP, Read, SUM_GROUP_BYTES, copy, gather, sum};
 
 const GIB: u64 = 1 << 30;
 /// Tiles per card heap of the soak (64 MiB heaps).
 const HEAP_TILES: u32 = 1024;
 /// Regions per tile-mapping call, and the most tiles a region takes.
 const REGIONS_PER_CALL: usize = 16;
-const MAX_REGION_TILES: u32 = 8;
+/// (Up to 4 MiB: above vkd3d-proton's 2 MiB suballocation block, so committed regions reach the
+/// driver as allocations of their own.)
+const MAX_REGION_TILES: u32 = 64;
 /// Dwords stamped at the start of each region.
 const STAMP: usize = 256;
 
@@ -44,6 +46,7 @@ fn body(gpu: &Gpu, o: &Options, r: &mut Report) -> R<()> {
     let copier = gpu.program(&copy(Read::Raw))?;
     mapping(gpu, &copier, vsize, r)?;
     read_cost(gpu, o, vsize, r)?;
+    gather_cost(gpu, o, vsize, r)?;
     let busy = Busy::new(gpu)?;
     for round in 0..o.soak_rounds {
         soak(gpu, o, &copier, &busy, vsize, round, Shape::Reserved, r)?;
@@ -192,6 +195,90 @@ fn read_cost(gpu: &Gpu, o: &Options, vsize: u64, r: &mut Report) -> R<()> {
     Ok(())
 }
 
+/// Random reads: one dependent dword load per thread at a random place of a 2 GiB working set
+/// (address translation and latency, not bandwidth), on a committed buffer and on a reserved one
+/// whose tiles come from 32 heaps of 64 MiB in shuffled order.
+fn gather_cost(gpu: &Gpu, o: &Options, vsize: u64, r: &mut Report) -> R<()> {
+    let ws = 2u64 << 30;
+    let tiles = (ws / TILE) as u32;
+    let groups = 32_768u32;
+    let n = groups * GROUP;
+    let prog = gpu.program(&gather())?;
+    let mut rng = Rng::new(0x6a7);
+    let index: Vec<u32> = (0..n)
+        .map(|_| (rng.below(u64::from(tiles)) * TILE + rng.below(TILE / 4) * 4) as u32)
+        .collect();
+    let idx = gpu.card_buffer(u64::from(n) * 4)?;
+    fill(gpu, &idx, 0, &index)?;
+    let out = gpu.card_buffer(u64::from(n) * 4)?;
+    let chunk: Vec<u32> = (0..(1u32 << 20)).map(|i| pattern(0x6B, i)).collect();
+    let up = gpu.upload(&chunk)?;
+
+    let committed = gpu.card_buffer(ws)?;
+    let heaps: Vec<ID3D12Heap> = (0..32).map(|_| gpu.card_heap(64 << 20)).collect::<R<_>>()?;
+    let reserved = gpu.reserved(vsize)?;
+    let start = (vsize / TILE * 3 / 8) as u32;
+    let mut perm: Vec<u32> = (0..tiles).collect();
+    for i in (1..perm.len()).rev() {
+        perm.swap(i, rng.below(i as u64 + 1) as usize);
+    }
+    for (h, heap) in heaps.iter().enumerate() {
+        let binds: Vec<Bind> = (0..tiles)
+            .filter(|&i| perm[i as usize] / HEAP_TILES == h as u32)
+            .map(|i| Bind { at: start + i, heap_tile: perm[i as usize] % HEAP_TILES, count: 1 })
+            .collect();
+        for call in binds.chunks(256) {
+            gpu.map_tiles(&reserved, heap, call);
+        }
+    }
+    let mut meds = Vec::new();
+    let mut firsts = Vec::new();
+    for (name, buf, base) in [("committed 2 GiB", &committed, 0u64), ("reserved, 32 heaps shuffled", &reserved, u64::from(start) * TILE)] {
+        gpu.run(LIMIT, |l| {
+            for k in 0..ws / (4 << 20) {
+                // SAFETY: in range.
+                unsafe { l.CopyBufferRegion(buf, base + k * (4 << 20), &up, 0, 4 << 20) };
+            }
+            Ok(())
+        })?;
+        gpu.raw_srv(200, buf, base, ws);
+        gpu.raw_uav(201, &out, 0, u64::from(n) * 4);
+        gpu.raw_srv(202, &idx, 0, u64::from(n) * 4);
+        let reps = o.reps.max(4);
+        let rb = gpu.readback(u64::from(reps + 4) * 8)?;
+        gpu.run(LIMIT, |l| {
+            gpu.timestamp(l, 0);
+            for k in 0..reps + 3 {
+                gpu.dispatch(l, &prog, 200, groups);
+                // SAFETY: live resource.
+                unsafe { l.ResourceBarrier(&[uav_barrier(&out)]) };
+                gpu.timestamp(l, k + 1);
+            }
+            gpu.resolve_timestamps(l, reps + 4, &rb);
+            Ok(())
+        })?;
+        let ts = gpu.read(&rb, 0, (reps as usize + 4) * 2)?;
+        let ts: Vec<u64> = ts.chunks(2).map(|c| u64::from(c[0]) | u64::from(c[1]) << 32).collect();
+        let mut ms: Vec<f64> = (3..reps as usize + 3).map(|k| gpu.ms(ts[k + 1] - ts[k])).collect();
+        let med = median(&mut ms);
+        r.say(format!(
+            "random reads: {name}: median {med:.3} ms for {n} dependent loads ({:.1} ns each in parallel), range {:.3}-{:.3}",
+            med * 1e6 / f64::from(n),
+            ms[0],
+            ms[ms.len() - 1]
+        ));
+        meds.push(med);
+        firsts.push(copy_out_uav(gpu, &out, n as usize)?);
+    }
+    let want: Vec<u32> = index.iter().map(|&b| chunk[((b as usize) % (4 << 20)) / 4]).collect();
+    for (k, f) in firsts.iter().enumerate() {
+        let (bad, what) = compare(f, &want);
+        r.check(&format!("random reads: shape {k} read the right dwords"), bad == 0, what);
+    }
+    r.say(format!("random reads: reserved/committed {:.3}", meds[1] / meds[0]));
+    Ok(())
+}
+
 fn copy_out_uav(gpu: &Gpu, out: &ID3D12Resource, n: usize) -> R<Vec<u32>> {
     let rb = gpu.readback((n * 4) as u64)?;
     gpu.run(LIMIT, |l| {
@@ -289,16 +376,16 @@ fn soak(
         for _ in 0..o.burst_calls {
             match shape {
                 Shape::Reserved => {
-                    let need = REGIONS_PER_CALL as u32 * MAX_REGION_TILES;
-                    if heap_next + need > HEAP_TILES {
+                    let counts: Vec<u32> =
+                        (0..REGIONS_PER_CALL).map(|_| 1 + rng.below(u64::from(MAX_REGION_TILES)) as u32).collect();
+                    if heap_next + counts.iter().sum::<u32>() > HEAP_TILES {
                         let th = Instant::now();
                         heaps.push(gpu.card_heap(u64::from(HEAP_TILES) * TILE)?);
                         heap_ms += th.elapsed().as_secs_f64() * 1e3;
                         heap_next = 0;
                     }
                     let mut binds = Vec::with_capacity(REGIONS_PER_CALL);
-                    for _ in 0..REGIONS_PER_CALL {
-                        let tiles = 1 + rng.below(u64::from(MAX_REGION_TILES)) as u32;
+                    for tiles in counts {
                         let at = loop {
                             let at = rng.below(u64::from(mirror_tiles - tiles)) as u32;
                             if !used[at as usize..(at + tiles) as usize].iter().any(|&u| u) {

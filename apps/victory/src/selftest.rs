@@ -31,6 +31,18 @@ pub struct Selftest {
     /// Mirror: reserved-buffer sizes to try, GiB (above ~896 GiB the driver logs its refusal).
     #[arg(long, value_delimiter = ',', default_values_t = [256u32, 64, 16])]
     capacity: Vec<u32>,
+    /// Session soak (`--only session`): minutes.
+    #[arg(long, default_value_t = 12)]
+    session_minutes: u32,
+    /// Session soak: GiB of mirror tiles bound over the session.
+    #[arg(long, default_value_t = 6)]
+    session_gib: u32,
+    /// Session soak: GiB of other committed card buffers.
+    #[arg(long, default_value_t = 4)]
+    ballast_gib: u32,
+    /// Session soak: how the process ends (clean, live, kill).
+    #[arg(long, default_value = "live")]
+    exit: String,
 }
 
 pub fn run(a: Selftest) -> Result<()> {
@@ -43,6 +55,14 @@ pub fn run(a: Selftest) -> Result<()> {
         regions: !a.no_regions,
         reps: a.reps,
         capacity_gib: a.capacity,
+        session_minutes: a.session_minutes,
+        session_gib: a.session_gib,
+        ballast_gib: a.ballast_gib,
+        exit: match a.exit.as_str() {
+            "clean" => victory_proof::Exit::Clean,
+            "kill" => victory_proof::Exit::Kill,
+            _ => victory_proof::Exit::Live,
+        },
     };
     let reports = victory_proof::run(&o);
     println!("== summary");

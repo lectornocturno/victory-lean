@@ -3,6 +3,7 @@
 mod constants;
 mod copies;
 mod mirror;
+mod session;
 mod views;
 
 use std::time::Duration;
@@ -10,6 +11,8 @@ use std::time::Duration;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::Report;
+pub use session::Exit;
+
 use crate::gpu::{Gpu, Program, R, transition};
 
 /// What to run.
@@ -32,6 +35,12 @@ pub struct Options {
     /// Mirror: reserved-buffer sizes to try, GiB. Above the card's address range (about 896 GiB here)
     /// the driver logs its refusal and a failed free at exit, so the default stays below it.
     pub capacity_gib: Vec<u32>,
+    /// Session soak (`--only session`): minutes, GiB bound over them, GiB of other card buffers, and
+    /// how the process ends.
+    pub session_minutes: u32,
+    pub session_gib: u32,
+    pub ballast_gib: u32,
+    pub exit: Exit,
 }
 
 impl Default for Options {
@@ -45,6 +54,10 @@ impl Default for Options {
             regions: true,
             reps: 20,
             capacity_gib: vec![256, 64, 16],
+            session_minutes: 12,
+            session_gib: 6,
+            ballast_gib: 4,
+            exit: Exit::Live,
         }
     }
 }
@@ -62,15 +75,18 @@ pub fn run(o: &Options) -> Vec<Report> {
         }
     };
     println!("device: {}", gpu.describe());
-    let all: [(&str, fn(&Gpu, &Options) -> Report); 4] = [
+    let all: [(&str, fn(&Gpu, &Options) -> Report); 5] = [
         ("views", views::run),
         ("constants", constants::run),
         ("copies", copies::run),
         ("mirror", mirror::run),
+        ("session", session::run),
     ];
     let mut out = Vec::new();
     for (name, f) in all {
-        if !o.only.is_empty() && !o.only.iter().any(|n| n == name) {
+        let chosen = o.only.iter().any(|n| n == name);
+        // The session soak runs only when named.
+        if (!o.only.is_empty() || name == "session") && !chosen {
             continue;
         }
         println!("== {name}");

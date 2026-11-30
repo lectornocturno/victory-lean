@@ -34,7 +34,7 @@ echo "selftest $NAME: $EXE_DIR $* (since $STARTF)" | tee "$OUT"
 "${FENCE[@]}" timeout -k 10 "${SELFTEST_TIMEOUT:-1800}" xvfb-run -a "$PROTON/wine" "$EXE_DIR/victory.exe" selftest "$@" >> "$OUT" 2>&1 9>&-
 RC=$?
 "$PROTON/wineserver" -k 2>/dev/null
-sleep 5   # driver lines at process exit
+sleep 25   # driver lines at and after process exit (Gate 1 saw them up to 10 s after)
 journalctl -k --since "@$START" --no-pager -o short-precise 2>/dev/null | grep -E 'NVRM|Xid' > "$KLOG"
 NK=$(wc -l < "$KLOG")
 grep -a -E '^(RESULT|PASS|FAIL|device:)' "$OUT"

@@ -25,6 +25,11 @@ pub enum Read {
 }
 
 fn native(read: (ResourceType, u32), threads: u32, words: &[u32]) -> NativeProgram {
+    native_with(read, &[], threads, words)
+}
+
+/// As [`native`], with more raw SRV entries read: each `(table byte offset / 4)`.
+fn native_with(read: (ResourceType, u32), more: &[u32], threads: u32, words: &[u32]) -> NativeProgram {
     let range = |kind, table_offset_dwords, stride| UsedResource {
         kind,
         root: RootType::Table,
@@ -47,7 +52,10 @@ fn native(read: (ResourceType, u32), threads: u32, words: &[u32]) -> NativeProgr
             user_data: 0,
             slot: 0,
         }],
-        used: vec![range(read.0, 0, read.1), range(ResourceType::Uav, 8, 0)],
+        used: [range(read.0, 0, read.1), range(ResourceType::Uav, 8, 0)]
+            .into_iter()
+            .chain(more.iter().map(|&o| range(ResourceType::Srv, o, 0)))
+            .collect(),
         // One user SGPR, then the group id in x.
         io: StageIo::Cs(ComputeIo { rsrc2: 1 << 1 | 1 << 7, threads: [threads, 1, 1] }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -104,6 +112,24 @@ pub fn copy4() -> NativeProgram {
     w.extend(mubuf(STORE_DWORDX4, 4, Addr::Offen(2), 12, 0));
     w.push(S_ENDPGM);
     native((ResourceType::Srv, 0), GROUP, &w)
+}
+
+/// Gather: thread `i` reads the byte offset at dword `i` of the index buffer (table entry 2, byte
+/// 64), loads the dword at that offset of the read buffer and stores it at byte `4i` of the UAV:
+/// one dependent, uncoalesced load per thread (latency and address translation, not bandwidth).
+pub fn gather() -> NativeProgram {
+    let mut w = prologue();
+    w.extend(s_load_x4(16, 2, 64));
+    w.extend([
+        sop2(S_LSHL_B32, 4, 1, int(6)),     // s4 = group * 64
+        vop2(V_ADD_NC_U32, 1, 4, 0),        // v1 = s4 + v0
+        vop2(V_LSHLREV_B32, 2, int(2), 1), // v2 = v1 * 4
+    ]);
+    w.extend(mubuf(LOAD_DWORD, 3, Addr::Offen(2), 16, 0)); // v3 = index[i]
+    w.extend(mubuf(LOAD_DWORD, 4, Addr::Offen(3), 8, 0)); // v4 = data[v3]
+    w.extend(mubuf(STORE_DWORD, 4, Addr::Offen(2), 12, 0));
+    w.push(S_ENDPGM);
+    native_with((ResourceType::Srv, 0), &[16], GROUP, &w)
 }
 
 /// Bytes one group of [`sum`] reads.
@@ -168,6 +194,7 @@ mod tests {
             ("copy structured", copy(Read::Structured(12))),
             ("sum", sum()),
             ("copy4", copy4()),
+            ("gather", gather()),
             ("constants srv", constants(ResourceType::Srv)),
             ("constants cbv", constants(ResourceType::Cbv)),
         ] {

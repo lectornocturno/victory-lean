@@ -294,6 +294,24 @@ impl Gpu {
         h.ok_or_else(|| "no heap".into())
     }
 
+    /// A buffer placed over `size` bytes of `heap` from `offset` (to read a heap directly).
+    pub fn placed(&self, heap: &ID3D12Heap, offset: u64, size: u64) -> R<ID3D12Resource> {
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: valid description; the range is inside the heap.
+        unsafe {
+            self.dev.CreatePlacedResource(
+                heap,
+                offset,
+                &buffer_desc(size, D3D12_RESOURCE_FLAG_NONE),
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut r,
+            )
+        }
+        .map_err(err)?;
+        r.ok_or_else(|| "no resource".into())
+    }
+
     /// Maps tiles of `res` onto `heap` with one `UpdateTileMappings` call.
     pub fn map_tiles(&self, res: &ID3D12Resource, heap: &ID3D12Heap, binds: &[Bind]) {
         let coords: Vec<_> = binds
