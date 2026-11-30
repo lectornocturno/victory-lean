@@ -607,11 +607,14 @@ impl State {
         }
         let refs: Vec<&super::HostList> = lists.iter().map(|l| l.as_ref()).collect();
         doing(1);
+        // What these pieces write is read back by the next harvest
+        // (`memory::narrow`; `Arc` moves, no per-range work here). Handed
+        // BEFORE the send: from here until its readback lands the ranges count
+        // as in flight, so no harvest joins sync copies over them; after the
+        // send the batch could land and its recording drop first.
+        crate::memory::narrow::handed(std::mem::take(written));
         let at = card.send(&refs);
         doing(0);
-        // Sent: what these pieces write is read back by the next harvest
-        // (`memory::narrow`; `Arc` clones, no per-range work here).
-        crate::memory::narrow::handed(std::mem::take(written));
         // The readback protocol's checks: what this batch names.
         let entries: Vec<u16> = landing
             .iter()

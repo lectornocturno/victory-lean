@@ -53,6 +53,21 @@ pub fn handed(ranges: impl IntoIterator<Item = Arc<Vec<(u64, u64)>>>) {
     h.extend(ranges.into_iter().filter(|r| !r.is_empty()));
 }
 
+/// The tiles of ranges handed over and not yet taken by a harvest: a
+/// write in flight from its send (the harvest's join must not touch them).
+pub(crate) fn pending_tiles() -> std::collections::HashSet<u64> {
+    let h = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = std::collections::HashSet::new();
+    for set in h.iter() {
+        for &(at, len) in set.iter() {
+            for t in InFlight::span(at, len) {
+                out.insert(t * TILE);
+            }
+        }
+    }
+    out
+}
+
 /// Everything handed over since the last take (the harvest worker).
 pub(crate) fn take_handed() -> Vec<Arc<Vec<(u64, u64)>>> {
     std::mem::take(&mut *HANDED.lock().unwrap_or_else(|e| e.into_inner()))
@@ -90,18 +105,18 @@ pub(crate) fn through_of(first: u64) -> HarvestEpoch {
 pub(crate) struct InFlight(HashMap<u64, u32>);
 
 impl InFlight {
-    fn tiles(at: u64, len: u64) -> std::ops::Range<u64> {
+    fn span(at: u64, len: u64) -> std::ops::Range<u64> {
         at / TILE..at.saturating_add(len).div_ceil(TILE)
     }
 
     pub fn add(&mut self, at: u64, len: u64) {
-        for t in Self::tiles(at, len) {
+        for t in Self::span(at, len) {
             *self.0.entry(t * TILE).or_default() += 1;
         }
     }
 
     pub fn sub(&mut self, at: u64, len: u64) {
-        for t in Self::tiles(at, len) {
+        for t in Self::span(at, len) {
             if let Some(n) = self.0.get_mut(&(t * TILE)) {
                 *n = n.saturating_sub(1);
                 if *n == 0 {
@@ -109,6 +124,11 @@ impl InFlight {
                 }
             }
         }
+    }
+
+    /// The tiles (addresses) with a write in flight.
+    pub fn tiles(&self) -> std::collections::HashSet<u64> {
+        self.0.keys().copied().collect()
     }
 
     /// Whether title tile `tile` (its address) has a write in flight.

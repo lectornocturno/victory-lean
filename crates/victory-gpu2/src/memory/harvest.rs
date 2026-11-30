@@ -603,11 +603,25 @@ impl Spine {
         let all_parts = tiles.values().filter(|&&m| m == WHOLE).count() as u64;
         let mut plan = Plan { epoch, whole_unwatched, whole_views, whole_forced, all_parts, ..Plan::default() };
         let landed_after = self.landed_after.load(std::sync::atomic::Ordering::Acquire);
-        let mut card = self.card.lock().unwrap_or_else(|e| e.into_inner());
-        let in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        for (&t, ct) in card.iter() {
-            if ct.sent.is_none() {
-                tiles.entry(t).or_insert(0);
+        // Card tiles with a write in flight, as one snapshot: live
+        // translations and readbacks taken (`in_flight`), and ranges handed
+        // over at send that no harvest took yet (`narrow::pending_tiles`,
+        // read under the in-flight lock: a batch handed after it was still
+        // alive then, so its translation is counted). Taken before the card
+        // lock, and the in-flight lock let go at once: translations and
+        // landings never wait on a harvest's reads or ring room.
+        let busy: std::collections::HashSet<u64> = {
+            let f = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            let mut b = f.tiles();
+            b.extend(super::narrow::pending_tiles());
+            b
+        };
+        {
+            let card = self.card.lock().unwrap_or_else(|e| e.into_inner());
+            for (&t, ct) in card.iter() {
+                if ct.sent.is_none() {
+                    tiles.entry(t).or_insert(0);
+                }
             }
         }
         let mut scratch = vec![0u8; TILE as usize];
@@ -627,6 +641,20 @@ impl Spine {
             let Some(mirror) = self.bound_mirror(tile) else { continue };
             plan.tiles += 1;
             let copies_before = plan.copies.len();
+            // The card lock per tile, and never while waiting for ring room
+            // (a landing needs it, and only landings free ring room): a card
+            // tile that finds the ring full goes up at the next harvest.
+            let mut card = self.card.lock().unwrap_or_else(|e| e.into_inner());
+            if !card.contains_key(&tile) {
+                drop(card);
+                if !self.copy_parts(tile, mirror, mask, checked.contains(&tile), os, memory, &mut plan, &mut alloc, &mut room) {
+                    put_back.push((tile, mask));
+                }
+                if plan.copies.len() > copies_before {
+                    plan.touched.push(tile);
+                }
+                continue;
+            }
             match card.get_mut(&tile) {
                 Some(CardTile { sent: Some(sent), undo }) => {
                     plan.diffed += 1;
@@ -637,12 +665,12 @@ impl Spine {
                         os.read(tile as usize + from, &mut scratch[from..to], checked.contains(&tile));
                     }
                     let mut runs = changed(&scratch, sent, mask);
-                    if !in_flight.has(tile) {
+                    if !busy.contains(&tile) {
                         runs = join(&runs, mask);
                     }
                     for (a, b) in runs {
                         let len = (b - a) as u64;
-                        let Some(at) = alloc(len, &mut plan, &mut room) else {
+                        let Some(at) = alloc(len, &mut plan, &mut || false) else {
                             put_back.push((tile, mask));
                             break;
                         };
@@ -659,7 +687,7 @@ impl Spine {
                     // sent". (Two reads would let a title write between them
                     // into "last sent" without reaching the mirror.)
                     os.read(tile as usize, &mut scratch, true);
-                    let Some(at) = alloc(TILE, &mut plan, &mut room) else {
+                    let Some(at) = alloc(TILE, &mut plan, &mut || false) else {
                         put_back.push((tile, WHOLE));
                         continue;
                     };
@@ -669,18 +697,13 @@ impl Spine {
                     ct.undo.retain(|u| u.epoch > landed_after);
                     ct.undo.push(Undo { epoch, at: 0, old: Box::new([]), whole: true });
                 }
-                None => {
-                    if !self.copy_parts(tile, mirror, mask, checked.contains(&tile), os, memory, &mut plan, &mut alloc, &mut room) {
-                        put_back.push((tile, mask));
-                    }
-                }
+                None => {}
             }
+            drop(card);
             if plan.copies.len() > copies_before {
                 plan.touched.push(tile);
             }
         }
-        drop(in_flight);
-        drop(card);
         if !put_back.is_empty() {
             let mut f = self.forced.lock().unwrap_or_else(|e| e.into_inner());
             f.extend(put_back.iter().map(|&(t, _)| t));
@@ -1295,6 +1318,30 @@ pub(crate) mod tests {
         assert_eq!(join(&runs, mask), vec![(10, 130), (430, 440), (4096, 8192)]);
         assert_eq!(join(&[(4000, 4096), (4096, 4100)], 0b11), vec![(4000, 4100)], "joined across a part edge");
         assert!(join(&[(10, 20)], 0b10).is_empty(), "nothing outside the dirty parts");
+    }
+
+    /// A range handed over at send and not yet taken by a harvest counts as
+    /// in flight: its tile keeps exact runs (its batch's results may be in
+    /// the mirror with its translation gone already).
+    #[test]
+    fn a_handed_range_not_yet_taken_keeps_exact_runs() {
+        let (s, mut os, ring, mut mem) = setup();
+        let tile = 0x300_0000u64;
+        s.dir.add(tile, TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 1);
+        os.write(tile, &[0u8; 64]);
+        s.harvest(1, &mut os, &ring, &mut mem, || false);
+        s.card_writes(tile, TILE);
+        s.harvest(2, &mut os, &ring, &mut mem, || false);
+        super::super::narrow::handed([std::sync::Arc::new(vec![(tile + 40, 8)])]);
+        os.write(tile + 10, &[1, 1]);
+        os.write(tile + 100, &[2, 2]);
+        let plan = s.harvest(3, &mut os, &ring, &mut mem, || false);
+        // (Ours, and any other test's: given back.)
+        let taken = super::super::narrow::take_handed();
+        assert!(taken.iter().any(|r| r.contains(&(tile + 40, 8))));
+        let spans: Vec<(u64, u64)> = plan.copies.iter().map(|c| (c.mirror % TILE, c.len)).collect();
+        assert_eq!(spans, vec![(10, 2), (100, 2)], "exact runs while a handed range waits for its readback");
     }
 
     /// A tile with a write in flight keeps exact runs; the same tile with
