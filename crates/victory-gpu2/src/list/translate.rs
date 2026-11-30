@@ -161,10 +161,25 @@ impl Sink for NoHost {
     fn finish(self: Box<Self>, _: &mut Translated) {}
 }
 
+/// Whether lists are translated onto host lists (`VICTORY_TRANSLATE=1`).
+/// Off by default (taken overnight in 2.8, for the PM to confirm): with
+/// translation on, the house load sends 500k-1M sync copies a frame and
+/// hundreds of MB of readback (digest section 21) and the line stalls within
+/// 50-150 s; off, a recording is cut at its value waits and lands its values
+/// as in 2.3 (lists execute nothing on the card).
+pub(crate) fn translating() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_TRANSLATE").is_ok_and(|v| v == "1");
+        tracing::info!(on, "list translation onto host lists (VICTORY_TRANSLATE)");
+        on
+    })
+}
+
 /// The translation of a recording.
 pub(crate) fn run(recorded: &Recorded) -> Translated {
     #[cfg(windows)]
-    let sink: Box<dyn Sink> = host::Recorder::new(recorded);
+    let sink: Box<dyn Sink> = if translating() { host::Recorder::new(recorded) } else { Box::new(NoHost) };
     #[cfg(not(windows))]
     let sink: Box<dyn Sink> = Box::new(NoHost);
     cut(recorded, sink)
