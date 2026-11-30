@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::heap::Slots;
+use super::book::{Book, HostWrite};
+pub(crate) use super::book::{HIT, KINDS, MAKE_NS, NONE, NONE_KEY0, NONE_STALE, NONE_WRONG_KIND, NULL_ALREADY, NULL_HIT, UNMIRRORED_HITS};
 use super::make::{self, Made};
 use super::plan::{self, ObjectInfo, Plan};
 use super::record;
@@ -55,8 +56,6 @@ pub(crate) fn probe_view_limit(device: &ID3D12Device) -> u32 {
     })
 }
 
-/// Shards of the per-slot locks: whoever makes a slot holds its lock.
-const LOCKS: usize = 512;
 /// Shards of the kept objects.
 const KEPT: usize = 64;
 
@@ -69,15 +68,9 @@ pub(crate) struct HostHeap {
     /// host caps the heap: the rest read the null slot).
     pub count: u32,
     sampler: bool,
-    /// The record key (`record::key_of`) each slot was last made from; 0:
-    /// null. What the diff worker compares a record against.
-    made: Box<[AtomicU64]>,
-    /// What each host slot is known to show: [`round::UNKNOWN`], or a typed
-    /// null with its strides word ([`round::shown`]). Written under the
-    /// slot's lock by every host write: a write that is not such a null
-    /// stores unknown.
-    shown: Box<[AtomicU64]>,
-    locks: [Mutex<()>; LOCKS],
+    /// The slots' bookkeeping (what each was made from and shows, the slot
+    /// sets, the key cache's table): `HostHeap` derefs to it.
+    book: Book,
     /// View heaps: the bytes per element of the buffer view at each slot,
     /// for shaders that pick buffers by a computed index
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -87,25 +80,12 @@ pub(crate) struct HostHeap {
     /// **not** the texture (2.5's budget policy lets idle ones go, and
     /// [`HostHeap::evict_textures`] writes their slots null).
     kept: Box<[Mutex<crate::texture::policy::Book<Shown>>]>,
-    /// Slots left null because their memory is not in the mirror yet, and
-    /// slots showing a texture (or waiting for one): made again when the
-    /// mirror or 2.5 can make them ([`HostHeap::retry`], `retexture`).
-    pub unmirrored: Slots,
     /// The locatable epoch (`memory::locatable_epoch`) the unmirrored slots
     /// were last retried at: they are retried only when it has moved.
     retried_at: AtomicU64,
-    /// Record keys found unmirrored, until something becomes locatable.
-    unmirrored_keys: round::UnmirroredKeys,
-    /// Slots null for want of a host texture (refused, past the room).
-    pub textures: Slots,
-    /// Slots written null because their texture was let go: made again when
-    /// asked for (the title re-creates most views every frame).
-    pub evicted: Slots,
     /// Slots null until a filled texture's first upload is recorded, by
     /// the texture's serial (taken by [`HostHeap::take_waiting`]).
     upload_wait: Mutex<std::collections::HashMap<u32, Vec<u32>>>,
-    /// Slots that keep an object (`kept`), so a slot that keeps none skips its lock.
-    keeping: Slots,
     /// Descriptors by record key (`super::fast`).
     fast: Option<super::fast::Fast>,
     /// The typed null block ([`Nulls`]); none: nulls are made in place.
@@ -116,6 +96,46 @@ pub(crate) struct HostHeap {
 // one aligned dword at a time.
 unsafe impl Send for HostHeap {}
 unsafe impl Sync for HostHeap {}
+
+impl std::ops::Deref for HostHeap {
+    type Target = Book;
+    fn deref(&self) -> &Book {
+        &self.book
+    }
+}
+
+/// The host writes of a make of `host`'s slots, on `device`.
+struct Writes<'a> {
+    host: &'a HostHeap,
+    device: &'a ID3D12Device,
+}
+
+impl HostWrite for Writes<'_> {
+    fn copy(&self, to: u32, from: u32) {
+        if let Some(fast) = &self.host.fast {
+            fast.copy(self.device, self.host.cpu(to), from);
+        }
+    }
+    fn null(&self, to: u32, kind: round::NullKind) {
+        match &self.host.nulls {
+            // SAFETY: a slot of the null block (a CPU-side heap of ours, made
+            // once and never written again) to a slot of the host heap.
+            Some(nulls) => unsafe { self.device.CopyDescriptorsSimple(1, self.host.cpu(to), nulls.at(kind), nulls.kind) },
+            None => make::null_of(self.device, kind, self.host.cpu(to)),
+        }
+    }
+    fn stride(&self, to: u32, word: u32) {
+        self.host.write_stride(to, word);
+    }
+    fn touch(&self, index: u32) {
+        if let Some(t) = self.host.kept[index as usize % KEPT].lock().unwrap_or_else(|e| e.into_inner()).payload(index).and_then(|s| s.weak.upgrade()) {
+            t.touch_coarse();
+        }
+    }
+    fn unkeep(&self, index: u32) {
+        self.host.keep(index, None, (false, 0));
+    }
+}
 
 /// The typed null block of a host heap: one null descriptor of every kind
 /// the sync writes there (`round::NullKind`: texture views by dimension,
@@ -210,6 +230,7 @@ impl HostHeap {
             (heap.GetCPUDescriptorHandleForHeapStart().ptr, heap.GetGPUDescriptorHandleForHeapStart().ptr, device.GetDescriptorHandleIncrementSize(kind))
         };
         let strides = (!sampler).then(|| strides_buffer(device)).flatten();
+        let fast = super::fast::Fast::new(device, sampler);
         let h = HostHeap {
             heap,
             cpu,
@@ -217,29 +238,19 @@ impl HostHeap {
             step,
             count,
             sampler,
-            made: (0..count).map(|_| AtomicU64::new(0)).collect(),
-            shown: (0..count).map(|_| AtomicU64::new(round::UNKNOWN)).collect(),
-            locks: [const { Mutex::new(()) }; LOCKS],
+            book: Book::new(count, sampler, fast.as_ref().map_or(0, |f| f.count)),
             strides,
             kept: (0..KEPT).map(|_| Mutex::new(Default::default())).collect(),
-            unmirrored: Slots::new(count as usize),
             retried_at: AtomicU64::new(u64::MAX),
-            unmirrored_keys: round::UnmirroredKeys::new(),
-            textures: Slots::new(count as usize),
-            evicted: Slots::new(count as usize),
             upload_wait: Mutex::new(Default::default()),
-            keeping: Slots::new(count as usize),
-            fast: super::fast::Fast::new(device, sampler),
+            fast,
             nulls: Nulls::new(device, sampler),
         };
         let started = std::time::Instant::now();
         match h.fill_null(device, kind, size) {
             // Every slot shows the null view (the plain sampler), strides word 0.
             Ok(()) => {
-                let null = round::shown(if sampler { round::NullKind::Sampler } else { round::NullKind::VIEW }, 0);
-                for s in h.shown.iter() {
-                    s.store(null, Ordering::Relaxed);
-                }
+                h.book.show_all(round::shown(if sampler { round::NullKind::Sampler } else { round::NullKind::VIEW }, 0));
             }
             Err(e) => tracing::warn!(error = %e, "host descriptor heap not made null"),
         }
@@ -278,13 +289,13 @@ impl HostHeap {
         Ok(())
     }
 
-    fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + index as usize * self.step as usize }
+    /// The host writes of this heap's makes, on `device`.
+    pub fn writes<'a>(&'a self, device: &'a ID3D12Device) -> impl HostWrite + 'a {
+        Writes { host: self, device }
     }
 
-    /// The key slot `index` was last made from (0: null), without its lock.
-    pub fn made_key(&self, index: u32) -> u64 {
-        self.made.get(index as usize).map_or(0, |k| k.load(Ordering::Acquire))
+    fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + index as usize * self.step as usize }
     }
 
     /// Whether the unmirrored slots are to be retried by a sync that read
@@ -309,7 +320,7 @@ impl HostHeap {
             return false;
         }
         let started = crate::clock::Instant::now();
-        let _lock = self.locks[index as usize % LOCKS].lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = self.book.lock(index);
         let mut words = [0u8; 12];
         crate::memory::read_title(handle, &mut words);
         let w = |i: usize| u32::from_le_bytes(words[4 * i..4 * i + 4].try_into().unwrap_or_default());
@@ -327,71 +338,21 @@ impl HostHeap {
             return false;
         }
         let started = crate::clock::Instant::now();
-        let _lock = self.locks[index as usize % LOCKS].lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = self.book.lock(index);
         self.make_locked(device, index, key, false, raw_constants, started)
     }
 
     /// [`make`](Self::make) with the slot's lock held and its record's key read.
     fn make_locked(&self, device: &ID3D12Device, index: u32, key: u64, force: bool, raw_constants: bool, started: crate::clock::Instant) -> bool {
-        let done = |class: usize| {
-            if let Some(k) = self.made.get(index as usize) {
-                k.store(key, Ordering::Release);
-            }
-            MAKE_NS[class].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            true
-        };
-        if !force && key == self.made_key(index) {
-            // Asked for again with the same record. A slot showing a texture
-            // tells the texture it is still wanted (what keeps it from the
-            // budget policy); one nulled by eviction is made again.
-            self.seen_again(index);
-            if !crate::texture::policy::needs_make(true, false, self.evicted.contains(index)) {
-                return false;
-            }
-        }
-        // No view in the record (data, zeros): the null view, never the plan path.
-        if key == 0 {
-            KINDS[0].fetch_add(1, Ordering::Relaxed);
-            NONE[NONE_KEY0].fetch_add(1, Ordering::Relaxed);
-            self.write_null(device, index, if self.sampler { round::NullKind::Sampler } else { round::NullKind::VIEW }, 0);
-            self.settle(index, false, false);
-            return done(0);
-        }
+        let w = Writes { host: self, device };
+        let done = |class: usize| self.book.done(index, key, class, started);
         // (Not a constant record while T2's raw form is on: the key does not
         // say the form, and the caches hold what the other form makes.)
         let keyed = !(raw_constants && key >> 62 == 1);
-        // A record seen before: one look-up, and one copy (a view, made once
-        // in the cache: the slot then shows a mirror view or a sampler, keeps
-        // no object, and is neither unmirrored nor a texture) or its null.
-        // shortcut: a key found here (or known unmirrored, below) is not
-        // looked up in the view table again: a view whose resource was
-        // released since keeps its cached result in slots copied later,
-        // until a region leaves or something becomes locatable (ledger).
-        if keyed
-            && let Some(fast) = &self.fast
-            && let Some((cached, stride)) = fast.find(device, key, self.cpu(index))
-        {
-            return match cached {
-                round::Cached::View(_) => {
-                    if !self.sampler {
-                        self.write_stride(index, stride);
-                    }
-                    // A view: no typed null.
-                    self.show(index, round::UNKNOWN);
-                    self.settle(index, false, false);
-                    done(HIT)
-                }
-                round::Cached::Null(kind) => {
-                    self.write_null(device, index, kind, stride);
-                    self.settle(index, false, false);
-                    done(NULL_HIT)
-                }
-                round::Cached::Texture(kind) => {
-                    self.write_null(device, index, kind, stride);
-                    self.settle(index, false, true);
-                    done(NULL_HIT)
-                }
-            };
+        // An unchanged record, a record with no view, a record the key cache
+        // knows (`Book::quick`).
+        if let Some(made) = self.book.quick(&w, index, key, force, keyed, started) {
+            return made;
         }
         // Read before the mirror is looked up: a record found unmirrored is
         // known as such only until the first moves, and a view made of a
@@ -401,8 +362,8 @@ impl HostHeap {
         // A record found unmirrored before, and nothing became locatable
         // since: its null again, without the plan and the look-up.
         if keyed && let Some((kind, stride)) = self.unmirrored_keys.get(key, locatable) {
-            self.write_null(device, index, kind, stride);
-            self.settle(index, true, false);
+            self.book.write_null(&w, index, kind, stride);
+            self.book.settle(&w, index, true, false);
             UNMIRRORED_HITS.fetch_add(1, Ordering::Relaxed);
             return done(NULL_HIT);
         }
@@ -437,11 +398,11 @@ impl HostHeap {
         if (matches!(plan, Plan::Nothing | Plan::Refused { .. }) || (texture && !super::texture::views_on()))
             && let Some(kind) = round::null_kind(&plan, false, self.sampler)
         {
-            self.write_null(device, index, kind, stride);
+            self.book.write_null(&w, index, kind, stride);
             // (A texture not shown stays among those wanting one: `retexture`.)
-            self.settle(index, false, texture);
-            if keyed && let Some(fast) = &self.fast {
-                fast.put_null(key, if texture { round::Cached::Texture(kind) } else { round::Cached::Null(kind) }, stride);
+            self.book.settle(&w, index, false, texture);
+            if keyed && let Some(table) = &self.book.table {
+                super::fast::put_null(table, self.sampler, key, if texture { round::Cached::Texture(kind) } else { round::Cached::Null(kind) }, stride);
             }
             return done(class);
         }
@@ -451,7 +412,8 @@ impl HostHeap {
         if keyed
             && matches!(plan, Plan::Constant { as_raw: false, .. } | Plan::Buffer { .. } | Plan::Sampler(_) | Plan::ConsoleSampler(_))
             && let Some(fast) = &self.fast
-            && let Some((copied, made)) = fast.put(device, key, regions, stride, self.cpu(index), |to| {
+            && let Some(table) = &self.book.table
+            && let Some((copied, made)) = fast.put(table, self.sampler, device, key, regions, stride, self.cpu(index), |to| {
                 let made = make::make(device, &plan, view.as_ref(), to);
                 // (A typed view off its element is a null of the plan's kind
                 // for as long as the mirror place holds: kept like a view.)
@@ -463,7 +425,7 @@ impl HostHeap {
                     self.write_stride(index, stride);
                 }
                 self.show(index, round::UNKNOWN);
-                self.settle(index, false, false);
+                self.book.settle(&w, index, false, false);
                 return done(class);
             }
             // Not in the mirror (the only make of these plans that is not
@@ -471,8 +433,8 @@ impl HostHeap {
             // locatable.
             debug_assert!(matches!(made, Some(Made::Unmirrored)));
             if let Some(kind) = round::null_kind(&plan, false, self.sampler) {
-                self.write_null(device, index, kind, stride);
-                self.settle(index, true, false);
+                self.book.write_null(&w, index, kind, stride);
+                self.book.settle(&w, index, true, false);
                 self.unmirrored_keys.put(key, locatable, kind, stride);
                 return done(class);
             }
@@ -524,51 +486,6 @@ impl HostHeap {
         done(class)
     }
 
-    /// The sets of a slot that now keeps no texture and waits for no upload:
-    /// whether its memory is not in the mirror, and whether it is a texture
-    /// not shown (made again at `retexture`).
-    fn settle(&self, index: u32, unmirrored: bool, texture: bool) {
-        if unmirrored {
-            self.unmirrored.put(index);
-        } else {
-            self.unmirrored.remove(index);
-        }
-        if texture {
-            self.textures.put(index);
-        } else {
-            self.textures.remove(index);
-        }
-        self.evicted.remove(index);
-        self.keep(index, None, (false, 0));
-    }
-
-    /// Makes slot `index` the null `kind` with strides word `stride`, from
-    /// the typed null block. **No write** when the slot is known to show
-    /// exactly that null and strides word already (counted); a slot whose
-    /// state is unknown is always written. Under the slot's lock.
-    fn write_null(&self, device: &ID3D12Device, index: u32, kind: round::NullKind, stride: u32) {
-        let Some(shows) = self.shown.get(index as usize) else { return };
-        let Some(new) = round::null_write(shows.load(Ordering::Relaxed), kind, stride) else {
-            NONE[NULL_ALREADY].fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        match &self.nulls {
-            // SAFETY: a slot of the null block (a CPU-side heap of ours, made
-            // once and never written again) to a slot of the host heap.
-            Some(nulls) => unsafe { device.CopyDescriptorsSimple(1, self.cpu(index), nulls.at(kind), nulls.kind) },
-            None => make::null_of(device, kind, self.cpu(index)),
-        }
-        if !self.sampler {
-            self.write_stride(index, stride);
-        }
-        shows.store(new, Ordering::Relaxed);
-    }
-
-    /// Notes what slot `index` shows now (under its lock); what it showed.
-    fn show(&self, index: u32, shows: u64) -> u64 {
-        self.shown.get(index as usize).map_or(round::UNKNOWN, |s| s.swap(shows, Ordering::Relaxed))
-    }
-
     /// The slots that waited for the first upload of the textures with these
     /// serials (now recorded, or given up): to be made again.
     pub fn take_waiting(&self, ready: &[u32]) -> Vec<u32> {
@@ -577,18 +494,6 @@ impl HostHeap {
             return Vec::new();
         }
         ready.iter().filter_map(|s| w.remove(s)).flatten().collect()
-    }
-
-    /// A slot whose record is unchanged was looked at again (asked for, or in
-    /// a dirty tile): its texture is still wanted. Whether the slot was
-    /// nulled by eviction (then it is made again).
-    pub fn seen_again(&self, index: u32) -> bool {
-        if self.keeping.contains(index)
-            && let Some(t) = self.kept[index as usize % KEPT].lock().unwrap_or_else(|e| e.into_inner()).payload(index).and_then(|s| s.weak.upgrade())
-        {
-            t.touch_coarse();
-        }
-        self.evicted.contains(index)
     }
 
     /// Records the texture slot `index` shows (a weak reference and its
@@ -633,7 +538,7 @@ impl HostHeap {
         }
         let mut nulled = 0;
         for index in candidates {
-            let _lock = self.locks[index as usize % LOCKS].lock().unwrap_or_else(|e| e.into_inner());
+            let _lock = self.book.lock(index);
             let mut shard = self.kept[index as usize % KEPT].lock().unwrap_or_else(|e| e.into_inner());
             // Still showing a texture that went (the slot may have been made
             // again since the candidates were listed).
@@ -730,34 +635,6 @@ pub(crate) fn info(resource: usize) -> Option<ObjectInfo> {
 
 /// Slots written null because their texture was let go, since the start.
 pub(crate) static NULLED: AtomicU64 = AtomicU64::new(0);
-
-/// Counters of the descriptor line (since the last line): slots made by
-/// plan kind, and views off their element.
-pub(crate) static KINDS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
-
-/// Thread nanoseconds of the makes, since the start: by plan kind as
-/// [`KINDS`] (slots 0-8, the plan path), and slot [`HIT`] the makes that
-/// were one copy from the record-key cache (`fast`).
-pub(crate) static MAKE_NS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
-pub(crate) const HIT: usize = 9;
-/// [`MAKE_NS`]: the makes that were a null known by the record's key (the
-/// key cache's nulls and texture nulls, and keys known unmirrored).
-pub(crate) const NULL_HIT: usize = 10;
-
-/// "made: none" split, since the start: the slot held data (key 0), a view
-/// that is gone (stale), a view of the other heap kind (the last two: plan
-/// path only, the first time a key is seen); and null makes of any kind
-/// (none, refused, texture not shown, unmirrored) whose slot already showed
-/// exactly that null and strides word: **not written**.
-pub(crate) static NONE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-pub(crate) const NONE_KEY0: usize = 0;
-pub(crate) const NONE_STALE: usize = 1;
-pub(crate) const NONE_WRONG_KIND: usize = 2;
-pub(crate) const NULL_ALREADY: usize = 3;
-
-/// Slots made null from a record key known to be unmirrored (no plan, no
-/// mirror look-up), since the start.
-pub(crate) static UNMIRRORED_HITS: AtomicU64 = AtomicU64::new(0);
 
 /// The [`KINDS`] slots: nothing, constants, constants off 256 (CBV form),
 /// buffers, raw off 16, structured off stride, textures, samplers, refused.

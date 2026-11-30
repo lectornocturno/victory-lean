@@ -265,19 +265,7 @@ fn compare_and_make(
                 bytes.resize(len, 0);
             }
             crate::memory::read_title(heap.start + first * step, &mut bytes[..len]);
-            for (k, record) in bytes[..len].chunks_exact(step as usize).enumerate() {
-                let w = |i: usize| u32::from_le_bytes(record[4 * i..4 * i + 4].try_into().unwrap_or_default());
-                let index = (first + k as u64) as u32;
-                if asked.binary_search(&index).is_ok() {
-                    continue;
-                }
-                // A record whose key is unchanged is seen again: its texture
-                // is still wanted, and a slot nulled by eviction is remade.
-                let key = super::record::key_of([w(0), w(1), w(2)]);
-                if key != host.made_key(index) || host.seen_again(index) {
-                    changed.push((index, key));
-                }
-            }
+            host.compare(&host.writes(device), &bytes[..len], step as usize, first as u32, asked, &mut changed);
         });
         compare_ns += t.elapsed().as_nanos() as u64;
         // Made from the key just read: this one read of the piece (taken

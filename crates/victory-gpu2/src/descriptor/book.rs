@@ -1,0 +1,599 @@
+//! A host heap's per-slot bookkeeping, without the host: what each slot was
+//! made from and is known to show, the slot sets, the record-key cache's
+//! table, and the part of a make that is ours alone (a record seen before:
+//! one look-up and one descriptor copy; a null; a record with no view). The
+//! host writes themselves go through [`HostWrite`] (`host.rs` gives the
+//! device's; a test gives plain stores), so this part is tested and
+//! **measured natively** (`benchmark_slot_bookkeeping`, an ignored release
+//! benchmark).
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::heap::Slots;
+use super::round::{self, Cached, KeyTable, NullKind};
+
+/// The host writes of a make (one slot each).
+pub(crate) trait HostWrite {
+    /// Copies the descriptor in slot `from` of the key cache's own heap to
+    /// host slot `to` (called under the cache shard's lock).
+    fn copy(&self, to: u32, from: u32);
+    /// Writes the typed null `kind` into host slot `to`.
+    fn null(&self, to: u32, kind: NullKind);
+    /// Writes the strides word of slot `to` (view heaps).
+    fn stride(&self, to: u32, word: u32);
+    /// Slot `index` keeps a texture and was looked at again: still wanted.
+    fn touch(&self, index: u32);
+    /// Slot `index` keeps a texture and no longer shows it.
+    fn unkeep(&self, index: u32);
+}
+
+/// Shards of the per-slot locks: whoever makes a slot holds its lock.
+const LOCKS: usize = 512;
+
+/// Counters of the descriptor line (since the last line): slots made by
+/// plan kind, and views off their element.
+pub(crate) static KINDS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// Thread nanoseconds of the makes, since the start: by plan kind as
+/// [`KINDS`] (slots 0-8, the plan path), and slot [`HIT`] the makes that
+/// were one copy from the record-key cache.
+pub(crate) static MAKE_NS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+pub(crate) const HIT: usize = 9;
+/// [`MAKE_NS`]: the makes that were a null known by the record's key (the
+/// key cache's nulls and texture nulls, and keys known unmirrored).
+pub(crate) const NULL_HIT: usize = 10;
+
+/// "made: none" split, since the start: the slot held data (key 0), a view
+/// that is gone (stale), a view of the other heap kind (the last two: plan
+/// path only, the first time a key is seen); and null makes of any kind
+/// (none, refused, texture not shown, unmirrored) whose slot already showed
+/// exactly that null and strides word: **not written**.
+pub(crate) static NONE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(crate) const NONE_KEY0: usize = 0;
+pub(crate) const NONE_STALE: usize = 1;
+pub(crate) const NONE_WRONG_KIND: usize = 2;
+pub(crate) const NULL_ALREADY: usize = 3;
+
+/// Slots made null from a record key known to be unmirrored (no plan, no
+/// mirror look-up), since the start.
+pub(crate) static UNMIRRORED_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// The key cache's counters since the start: view hits (one copy), views
+/// put (made once into the cache), null hits, texture-null hits, nulls put.
+pub(crate) static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+pub(crate) const VIEW_HITS: usize = 0;
+pub(crate) const VIEW_PUTS: usize = 1;
+pub(crate) const NULL_HITS: usize = 2;
+pub(crate) const TEXTURE_HITS: usize = 3;
+pub(crate) const NULL_PUTS: usize = 4;
+
+pub(crate) struct Book {
+    /// Title slots that have host slots.
+    pub count: u32,
+    pub sampler: bool,
+    /// The record key (`record::key_of`) each slot was last made from; 0:
+    /// null. What the diff worker compares a record against.
+    made: Box<[AtomicU64]>,
+    /// What each host slot is known to show: [`round::UNKNOWN`], or a typed
+    /// null with its strides word ([`round::shown`]). Written under the
+    /// slot's lock by every host write: a write that is not such a null
+    /// stores unknown.
+    shown: Box<[AtomicU64]>,
+    locks: [Mutex<()>; LOCKS],
+    /// Slots left null because their memory is not in the mirror yet, and
+    /// slots showing a texture (or waiting for one): made again when the
+    /// mirror or 2.5 can make them.
+    pub unmirrored: Slots,
+    /// Slots null for want of a host texture (refused, past the room).
+    pub textures: Slots,
+    /// Slots written null because their texture was let go: made again when
+    /// asked for (the title re-creates most views every frame).
+    pub evicted: Slots,
+    /// Slots that keep an object, so a slot that keeps none skips its lock.
+    pub keeping: Slots,
+    /// Record keys found unmirrored, until something becomes locatable.
+    pub unmirrored_keys: round::UnmirroredKeys,
+    /// Host results by record key (`super::fast` has its heap); none: no
+    /// key cache (its heap could not be made).
+    pub table: Option<KeyTable>,
+    /// The regions epoch the key cache's views are held to
+    /// (`memory::REGIONS_EPOCH`; a test's own).
+    regions: &'static AtomicU64,
+}
+
+impl Book {
+    /// A book of `count` slots, every one showing unknown; `cache`: slots of
+    /// the key cache's own heap (0: no key cache).
+    pub fn new(count: u32, sampler: bool, cache: u32) -> Book {
+        Book {
+            count,
+            sampler,
+            made: (0..count).map(|_| AtomicU64::new(0)).collect(),
+            shown: (0..count).map(|_| AtomicU64::new(round::UNKNOWN)).collect(),
+            locks: [const { Mutex::new(()) }; LOCKS],
+            unmirrored: Slots::new(count as usize),
+            textures: Slots::new(count as usize),
+            evicted: Slots::new(count as usize),
+            keeping: Slots::new(count as usize),
+            unmirrored_keys: round::UnmirroredKeys::new(),
+            table: (cache > 0).then(|| KeyTable::new(cache)),
+            regions: &crate::memory::REGIONS_EPOCH,
+        }
+    }
+
+    /// Every slot shows `shows` (the heap was filled with that null).
+    pub fn show_all(&self, shows: u64) {
+        for s in self.shown.iter() {
+            s.store(shows, Ordering::Relaxed);
+        }
+    }
+
+    /// The key slot `index` was last made from (0: null), without its lock.
+    pub fn made_key(&self, index: u32) -> u64 {
+        self.made.get(index as usize).map_or(0, |k| k.load(Ordering::Acquire))
+    }
+
+    /// The lock of slot `index`: held by whoever makes it.
+    pub fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
+        self.locks[index as usize % LOCKS].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A make of slot `index` from `key` is done (class `class` of
+    /// [`MAKE_NS`]). Always true (the slot was made).
+    pub fn done(&self, index: u32, key: u64, class: usize, started: crate::clock::Instant) -> bool {
+        if let Some(k) = self.made.get(index as usize) {
+            k.store(key, Ordering::Release);
+        }
+        MAKE_NS[class].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        true
+    }
+
+    /// The part of a make that needs no plan, with the slot's lock held and
+    /// its record's key read: an unchanged record (not made), a record with
+    /// no view, a record the key cache knows. Whether the slot was made;
+    /// `None`: the caller makes it by the plan path. `keyed`: the key cache
+    /// may be asked for this key.
+    pub fn quick(&self, w: &impl HostWrite, index: u32, key: u64, force: bool, keyed: bool, started: crate::clock::Instant) -> Option<bool> {
+        if !force && key == self.made_key(index) {
+            // Asked for again with the same record. A slot showing a texture
+            // tells the texture it is still wanted (what keeps it from the
+            // budget policy); one nulled by eviction is made again.
+            self.seen_again(w, index);
+            if !crate::texture::policy::needs_make(true, false, self.evicted.contains(index)) {
+                return Some(false);
+            }
+        }
+        // No view in the record (data, zeros): the null view, never the plan path.
+        if key == 0 {
+            KINDS[0].fetch_add(1, Ordering::Relaxed);
+            NONE[NONE_KEY0].fetch_add(1, Ordering::Relaxed);
+            self.write_null(w, index, if self.sampler { NullKind::Sampler } else { NullKind::VIEW }, 0);
+            self.settle(w, index, false, false);
+            return Some(self.done(index, key, 0, started));
+        }
+        // A record seen before: one look-up, and one copy (a view, made once
+        // in the cache: the slot then shows a mirror view or a sampler, keeps
+        // no object, and is neither unmirrored nor a texture) or its null.
+        // shortcut: a key found here (or known unmirrored, in the plan path)
+        // is not looked up in the view table again: a view whose resource
+        // was released since keeps its cached result in slots copied later,
+        // until a region leaves or something becomes locatable (ledger).
+        if !keyed {
+            return None;
+        }
+        let table = self.table.as_ref()?;
+        let (cached, stride) = table.find(key, self.sampler, self.regions.load(Ordering::Acquire), |cached, stride| {
+            if let Cached::View(slot) = cached {
+                w.copy(index, slot);
+            }
+            (cached, stride)
+        })?;
+        let i = match cached {
+            Cached::View(_) => VIEW_HITS,
+            Cached::Null(_) => NULL_HITS,
+            Cached::Texture(_) => TEXTURE_HITS,
+        };
+        STATS[i].fetch_add(1, Ordering::Relaxed);
+        Some(match cached {
+            Cached::View(_) => {
+                if !self.sampler {
+                    w.stride(index, stride);
+                }
+                // A view: no typed null.
+                self.show(index, round::UNKNOWN);
+                self.settle(w, index, false, false);
+                self.done(index, key, HIT, started)
+            }
+            Cached::Null(kind) => {
+                self.write_null(w, index, kind, stride);
+                self.settle(w, index, false, false);
+                self.done(index, key, NULL_HIT, started)
+            }
+            Cached::Texture(kind) => {
+                self.write_null(w, index, kind, stride);
+                self.settle(w, index, false, true);
+                self.done(index, key, NULL_HIT, started)
+            }
+        })
+    }
+
+    /// The sets of a slot that now keeps no texture and waits for no upload:
+    /// whether its memory is not in the mirror, and whether it is a texture
+    /// not shown (made again at `retexture`).
+    pub fn settle(&self, w: &impl HostWrite, index: u32, unmirrored: bool, texture: bool) {
+        if unmirrored {
+            self.unmirrored.put(index);
+        } else {
+            self.unmirrored.remove(index);
+        }
+        if texture {
+            self.textures.put(index);
+        } else {
+            self.textures.remove(index);
+        }
+        self.evicted.remove(index);
+        if self.keeping.contains(index) {
+            w.unkeep(index);
+        }
+    }
+
+    /// Makes slot `index` the null `kind` with strides word `stride`, from
+    /// the typed null block. **No write** when the slot is known to show
+    /// exactly that null and strides word already (counted); a slot whose
+    /// state is unknown is always written. Under the slot's lock.
+    pub fn write_null(&self, w: &impl HostWrite, index: u32, kind: NullKind, stride: u32) {
+        let Some(shows) = self.shown.get(index as usize) else { return };
+        let Some(new) = round::null_write(shows.load(Ordering::Relaxed), kind, stride) else {
+            NONE[NULL_ALREADY].fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        w.null(index, kind);
+        if !self.sampler {
+            w.stride(index, stride);
+        }
+        shows.store(new, Ordering::Relaxed);
+    }
+
+    /// Notes what slot `index` shows now (under its lock); what it showed.
+    pub fn show(&self, index: u32, shows: u64) -> u64 {
+        self.shown.get(index as usize).map_or(round::UNKNOWN, |s| s.swap(shows, Ordering::Relaxed))
+    }
+
+    /// A slot whose record is unchanged was looked at again (asked for, or in
+    /// a dirty tile): its texture is still wanted. Whether the slot was
+    /// nulled by eviction (then it is made again).
+    pub fn seen_again(&self, w: &impl HostWrite, index: u32) -> bool {
+        if self.keeping.contains(index) {
+            w.touch(index);
+        }
+        self.evicted.contains(index)
+    }
+
+    /// The records of `bytes` (`step` bytes each, the first is slot `first`)
+    /// whose key differs from the one their slot was made from, or whose slot
+    /// was nulled by eviction: (slot, the key read) pushed to `changed`. Slots
+    /// in `asked` (sorted) are left out.
+    pub fn compare(&self, w: &impl HostWrite, bytes: &[u8], step: usize, first: u32, asked: &[u32], changed: &mut Vec<(u32, u64)>) {
+        for (k, record) in bytes.chunks_exact(step).enumerate() {
+            let word = |i: usize| u32::from_le_bytes(record[4 * i..4 * i + 4].try_into().unwrap_or_default());
+            let index = first + k as u32;
+            if asked.binary_search(&index).is_ok() {
+                continue;
+            }
+            // A record whose key is unchanged is seen again: its texture
+            // is still wanted, and a slot nulled by eviction is remade.
+            let key = super::record::key_of([word(0), word(1), word(2)]);
+            if key != self.made_key(index) || self.seen_again(w, index) {
+                changed.push((index, key));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    /// A host heap as plain memory: 32-byte slots written as vkd3d-proton
+    /// writes them (two streaming 16-byte stores a descriptor), a key
+    /// cache heap, a null block and a strides table.
+    pub(crate) struct Plain {
+        host: Box<[std::cell::UnsafeCell<Slot>]>,
+        cache: Box<[Slot]>,
+        strides: Box<[AtomicU32]>,
+        pub touched: AtomicU64,
+        pub unkept: AtomicU64,
+    }
+
+    #[repr(C, align(32))]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) struct Slot(pub [u64; 4]);
+
+    // SAFETY: each host slot is written by the one thread that makes it (the
+    // slot's lock); the tests read them after the writers are joined.
+    unsafe impl Sync for Plain {}
+
+    /// What a host slot holds after the null `kind` was written.
+    pub(crate) fn null_slot(kind: NullKind) -> Slot {
+        Slot([u64::MAX, u64::from(kind.code()), 0, 0])
+    }
+
+    /// What slot `slot` of the key cache's heap holds.
+    pub(crate) fn cache_slot(slot: u32) -> Slot {
+        Slot([u64::from(slot) + 1, 7, u64::from(slot) << 8, 9])
+    }
+
+    impl Plain {
+        pub(crate) fn new(count: u32, cache: u32) -> Plain {
+            Plain {
+                host: (0..count).map(|_| std::cell::UnsafeCell::new(Slot([0; 4]))).collect(),
+                cache: (0..cache).map(cache_slot).collect(),
+                strides: (0..count).map(|_| AtomicU32::new(0)).collect(),
+                touched: AtomicU64::new(0),
+                unkept: AtomicU64::new(0),
+            }
+        }
+
+        pub(crate) fn slot(&self, index: u32) -> Slot {
+            // SAFETY: see `Sync`.
+            unsafe { *self.host[index as usize].get() }
+        }
+
+        pub(crate) fn stride_of(&self, index: u32) -> u32 {
+            self.strides[index as usize].load(Ordering::Relaxed)
+        }
+
+        fn store(&self, to: u32, from: &Slot) {
+            let to = self.host[to as usize].get();
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: an aligned slot of ours, two aligned 16-byte streaming stores.
+            unsafe {
+                use core::arch::x86_64::{__m128i, _mm_load_si128, _mm_stream_si128};
+                let from = std::ptr::from_ref(from).cast::<__m128i>();
+                _mm_stream_si128(to.cast::<__m128i>(), _mm_load_si128(from));
+                _mm_stream_si128(to.cast::<__m128i>().add(1), _mm_load_si128(from.add(1)));
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            // SAFETY: an aligned slot of ours.
+            unsafe {
+                *to = *from
+            };
+        }
+    }
+
+    impl HostWrite for Plain {
+        fn copy(&self, to: u32, from: u32) {
+            self.store(to, &self.cache[from as usize]);
+        }
+        fn null(&self, to: u32, kind: NullKind) {
+            self.store(to, &null_slot(kind));
+        }
+        fn stride(&self, to: u32, word: u32) {
+            self.strides[to as usize].store(word, Ordering::Relaxed);
+        }
+        fn touch(&self, _: u32) {
+            self.touched.fetch_add(1, Ordering::Relaxed);
+        }
+        fn unkeep(&self, _: u32) {
+            self.unkept.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Ends a thread's streaming stores (as `sync::flush_stores`).
+    pub(crate) fn fence() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: a store fence.
+        unsafe {
+            core::arch::x86_64::_mm_sfence()
+        };
+    }
+
+    /// A view record's key (never 0).
+    pub(crate) fn view_key(i: u32) -> u64 {
+        1 << 32 | u64::from(i)
+    }
+
+    /// A texture record's key.
+    pub(crate) fn texture_key(i: u32) -> u64 {
+        2 << 32 | u64::from(i)
+    }
+
+    /// A book with `views` view keys and `textures` texture-null keys
+    /// (alternating two dimensions) in its key cache.
+    pub(crate) fn warm(count: u32, views: u32, textures: u32) -> Book {
+        // (An epoch of the test's own: other tests move the real one.)
+        static QUIET: AtomicU64 = AtomicU64::new(0);
+        let mut book = Book::new(count, false, 1 << 18);
+        book.regions = &QUIET;
+        let table = book.table.as_ref().unwrap();
+        for i in 0..views {
+            assert!(table.put_view(view_key(i), false, 0, i % 5 * 4, |_, fresh| (true, fresh)).unwrap());
+        }
+        for i in 0..textures {
+            table.put_null(texture_key(i), false, 0, Cached::Texture(NullKind::TextureSrv(if i % 2 == 0 { 4 } else { 9 })), 0);
+        }
+        book
+    }
+
+    /// One make as `HostHeap::make_key` does it (the plan path left out:
+    /// every key here is known).
+    pub(crate) fn make_key(book: &Book, w: &Plain, index: u32, key: u64) -> bool {
+        let started = crate::clock::Instant::now();
+        let _lock = book.lock(index);
+        book.quick(w, index, key, false, true, started).expect("a key the cache knows")
+    }
+
+    #[test]
+    fn the_quick_part_of_a_make() {
+        let book = warm(4096, 100, 10);
+        let w = Plain::new(4096, 1 << 18);
+        book.show_all(round::shown(NullKind::VIEW, 0));
+        // An unchanged record is not made; data over a null slot is not written.
+        assert!(!make_key(&book, &w, 5, 0));
+        assert_eq!(w.slot(5), Slot([0; 4]));
+        // A cached view: its descriptor and strides word, and the slot shows "unknown".
+        assert!(make_key(&book, &w, 5, view_key(7)));
+        fence();
+        let slot = book.table.as_ref().unwrap().find(view_key(7), false, 0, |c, _| c).unwrap();
+        let Cached::View(slot) = slot else { panic!("{slot:?}") };
+        assert_eq!((w.slot(5), w.stride_of(5), book.made_key(5)), (cache_slot(slot), 7 % 5 * 4, view_key(7)));
+        assert!(!make_key(&book, &w, 5, view_key(7)), "the same record again");
+        // Data over a view: the null view is written, and its strides word.
+        assert!(make_key(&book, &w, 5, 0));
+        fence();
+        assert_eq!((w.slot(5), w.stride_of(5), book.made_key(5)), (null_slot(NullKind::VIEW), 0, 0));
+        // A texture null (views off): written by its dimension, kept among the textures.
+        assert!(make_key(&book, &w, 5, texture_key(1)));
+        fence();
+        assert_eq!(w.slot(5), null_slot(NullKind::TextureSrv(9)));
+        assert!(book.textures.contains(5));
+        // Another texture of that dimension: made (its key), not written.
+        let before = NONE[NULL_ALREADY].load(Ordering::Relaxed);
+        assert!(make_key(&book, &w, 5, texture_key(3)));
+        assert!(NONE[NULL_ALREADY].load(Ordering::Relaxed) > before);
+        assert_eq!(book.made_key(5), texture_key(3));
+        // A key the cache does not know is the plan path's.
+        let started = crate::clock::Instant::now();
+        assert_eq!(book.quick(&w, 6, view_key(5000), false, true, started), None);
+        assert_eq!(book.quick(&w, 6, view_key(7), false, false, started), None, "not keyed");
+        // A slot nulled by eviction is made again from the same record.
+        make_key(&book, &w, 9, view_key(1));
+        book.evicted.put(9);
+        assert!(make_key(&book, &w, 9, view_key(1)));
+        assert!(!book.evicted.contains(9));
+    }
+
+    #[test]
+    fn the_compare_finds_changed_records_only() {
+        let book = warm(4096, 100, 0);
+        let w = Plain::new(4096, 1 << 18);
+        let mut bytes = vec![0u8; 32 * 64];
+        let put = |bytes: &mut [u8], k: usize, key: u64| {
+            bytes[32 * k..32 * k + 4].copy_from_slice(&super::super::record::VIEW_TAG.to_le_bytes());
+            bytes[32 * k + 4..32 * k + 12].copy_from_slice(&key.to_le_bytes());
+        };
+        put(&mut bytes, 3, view_key(3));
+        put(&mut bytes, 4, view_key(4));
+        put(&mut bytes, 10, view_key(10));
+        let mut changed = Vec::new();
+        book.compare(&w, &bytes, 32, 100, &[104], &mut changed);
+        assert_eq!(changed, vec![(103, view_key(3)), (110, view_key(10))], "slot 104 was asked by API: left out");
+        for &(index, key) in &changed {
+            make_key(&book, &w, index, key);
+        }
+        changed.clear();
+        book.evicted.put(120);
+        book.compare(&w, &bytes, 32, 100, &[], &mut changed);
+        assert_eq!(changed, vec![(104, view_key(4)), (120, 0)], "the unchanged are not made; an evicted slot is");
+    }
+
+    /// What the benchmark measures, per thread: slots of its own part of the
+    /// heap, in grains as the sync's compare jobs take them.
+    struct Shape {
+        threads: usize,
+        /// Slots a thread makes a round.
+        slots: u32,
+        /// One slot made of this many (the title: ~100k of ~300k looked at).
+        every: u32,
+    }
+
+    /// Thread nanoseconds a make: `rounds` rounds of `key_of(round, slot)`
+    /// over every thread's slots.
+    fn time_makes(book: &Book, w: &Plain, shape: &Shape, rounds: u32, key_of: impl Fn(u32, u32) -> u64 + Sync) -> f64 {
+        let total = AtomicU64::new(0);
+        let made = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for t in 0..shape.threads as u32 {
+                let (total, made, key_of) = (&total, &made, &key_of);
+                s.spawn(move || {
+                    let first = t * shape.slots * shape.every;
+                    let started = std::time::Instant::now();
+                    let mut n = 0;
+                    for round in 0..rounds {
+                        for k in 0..shape.slots {
+                            let index = first + k * shape.every;
+                            n += u64::from(make_key(book, w, index, key_of(round, index)));
+                        }
+                        fence();
+                    }
+                    total.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    made.fetch_add(n, Ordering::Relaxed);
+                });
+            }
+        });
+        let made = made.into_inner();
+        assert_eq!(made, u64::from(rounds) * u64::from(shape.slots) * shape.threads as u64, "every make was a make");
+        total.into_inner() as f64 / made as f64
+    }
+
+    /// The per-slot bookkeeping, natively, with the device call a plain
+    /// streaming store: thread ns per cache hit, per texture null, per record
+    /// with no view (written, and already shown), per compared record. On 1
+    /// thread and on 8 (the pool: the caller and 7 helpers).
+    #[test]
+    #[ignore = "synthetic release benchmark; run with --release --ignored --nocapture"]
+    fn benchmark_slot_bookkeeping() {
+        const VIEWS: u32 = 40_000;
+        const TEXTURES: u32 = 2_000;
+        const SLOTS: u32 = 12_500;
+        const EVERY: u32 = 3;
+        const ROUNDS: u32 = 40;
+        crate::clock::start();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let _ = crate::clock::Instant::now();
+        let mix = |a: u32, b: u32| (u64::from(a) << 32 | u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33;
+        for threads in [1usize, 8] {
+            let shape = Shape { threads, slots: SLOTS, every: EVERY };
+            let count = threads as u32 * SLOTS * EVERY;
+            let book = warm(count, VIEWS, TEXTURES);
+            let w = Plain::new(count, 1 << 18);
+            // A cache hit: a view key seen before, another one each round.
+            let hit = time_makes(&book, &w, &shape, ROUNDS, |round, index| view_key((mix(round, index) % u64::from(VIEWS)) as u32));
+            // A texture null, of another dimension each round (written each time).
+            let texture = time_makes(&book, &w, &shape, ROUNDS, |round, index| texture_key((mix(round, index) % u64::from(TEXTURES / 2)) as u32 * 2 + (round & 1)));
+            // The same dimension as shown, another key: made, not written.
+            let already = time_makes(&book, &w, &shape, ROUNDS, |round, index| texture_key(((mix(0, index) + u64::from(round)) % u64::from(TEXTURES / 2)) as u32 * 2 + 1));
+            // No view over a view, and a view again (the pair; the view's part is `hit`).
+            let pair = time_makes(&book, &w, &shape, ROUNDS, |round, index| if round & 1 == 0 { 0 } else { view_key((mix(round, index) % u64::from(VIEWS)) as u32) });
+            let key0 = 2.0 * pair - hit;
+            // The compare: every record of the threads' parts, none changed, 4 passes.
+            let records = (SLOTS * EVERY) as usize;
+            let total = AtomicU64::new(0);
+            std::thread::scope(|s| {
+                for t in 0..threads as u32 {
+                    let (book, w, total) = (&book, &w, &total);
+                    s.spawn(move || {
+                        let first = t * SLOTS * EVERY;
+                        let mut bytes = vec![0u8; records * 32];
+                        for k in 0..records {
+                            let key = book.made_key(first + k as u32);
+                            if key != 0 {
+                                bytes[32 * k..32 * k + 4].copy_from_slice(&super::super::record::VIEW_TAG.to_le_bytes());
+                                bytes[32 * k + 4..32 * k + 12].copy_from_slice(&key.to_le_bytes());
+                            }
+                        }
+                        let mut scratch = vec![0u8; 2048 * 32];
+                        let mut changed = Vec::new();
+                        let started = std::time::Instant::now();
+                        for _ in 0..4 {
+                            // (Grains of 2,048 records, each copied once and compared, as the sync reads them.)
+                            for (g, grain) in bytes.chunks(2048 * 32).enumerate() {
+                                scratch[..grain.len()].copy_from_slice(grain);
+                                book.compare(w, std::hint::black_box(&scratch[..grain.len()]), 32, first + g as u32 * 2048, &[], &mut changed);
+                            }
+                        }
+                        total.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        assert!(changed.is_empty(), "{}", changed.len());
+                    });
+                }
+            });
+            let compare = total.into_inner() as f64 / (4 * records * threads) as f64;
+            println!(
+                "{threads} thread(s): thread ns a make: cache hit {hit:6.1}, texture null written {texture:6.1}, null already shown {already:6.1}, \
+                 no view written {key0:6.1}; ns a compared record {compare:5.2}"
+            );
+        }
+    }
+}

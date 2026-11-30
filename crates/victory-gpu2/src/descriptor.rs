@@ -36,6 +36,7 @@
 //!
 //! [`Gate::HeapSynced`]: crate::line::Gate::HeapSynced
 
+mod book;
 pub mod heap;
 #[cfg(windows)]
 mod fast;
