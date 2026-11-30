@@ -67,7 +67,6 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 
 | Where | What stands in | Removed by |
 |---|---|---|
-| `N/shader_cache.rs` `precompile`, `N/pipeline.rs` `settle_translator` | The view heap limit is not set before translating (2.6's `descriptor::start` sets it at title device creation, which a title run always passes before creating a pipeline; `victory translate --warm` does not, so its entries are keyed apart and not served to runs) | whichever of 2.6 and 2.7 merges second (call it in `settle_translator`) |
 | `N/pipeline/make.rs` `start` | (carried over) When no worker thread can be started, a pipeline is made on the thread that asked for it | 2.12 |
 | `N/pipeline/root_layout.rs` (T2, used from 2.7) | The title's root SRVs and UAVs are root descriptors, not the old core's one-view tables: their reads and writes are not bounded by the view's size (a root UAV can write past its view into other mirror memory). Design, not a stand-in, but the PM has not ruled on it | the PM, at speed check 1 |
 | `N/pipeline/make.rs` `workers` | The worker count does not shrink when host RAM is short (the old core asked its residency module) | 2.11 |

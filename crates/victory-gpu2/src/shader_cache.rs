@@ -82,11 +82,10 @@ pub(crate) fn translation() -> [u8; 32] {
 /// not translate. The host is opened first, as a run does: what the card
 /// can do decides the form of some programs.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
-    // shortcut: precompile translates before the view heap limit is set (2.6's
-    // `descriptor::start`): whichever of 2.6 and 2.7 merges second calls it here.
-    // Creating the host decides how constants are read (`crate::constants::decide`).
+    // As a run: the host made (how constants are read) and the view heap's
+    // null slot set before translating (`pipeline::settle_translator`).
     #[cfg(windows)]
-    let _ = crate::host::host();
+    crate::pipeline::settle_translator();
     let misses = MISSES.load(Ordering::Relaxed);
     host_shader(container)?;
     // (Counts other threads' misses too: the caller only adds them up.)

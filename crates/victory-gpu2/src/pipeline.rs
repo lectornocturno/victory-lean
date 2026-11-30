@@ -227,15 +227,14 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
 /// settled, since a translation is kept in memory for the run. In a title
 /// run that is the host device's creation (`crate::constants::decide`: how
 /// constants are read); the harness makes its own card side and sets the
-/// translator itself. shortcut: the view heap limit (2.6's
-/// `descriptor::start`) is set at title device creation, before the title
-/// can create a pipeline; whichever of 2.6 and 2.7 merges second calls it
-/// here too.
+/// translator itself. Then the view heap's null slot (2.6's
+/// `descriptor::start`, once; also run at title device creation).
 #[cfg(windows)]
-fn settle_translator() {
+pub(crate) fn settle_translator() {
     if crate::constants::chosen().is_none() && crate::memory::card::card().is_none() {
         let _ = crate::host::host();
     }
+    crate::descriptor::start();
 }
 
 /// A host shader with what its console `programs` read and store.
