@@ -710,6 +710,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "victory-formats",
+ "victory-shader",
  "victory-tcapture",
  "windows",
  "windows-sys",

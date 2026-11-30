@@ -1,7 +1,10 @@
 //! The translation cache (session 2.7, forked from the old core's
 //! `shader_cache.rs`, ~90 % kept): translated shaders kept on disk across
 //! runs. Outward: `use_shader_cache` and `precompile` (the runtime and
-//! `victory translate --warm`).
+//! `victory translate --warm`). The new core translates with constant buffers
+//! as raw views (`victory_shader::emit::set_raw_constants`, T2): its key must
+//! carry `victory_shader::emit::host_settings`, which says so, and the
+//! converter's version is 2 as in the old core's.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;

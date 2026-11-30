@@ -8,6 +8,8 @@
 //! [`fill_device`]. Root signatures (`root`) were forked in 2.0; their
 //! changes for constants as raw views are T2's and 2.7's.
 
+pub mod root_layout;
+
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
