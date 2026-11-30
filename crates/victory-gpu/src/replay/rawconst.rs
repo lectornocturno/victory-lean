@@ -48,6 +48,13 @@ struct Root {
     cbv_tables: HashMap<u32, Vec<(u32, u32)>>,
 }
 
+/// Raw views cut short of their constant buffer view's size (at the buffer's end), and the bytes
+/// cut (for the notes).
+pub(super) static CUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(super) static CUT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Described constant buffer views refused as raw views that were not null (resource and size).
+pub(super) static REFUSED_REAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Root CBVs seen in any space (for the notes).
 pub(super) static ROOT_CBVS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -199,7 +206,12 @@ pub(super) fn raw_view(cbv: &D3D12_CONSTANT_BUFFER_VIEW_DESC, buffer_va: u64, wi
     if !first.is_multiple_of(16) || first >= width {
         return None;
     }
-    let bytes = u64::from(cbv.SizeInBytes).min(width - first) & !15;
+    let want = u64::from(cbv.SizeInBytes);
+    let bytes = want.min(width - first) & !15;
+    if bytes < want {
+        CUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        CUT_BYTES.fetch_add(want - bytes, std::sync::atomic::Ordering::Relaxed);
+    }
     Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_SRV_DIMENSION_BUFFER,

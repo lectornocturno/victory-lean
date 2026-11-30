@@ -681,7 +681,13 @@ impl Player {
         step("descriptors", &mut at);
         if player.raw.is_some() {
             let nulled = RAW_CONSTANTS_NULLED.swap(0, std::sync::atomic::Ordering::Relaxed);
-            player.notes.push(format!("raw constants: {nulled} constant buffer views off 16 bytes made null"));
+            let o = std::sync::atomic::Ordering::Relaxed;
+            player.notes.push(format!(
+                "raw constants: {nulled} described constant buffer views made null raw views, {} of them not null views (off 16 or outside their buffer); {} raw views cut at their buffer's end ({} bytes in all)",
+                rawconst::REFUSED_REAL.load(o),
+                rawconst::CUT.load(o),
+                rawconst::CUT_BYTES.load(o)
+            ));
         }
         player.load_contents()?;
         step("contents", &mut at);
@@ -1208,7 +1214,13 @@ impl Player {
                             Some((o, r)) => self.device.CreateShaderResourceView(&o.res, Some(&r), at),
                             None => {
                                 if described {
-                                    let n = RAW_CONSTANTS_NULLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    RAW_CONSTANTS_NULLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let real = s.res != NONE && d.SizeInBytes != 0;
+                                    let n = if real {
+                                        rawconst::REFUSED_REAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    } else {
+                                        usize::MAX
+                                    };
                                     if n < 8 {
                                         let o = self.objects.get(&s.res);
                                         tracing::warn!(
