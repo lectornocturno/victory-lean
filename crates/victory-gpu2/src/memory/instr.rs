@@ -222,6 +222,13 @@ pub(crate) enum N {
     RbCarriedBytes,
     /// Bytes landings stored into title memory.
     RbStoredBytes,
+    /// Bytes of written entries a landing did **not** store, because only a
+    /// whole store could have taken them (`Spine::land_as`): all of them;
+    /// those on tiles with no "last sent"; those on tiles a later harvest
+    /// sent whole. The card's results there are lost; title memory stays.
+    RbWholeSkippedBytes,
+    RbWholeSkippedNoSentBytes,
+    RbWholeSkippedWholeUndoBytes,
     /// `Card::bind_many` with `VICTORY_BIND_FORCE_NEW=1`: tiles bound
     /// already that were not forced again.
     BindAgainSkipped,
@@ -300,6 +307,9 @@ const NAMES: [&str; COUNT] = [
     "rb_carried",
     "rb_carried_bytes",
     "rb_stored_bytes",
+    "rb_whole_skipped_bytes",
+    "rb_whole_skipped_no_sent_bytes",
+    "rb_whole_skipped_whole_undo_bytes",
     "bind_again_skipped",
     "decl_root",
     "decl_root_bytes",

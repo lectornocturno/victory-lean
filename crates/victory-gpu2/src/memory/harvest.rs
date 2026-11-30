@@ -625,16 +625,30 @@ impl Spine {
     /// the title's later store wins). Landings come in the order their
     /// batches were sent (one host queue), and a batch's entries in the order
     /// they were recorded. Memory the spine no longer knows (freed) is
-    /// skipped. shortcut: if a later harvest sent the tile whole (no "last
-    /// sent" before it: a remap), or the tile has no "last sent", the chunk
-    /// is stored whole and "last sent" is left as it is, so the next harvest
-    /// brings the card's bytes back to the mirror; a title store made during
-    /// the batch to other bytes of it is lost.
-    pub fn land(&self, at: u64, bytes: &[u8], after: u64, mut store: impl FnMut(u64, &[u8])) -> u64 {
+    /// skipped.
+    ///
+    /// **A written entry never stores whole** (2.8b, after run r4: a landing
+    /// stored a whole 185 MiB region from a mirror snapshot at least a batch
+    /// old over live title memory, and the title crashed on its own data).
+    /// shortcut: where its tile keeps no "last sent" (never told
+    /// card-written, the first whole send still pending, forgotten, put
+    /// back), or a later harvest sent the tile whole (a remap, a resend),
+    /// there is nothing to tell the card's bytes from stale ones: **nothing
+    /// is stored** for that tile, the bytes are counted ([`Landing`]:
+    /// `no_sent`, `whole_undo`) and the card's results there are lost. Title
+    /// memory stays the truth; the tile goes up whole from it (or just did),
+    /// which is what `resend` says of such tiles.
+    ///
+    /// A **copy destination** ([`Landed::CopyDest`]: the result of a title
+    /// copy into memory no mirrored buffer covers, which exists nowhere but
+    /// in these bytes) is stored whole in those cases, as before: its range
+    /// is the copy's own destination, which the copy overwrites anyway.
+    pub fn land_as(&self, kind: Landed, at: u64, bytes: &[u8], after: u64, mut store: impl FnMut(u64, &[u8])) -> Landing {
+        let mut out = Landing::default();
         self.landed_after.fetch_max(after, std::sync::atomic::Ordering::AcqRel);
         let mut c = self.card.lock().unwrap_or_else(|e| e.into_inner());
         let end = at + bytes.len() as u64;
-        let (mut a, mut stored) = (at, 0u64);
+        let mut a = at;
         while a < end {
             let tile = a / TILE * TILE;
             let to = (tile + TILE).min(end);
@@ -649,8 +663,13 @@ impl Spine {
                     undo.retain(|u| u.epoch > after);
                     let sent = &mut sent[off..off + len];
                     if undo.iter().any(|u| u.whole) {
-                        store(a, now);
-                        stored += len as u64;
+                        match kind {
+                            Landed::Written => out.whole_undo += len as u64,
+                            Landed::CopyDest => {
+                                store(a, now);
+                                out.stored += len as u64;
+                            }
+                        }
                         a = to;
                         continue;
                     }
@@ -678,19 +697,27 @@ impl Spine {
                             let j = (i..y).find(|&k| later[k]).unwrap_or(y);
                             store(a + i as u64, &now[i..j]);
                             sent[i..j].copy_from_slice(&now[i..j]);
-                            stored += (j - i) as u64;
+                            out.stored += (j - i) as u64;
                             i = j;
                         }
                     }
                 }
-                _ => {
-                    store(a, now);
-                    stored += len as u64;
-                }
+                _ => match kind {
+                    Landed::Written => out.no_sent += len as u64,
+                    Landed::CopyDest => {
+                        store(a, now);
+                        out.stored += len as u64;
+                    }
+                },
             }
             a = to;
         }
-        stored
+        out
+    }
+
+    /// [`land_as`](Self::land_as) for a written entry: the bytes stored.
+    pub fn land(&self, at: u64, bytes: &[u8], after: u64, store: impl FnMut(u64, &[u8])) -> u64 {
+        self.land_as(Landed::Written, at, bytes, after, store).stored
     }
 
     /// Batches sent up to harvest `epoch` have landed (`memory::landed`):
@@ -1277,6 +1304,27 @@ impl Spine {
         }
         true
     }
+}
+
+/// What a landing's bytes are ([`Spine::land_as`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Landed {
+    /// Card results of a declared written range, read back from the mirror:
+    /// stored only where "last sent" tells them from stale bytes.
+    Written,
+    /// The result of a title copy into memory no mirrored buffer covers.
+    CopyDest,
+}
+
+/// What one landing did, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Landing {
+    /// Stored into title memory.
+    pub stored: u64,
+    /// Of a written entry, not stored: on tiles with no "last sent".
+    pub no_sent: u64,
+    /// Of a written entry, not stored: on tiles a later harvest sent whole.
+    pub whole_undo: u64,
 }
 
 /// Undoes what harvest `epoch` changed in the "last sent" of card tile
@@ -2205,8 +2253,10 @@ pub(crate) mod tests {
         assert_eq!(s.land(0x900_0000, &[1; 8], 0, |_, _| panic!("stored into memory nobody knows")), 0);
     }
 
+    /// (Until 2.8b this was `a_landing_after_a_whole_resend_stores_whole`,
+    /// for every entry. The copy-destination half: unchanged.)
     #[test]
-    fn a_landing_after_a_whole_resend_stores_whole() {
+    fn a_copy_destination_landing_after_a_whole_resend_stores_whole() {
         let (s, mut os, ring, mut mem) = setup();
         s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
         s.dir.bind_mark(0, 1);
@@ -2214,17 +2264,82 @@ pub(crate) mod tests {
         s.harvest(1, &mut os, &ring, &mut mem, || false);
         s.forget_sent(0x100_0000, TILE, Src::Other);
         s.harvest(2, &mut os, &ring, &mut mem, || false);
-        assert_eq!(s.land(0x100_0000, &[0; 16], 1, |_, _| {}), 16, "the limit: whole");
+        let n = s.land_as(Landed::CopyDest, 0x100_0000, &[0; 16], 1, |_, _| {});
+        assert_eq!(n, Landing { stored: 16, no_sent: 0, whole_undo: 0 }, "the limit: whole");
     }
 
+    /// The written-entry half (2.8b, re-pointed; for the PM to confirm): a
+    /// later harvest sent the tile whole, so nothing tells the card's bytes
+    /// from stale ones. Nothing is stored, the bytes are counted, and what
+    /// the title wrote meanwhile is kept.
     #[test]
-    fn a_landing_where_no_last_sent_is_kept_stores_everything() {
+    fn a_written_landing_after_a_whole_resend_stores_nothing() {
+        let (s, mut os, ring, mut mem) = setup();
+        let mut mirror = vec![0u8; 64 * TILE as usize];
+        s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 1);
+        s.card_writes(0x100_0000, TILE);
+        let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        apply(&mut mirror, &mem, &p);
+        // A batch's results, read back before the tile is forgotten and resent.
+        mirror[4] = 9;
+        let back = mirror[..16].to_vec();
+        s.forget_sent(0x100_0000, TILE, Src::Other);
+        os.write(0x100_0000 + 8, &[7; 4]);
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        apply(&mut mirror, &mem, &p);
+        let n = s.land_as(Landed::Written, 0x100_0000, &back, 1, |_, _| panic!("a written entry stored whole"));
+        assert_eq!(n, Landing { stored: 0, no_sent: 0, whole_undo: 16 }, "nothing stored, counted");
+        assert_eq!(os.mem[&0x100_0000][8..12], [7; 4], "the title's store meanwhile is kept");
+        assert_eq!(mirror[..TILE as usize], os.mem[&0x100_0000][..], "title memory is the truth, and the mirror has it");
+        assert!(nothing(&s.harvest(3, &mut os, &ring, &mut mem, || false)));
+    }
+
+    /// (Until 2.8b this was
+    /// `a_landing_where_no_last_sent_is_kept_stores_everything`, for every
+    /// entry. The copy-destination half: unchanged.)
+    #[test]
+    fn a_copy_destination_landing_where_no_last_sent_is_kept_stores_everything() {
         let s = Spine::new(64 * TILE);
         s.dir.add(0x100_0000, 2 * TILE, RegionKind::Watched).unwrap();
         let mut got = Vec::new();
-        let n = s.land(0x100_0000 + TILE - 8, &[1; 16], 0, |a, b| got.push((a, b.len())));
-        assert_eq!(n, 16);
+        let n = s.land_as(Landed::CopyDest, 0x100_0000 + TILE - 8, &[1; 16], 0, |a, b| got.push((a, b.len())));
+        assert_eq!(n, Landing { stored: 16, no_sent: 0, whole_undo: 0 });
         assert_eq!(got, vec![(0x100_0000 + TILE - 8, 8), (0x100_0000 + TILE, 8)], "split at the tile");
+    }
+
+    /// The written-entry half (2.8b, re-pointed; for the PM to confirm): no
+    /// "last sent" on the tile (never told card-written; told, with its first
+    /// whole send still to come; forgotten). Nothing is stored, the bytes
+    /// are counted, the title's bytes stay, and the tile goes up from them.
+    #[test]
+    fn a_written_landing_where_no_last_sent_is_kept_stores_nothing() {
+        // Never told card-written.
+        let s = Spine::new(64 * TILE);
+        s.dir.add(0x100_0000, 2 * TILE, RegionKind::Watched).unwrap();
+        let n = s.land_as(Landed::Written, 0x100_0000 + TILE - 8, &[1; 16], 0, |_, _| panic!("a written entry stored whole"));
+        assert_eq!(n, Landing { stored: 0, no_sent: 16, whole_undo: 0 });
+        // A card tile whose "last sent" was dropped (a refused readback did
+        // this to ~10,000 tiles a second in run r4), with a title store made
+        // since the snapshot.
+        let (s, mut os, ring, mut mem) = setup();
+        let mut mirror = vec![0u8; 64 * TILE as usize];
+        s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 1);
+        s.card_writes(0x100_0000, TILE);
+        let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        apply(&mut mirror, &mem, &p);
+        mirror[4] = 9;
+        let back = mirror[..TILE as usize].to_vec();
+        os.write(0x100_0000 + 8, &[7; 4]);
+        s.forget_sent(0x100_0000, TILE, Src::Other);
+        let n = s.land_as(Landed::Written, 0x100_0000, &back, 1, |_, _| panic!("a written entry stored whole"));
+        assert_eq!(n, Landing { stored: 0, no_sent: TILE, whole_undo: 0 }, "nothing stored, counted");
+        assert_eq!(os.mem[&0x100_0000][8..12], [7; 4], "the title's store is not rolled back");
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert_eq!(p.counts.card_first, 1, "the tile goes up whole from title memory");
+        apply(&mut mirror, &mem, &p);
+        assert_eq!(mirror[..TILE as usize], os.mem[&0x100_0000][..]);
     }
 
     #[test]
