@@ -488,7 +488,8 @@ impl Recorder {
         })
     }
 
-    /// The open host list, made now if there is none.
+    /// The open host list, made now if there is none (shortcut: a new
+    /// allocator and list per piece; not pooled).
     fn list(&mut self) -> Option<ID3D12GraphicsCommandList> {
         if let Some(o) = &self.open {
             return Some(o.list.clone());
@@ -520,8 +521,8 @@ impl Recorder {
         }
     }
 
-    /// The host pipeline of held pipeline `index` (asked once per
-    /// recording; `Held::info` waits at most the frame's budget, never for
+    /// The host pipeline of held pipeline `index` (shortcut: asked once per
+    /// recording, a miss is kept for the recording's life; `Held::info` waits at most the frame's budget, never for
     /// one given up on).
     fn info(&mut self, index: u64) -> Option<Arc<PipelineInfo>> {
         if let Some(i) = self.infos.get(&index) {

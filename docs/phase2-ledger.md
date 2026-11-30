@@ -25,6 +25,8 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 | `N/list/translate/host.rs` `EXECUTE_INDIRECT`, `DISPATCH_MESH_X` | `ExecuteIndirect` and indirect mesh dispatches are left out, counted (said every 1000) | 2.9 (indirect argument clamps) |
 | `N/list/translate/rest.rs` | Texture states between lists: the resting convention (every host texture leaves each host list in `HostTexture::state`), not `texture/state.rs`'s stitch. A title barrier recorded in one list (render target to shader resource) does not carry into the next list: there the texture is at rest again (its creation state) | the PM's choice of convention; then 2.9 |
 | `N/list/translate/checks.rs` (rule 4b) | Two batches of one list in flight share one staging place per readback entry: detected and counted (`shared-staging` on the translate line), not fixed | 2.9 |
+| `N/list/translate/host.rs` `info` | A recording asks for each pipeline once: a draw whose pipeline was not made then is left out of that translation for its whole life, also when the recording is submitted again every frame (the resubmitted list loses those draws for good). Fix: translate again (once) a recording with such draws when its pipeline is made, before its next submission | 2.9 |
+| `N/list/translate/host.rs` `list` | A command allocator and list are made per piece of every recording (per list, not per draw); not pooled | speed check 1 (pool them if it shows) |
 
 ## Shortcuts of session 2.3 (line, landing, present)
 
