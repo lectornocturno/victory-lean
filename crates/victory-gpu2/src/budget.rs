@@ -44,6 +44,11 @@
 //! | `Fetches`, `FetchWaitNs` | total, budget | sealed card tiles fetched (2.8d, `VICTORY_SEAL`: a title thread's first touch of a card-only tile, an unmapping of its only address, a kernel write, a track) since the start, and the card wait in them per frame: a once-a-tile wait the PM asked to see (not a sync point of the line) |
 //! | `CompareFallbacks` | total | the compare was asked for and could not be made: whole ranges are read back (2.8b) |
 //! | `HarvestNs` | info | the harvest worker's time in the spine's harvest and the recording of its sync list (2.8b) |
+//! | `HarvestWatchNs` | info | of `HarvestNs`: the harvest's step 1, asking write watching of every watched region (2.8f) |
+//! | `HarvestReadbackNs` | info | the harvest worker's time in a harvest's readback stage (the narrow readback list), outside `HarvestNs` (2.8f) |
+//! | `HarvestBusyNs` | info | the harvest worker's whole wall in harvests (every stage, its locks and its hand-over), outside its idle waits: every batch waits on this one thread, so this over the frame is its load (2.8f) |
+//! | `PresentWaitNs` | info | title threads blocked in `PresentX` until the present before is sent (the line holds one unsent present): a wait on us that `TitleWaitNs` does not see (2.8f) |
+//! | `EventLagNs` | info | title events handed to `SetEventOnCompletion`, from the asking to the set, summed: an upper bound of the title's waits on fence events, which happen in its own code and are not seen (2.8f) |
 //! | `ScatterFallbacks` | total | the scatter pass was asked for and could not be made: copies are used (2.8b) |
 //! | `SyncDrainNs`, `ReadbackDrainNs` | info | card time from a sync / readback list's start to the end of its opening barrier: the earlier work draining, not ours (2.8b) |
 //! | `HeapSyncSlots`, `HeapSyncNs` | budget | the descriptor diff worker (2.6): the slots the harvests' syncs made and those syncs' wall. A pair: slots made by pre-rounds are not counted here (2.8b) |
@@ -62,6 +67,15 @@
 //! Plus three for reading the line: calls of methods not written yet
 //! (`object::MISSING_CALLS`), the frame pacing's sleeps (`PaceWaitNs`, not
 //! a wait on us), and waits that stood over 2 s (`StuckWaits`, a total).
+//!
+//! **What `title_wait_ms` cannot see (2.8f).** It counts blocking waits on
+//! fences with a null event, and only their part after the card finished.
+//! A title held in `PresentX`, a title waiting on an event in its own code,
+//! and every millisecond an entry spends before the card (translation, its
+//! gates, the harvest worker) never reach it: at speed check 1 it read 0
+//! while the frame was paced on the PC side. `present_wait_ms`,
+//! `event_lag_ms` and `harvest_busy_ms` (over the frame: the one thread
+//! every batch waits on) are the line's view of that time.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -154,6 +168,22 @@ pub enum Counter {
     /// The harvest worker's time in the spine's harvest and the recording
     /// of its sync list.
     HarvestNs,
+    /// Of `HarvestNs`: step 1 of the spine's harvest, the write-watch look
+    /// over every watched region (2.8f).
+    HarvestWatchNs,
+    /// The harvest worker's time in a harvest's readback stage, outside
+    /// `HarvestNs` (2.8f).
+    HarvestReadbackNs,
+    /// The harvest worker's whole wall in harvests, outside its idle waits
+    /// (2.8f): its load, since every batch waits on it.
+    HarvestBusyNs,
+    /// Title threads blocked in `PresentX` (the line holds one unsent
+    /// present): a wait on us, before the card, that `TitleWaitNs` cannot
+    /// see (2.8f).
+    PresentWaitNs,
+    /// Title events on fences, from `SetEventOnCompletion` to their set,
+    /// summed: an upper bound of the title's own event waits (2.8f).
+    EventLagNs,
     /// The harvest worker's pre-rounds between harvests (`memory`'s
     /// `pre_round`): their wall (the write-watch look and the descriptor
     /// sync's early compare and make) and how many. Not what a batch pays.
@@ -236,6 +266,11 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::SyncDrainNs, "sync_drain_ms", Kind::Info, Unit::Ns),
     (Counter::ReadbackDrainNs, "readback_drain_ms", Kind::Info, Unit::Ns),
     (Counter::HarvestNs, "harvest_ms", Kind::Info, Unit::Ns),
+    (Counter::HarvestWatchNs, "harvest_watch_ms", Kind::Info, Unit::Ns),
+    (Counter::HarvestReadbackNs, "harvest_readback_ms", Kind::Info, Unit::Ns),
+    (Counter::HarvestBusyNs, "harvest_busy_ms", Kind::Info, Unit::Ns),
+    (Counter::PresentWaitNs, "present_wait_ms", Kind::Info, Unit::Ns),
+    (Counter::EventLagNs, "event_lag_ms", Kind::Info, Unit::Ns),
     (Counter::HeapPreNs, "heap_pre_ms", Kind::Info, Unit::Ns),
     (Counter::HeapPreRounds, "heap_pre_rounds", Kind::Info, Unit::N),
     (Counter::HeapPreSlots, "heap_pre_slots", Kind::Info, Unit::N),

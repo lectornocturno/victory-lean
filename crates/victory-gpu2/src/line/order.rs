@@ -246,6 +246,9 @@ pub(crate) fn present(queue: TitleQueue, job: PresentJob) {
             tracing::warn!(frame = job.frame, line = %s.summary(), "the title has waited in PresentX for over 2 s");
         }
     }
+    drop(s);
+    // A wait on us before the card, which `title_wait_ms` cannot see (2.8f).
+    budget::add_since(Counter::PresentWaitNs, since);
 }
 
 /// The highest host value signalled so far (sends and presents).

@@ -728,6 +728,9 @@ fn worker() {
                 }
             }
         };
+        // The worker's wall from here to its next idle wait: its load, since
+        // every batch waits on this one thread (`harvest_busy_ms`, 2.8f).
+        let busy = std::time::Instant::now();
         let first = harvests().done + 1;
         let mut out = Harvest { epoch: HarvestEpoch(first), ..Harvest::default() };
         let mut taken = Taken::default();
@@ -774,6 +777,7 @@ fn worker() {
         // for the next title call (the house boot ran at one frame in 3 s).
         crate::line::order::wake();
         pre.harvested();
+        crate::budget::add_since(crate::budget::Counter::HarvestBusyNs, busy);
     }
 }
 
@@ -1501,7 +1505,9 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             // The narrow readback, first: the card's results of the batches
             // sent since the last harvest (see `narrow`).
             stage(4);
+            let readback_started = std::time::Instant::now();
             readbacks(c, epoch, out, taken);
+            crate::budget::add_since(crate::budget::Counter::HarvestReadbackNs, readback_started);
             stage(2);
             let mut memory = c.ring_memory();
             let spine_started = std::time::Instant::now();

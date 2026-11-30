@@ -157,13 +157,21 @@ pub(crate) fn set(this: This, value: u64, card_done: u64) {
     let mut waiters = f.waiters.lock().unwrap_or_else(|e| e.into_inner());
     f.card_done.store(card_done, Ordering::Relaxed);
     f.prefix.value.store(value, Ordering::Release);
+    let mut lag = 0u64;
+    let mut now = None;
     waiters.retain(|w| {
         let reached = w.wanted <= value;
         if reached {
             set_event(w.event);
+            // From the asking to the set: the most the title can have
+            // waited on this event (its wait is in its own code, 2.8f).
+            lag += now.get_or_insert_with(super::now_ns).saturating_sub(w.asked);
         }
         !reached
     });
+    if lag != 0 {
+        budget::add(Counter::EventLagNs, lag);
+    }
     drop(waiters);
     wake_address((&raw const f.prefix.value).cast());
 }

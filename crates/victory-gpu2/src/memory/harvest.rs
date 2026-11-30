@@ -1337,7 +1337,10 @@ impl Spine {
         // (Instruments: tiles taken whole because write watching failed for
         // them. Nothing says the title wrote them.)
         let mut unwatched: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        // 1. Write-watched regions, their bound (or tracked) runs.
+        // 1. Write-watched regions, their bound (or tracked) runs. Its wall
+        // is `harvest_watch_ms` (2.8f: a cost every harvest pays whatever it
+        // finds).
+        let watch_started = std::time::Instant::now();
         let mut pages = Vec::new();
         for r in self.dir.live() {
             if r.kind != RegionKind::Watched {
@@ -1384,6 +1387,7 @@ impl Spine {
                 }
             }
         }
+        crate::budget::add_since(crate::budget::Counter::HarvestWatchNs, watch_started);
         // 1b. What pre-rounds found since the last harvest (their write
         // watch is reset: this is all that says these pages were written).
         // Parts no subscriber took are this harvest's own finds; parts they
