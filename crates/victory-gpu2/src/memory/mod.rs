@@ -506,6 +506,15 @@ pub fn locate_clipped(address: u64, len: u64) -> Option<MirrorRange> {
     locate(address, len)
 }
 
+/// Bytes from `address` to the end of the directory region that holds it
+/// (2.8: root views have no size; they reach at most this far). None if no
+/// region holds it. No lock.
+pub fn region_rest(address: u64) -> Option<u64> {
+    let s = spine();
+    let (_, r) = s.dir.lookup(address)?;
+    Some(r.end() - address)
+}
+
 /// Binds the mirror tiles of `[address, address + len)` (once, never
 /// rebound) so that it can be [`locate`]d after the next harvest brings its
 /// contents up. False if it is not title memory the directory knows, there

@@ -134,6 +134,27 @@ pub fn host_heap(heap: usize) -> Option<(windows::Win32::Graphics::Direct3D12::I
     Some((host.heap.clone(), host.strides_gpu()))
 }
 
+/// The title memory the buffer or constant view in slot `handle` shows:
+/// (address, bytes), and whether it is an unordered access view. None for
+/// anything else (2.8: the ranges a list writes through UAVs in tables, and
+/// the addresses shaders take of views).
+#[cfg(windows)]
+pub fn buffer_view(handle: u64) -> Option<(u64, u64, bool)> {
+    let v = view(handle)?;
+    match plan::plan(Some(&v), host::info, false) {
+        plan::Plan::Constant { address, bytes, .. } => Some((address, u64::from(bytes), false)),
+        plan::Plan::Buffer { unordered, address, bytes, .. } => Some((address, bytes, unordered)),
+        _ => None,
+    }
+}
+
+/// The heap shaders read that holds `handle`: its first record, its step
+/// (bytes per slot) and whether it is a sampler heap.
+pub fn heap_of(handle: u64) -> Option<(u64, u32, bool)> {
+    let (h, _) = heap::find(handle)?;
+    Some((h.start, h.step, h.samplers()))
+}
+
 /// Every slot left null for want of a host texture (refused, past the room)
 /// is made again at the next sync (2.5 calls it when room comes free). Slots
 /// nulled by eviction are not: they are made again when asked for.

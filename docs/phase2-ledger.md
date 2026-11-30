@@ -15,15 +15,25 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 | `N/memory/mod.rs` `fill_device` | Page pool slots 74/75 are 2.3's stand-ins (`N/standin.rs` registers them); a pool becomes a mirror region at its first view | 2.11 |
 | `N/lib.rs` | `#![allow(dead_code)]` for the scaffold's parts nothing calls yet | 2.12 |
 
+## Shortcuts of session 2.8 (translation lane; added overnight 2026-11-30, for the PM to confirm)
+
+| Where | What stands in | Removed by |
+|---|---|---|
+| `N/list/translate/host.rs` `root_view_cap` | A root view has no size: it is bound, and when a shader writes it read back, from its address to the end of its region, capped at `VICTORY_ROOT_VIEW_MB` (default 16 MiB). A sparse large root UAV costs the whole capped range in readback | 2.11 (residency; measure `readback_mb` at speed check 1 first) |
+| `N/list/translate/host.rs` `copy_texture`, `copy_resource` | Copies between a buffer and a texture (uploads through a placed footprint, texture to buffer) are left out, counted (`buffer-texture copies` on the translate line) | 2.9 |
+| `N/list/translate/host.rs` `graphics` | Rectangle lists drawn with a pipeline that has no rectangle stage, and quad lists, are left out, counted | 2.8 P3 (or 2.9) |
+| `N/list/translate/host.rs` `EXECUTE_INDIRECT`, `DISPATCH_MESH_X` | `ExecuteIndirect` and indirect mesh dispatches are left out, counted (said every 1000) | 2.9 (indirect argument clamps) |
+| `N/list/translate/rest.rs` | Texture states between lists: the resting convention (every host texture leaves each host list in `HostTexture::state`), not `texture/state.rs`'s stitch. A title barrier recorded in one list (render target to shader resource) does not carry into the next list: there the texture is at rest again (its creation state) | the PM's choice of convention; then 2.9 |
+| `N/list/translate/checks.rs` (rule 4b) | Two batches of one list in flight share one staging place per readback entry: detected and counted (`shared-staging` on the translate line), not fixed | 2.9 |
+
 ## Shortcuts of session 2.3 (line, landing, present)
 
 | Where | What stands in | Removed by |
 |---|---|---|
 | `N/standin.rs` | Page pools are registered and nothing more (`AllocateUploadX` now comes from `memory::allocate_upload`; the stand-in arena is its fallback only) | 2.11 |
-| `N/list/skeleton.rs`, `N/line/order.rs` (unfold), `N/host.rs` `send` | Translation only cuts recordings at value waits and lists their bottom-of-pipe writes. There are no host lists, so lists execute nothing | 2.8 |
 | `N/bench.rs` `take_presents` | The hook is kept, but presents are not read back | 2.8 |
 | `N/line.rs` `copy_page_mappings` | Page mappings are applied at the call (as in the old core), not at their place in the queue's order | 2.11 |
-| `N/list/skeleton.rs` `resolved` | Query results are plausible values written at landing (timestamps the CPU's clock, occlusion "all passed"), as in the old core; no query runs on the card | 2.12 |
+| `N/list/translate.rs` `resolved` | Query results are plausible values written at landing (timestamps the CPU's clock, occlusion "all passed"), as in the old core; no query runs on the card | 2.12 |
 | `N/line.rs` `compares`, `N/line/order.rs` `read_value` | Value-wait comparison codes are inferred. An unknown code, or a value that cannot be read, counts as met (the old core's rules) | 2.12 |
 
 ## Memory spine (session 2.4)

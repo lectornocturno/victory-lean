@@ -504,6 +504,7 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
                         // The batch's harvest: its card work goes first, and
                         // its landing comes before the batch's readbacks.
                         if let Some(h) = harvest.and_then(crate::memory::take_harvest) {
+                            crate::list::translate::checks::took();
                             #[cfg(windows)]
                             for list in h.work.host {
                                 lists.push(Arc::new(super::HostList { list, allocator: None }));
@@ -583,6 +584,10 @@ impl State {
         doing(1);
         let at = card.send(&refs);
         doing(0);
+        // The readback protocol's checks: what this batch names.
+        let entries: Vec<u16> =
+            landing.iter().filter_map(|l| if let Landing::Readback(i, _) = l { Some(i.0) } else { None }).collect();
+        crate::list::translate::checks::sent(at, &entries);
         SENT.fetch_max(at, Relaxed);
         self.signalled(at);
         for &q in queues.iter() {
@@ -748,7 +753,7 @@ mod tests {
     }
 
     fn translated(pieces: Vec<Piece>) -> Arc<Recorded> {
-        let r = Recorded { list: 1, number: 1, kind: 0, words: Vec::new(), calls: 0, translated: OnceLock::new() };
+        let r = Recorded { list: 1, number: 1, kind: 0, words: Vec::new(), calls: 0, held: Default::default(), translated: OnceLock::new() };
         let _ = r.translated.set(Translated { pieces, ..Translated::default() });
         Arc::new(r)
     }

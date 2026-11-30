@@ -1,0 +1,1382 @@
+//! A recording onto host command lists (2.8; behaviour ported from the old
+//! core's `draw.rs` `State` and `list.rs`, read only): one host list per
+//! piece, made on the translation worker from the host device and closed
+//! there.
+//!
+//! Per draw nothing is made: the host pipeline and root signature are the
+//! pipeline workers' (held since the title's call), the heaps are 2.6's,
+//! root views and vertex/index views are card addresses in the mirror
+//! (`memory::locate`), and render target and depth views come from a cache
+//! by (host texture, view) ([`Targets`]): a view is made the first time a
+//! texture is drawn to with that description, never per draw. Root views a
+//! shader writes, unordered views its tables name, and copy destinations are
+//! told to the spine (`memory::card_writes`) and read back at the end of the
+//! piece (`readback::written`, `Card::record_readback`).
+//!
+//! What is left out, counted on the translate line (target `translate`,
+//! every 10 s while lists are translated) and said once each:
+//! - a draw or dispatch whose pipeline is not made (still being made past the
+//!   frame's budget, refused, or given up on: `pipeline::Held::info` waits
+//!   at most the frame's budget and not at all for a pipeline given up on);
+//! - one that reads title memory by address (`SLOT_MEMORY`: the structure
+//!   builder, off) or a root view that is not mirrored;
+//! - `ExecuteIndirect` (session 2.9: indirect argument clamps);
+//! - rectangle lists drawn without the pipeline's rectangle stage, and
+//!   quads (shortcut: session 2.8 P3);
+//! - copies between buffers and textures (shortcut: 2.9);
+//! - `ExecuteIndirect` and indirect mesh dispatches (shortcut: 2.9).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use victory_shader::RootType;
+use victory_shader::emit::{SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::Interface;
+
+use super::super::record::{Held, NO_PIPELINE, op};
+use super::super::{Recorded, Translated};
+use super::rest::{ALL, Move, Rest};
+use super::{Sink, checks, ranges::Ranges};
+use crate::line::{HostList, Landing};
+use crate::memory::{HarvestEpoch, ReadbackIndex};
+use crate::pipeline::PipelineInfo;
+use crate::texture::HostTexture;
+
+// ---------------------------------------------------------------- counters
+
+/// What translation did and left out (the translate line).
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum C {
+    Recordings,
+    Pieces,
+    Draws,
+    Dispatches,
+    NoPipeline,
+    WrongKind,
+    NoHeap,
+    Memory,
+    Unmirrored,
+    Indirect,
+    Rects,
+    Quads,
+    BufferTextureCopies,
+    TargetViews,
+    Written,
+    WrittenBytes,
+    TableUavs,
+    Failed,
+}
+const COUNTERS: usize = C::Failed as usize + 1;
+static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
+
+fn count(c: C, n: u64) {
+    COUNT[c as usize].fetch_add(n, Relaxed);
+}
+
+/// Says `what` once per call site.
+macro_rules! once {
+    ($($arg:tt)*) => {{
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!($($arg)*));
+    }};
+}
+
+/// The translate line, at most every 10 s (from a worker, after a recording).
+fn line() {
+    static LAST: Mutex<Option<(std::time::Instant, [u64; COUNTERS])>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let c = COUNT.each_ref().map(|c| c.load(Relaxed));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((at, before)) = *last else {
+        *last = Some((now, c));
+        return;
+    };
+    if now.duration_since(at).as_secs() < 10 {
+        return;
+    }
+    *last = Some((now, c));
+    drop(last);
+    let d = |k: C| c[k as usize] - before[k as usize];
+    let v = checks::counts();
+    tracing::info!(
+        target: "translate",
+        "translate: recordings {} pieces {} draws {} dispatches {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} \
+         unmirrored {} indirect {} rects {} quads {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
+         | failed lists {} | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
+        d(C::Recordings),
+        d(C::Pieces),
+        d(C::Draws),
+        d(C::Dispatches),
+        d(C::NoPipeline),
+        d(C::WrongKind),
+        d(C::NoHeap),
+        d(C::Memory),
+        d(C::Unmirrored),
+        d(C::Indirect),
+        d(C::Rects),
+        d(C::Quads),
+        d(C::BufferTextureCopies),
+        d(C::TargetViews),
+        d(C::Written),
+        d(C::WrittenBytes) as f64 / 1e6,
+        d(C::TableUavs),
+        d(C::Failed),
+        v[0],
+        v[1],
+        v[2],
+        v[3],
+        v[4],
+    );
+}
+
+// ---------------------------------------------------------------- settings
+
+/// The most of a root view that is bound and, when written, read back:
+/// `VICTORY_ROOT_VIEW_MB`, default 16 MiB. shortcut: a root view has no
+/// size (the console's has none either); it reaches to the end of its
+/// region, capped here (taken overnight, for the PM to confirm).
+fn root_view_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| std::env::var("VICTORY_ROOT_VIEW_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(16u64) << 20)
+}
+
+/// Bytes of a root constant buffer that are bound (D3D12's limit).
+const ROOT_CBV_BYTES: u64 = 64 << 10;
+
+// ---------------------------------------------------------------- the title's state
+
+#[derive(Clone, Debug, Default)]
+enum Root {
+    #[default]
+    None,
+    Table(u64),
+    Constants(Vec<u32>),
+    View(u64),
+}
+
+#[derive(Clone, Copy, Default)]
+struct VertexView {
+    address: u64,
+    size: u32,
+    stride: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct IndexView {
+    address: u64,
+    size: u32,
+    format: u32,
+}
+
+/// A render target or depth view's record as the recording copied it
+/// (`descriptor::RtvRecord`: tag, described, resource, description).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct TargetRecord {
+    described: bool,
+    resource: u64,
+    desc: [u32; 6],
+}
+
+impl TargetRecord {
+    fn parse(w: &[u64]) -> TargetRecord {
+        let word = |i: usize| w.get(i).copied().unwrap_or(0);
+        let mut desc = [0u32; 6];
+        for (i, d) in desc.iter_mut().enumerate() {
+            let x = word(2 + i / 2);
+            *d = if i % 2 == 0 { x as u32 } else { (x >> 32) as u32 };
+        }
+        TargetRecord { described: (word(0) >> 32) as u32 != 0, resource: word(1), desc }
+    }
+}
+
+/// The console's own topologies.
+const RECTANGLES: u32 = 19;
+const QUADS: u32 = 32;
+/// `DispatchX` counted in threads.
+const THREAD_DIMENSIONS: u32 = 0x20;
+
+#[derive(Default)]
+struct Title {
+    /// The held pipeline's index, and its host pipeline once asked.
+    pipeline: u64,
+    roots: [Vec<Root>; 2],
+    signatures: [u64; 2],
+    heaps: Vec<u64>,
+    vertex: [VertexView; 32],
+    index: IndexView,
+    topology: u32,
+    viewports: Vec<D3D12_VIEWPORT>,
+    scissors: Vec<RECT>,
+    blend: Option<[f32; 4]>,
+    stencil: Option<u32>,
+    depth_bounds: Option<(f32, f32)>,
+    targets: Vec<TargetRecord>,
+    depth: Option<TargetRecord>,
+}
+
+impl Title {
+    fn set(&mut self, compute: bool, slot: u32, root: Root) {
+        let roots = &mut self.roots[usize::from(compute)];
+        let slot = slot as usize;
+        if roots.len() <= slot {
+            roots.resize(slot + 1, Root::None);
+        }
+        roots[slot] = root;
+    }
+
+    fn root(&self, compute: bool, slot: u8) -> &Root {
+        self.roots[usize::from(compute)].get(usize::from(slot)).unwrap_or(&Root::None)
+    }
+}
+
+/// What is set on the open host list (all of it again for every new list).
+#[derive(Default)]
+struct Set {
+    heaps: Option<(usize, usize)>,
+    signatures: [usize; 2],
+    pso: usize,
+    fixed: bool,
+    targets: bool,
+    topology: Option<u32>,
+}
+
+// ---------------------------------------------------------------- target views
+
+/// Render target and depth views by (host texture, description), made once
+/// each on worker threads, in two rings of CPU slots. A ring slot is taken
+/// again only after `RING` other views: the host copies a target's
+/// descriptor when the list records it (`OMSetRenderTargets`,
+/// `Clear*View`), which happens under this lock.
+struct Targets {
+    rtv: ID3D12DescriptorHeap,
+    dsv: ID3D12DescriptorHeap,
+    rtv_step: usize,
+    dsv_step: usize,
+    by_key: HashMap<(u32, bool, [u32; 6]), u32>,
+    in_slot: [Vec<Option<(u32, bool, [u32; 6])>>; 2],
+    next: [u32; 2],
+}
+
+const RING: u32 = 4096;
+
+// SAFETY: descriptor heaps are free-threaded; the maps are under the lock.
+unsafe impl Send for Targets {}
+
+fn targets() -> Option<&'static Mutex<Targets>> {
+    static T: OnceLock<Option<Mutex<Targets>>> = OnceLock::new();
+    T.get_or_init(|| {
+        let device = &crate::host::host().device;
+        let heap = |kind| -> Option<ID3D12DescriptorHeap> {
+            // SAFETY: plain creation.
+            unsafe {
+                device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: RING, ..Default::default() })
+                    .ok()
+            }
+        };
+        let (rtv, dsv) = (heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)?, heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV)?);
+        // SAFETY: plain queries.
+        let (rtv_step, dsv_step) = unsafe {
+            (
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize,
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) as usize,
+            )
+        };
+        Some(Mutex::new(Targets {
+            rtv,
+            dsv,
+            rtv_step,
+            dsv_step,
+            by_key: HashMap::new(),
+            in_slot: [vec![None; RING as usize], vec![None; RING as usize]],
+            next: [0; 2],
+        }))
+    })
+    .as_ref()
+}
+
+impl Targets {
+    /// The view of `texture` described by `desc` (`depth`: a depth view).
+    fn view(&mut self, texture: &HostTexture, depth: bool, desc: [u32; 6]) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let key = (texture.serial, depth, desc);
+        let k = usize::from(depth);
+        let (heap, step) = if depth { (&self.dsv, self.dsv_step) } else { (&self.rtv, self.rtv_step) };
+        // SAFETY: a plain query.
+        let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let at = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot as usize * step };
+        if let Some(&slot) = self.by_key.get(&key) {
+            return at(slot);
+        }
+        let slot = self.next[k];
+        self.next[k] = (slot + 1) % RING;
+        if let Some(old) = self.in_slot[k][slot as usize].take() {
+            self.by_key.remove(&old);
+        }
+        self.in_slot[k][slot as usize] = Some(key);
+        self.by_key.insert(key, slot);
+        count(C::TargetViews, 1);
+        let device = &crate::host::host().device;
+        // SAFETY: a slot of our heap; the description words are the host
+        // view description's layout (24 bytes); a live texture.
+        unsafe {
+            if depth {
+                let d = (&raw const desc).cast::<D3D12_DEPTH_STENCIL_VIEW_DESC>().read_unaligned();
+                device.CreateDepthStencilView(&texture.texture, Some(&d), at(slot));
+            } else {
+                let d = (&raw const desc).cast::<D3D12_RENDER_TARGET_VIEW_DESC>().read_unaligned();
+                device.CreateRenderTargetView(&texture.texture, Some(&d), at(slot));
+            }
+        }
+        at(slot)
+    }
+}
+
+/// The host view description words of a target record on `texture`.
+fn target_desc(record: &TargetRecord, texture: &HostTexture, depth: bool) -> [u32; 6] {
+    // Texture2D: RTV 4, DSV 3.
+    let mut words = if record.described { record.desc } else { [texture.title_desc().format, if depth { 3 } else { 4 }, 0, 0, 0, 0] };
+    let format = crate::texture::desc::pc_format(words[0]);
+    words[0] = if depth { format } else { crate::texture::desc::target_format(format, crate::texture::host_refuses) };
+    words
+}
+
+/// The subresource a target view names (Texture2D views; else all).
+fn target_sub(desc: &[u32; 6], depth: bool) -> u32 {
+    match (depth, desc[1]) {
+        (false, 4) => desc[2],
+        (true, 3) => desc[3],
+        _ => ALL,
+    }
+}
+
+// ---------------------------------------------------------------- fallback heaps
+
+/// One-slot heaps bound when the title's heap is not there yet (a root
+/// signature that indexes heaps directly needs both set).
+fn fallback(sampler: bool) -> Option<ID3D12DescriptorHeap> {
+    static F: OnceLock<[Option<ID3D12DescriptorHeap>; 2]> = OnceLock::new();
+    F.get_or_init(|| {
+        let device = &crate::host::host().device;
+        let make = |kind| -> Option<ID3D12DescriptorHeap> {
+            // SAFETY: plain creation; the slot is left as the runtime makes it.
+            unsafe {
+                device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: kind,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .ok()
+            }
+        };
+        [make(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV), make(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)]
+    })[usize::from(sampler)]
+        .clone()
+}
+
+// ---------------------------------------------------------------- the recorder
+
+struct Open {
+    list: ID3D12GraphicsCommandList,
+    allocator: ID3D12CommandAllocator,
+}
+
+pub(crate) struct Recorder {
+    device: ID3D12Device,
+    card: Option<&'static crate::memory::card::Card>,
+    held: Held,
+    infos: HashMap<u64, Option<Arc<PipelineInfo>>>,
+    open: Option<Open>,
+    failed: bool,
+    set: Set,
+    t: Title,
+    rest: Rest,
+    textures: HashMap<u32, Arc<HostTexture>>,
+    /// The bound targets: texture, subresource, the state a draw needs.
+    bound: Vec<(Arc<HostTexture>, u32, u32)>,
+    written: Ranges,
+    /// Readback entries of the open piece, in recording order (landings).
+    piece: Vec<ReadbackIndex>,
+    /// Every entry of the recording (released with it).
+    entries: Vec<ReadbackIndex>,
+    kept: Vec<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the recorder is used by one
+// worker at a time.
+unsafe impl Send for Recorder {}
+
+impl Recorder {
+    pub(crate) fn new(recorded: &Recorded) -> Box<Recorder> {
+        count(C::Recordings, 1);
+        Box::new(Recorder {
+            device: crate::host::host().device.clone(),
+            card: crate::memory::card::card(),
+            held: recorded.held.clone(),
+            infos: HashMap::new(),
+            open: None,
+            failed: false,
+            set: Set::default(),
+            t: Title { pipeline: NO_PIPELINE, topology: u32::MAX, ..Title::default() },
+            rest: Rest::default(),
+            textures: HashMap::new(),
+            bound: Vec::new(),
+            written: Ranges::default(),
+            piece: Vec::new(),
+            entries: Vec::new(),
+            kept: Vec::new(),
+        })
+    }
+
+    /// The open host list, made now if there is none.
+    fn list(&mut self) -> Option<ID3D12GraphicsCommandList> {
+        if let Some(o) = &self.open {
+            return Some(o.list.clone());
+        }
+        if self.failed {
+            return None;
+        }
+        // SAFETY: plain creation on the host device.
+        let made = unsafe {
+            self.device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT).and_then(|allocator| {
+                let list: ID3D12GraphicsCommandList =
+                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                Ok(Open { list, allocator })
+            })
+        };
+        match made {
+            Ok(o) => {
+                let l = o.list.clone();
+                self.open = Some(o);
+                self.set = Set::default();
+                Some(l)
+            }
+            Err(e) => {
+                self.failed = true;
+                count(C::Failed, 1);
+                once!(%e, "translate: no host list could be made: the recording runs nothing");
+                None
+            }
+        }
+    }
+
+    /// The host pipeline of held pipeline `index` (asked once per
+    /// recording; `Held::info` waits at most the frame's budget, never for
+    /// one given up on).
+    fn info(&mut self, index: u64) -> Option<Arc<PipelineInfo>> {
+        if let Some(i) = self.infos.get(&index) {
+            return i.clone();
+        }
+        let info = self.held.get(index).and_then(|h| h.info());
+        if let Some(i) = &info {
+            self.kept.push(Box::new(i.clone()));
+        }
+        self.infos.insert(index, info.clone());
+        info
+    }
+
+    /// The host texture of title resource `resource`, kept with the
+    /// translation.
+    fn texture(&mut self, resource: u64) -> Option<Arc<HostTexture>> {
+        let t = crate::texture::of_resource(crate::resource::ResourceRef(resource as usize), 0)?;
+        self.textures.entry(t.serial).or_insert_with(|| t.clone());
+        Some(t)
+    }
+
+    /// Moves `texture`'s subresource `sub` into host state `state` in the
+    /// open list (from its rest at first use).
+    fn need(&mut self, l: &ID3D12GraphicsCommandList, texture: &HostTexture, sub: u32, state: u32) {
+        let state = crate::texture::desc::legal_for(texture.host.flags, state);
+        let rest = texture.state.load(Relaxed);
+        let moves = self.rest.need(texture.serial, rest, sub, state);
+        self.barriers(l, &moves);
+    }
+
+    fn barriers(&self, l: &ID3D12GraphicsCommandList, moves: &[Move]) {
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = moves
+            .iter()
+            .filter_map(|m| {
+                let t = self.textures.get(&m.texture)?;
+                let mut b = crate::host::transition(
+                    &t.texture,
+                    D3D12_RESOURCE_STATES(m.before as i32),
+                    D3D12_RESOURCE_STATES(m.after as i32),
+                );
+                // SAFETY: a transition barrier (just made); its union field.
+                unsafe { (*b.Anonymous.Transition).Subresource = if m.sub == ALL { D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES } else { m.sub } };
+                Some(b)
+            })
+            .collect();
+        if !barriers.is_empty() {
+            // SAFETY: an open list; the textures are kept with the translation.
+            unsafe { l.ResourceBarrier(&barriers) };
+        }
+    }
+
+    /// A barrier on every unordered access before it (buffers: the mirror).
+    fn uav_barrier(l: &ID3D12GraphicsCommandList) {
+        let b = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            },
+        };
+        // SAFETY: an open list; a barrier naming no resource.
+        unsafe { l.ResourceBarrier(&[b]) };
+    }
+
+    /// The card address and length of `[address, address + want)` cut at
+    /// its region's end, bound now if it is not (its contents go up with the
+    /// batch's harvest, asked after translation). None if not mirrored.
+    fn mirror(&self, address: u64, want: u64) -> Option<(u64, u64)> {
+        let card = self.card?;
+        if address == 0 || want == 0 {
+            return None;
+        }
+        let len = want.min(crate::memory::region_rest(address)?);
+        let r = crate::memory::locate(address, len)
+            .or_else(|| crate::memory::make_resident(address, len).then(|| crate::memory::locate(address, len)).flatten())?;
+        Some((card.address(r.offset), r.len))
+    }
+
+    /// The card writes `[address, address + len)` in this piece.
+    fn writes(&mut self, address: u64, len: u64) {
+        crate::memory::card_writes(address, len);
+        self.written.add(address, len);
+    }
+
+    // ------------------------------------------------------------ binding
+
+    /// Brings the open list up to date for a draw (`compute` false) or
+    /// dispatch; the host pipeline, or None if it must not run (counted).
+    fn prepare(&mut self, compute: bool, mesh: bool, threads_x: Option<u32>) -> Option<(ID3D12GraphicsCommandList, Arc<PipelineInfo>)> {
+        let Some(p) = self.info(self.t.pipeline) else {
+            count(C::NoPipeline, 1);
+            once!("translate: a draw or dispatch without a host pipeline is left out (counted)");
+            return None;
+        };
+        if p.compute != compute || (!compute && p.mesh != mesh) {
+            count(C::WrongKind, 1);
+            once!(compute, mesh, "translate: a draw or dispatch with another kind of pipeline is left out");
+            return None;
+        }
+        let l = self.list()?;
+        // Title memory by address (the structure builder): off.
+        if p.stages.iter().any(|s| s.root_srvs.iter().any(|&(slot, _)| slot == SLOT_MEMORY) || s.root_uavs.iter().any(|&(slot, _)| slot == SLOT_FAULTS)) {
+            count(C::Memory, 1);
+            once!(pipeline = p.name, "translate: a shader that reads title memory by address is left out (the structure builder is off)");
+            return None;
+        }
+        // Heaps first: a root signature that indexes heaps directly is set
+        // after them.
+        let mut view_heap = None;
+        let mut sampler_heap = None;
+        let mut strides = None;
+        for &start in &self.t.heaps {
+            let Some((_, _, sampler)) = crate::descriptor::heap_of(start) else { continue };
+            if let Some((heap, s)) = crate::descriptor::host_heap(start as usize) {
+                if sampler {
+                    sampler_heap = Some(heap);
+                } else {
+                    view_heap = Some(heap);
+                    strides = s;
+                }
+            }
+        }
+        let view_heap = view_heap.or_else(|| fallback(false));
+        let sampler_heap = sampler_heap.or_else(|| fallback(true));
+        let (Some(view_heap), Some(sampler_heap)) = (view_heap, sampler_heap) else {
+            count(C::NoHeap, 1);
+            once!("translate: no host heap to bind: the draw is left out");
+            return None;
+        };
+        let key = (view_heap.as_raw() as usize, sampler_heap.as_raw() as usize);
+        if self.set.heaps != Some(key) {
+            // SAFETY: an open list and shader-visible heaps, kept below.
+            unsafe { l.SetDescriptorHeaps(&[Some(view_heap.clone()), Some(sampler_heap.clone())]) };
+            self.set.heaps = Some(key);
+            self.set.signatures = [0; 2];
+            self.kept.push(Box::new(Keep(view_heap.clone())));
+            self.kept.push(Box::new(Keep(sampler_heap.clone())));
+        }
+        let k = usize::from(compute);
+        let root = p.root.as_raw() as usize;
+        if self.set.signatures[k] != root {
+            // SAFETY: an open list and a live root signature (the info is kept).
+            unsafe {
+                if compute {
+                    l.SetComputeRootSignature(&p.root);
+                } else {
+                    l.SetGraphicsRootSignature(&p.root);
+                }
+            }
+            self.set.signatures[k] = root;
+        }
+        if self.set.pso != p.pso.as_raw() as usize {
+            // SAFETY: an open list and a live pipeline (the info is kept).
+            unsafe { l.SetPipelineState(&p.pso) };
+            self.set.pso = p.pso.as_raw() as usize;
+        }
+        for stage in &p.stages {
+            let tr = stage.translated();
+            let stores = tr.stores;
+            if let Some((param, dwords)) = stage.user_data {
+                let mut values = vec![0u32; dwords as usize];
+                for u in &tr.host.user_data {
+                    let Some(v) = values.get_mut(u.index as usize) else { continue };
+                    *v = self.user_word(compute, u, threads_x);
+                }
+                // SAFETY: an open list; `values` covers the parameter.
+                unsafe {
+                    if compute {
+                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                    } else {
+                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                    }
+                }
+            }
+            for &(slot, param) in &stage.root_cbvs {
+                let gpu = match self.t.root(compute, slot) {
+                    Root::View(address) => self.mirror(*address, ROOT_CBV_BYTES).map(|(g, _)| g),
+                    _ => None,
+                };
+                let Some(gpu) = gpu else {
+                    count(C::Unmirrored, 1);
+                    once!(slot, "translate: a root constant buffer that is not set or not mirrored: the draw is left out");
+                    return None;
+                };
+                // SAFETY: an open list; the mirror lives as long as the process.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootConstantBufferView(param, gpu);
+                    } else {
+                        l.SetGraphicsRootConstantBufferView(param, gpu);
+                    }
+                }
+            }
+            for &(slot, param) in &stage.root_srvs {
+                let gpu = if slot == SLOT_STRIDES || slot == SLOT_TABLE_STRIDES {
+                    strides
+                } else {
+                    match self.t.root(compute, slot) {
+                        Root::View(address) => {
+                            let bias = if biased(tr, slot) { address & 15 } else { 0 };
+                            self.mirror(address - bias, root_view_cap()).map(|(g, _)| g)
+                        }
+                        _ => None,
+                    }
+                };
+                let Some(gpu) = gpu else {
+                    count(C::Unmirrored, 1);
+                    once!(slot, "translate: a root SRV that is not set or not mirrored: the draw is left out");
+                    return None;
+                };
+                // SAFETY: an open list; the mirror lives as long as the process.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootShaderResourceView(param, gpu);
+                    } else {
+                        l.SetGraphicsRootShaderResourceView(param, gpu);
+                    }
+                }
+            }
+            for &(slot, param) in &stage.root_uavs {
+                let found = match self.t.root(compute, slot) {
+                    Root::View(address) => {
+                        let address = *address;
+                        let bias = if biased(tr, slot) { address & 15 } else { 0 };
+                        self.mirror(address - bias, root_view_cap()).map(|(g, len)| (g, address - bias, len))
+                    }
+                    _ => None,
+                };
+                let Some((gpu, at, len)) = found else {
+                    count(C::Unmirrored, 1);
+                    once!(slot, "translate: a root UAV that is not set or not mirrored: the draw is left out");
+                    return None;
+                };
+                if stores {
+                    self.writes(at, len);
+                }
+                // SAFETY: an open list; the mirror lives as long as the process.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootUnorderedAccessView(param, gpu);
+                    } else {
+                        l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                    }
+                }
+            }
+            // Unordered buffer views its tables name: written ranges.
+            if stores {
+                for group in tr.tables.groups.iter().filter(|g| g.has_uav) {
+                    let Root::Table(table) = self.t.root(compute, group.slot) else { continue };
+                    let table = *table;
+                    for u in group.entries.iter().filter(|u| u.kind == victory_shader::ResourceType::Uav) {
+                        let handle = table + u64::from(u.table_offset_dwords) * 4;
+                        if let Some((address, bytes, true)) = crate::descriptor::buffer_view(handle) {
+                            count(C::TableUavs, 1);
+                            self.writes(address, bytes);
+                        }
+                    }
+                }
+            }
+        }
+        Some((l, p))
+    }
+
+    /// A user-data dword (`draw.rs` `user_value` and `host_word`).
+    fn user_word(&self, compute: bool, u: &victory_shader::emit::UserData, threads_x: Option<u32>) -> u32 {
+        use victory_shader::emit::{USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+        let root = self.t.root(compute, u.slot);
+        match u.root {
+            RootType::Table => match root {
+                // The byte offset of its first descriptor in its heap.
+                Root::Table(handle) => crate::descriptor::heap_of(*handle).map_or_else(
+                    || {
+                        once!("translate: a descriptor table outside the heaps shaders read: it reads offset 0");
+                        0
+                    },
+                    |(start, _, _)| (handle - start) as u32,
+                ),
+                _ => 0,
+            },
+            RootType::Constants => match root {
+                Root::Constants(c) => c.get(u.dword as usize).copied().unwrap_or(0),
+                _ => 0,
+            },
+            RootType::Other(kind) if kind == USER_DISPATCH_THREADS_X => threads_x.unwrap_or(0),
+            RootType::Other(kind) if kind == USER_MEMORY_BASE => 0,
+            RootType::Other(kind) if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 => match root {
+                Root::View(a) if kind == USER_ROOT_ADDRESS => *a as u32,
+                Root::View(a) => (*a >> 32) as u32,
+                _ => 0,
+            },
+            RootType::Other(kind) if kind == USER_VIEW_BIAS => match root {
+                Root::View(a) => (*a & 15) as u32,
+                _ => 0,
+            },
+            RootType::Other(kind) if kind == USER_VIEW_ADDRESS || kind == USER_VIEW_ADDRESS + 1 => {
+                let address = match root {
+                    Root::Table(table) => {
+                        crate::descriptor::buffer_view(table + u64::from(u.dword) * 4).map_or(0, |(a, _, _)| a)
+                    }
+                    _ => 0,
+                };
+                if kind == USER_VIEW_ADDRESS { address as u32 } else { (address >> 32) as u32 }
+            }
+            _ => 0,
+        }
+    }
+
+    /// Draw state the draw needs besides the pipeline's: vertex and index
+    /// views, topology, targets, viewports and the rest.
+    fn graphics(&mut self, l: &ID3D12GraphicsCommandList, p: &PipelineInfo, indexed: bool) -> bool {
+        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+        let mut n = 0;
+        for (slot, view) in views.iter_mut().enumerate() {
+            if p.slots & 1 << slot == 0 {
+                continue;
+            }
+            n = slot + 1;
+            let v = self.t.vertex[slot];
+            if let Some((gpu, len)) = self.mirror(v.address, u64::from(v.size)) {
+                *view = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: gpu, SizeInBytes: len as u32, StrideInBytes: v.stride };
+            }
+        }
+        // SAFETY: an open list; the views are in the mirror.
+        unsafe {
+            if n > 0 {
+                l.IASetVertexBuffers(0, Some(&views[..n]));
+            }
+        }
+        if indexed {
+            let v = self.t.index;
+            let Some((gpu, len)) = self.mirror(v.address, u64::from(v.size)) else {
+                count(C::Unmirrored, 1);
+                once!("translate: an index buffer that is not mirrored: the draw is left out");
+                return false;
+            };
+            let view = D3D12_INDEX_BUFFER_VIEW { BufferLocation: gpu, SizeInBytes: len as u32, Format: DXGI_FORMAT(v.format as i32) };
+            // SAFETY: an open list; the view is in the mirror.
+            unsafe { l.IASetIndexBuffer(Some(&view)) };
+        }
+        let topology = match self.t.topology {
+            RECTANGLES if p.rects => 4,
+            RECTANGLES => {
+                // shortcut: rectangles without the pipeline's rectangle
+                // stage are left out (2.8 P3: expanded at translation).
+                count(C::Rects, 1);
+                once!(pipeline = p.name, "translate: a rectangle list without the rectangle stage is left out (counted)");
+                return false;
+            }
+            QUADS => {
+                count(C::Quads, 1);
+                once!("translate: a quad list is left out (counted)");
+                return false;
+            }
+            // Not set (D3D12's default is undefined): triangles.
+            u32::MAX => 4,
+            t => t,
+        };
+        if self.set.topology != Some(topology) {
+            // SAFETY: an open list.
+            unsafe { l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topology as i32)) };
+            self.set.topology = Some(topology);
+        }
+        if !self.set.fixed {
+            self.fixed(l);
+        }
+        if !self.set.targets {
+            self.bind_targets(l);
+        }
+        // States: what a barrier or copy since moved comes back for the draw
+        // (a lookup per bound target).
+        self.target_states(l);
+        true
+    }
+
+    /// Viewports, scissors, blend factor, stencil reference, depth bounds.
+    fn fixed(&mut self, l: &ID3D12GraphicsCommandList) {
+        // SAFETY: an open list.
+        unsafe {
+            if !self.t.viewports.is_empty() {
+                l.RSSetViewports(&self.t.viewports);
+            }
+            if !self.t.scissors.is_empty() {
+                l.RSSetScissorRects(&self.t.scissors);
+            }
+            l.OMSetBlendFactor(self.t.blend.as_ref());
+            if let Some(s) = self.t.stencil {
+                l.OMSetStencilRef(s);
+            }
+            if let Some((min, max)) = self.t.depth_bounds
+                && let Ok(l1) = l.cast::<ID3D12GraphicsCommandList1>()
+            {
+                l1.OMSetDepthBounds(min, max);
+            }
+        }
+        self.set.fixed = true;
+    }
+
+    /// The title's targets onto host textures (views from the cache).
+    fn bind_targets(&mut self, l: &ID3D12GraphicsCommandList) {
+        let Some(cache) = targets() else {
+            once!("translate: no target view heaps: draws go without targets");
+            return;
+        };
+        let records = self.t.targets.clone();
+        let depth = self.t.depth;
+        let mut found: Vec<(Arc<HostTexture>, [u32; 6])> = Vec::new();
+        for r in &records {
+            if let Some(t) = (r.resource != 0).then(|| self.texture(r.resource)).flatten() {
+                let d = target_desc(r, &t, false);
+                found.push((t, d));
+            }
+        }
+        let depth = depth.and_then(|r| {
+            let t = (r.resource != 0).then(|| self.texture(r.resource)).flatten()?;
+            let d = target_desc(&r, &t, true);
+            Some((t, d))
+        });
+        use crate::texture::state::host::{DEPTH_READ, DEPTH_WRITE, RENDER_TARGET};
+        self.bound = found.iter().map(|(t, d)| (t.clone(), target_sub(d, false), RENDER_TARGET)).collect();
+        if let Some((t, d)) = &depth {
+            // A view that writes neither plane only tests.
+            let state = if d[2] & 3 == 3 { DEPTH_READ } else { DEPTH_WRITE };
+            self.bound.push((t.clone(), target_sub(d, true), state));
+        }
+        self.target_states(l);
+        let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = found.iter().map(|(t, d)| c.view(t, false, *d)).collect();
+        let dsv = depth.as_ref().map(|(t, d)| c.view(t, true, *d));
+        // SAFETY: an open list; the views were made under the lock, which is
+        // held while the list copies them.
+        unsafe {
+            l.OMSetRenderTargets(
+                rtvs.len() as u32,
+                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                false,
+                dsv.as_ref().map(std::ptr::from_ref),
+            )
+        };
+        drop(c);
+        self.set.targets = true;
+    }
+
+    /// The bound targets into target and depth states.
+    fn target_states(&mut self, l: &ID3D12GraphicsCommandList) {
+        for (t, sub, state) in self.bound.clone() {
+            self.need(l, &t, sub, state);
+        }
+    }
+
+    // ------------------------------------------------------------ calls
+
+    fn barrier(&mut self, w: &[u64]) {
+        let Some(l) = self.list() else { return };
+        let n = w.first().copied().unwrap_or(0) as usize;
+        let mut uav = false;
+        for i in 0..n {
+            let at = 1 + i * 4;
+            let Some(b) = w.get(at..at + 4) else { break };
+            let kind = b[0] as u32;
+            let resource = b[1];
+            match kind {
+                // Transition: the texture into "after" (our model knows "before").
+                0 => {
+                    let sub = b[2] as u32;
+                    let after = b[3] as u32;
+                    match crate::resource::describe(crate::resource::ResourceRef(resource as usize)).map(|d| d.kind) {
+                        Some(crate::resource::ResourceKind::Texture) => {
+                            if let Some(t) = self.texture(resource) {
+                                let state = crate::texture::desc::texture_state(after);
+                                self.need(&l, &t, if sub == u32::MAX { ALL } else { sub }, state);
+                            }
+                        }
+                        // Buffers live in the mirror: order shader writes.
+                        _ => uav = true,
+                    }
+                }
+                // Unordered access: every shader write before it.
+                2 => uav = true,
+                _ => {}
+            }
+        }
+        if uav {
+            Self::uav_barrier(&l);
+        }
+    }
+
+    fn copy_buffer(&mut self, dst: u64, src: u64, len: u64) {
+        let Some(card) = self.card else { return };
+        if len == 0 || dst == 0 || src == 0 {
+            return;
+        }
+        let Some(l) = self.list() else { return };
+        match card.record_copy(&l, dst, src, len) {
+            Ok(route) => {
+                let index = match route {
+                    // (Card: the copy told the spine and recorded its own
+                    // readback; its entry covers the destination.)
+                    crate::memory::card::CopyRoute::Card(i) => i,
+                    crate::memory::card::CopyRoute::Readback(i) | crate::memory::card::CopyRoute::Cpu(i) => i,
+                };
+                self.piece.push(index);
+                self.entries.push(index);
+            }
+            Err(e) => once!(%e, "translate: a title copy could not be recorded"),
+        }
+    }
+
+    fn buffer_address(resource: u64) -> Option<(u64, u64)> {
+        match crate::resource::describe(crate::resource::ResourceRef(resource as usize))?.kind {
+            crate::resource::ResourceKind::Buffer { address, len } => Some((address, len)),
+            crate::resource::ResourceKind::Texture => None,
+        }
+    }
+
+    fn copy_resource(&mut self, dst: u64, src: u64) {
+        use crate::texture::state::host::{COPY_DEST, COPY_SOURCE};
+        match (Self::buffer_address(dst), Self::buffer_address(src)) {
+            (Some((d, dl)), Some((s, sl))) => self.copy_buffer(d, s, dl.min(sl)),
+            (None, None) => {
+                let (Some(d), Some(s)) = (self.texture(dst), self.texture(src)) else { return };
+                let Some(l) = self.list() else { return };
+                self.need(&l, &d, ALL, COPY_DEST);
+                self.need(&l, &s, ALL, COPY_SOURCE);
+                // SAFETY: an open list; textures kept with the translation.
+                unsafe { l.CopyResource(&d.texture, &s.texture) };
+            }
+            _ => {
+                count(C::BufferTextureCopies, 1);
+                once!("translate: a copy between a buffer and a texture is left out (counted)");
+            }
+        }
+    }
+
+    fn copy_texture(&mut self, w: &[u64]) {
+        use crate::texture::state::host::{COPY_DEST, COPY_SOURCE};
+        let word = |i: usize| w.get(i).copied().unwrap_or(0);
+        let (x, y) = (word(0) as u32, (word(0) >> 32) as u32);
+        let (z, boxed) = (word(1) as u32, (word(1) >> 32) != 0);
+        // Locations: resource, kind, then four words.
+        let loc = |at: usize| (word(at), word(at + 1) as u32, word(at + 2) as u32);
+        let (dst, dst_kind, dst_sub) = loc(2);
+        let (src, src_kind, src_sub) = loc(8);
+        if dst_kind != 0 || src_kind != 0 {
+            count(C::BufferTextureCopies, 1);
+            once!("translate: a copy between a buffer and a texture is left out (counted)");
+            return;
+        }
+        let (Some(d), Some(s)) = (self.texture(dst), self.texture(src)) else { return };
+        let Some(l) = self.list() else { return };
+        self.need(&l, &d, dst_sub, COPY_DEST);
+        self.need(&l, &s, src_sub, COPY_SOURCE);
+        let location = |t: &HostTexture, sub: u32| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed interface pointer, not released (ManuallyDrop).
+            pResource: unsafe { std::mem::transmute_copy(&t.texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+        };
+        let (dl, sl) = (location(&d, dst_sub), location(&s, src_sub));
+        let b = D3D12_BOX {
+            left: word(14) as u32,
+            top: (word(14) >> 32) as u32,
+            front: word(15) as u32,
+            right: (word(15) >> 32) as u32,
+            bottom: word(16) as u32,
+            back: (word(16) >> 32) as u32,
+        };
+        // SAFETY: an open list; textures kept with the translation.
+        unsafe { l.CopyTextureRegion(&dl, x, y, z, &sl, boxed.then_some(&raw const b)) };
+    }
+
+    fn clear_rtv(&mut self, w: &[u64]) {
+        use crate::texture::state::host::RENDER_TARGET;
+        let n = w.first().copied().unwrap_or(0) as usize;
+        let record = TargetRecord::parse(w.get(1..6).unwrap_or(&[]));
+        let color: [f32; 4] = {
+            let a = w.get(6).copied().unwrap_or(0);
+            let b = w.get(7).copied().unwrap_or(0);
+            [f32::from_bits(a as u32), f32::from_bits((a >> 32) as u32), f32::from_bits(b as u32), f32::from_bits((b >> 32) as u32)]
+        };
+        let rects = rects(w.get(8..).unwrap_or(&[]), n);
+        let Some(t) = (record.resource != 0).then(|| self.texture(record.resource)).flatten() else { return };
+        let Some(cache) = targets() else { return };
+        let Some(l) = self.list() else { return };
+        let d = target_desc(&record, &t, false);
+        self.need(&l, &t, target_sub(&d, false), RENDER_TARGET);
+        let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let view = c.view(&t, false, d);
+        // SAFETY: an open list; the view was made under the lock.
+        unsafe { l.ClearRenderTargetView(view, &color, (!rects.is_empty()).then_some(&rects[..])) };
+    }
+
+    fn clear_dsv(&mut self, w: &[u64]) {
+        use crate::texture::state::host::DEPTH_WRITE;
+        let n = w.first().copied().unwrap_or(0) as usize;
+        let flags = w.get(1).copied().unwrap_or(0);
+        let depth = f32::from_bits(w.get(2).copied().unwrap_or(0) as u32);
+        let record = TargetRecord::parse(w.get(3..8).unwrap_or(&[]));
+        let rects = rects(w.get(8..).unwrap_or(&[]), n);
+        let Some(t) = (record.resource != 0).then(|| self.texture(record.resource)).flatten() else { return };
+        let Some(cache) = targets() else { return };
+        let Some(l) = self.list() else { return };
+        let mut d = target_desc(&record, &t, true);
+        // A clear writes: no read-only flags.
+        d[2] = 0;
+        self.need(&l, &t, target_sub(&d, true), DEPTH_WRITE);
+        let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let view = c.view(&t, true, d);
+        // SAFETY: an open list; the view was made under the lock.
+        unsafe {
+            l.ClearDepthStencilView(
+                view,
+                D3D12_CLEAR_FLAGS(flags as u32 as i32 & 3),
+                depth,
+                (flags >> 32) as u8,
+                (!rects.is_empty()).then_some(&rects[..]),
+            )
+        };
+    }
+
+    fn resolve(&mut self, w: &[u64]) {
+        use crate::texture::state::host::{COPY_DEST, COPY_SOURCE};
+        // (Resolve states are the copy states' neighbours; the host takes
+        // RESOLVE_DEST 0x1000, RESOLVE_SOURCE 0x2000.)
+        let _ = (COPY_DEST, COPY_SOURCE);
+        let word = |i: usize| w.get(i).copied().unwrap_or(0);
+        let (Some(d), Some(s)) = (self.texture(word(0)), self.texture(word(2))) else { return };
+        let Some(l) = self.list() else { return };
+        self.need(&l, &d, word(1) as u32, 0x1000);
+        self.need(&l, &s, word(3) as u32, 0x2000);
+        let format = crate::texture::desc::pc_format(word(4) as u32);
+        // SAFETY: an open list; textures kept with the translation.
+        unsafe { l.ResolveSubresource(&d.texture, word(1) as u32, &s.texture, word(3) as u32, DXGI_FORMAT(format as i32)) };
+    }
+
+    fn draw(&mut self, indexed: bool, w: &[u64]) {
+        let word = |i: usize| w.get(i).copied().unwrap_or(0);
+        let Some((l, p)) = self.prepare(false, false, None) else { return };
+        if !self.graphics(&l, &p, indexed) {
+            return;
+        }
+        // SAFETY: an open list with everything set.
+        unsafe {
+            if indexed {
+                l.DrawIndexedInstanced(word(0) as u32, word(1) as u32, word(2) as u32, word(3) as i64 as i32, word(4) as u32);
+            } else {
+                l.DrawInstanced(word(0) as u32, word(1) as u32, word(2) as u32, word(3) as u32);
+            }
+        }
+        count(C::Draws, 1);
+    }
+
+    fn dispatch(&mut self, x: u32, y: u32, z: u32, flags: u32) {
+        let threads = flags & THREAD_DIMENSIONS != 0;
+        let Some((l, p)) = self.prepare(true, false, threads.then_some(x)) else { return };
+        let size = threads.then(|| p.stages.first().and_then(|s| s.translated().threads)).flatten();
+        let [x, y, z] = size.map_or([x, y, z], |s| [x.div_ceil(s[0]), y.div_ceil(s[1]), z.div_ceil(s[2])]);
+        // SAFETY: an open list with everything set.
+        unsafe { l.Dispatch(x, y, z) };
+        count(C::Dispatches, 1);
+    }
+
+    fn dispatch_mesh(&mut self, x: u32) {
+        let Some((l, p)) = self.prepare(false, true, None) else { return };
+        if !self.graphics(&l, &p, false) {
+            return;
+        }
+        let Ok(l6) = l.cast::<ID3D12GraphicsCommandList6>() else { return };
+        // SAFETY: an open list with everything set (the host takes 65,535).
+        unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+        count(C::Draws, 1);
+    }
+}
+
+/// Holds a host object with the translation.
+struct Keep<T>(T);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl<T> Send for Keep<T> {}
+// SAFETY: as above.
+unsafe impl<T> Sync for Keep<T> {}
+
+/// Whether the shader adds a bias to the root view of `slot` (it begins on
+/// 16 bytes of the mirror then).
+fn biased(t: &crate::pipeline::Translated, slot: u8) -> bool {
+    t.host.user_data.iter().any(|u| u.slot == slot && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS))
+}
+
+/// `n` rectangles from words (16 bytes each).
+fn rects(w: &[u64], n: usize) -> Vec<RECT> {
+    (0..n)
+        .filter_map(|i| {
+            let a = *w.get(i * 2)?;
+            let b = *w.get(i * 2 + 1)?;
+            Some(RECT { left: a as u32 as i32, top: (a >> 32) as u32 as i32, right: b as u32 as i32, bottom: (b >> 32) as u32 as i32 })
+        })
+        .collect()
+}
+
+/// The f32s of words.
+fn floats(w: &[u64], n: usize) -> Vec<f32> {
+    (0..n).map(|i| f32::from_bits((w.get(i / 2).copied().unwrap_or(0) >> (32 * (i % 2))) as u32)).collect()
+}
+
+impl Sink for Recorder {
+    fn call(&mut self, o: u64, w: &[u64]) {
+        let word = |i: usize| w.get(i).copied().unwrap_or(0);
+        match o {
+            op::RESET | op::SET_PIPELINE => {
+                self.t.pipeline = word(1);
+                if o == op::RESET {
+                    // A reset starts the title's state afresh (D3D12).
+                    let pipeline = self.t.pipeline;
+                    self.t = Title { pipeline, topology: u32::MAX, ..Title::default() };
+                    self.set = Set::default();
+                }
+            }
+            op::TOPOLOGY => self.t.topology = word(0) as u32,
+            op::STENCIL_REF => {
+                self.t.stencil = Some(word(0) as u32);
+                self.set.fixed = false;
+            }
+            op::DEPTH_BOUNDS => {
+                self.t.depth_bounds = Some((f32::from_bits(word(0) as u32), f32::from_bits(word(1) as u32)));
+                self.set.fixed = false;
+            }
+            op::COMPUTE_ROOT | op::GRAPHICS_ROOT => {
+                let k = usize::from(o == op::COMPUTE_ROOT);
+                if self.t.signatures[k] != word(0) {
+                    self.t.signatures[k] = word(0);
+                    self.t.roots[k].clear();
+                }
+            }
+            op::COMPUTE_TABLE | op::GRAPHICS_TABLE => self.t.set(o == op::COMPUTE_TABLE, word(0) as u32, Root::Table(word(1))),
+            op::COMPUTE_CONSTANT | op::GRAPHICS_CONSTANT => {
+                let compute = o == op::COMPUTE_CONSTANT;
+                let (slot, value, offset) = (word(0) as u32, word(1) as u32, word(2) as usize);
+                let mut c = match self.t.root(compute, slot as u8) {
+                    Root::Constants(c) => c.clone(),
+                    _ => Vec::new(),
+                };
+                if c.len() <= offset {
+                    c.resize(offset + 1, 0);
+                }
+                c[offset] = value;
+                self.t.set(compute, slot, Root::Constants(c));
+            }
+            op::COMPUTE_CONSTANTS | op::GRAPHICS_CONSTANTS => {
+                let compute = o == op::COMPUTE_CONSTANTS;
+                let (slot, offset, n) = (word(0) as u32, (word(0) >> 32) as usize, word(1) as usize);
+                let values: Vec<u32> = (0..n).map(|i| (word(2 + i / 2) >> (32 * (i % 2))) as u32).collect();
+                let mut c = match self.t.root(compute, slot as u8) {
+                    Root::Constants(c) => c.clone(),
+                    _ => Vec::new(),
+                };
+                if c.len() < offset + n {
+                    c.resize(offset + n, 0);
+                }
+                c[offset..offset + n].copy_from_slice(&values);
+                self.t.set(compute, slot, Root::Constants(c));
+            }
+            op::COMPUTE_CBV | op::COMPUTE_SRV | op::COMPUTE_UAV => self.t.set(true, word(0) as u32, Root::View(word(1))),
+            op::GRAPHICS_CBV | op::GRAPHICS_SRV | op::GRAPHICS_UAV => self.t.set(false, word(0) as u32, Root::View(word(1))),
+            op::HEAPS => self.t.heaps = w.iter().copied().filter(|&s| s != 0).collect(),
+            op::VIEWPORTS => {
+                let n = word(0) as usize;
+                let f = floats(w.get(1..).unwrap_or(&[]), n * 6);
+                self.t.viewports = f
+                    .chunks_exact(6)
+                    .map(|v| D3D12_VIEWPORT { TopLeftX: v[0], TopLeftY: v[1], Width: v[2], Height: v[3], MinDepth: v[4], MaxDepth: v[5] })
+                    .collect();
+                self.set.fixed = false;
+            }
+            op::SCISSORS => {
+                self.t.scissors = rects(w.get(1..).unwrap_or(&[]), word(0) as usize);
+                self.set.fixed = false;
+            }
+            op::BLEND_FACTOR => {
+                self.t.blend = (word(0) != 0).then(|| {
+                    let f = floats(w.get(1..).unwrap_or(&[]), 4);
+                    [f[0], f[1], f[2], f[3]]
+                });
+                self.set.fixed = false;
+            }
+            op::INDEX_BUFFER => {
+                self.t.index = if word(0) != 0 {
+                    IndexView { address: word(1), size: word(2) as u32, format: (word(2) >> 32) as u32 }
+                } else {
+                    IndexView::default()
+                };
+            }
+            op::VERTEX_BUFFERS => {
+                let (start, n, given) = (word(0) as u32 as usize, (word(0) >> 32) as usize, word(1) != 0);
+                for i in 0..n {
+                    let Some(v) = self.t.vertex.get_mut(start + i) else { break };
+                    *v = if given {
+                        VertexView { address: word(2 + i * 2), size: word(3 + i * 2) as u32, stride: (word(3 + i * 2) >> 32) as u32 }
+                    } else {
+                        VertexView::default()
+                    };
+                }
+            }
+            op::TARGETS => {
+                let (n, present, has_depth) = (word(0) as usize, word(1), word(2) != 0);
+                let records = w.get(3..).unwrap_or(&[]);
+                self.t.targets = (0..n)
+                    .map(|i| if present & 1 << i != 0 { TargetRecord::parse(records.get(i * 5..).unwrap_or(&[])) } else { TargetRecord::default() })
+                    .collect();
+                self.t.depth = has_depth.then(|| TargetRecord::parse(records.get(n * 5..).unwrap_or(&[])));
+                self.set.targets = false;
+                self.bound.clear();
+            }
+            op::CLEAR_RTV => self.clear_rtv(w),
+            op::CLEAR_DSV => self.clear_dsv(w),
+            op::DRAW => self.draw(false, w),
+            op::DRAW_INDEXED => self.draw(true, w),
+            op::DISPATCH => self.dispatch(word(0) as u32, word(1) as u32, word(2) as u32, 0),
+            op::DISPATCH_X => self.dispatch(word(0) as u32, word(1) as u32, word(2) as u32, word(3) as u32),
+            op::DISPATCH_MESH => self.dispatch_mesh(word(0) as u32),
+            op::DISPATCH_MESH_X => {
+                if word(2) != 0 {
+                    count(C::Indirect, 1);
+                    once!("translate: an indirect mesh dispatch is left out (2.9)");
+                } else {
+                    self.dispatch_mesh(word(0) as u32);
+                }
+            }
+            op::EXECUTE_INDIRECT => {
+                count(C::Indirect, 1);
+                let n = COUNT[C::Indirect as usize].load(Relaxed);
+                if n == 1 || n.is_multiple_of(1000) {
+                    tracing::info!(n, "translate: ExecuteIndirect is left out (session 2.9's), counted");
+                }
+            }
+            op::COPY_BUFFER => {
+                let (dst, src) = (Self::buffer_address(word(0)), Self::buffer_address(word(2)));
+                if let (Some((d, dl)), Some((s, sl))) = (dst, src) {
+                    let len = word(4).min(dl.saturating_sub(word(1))).min(sl.saturating_sub(word(3)));
+                    self.copy_buffer(d + word(1), s + word(3), len);
+                }
+            }
+            op::COPY_MEMORY => self.copy_buffer(word(0), word(1), word(2)),
+            op::COPY_RESOURCE | op::COPY_RESOURCE_X => self.copy_resource(word(0), word(1)),
+            op::COPY_TEXTURE => self.copy_texture(w),
+            op::RESOLVE => self.resolve(w),
+            op::BARRIER => self.barrier(w),
+            op::BARRIER_GROUPS | op::SYNC => {
+                if let Some(l) = self.list() {
+                    Self::uav_barrier(&l);
+                }
+            }
+            // Queries are answered at the landing; upload memory is mirrored.
+            _ => {}
+        }
+    }
+
+    fn end_piece(&mut self) -> (Option<Arc<HostList>>, Vec<Landing>) {
+        count(C::Pieces, 1);
+        let written = self.written.take();
+        let Some(o) = self.open.take() else {
+            // Nothing was recorded: nothing written, nothing to read back
+            // but the copies' own entries (CPU copies).
+            let landing = self.piece.drain(..).map(|i| Landing::Readback(i, HarvestEpoch(0))).collect();
+            return (None, landing);
+        };
+        let l = o.list.clone();
+        // Textures back to their rest.
+        let back = self.rest.end();
+        self.barriers(&l, &back);
+        // The ranges the card wrote: read back at the end of the piece.
+        let mut covered: Vec<(u64, u64)> = Vec::new();
+        if let Some(card) = self.card {
+            for &(address, len) in &written {
+                if !crate::memory::must_read_back(address, len) {
+                    covered.push((address, len));
+                    continue;
+                }
+                let index = crate::memory::readback::written(address, len);
+                self.entries.push(index);
+                match card.record_readback(&l, index) {
+                    Ok(()) => {
+                        self.piece.push(index);
+                        covered.push((address, len));
+                        count(C::Written, 1);
+                        count(C::WrittenBytes, len);
+                    }
+                    Err(e) => once!(%e, "translate: a written range is not read back"),
+                }
+            }
+        }
+        checks::report(checks::covered(&written, &covered));
+        // SAFETY: our open list.
+        let host = match unsafe { l.Close() } {
+            Ok(()) => Some(Arc::new(HostList { list: o.list, allocator: Some(o.allocator) })),
+            Err(e) => {
+                count(C::Failed, 1);
+                once!(%e, "translate: a host list did not close (a command in it was invalid): the piece runs nothing");
+                None
+            }
+        };
+        self.set = Set::default();
+        let landing = self.piece.drain(..).map(|i| Landing::Readback(i, HarvestEpoch(0))).collect();
+        (host, landing)
+    }
+
+    fn finish(self: Box<Self>, t: &mut Translated) {
+        let mut me = *self;
+        t.readbacks.0.append(&mut me.entries);
+        me.kept.extend(me.textures.drain().map(|(_, t)| Box::new(t) as Box<dyn std::any::Any + Send + Sync>));
+        t.kept.0.append(&mut me.kept);
+        line();
+    }
+}

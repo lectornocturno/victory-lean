@@ -44,7 +44,7 @@
 //! (`list::submitted`); the old core ran it empty from its second
 //! submission on (`list.rs` `detach`).
 //!
-//! 2.3 sends no lists (they execute nothing until 2.8): the line orders,
+//! 2.3 sent no lists; 2.8's translation gives pieces host lists: the line orders,
 //! gates, signals the host fence and lands, and presents show black.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 

@@ -7,7 +7,7 @@
 //! | Function | The player uses it to | New core |
 //! |---|---|---|
 //! | [`settle`] | drain what was submitted and let the card finish before a present is played; `true` if the card went idle | 2.3 (done) |
-//! | [`translator_idle`] | wait until every handed-over list call is translated | 2.3 (skeleton), 2.8 |
+//! | [`translator_idle`] | wait until every handed-over list call is translated | 2.3, 2.8 |
 //! | [`submit_progress`] | watch for a stall: (entries put in the line, entries sent) | 2.3 (done) |
 //! | [`take_presents`] | get every presented frame read back: `(frame, width, height, format, row pitch, bytes)` | 2.8 (first frame) |
 //! | [`view_faults`] | count (slots left null for want of mirrored memory, constant views refused for alignment) | 2.6 (done) |
@@ -51,7 +51,7 @@ pub fn settle() -> bool {
 
 /// Whether every list recording handed to translation is translated.
 pub fn translator_idle() -> bool {
-    crate::list::skeleton::idle()
+    crate::list::translate::idle()
 }
 
 /// (entries put in the submission line, entries sent).

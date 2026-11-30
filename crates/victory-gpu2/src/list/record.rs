@@ -1,7 +1,7 @@
 //! List calls written down as words: each recording method appends its
 //! arguments, and copies of what they point at, to the list's stream. What
 //! the calls mean is worked out later, on threads of ours (2.3:
-//! [`super::skeleton`], 2.8: translation onto host lists). Forked from the
+//! [`super::translate`]). Forked from the
 //! old core's `list/thin.rs` (its `Front` and its recorders); the old core's
 //! translation side is not forked.
 //!
@@ -28,7 +28,47 @@ pub(crate) struct Front {
     /// The last closed recording: what a submission runs, every time, until
     /// the next reset.
     pub(super) closed: Option<Arc<super::Recorded>>,
+    /// The pipelines this recording binds, held at the call (the title may
+    /// release a pipeline once its list is recorded): `RESET` and
+    /// `SET_PIPELINE` name theirs by index here (2.8).
+    pub(super) held: Held,
 }
+
+/// Pipelines a recording holds, by the index its words give
+/// ([`NO_PIPELINE`]: none).
+#[derive(Default, Clone)]
+pub struct Held(#[cfg(windows)] pub Vec<crate::pipeline::Held>);
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(windows)]
+        return write!(f, "Held({})", self.0.len());
+        #[cfg(not(windows))]
+        f.write_str("Held")
+    }
+}
+
+impl Held {
+    /// Holds `pipeline` (none if null): its index for the words.
+    fn hold(&mut self, pipeline: This) -> u64 {
+        #[cfg(windows)]
+        if let Some(h) = crate::pipeline::hold(pipeline) {
+            self.0.push(h);
+            return self.0.len() as u64 - 1;
+        }
+        let _ = pipeline;
+        NO_PIPELINE
+    }
+
+    /// The pipeline held at `index`.
+    #[cfg(windows)]
+    pub fn get(&self, index: u64) -> Option<&crate::pipeline::Held> {
+        self.0.get(usize::try_from(index).ok()?)
+    }
+}
+
+/// The held-pipeline index of a call that binds none.
+pub(crate) const NO_PIPELINE: u64 = u64::MAX;
 
 impl Front {
     /// Begins a recording with `pipeline` bound.
@@ -38,7 +78,9 @@ impl Front {
         self.open = true;
         self.number += 1;
         self.closed = None;
-        self.put(op::RESET, &[pipeline as u64]);
+        self.held = Held::default();
+        let held = self.held.hold(pipeline);
+        self.put(op::RESET, &[pipeline as u64, held]);
     }
 
     #[inline]
@@ -131,6 +173,7 @@ macro_rules! plain {
             pub(crate) const CLEAR_RTV: u64 = super::after(13);
             pub(crate) const CLEAR_DSV: u64 = super::after(14);
             pub(crate) const COPY_TEXTURE: u64 = super::after(15);
+            pub(crate) const SET_PIPELINE: u64 = super::after(16);
         }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             front(this).put(op::$op, &[$(Word::word($a)),*]);
@@ -154,7 +197,6 @@ plain! {
     GRAPHICS_SRV graphics_srv (slot: u32, address: u64);
     COMPUTE_UAV compute_uav (slot: u32, address: u64);
     GRAPHICS_UAV graphics_uav (slot: u32, address: u64);
-    SET_PIPELINE set_pipeline_words (pipeline: This);
     DRAW draw (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
     DISPATCH dispatch (x: u32, y: u32, z: u32);
@@ -300,9 +342,21 @@ extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
     let given = !factor.is_null();
     front(this).put_with(op::BLEND_FACTOR, &[u64::from(given)], &[bytes_of(factor, usize::from(given))]);
 }
+/// The heaps' first records (their GPU starts), read at the call through
+/// each heap's own `GetGPUDescriptorHandleForHeapStart` (the title may
+/// release a heap object once the list is recorded; 2.8 finds the host heap
+/// by its start).
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
-    let count = if items.is_null() { 0 } else { count };
-    front(this).put_with(op::HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+    let count = if items.is_null() { 0 } else { (count as usize).min(2) };
+    let mut starts = [0u64; 2];
+    for (i, start) in starts.iter_mut().enumerate().take(count) {
+        // SAFETY: the title passes `count` heaps.
+        let heap = unsafe { *items.add(i) };
+        if !heap.is_null() {
+            *start = crate::object::slot::<extern "system" fn(This) -> u64>(heap, 0x50)(heap);
+        }
+    }
+    front(this).put(op::HEAPS, &starts[..count]);
 }
 fn constants(this: This, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
     let count = if values.is_null() { 0 } else { count };
@@ -424,9 +478,17 @@ pub(super) extern "system" fn close(this: This) -> HRESULT {
 /// `SetPipelineState`: written down, and the pipeline's first bind queues
 /// its host pipeline on the pipeline workers (`pipeline::bound`; one queue
 /// push per pipeline, nothing made here).
+///
+/// The pipeline is held at the call (2.8: the title may release it once the
+/// list is recorded); the words name it and its index in the held list.
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
-    set_pipeline_words(this, pipeline);
+    let f = front(this);
+    if !f.open {
+        return;
+    }
+    let held = f.held.hold(pipeline);
+    f.put(op::SET_PIPELINE, &[pipeline as u64, held]);
 }
 
 pub(super) extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
@@ -523,7 +585,7 @@ mod tests {
         f.put_with(op::VIEWPORTS, &[1], &[&[1u8, 2, 3]]);
         let got: Vec<(u64, Vec<u64>)> = calls(&f.words).map(|(o, w)| (o, w.to_vec())).collect();
         assert_eq!(got.len(), 3);
-        assert_eq!(got[0], (op::RESET, vec![0]));
+        assert_eq!(got[0], (op::RESET, vec![0, NO_PIPELINE]));
         assert_eq!(got[1], (op::WRITE32, vec![0x1000, 7, 0, 0]));
         assert_eq!(got[2].0, op::VIEWPORTS);
         assert_eq!(got[2].1, vec![1, 0x0003_0201]);

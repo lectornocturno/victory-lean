@@ -9,9 +9,7 @@
 //! `families::ListPrefix`: the put limits stay 0 so every command is a
 //! call), and `Close` hands the [`Recorded`] to translation workers.
 //!
-//! Translation runs on workers, never on the submit thread. In 2.3 it is
-//! [`skeleton`]: the recording cut at its value waits, its bottom-of-pipe
-//! writes as landing, no host lists (lists execute nothing yet).
+//! Translation runs on workers, never on the submit thread ([`translate`]).
 //!
 //! 2.8: translation workers turn a [`Recorded`] into a [`Translated`]: draw
 //! state, pipeline, root constants, table base slots, vertex/index views
@@ -27,7 +25,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub(crate) mod record;
-pub(crate) mod skeleton;
+pub(crate) mod translate;
 
 use std::cell::UnsafeCell;
 use std::sync::{Arc, OnceLock};
@@ -130,6 +128,9 @@ pub struct Recorded {
     /// The words of [`record`].
     pub words: Vec<u64>,
     pub calls: u64,
+    /// The pipelines it binds, held since the call (the words name them by
+    /// index).
+    pub held: record::Held,
     /// Filled once by a translation worker.
     pub translated: OnceLock<Translated>,
 }
@@ -141,7 +142,7 @@ impl Recorded {
     }
 }
 
-/// What a recording became (2.3: [`skeleton`]; 2.8: host lists): pieces
+/// What a recording became ([`translate`]): pieces
 /// cut at value waits, and the texture states it needs at entry and leaves
 /// at exit (the line's stitch transitions between lists from these).
 #[derive(Debug, Default)]
@@ -156,6 +157,20 @@ pub struct Translated {
     /// that sent it has landed, so a release never comes before that
     /// (digest section 17, protocol item 4).
     pub readbacks: Readbacks,
+    /// What the host lists name and must outlive them (host pipelines, host
+    /// heaps, host textures): held with the translation, which the line
+    /// holds until the last batch that sent it has landed.
+    pub kept: Kept,
+}
+
+/// Objects a translation's host lists name.
+#[derive(Default)]
+pub struct Kept(pub Vec<Box<dyn std::any::Any + Send + Sync>>);
+
+impl std::fmt::Debug for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Kept({})", self.0.len())
+    }
 }
 
 /// Readback entries released when dropped.
@@ -164,8 +179,9 @@ pub struct Readbacks(pub Vec<crate::memory::ReadbackIndex>);
 
 impl Drop for Readbacks {
     fn drop(&mut self) {
-        #[cfg(windows)]
         for &i in &self.0 {
+            translate::checks::released(i.0);
+            #[cfg(windows)]
             crate::memory::readback::release(i);
         }
     }
@@ -219,10 +235,11 @@ fn close(this: This) {
         kind: kind(this),
         words: std::mem::take(&mut f.words),
         calls: f.calls,
+        held: std::mem::take(&mut f.held),
         translated: OnceLock::new(),
     });
     f.closed = Some(recorded.clone());
-    skeleton::translate(recorded);
+    translate::translate(recorded);
 }
 
 /// What a submission of list `this` runs: its last closed recording.
