@@ -23,10 +23,10 @@ use crate::Report;
 use crate::gpu::{Bind, Gpu, Program, R, TILE, transition};
 use crate::program::{GROUP, Read, copy};
 
-const REGION: u64 = 1 << 20;
-const DWORDS: u32 = (REGION / 4) as u32;
-const ITERATIONS: u32 = 16;
 const LISTS: u32 = 4;
+/// (region bytes, iterations per list): small regions many times, and large ones (a longer copy,
+/// a wider window for a missing barrier to show).
+const SIZES: [(u64, u32); 2] = [(1 << 20, 16), (8 << 20, 4)]; // (8 MiB: 32768 groups, under the 65535 limit)
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Way {
@@ -52,22 +52,25 @@ fn body(gpu: &Gpu, r: &mut Report) -> R<()> {
     let enhanced = o12.EnhancedBarriersSupported.as_bool();
     r.check("enhanced barriers supported", enhanced, enhanced);
     let prog = gpu.program(&copy(Read::Raw))?;
-    let committed = gpu.card_buffer(4 * 2 * REGION)?;
-    let heap = gpu.card_heap(4 * 2 * REGION)?;
+    let most = SIZES.iter().map(|s| s.0).max().unwrap_or(0);
+    let committed = gpu.card_buffer(8 * most)?;
+    let heap = gpu.card_heap(8 * most)?;
     let reserved = gpu.reserved(1 << 32)?;
     let at = 20_000u32; // a high tile
-    gpu.map_tiles(&reserved, &heap, &[Bind { at, heap_tile: 0, count: (8 * REGION / TILE) as u32 }]);
+    gpu.map_tiles(&reserved, &heap, &[Bind { at, heap_tile: 0, count: (8 * most / TILE) as u32 }]);
     for (name, m, base) in [("committed", &committed, 0u64), ("reserved", &reserved, u64::from(at) * TILE)] {
+        for (region, iterations) in SIZES {
         for way in [Way::Enhanced, Way::Legacy, Way::NoCopyBarriers] {
             if way != Way::Legacy && !enhanced {
                 continue;
             }
-            let (bad, total, what) = variant(gpu, &prog, m, base, way)?;
-            let label = format!("{name}, {way:?}: {LISTS} lists × {ITERATIONS} iterations");
+            let (bad, total, what) = variant(gpu, &prog, m, base, way, region, iterations)?;
+            let label = format!("{name}, {way:?}: {} MiB regions, {LISTS} lists × {iterations} iterations", region >> 20);
             match way {
                 Way::Enhanced => r.check(&label, bad == 0, &what),
                 _ => r.say(format!("record: {label}: {bad} of {total} reads wrong; {what}")),
             }
+        }
         }
     }
     Ok(())
@@ -101,7 +104,17 @@ fn eb(
 }
 
 /// One variant; returns (wrong reads, reads, first mismatch).
-fn variant(gpu: &Gpu, prog: &Program, m: &ID3D12Resource, base: u64, way: Way) -> R<(usize, usize, String)> {
+#[allow(clippy::too_many_arguments, non_snake_case)]
+fn variant(
+    gpu: &Gpu,
+    prog: &Program,
+    m: &ID3D12Resource,
+    base: u64,
+    way: Way,
+    REGION: u64,
+    ITERATIONS: u32,
+) -> R<(usize, usize, String)> {
+    let DWORDS = (REGION / 4) as u32;
     let [a, b, c, d] = [0, 2, 4, 6].map(|k| base + k * REGION);
     let out = gpu.card_buffer(2 * u64::from(ITERATIONS) * REGION)?;
     let rb = gpu.readback(2 * u64::from(ITERATIONS) * REGION)?;
