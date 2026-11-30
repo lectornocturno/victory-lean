@@ -283,8 +283,14 @@ pub(crate) fn watch() {
 /// Something an entry may stand at moved (a fence signalled by the CPU, a
 /// recording translated, something landed).
 pub(crate) fn wake() {
+    // The flag closes the window between the submit thread's last look and
+    // its wait (a notify while it is still in `pass` would be lost).
+    WOKEN.store(true, std::sync::atomic::Ordering::Release);
     LINE.work.notify_one();
 }
+
+/// Set by [`wake`]; the submit thread looks again instead of waiting.
+static WOKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// (entries put in, entries sent) since the start.
 pub(crate) fn progress() -> (u64, u64) {
@@ -324,6 +330,9 @@ fn start() {
 /// memory (which the title's CPU may write without telling us).
 const POLL: Duration = Duration::from_millis(1);
 
+/// The longest the submit thread sleeps with nothing to poll.
+const IDLE: Duration = Duration::from_millis(20);
+
 /// How long an entry may stand at its gates before it is reported.
 const STUCK: Duration = Duration::from_secs(2);
 
@@ -336,10 +345,15 @@ fn serve() {
         let polling;
         (s, polling) = pass(s, card);
         budget::add_since(Counter::SubmitNs, began);
+        if WOKEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            continue;
+        }
         if polling {
             s = LINE.work.wait_timeout(s, POLL).unwrap_or_else(|e| e.into_inner()).0;
         } else {
-            s = LINE.work.wait(s).unwrap_or_else(|e| e.into_inner());
+            // Bounded: a wake between the flag's look and this wait (its
+            // notify is not under the lock) costs at most IDLE.
+            s = LINE.work.wait_timeout(s, IDLE).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 }
