@@ -64,6 +64,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use super::compare;
 use super::harvest::Spine;
 use super::instr::{self, N, Src};
 use super::{HarvestEpoch, ReadbackIndex, TILE, Taken};
@@ -138,6 +139,60 @@ pub(crate) trait Stage {
     /// Records harvest `epoch`'s readback list for `entries`: how each one's
     /// copy went. `Err`: no list could be recorded (no entry is copied).
     fn record(&mut self, epoch: u64, entries: &[ReadbackIndex]) -> Result<Vec<Copied>, String>;
+    /// Whether the card side compares (`VICTORY_COMPARE`): then the parts of
+    /// the ranges on tiles with a ready slot of the reference go into one
+    /// compare set ([`set_entry`](Self::set_entry)) and only the rest is
+    /// read back whole.
+    fn compares(&self) -> bool {
+        false
+    }
+    /// A written entry for a harvest's compare set (its staging is the
+    /// compare's out buffer, copied by the same list: [`record`](Self::record)
+    /// knows the entry is a set); None: every entry is taken.
+    fn set_entry(&mut self, set: compare::Set) -> Option<ReadbackIndex> {
+        let _ = set;
+        None
+    }
+}
+
+/// The landing of a compare set's out buffer `out` (`readback::land`): the
+/// blocks the card found land whole (`Spine::land_compared`). When more
+/// differed than the buffer took (an **overflow**: the blocks not taken were
+/// left different in the reference), or the buffer cannot be read, the set's
+/// ranges are carried ([`carry`]): the next harvest compares them again,
+/// with its own `through`.
+pub(crate) fn land_set(s: &Spine, set: &compare::Set, out: &[u8], after: u64, store: impl FnMut(u64, &[u8], bool)) -> SetLanded {
+    match s.land_compared(set, out, after, store) {
+        Ok(c) => {
+            let overflow = c.decoded.overflow();
+            if overflow {
+                carry(set.ranges.clone());
+            }
+            if c.decoded.bad != 0 {
+                tracing::error!(bad = c.decoded.bad, found = c.decoded.count, "readback: a compare's out buffer names blocks outside its set; they are skipped");
+            }
+            SetLanded { stored: c.landing.stored, no_sent: c.landing.no_sent, whole_undo: c.landing.whole_undo, found: u64::from(c.decoded.count), overflow }
+        }
+        Err(e) => {
+            tracing::error!(error = e, "readback: a compare's out buffer cannot be read; its ranges are compared again");
+            carry(set.ranges.clone());
+            SetLanded { overflow: true, ..SetLanded::default() }
+        }
+    }
+}
+
+/// What [`land_set`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SetLanded {
+    /// Bytes stored into title memory; bytes not stored for want of "last
+    /// sent" and on tiles sent whole since (`harvest::Landing`).
+    pub stored: u64,
+    pub no_sent: u64,
+    pub whole_undo: u64,
+    /// Blocks the card found different.
+    pub found: u64,
+    /// The ranges were carried (compared again by the next harvest).
+    pub overflow: bool,
 }
 
 /// The readback step of harvest `epoch` (the first card work it carries):
@@ -165,33 +220,72 @@ pub(super) fn read_back(
     let mut lost: Vec<(u64, u64)> = Vec::new();
     let piece = (stage.piece() / TILE * TILE).max(TILE);
     let mut entries = Vec::new();
-    let mut of = Vec::new();
+    // By entry: the ranges it reads back (one, or a compare set's).
+    let mut of: Vec<Vec<(u64, u64)>> = Vec::new();
     let mut carried: Vec<(u64, u64)> = Vec::new();
+    let compares = stage.compares();
+    // What goes to the card-side compare: pieces on tiles with a ready
+    // slot, and those parts as ranges.
+    let mut pieces: Vec<compare::Piece> = Vec::new();
+    let mut compared: Vec<(u64, u64)> = Vec::new();
+    let mut whole: Vec<(u64, u64)> = Vec::new();
     for &(a, len) in ranges {
         if !stage.known(a, len) {
             instr::add(N::RbUnknown, 1);
             continue;
         }
-        let end = a.saturating_add(len);
-        let mut at = a;
-        while at < end {
-            let n = (end - at).min(piece);
-            match stage.entry(at, n) {
-                Some(i) => {
-                    taken.entries.push(i);
-                    entries.push(i);
-                    of.push((at, n));
-                    instr::add(N::RbEntries, 1);
-                    instr::add(N::RbEntryBytes, n);
+        whole.clear();
+        if compares {
+            s.compare_split(epoch, a, len, &mut whole, &mut pieces, &mut compared);
+            instr::add(N::RbNorefBytes, whole.iter().map(|w| w.1).sum());
+        } else {
+            whole.push((a, len));
+        }
+        for &(a, len) in &whole {
+            let end = a.saturating_add(len);
+            let mut at = a;
+            while at < end {
+                let n = (end - at).min(piece);
+                match stage.entry(at, n) {
+                    Some(i) => {
+                        taken.entries.push(i);
+                        entries.push(i);
+                        of.push(vec![(at, n)]);
+                        instr::add(N::RbEntries, 1);
+                        instr::add(N::RbEntryBytes, n);
+                    }
+                    None => {
+                        // (Counted: no entry left. It waits for one.)
+                        instr::add(N::RbNoEntry, 1);
+                        instr::add(N::RbNoEntryBytes, n);
+                        carried.push((at, n));
+                    }
                 }
-                None => {
-                    // (Counted: no entry left. It waits for one.)
-                    instr::add(N::RbNoEntry, 1);
-                    instr::add(N::RbNoEntryBytes, n);
-                    carried.push((at, n));
-                }
+                at += n;
             }
-            at += n;
+        }
+    }
+    // The compare set: one entry for all of it (a block is in one entry of
+    // the set, however many ranges touch it: `compare::Set::new`).
+    let mut counted = None;
+    if !pieces.is_empty() {
+        let set = compare::Set::new(&pieces, compared.clone(), |blocks| s.compare_cap(blocks));
+        let (bytes, out) = (set.bytes(), compare::out_bytes(set.cap));
+        let tiles = s.compared_tiles(epoch, &set);
+        match stage.set_entry(set) {
+            Some(i) => {
+                taken.entries.push(i);
+                entries.push(i);
+                of.push(compared);
+                counted = Some((i, bytes, tiles));
+                instr::add(N::RbEntries, 1);
+                instr::add(N::RbEntryBytes, out);
+            }
+            None => {
+                instr::add(N::RbNoEntry, 1);
+                instr::add(N::RbNoEntryBytes, compared.iter().map(|c| c.1).sum());
+                carried.extend(compared);
+            }
         }
     }
     let got = match stage.record(epoch, &entries) {
@@ -202,29 +296,39 @@ pub(super) fn read_back(
         }
     };
     let through = through_of(epoch);
-    for ((i, (a, len)), got) in entries.into_iter().zip(of).zip(got) {
+    for ((i, ranges), got) in entries.into_iter().zip(of).zip(got) {
         match got {
             Copied::Yes => {
-                s.in_flight(a, len, true);
+                for &(a, len) in &ranges {
+                    s.in_flight(a, len, true);
+                }
+                if let Some((_, bytes, (tiles, again))) = counted.filter(|c| c.0 == i) {
+                    // (Counted for a compare whose list goes.)
+                    crate::budget::add(crate::budget::Counter::CompareBytes, bytes);
+                    crate::budget::add(crate::budget::Counter::CompareTiles, tiles);
+                    crate::budget::add(crate::budget::Counter::CompareTilesAgain, again);
+                }
                 out.push((i, through));
             }
             Copied::NoRoom => {
                 taken.entries.retain(|&t| t != i);
                 stage.release(i);
-                carried.push((a, len));
+                carried.extend(ranges);
             }
             Copied::Lost => {
                 taken.entries.retain(|&t| t != i);
                 stage.release(i);
-                instr::add(N::RbNotOk, 1);
-                instr::add(N::RbNotOkBytes, len);
-                // resend: the range is no longer one wholly bound piece of
-                // the mirror (a region went, or came back smaller, between
-                // the send and now), so no copy can fetch the card's results
-                // there and "last sent" cannot follow them: whole, from title
-                // memory.
-                s.resend(a, len, Src::NotOk);
-                lost.push((a, len));
+                for (a, len) in ranges {
+                    instr::add(N::RbNotOk, 1);
+                    instr::add(N::RbNotOkBytes, len);
+                    // resend: the range is no longer one wholly bound piece of
+                    // the mirror (a region went, or came back smaller, between
+                    // the send and now), so no copy can fetch the card's results
+                    // there and "last sent" cannot follow them: whole, from title
+                    // memory.
+                    s.resend(a, len, Src::NotOk);
+                    lost.push((a, len));
+                }
             }
         }
     }
@@ -316,7 +420,7 @@ pub(crate) static HAND_TEST: Mutex<()> = Mutex::new(());
 mod tests {
     use super::super::directory::RegionKind;
     use super::super::harvest::Staging;
-    use super::super::harvest::tests::{FakeOs, apply, nothing, setup_in};
+    use super::super::harvest::tests::{FakeCard, FakeOs, Mode, all_modes, apply, nothing, setup_in, setup_mode};
     use super::*;
 
     /// The card side of the readback step: real staging space, entries by
@@ -331,11 +435,24 @@ mod tests {
         /// An entry at this address cannot be read back at all.
         lost: Option<u64>,
         lists: u32,
+        /// The card side compares; the sets of its set entries, by entry.
+        compare: bool,
+        sets: HashMap<u16, compare::Set>,
     }
 
     impl FakeStage {
         fn new(staging: u64, piece: u64) -> FakeStage {
-            FakeStage { staging: Staging::new(staging), piece, entries: Vec::new(), no_entries: false, fail_list: false, lost: None, lists: 0 }
+            FakeStage {
+                staging: Staging::new(staging),
+                piece,
+                entries: Vec::new(),
+                no_entries: false,
+                fail_list: false,
+                lost: None,
+                lists: 0,
+                compare: false,
+                sets: HashMap::new(),
+            }
         }
 
         fn range(&self, i: ReadbackIndex) -> (u64, u64) {
@@ -365,7 +482,23 @@ mod tests {
             Some(ReadbackIndex(self.entries.len() as u16 - 1))
         }
 
+        fn compares(&self) -> bool {
+            self.compare
+        }
+
+        fn set_entry(&mut self, set: compare::Set) -> Option<ReadbackIndex> {
+            if self.no_entries {
+                return None;
+            }
+            // (As the card side: the entry's length is its out buffer's.)
+            self.entries.push(Some((set.ranges[0].0, compare::out_bytes(set.cap), None)));
+            let i = self.entries.len() as u16 - 1;
+            self.sets.insert(i, set);
+            Some(ReadbackIndex(i))
+        }
+
         fn release(&mut self, index: ReadbackIndex) {
+            self.sets.remove(&index.0);
             if let Some((_, len, Some(at))) = self.entries[index.0 as usize].take() {
                 self.staging.free(at, len);
             }
@@ -409,6 +542,125 @@ mod tests {
         let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
         apply(&mut mirror, &mem, &p);
         (s, os, ring, mem, mirror)
+    }
+
+    /// [`card_tiles`] in a [`Mode`], with the card (mirror and reference).
+    fn card_tiles_in(mode: Mode, tiles: u64) -> (Spine, FakeOs, Mutex<super::super::harvest::Ring>, Vec<u8>, FakeCard) {
+        let (s, mut os, ring, mut mem) = setup_mode(mode);
+        let mut card = FakeCard::new();
+        s.dir.add(BASE, tiles * TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, tiles);
+        s.card_writes(BASE, tiles * TILE);
+        let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        card.apply(&mem, &p);
+        (s, os, ring, mem, card)
+    }
+
+    fn stage_in(mode: Mode, staging: u64, piece: u64) -> FakeStage {
+        let mut stage = FakeStage::new(staging, piece);
+        stage.compare = mode.compare;
+        stage
+    }
+
+    /// Step 7: with the compare on, the readback step makes one set entry
+    /// for the parts of its ranges on tiles with a ready slot (in flight
+    /// like any entry, one block in one entry however many ranges touch it)
+    /// and whole entries for the rest; a set that finds no staging room is
+    /// carried, nothing forced.
+    #[test]
+    fn the_readback_step_compares_what_has_a_ready_slot_and_reads_the_rest_whole() {
+        let (s, _os, _ring, _mem, _card) = card_tiles_in(Mode { scatter: true, compare: true }, 2);
+        // A third tile that is not a card tile, in the same region.
+        let s2 = &s;
+        let ranges = [(BASE + 10, 20u64), (BASE + 40, 10), (BASE + TILE + 5, 100)];
+        let mut stage = stage_in(Mode { scatter: true, compare: true }, 4 * TILE, TILE);
+        let (mut out, mut taken) = (Vec::new(), Taken::default());
+        // The harvest that carried the whole sends: nothing is ready, all whole.
+        assert_eq!(read_back(s2, 1, &ranges, &mut stage, &mut out, &mut taken), Step::default());
+        assert!(stage.sets.is_empty() && out.len() == 3, "three whole entries");
+        for (i, _) in out.drain(..) {
+            let (a, len) = stage.range(i);
+            s.in_flight(a, len, false);
+            stage.release(i);
+        }
+        // The next harvest: one set for all three ranges.
+        assert_eq!(read_back(s2, 2, &ranges, &mut stage, &mut out, &mut taken), Step::default());
+        assert_eq!((out.len(), stage.sets.len(), stage.lists), (1, 1, 2));
+        assert_eq!(out[0].1, HarvestEpoch(1));
+        let set = &stage.sets[&out[0].0.0];
+        assert_eq!(set.ranges, ranges.to_vec());
+        assert_eq!((set.entries.len(), set.blocks), (2, 2), "block 0 of each tile, once, though two ranges touch the first");
+        assert!(s.is_in_flight(BASE) && s.is_in_flight(BASE + TILE));
+        // No staging room for the set's out buffer: carried whole, nothing forced.
+        let mut stage = stage_in(Mode { scatter: true, compare: true }, 16, TILE);
+        let (mut out, mut taken) = (Vec::new(), Taken::default());
+        let step = read_back(s2, 3, &ranges, &mut stage, &mut out, &mut taken);
+        assert_eq!(step, Step { carried: ranges.to_vec(), lost: vec![] });
+        assert!(out.is_empty() && stage.live() == 0 && stage.sets.is_empty() && taken.entries.is_empty());
+        assert!(!s.is_forced(BASE) && s.last_sent(BASE).is_some());
+        // No entry left: carried too.
+        let mut stage = stage_in(Mode { scatter: true, compare: true }, 4 * TILE, TILE);
+        stage.no_entries = true;
+        assert_eq!(read_back(s2, 3, &ranges, &mut stage, &mut out, &mut taken), Step { carried: ranges.to_vec(), lost: vec![] });
+    }
+
+    /// Step 7: more blocks changed than the out buffer takes. The landing
+    /// lands what came back and carries the set's ranges; the next
+    /// harvest's compare finds the rest (left different in the reference):
+    /// none lost, none stored twice.
+    #[test]
+    fn an_overflow_is_carried_and_the_rest_found_by_the_next_compare() {
+        let _alone = HAND_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let mode = Mode { scatter: true, compare: true };
+        let (s, mut os, ring, mut mem, mut card) = card_tiles_in(mode, 2);
+        // An out buffer of 256 blocks; the card changes one byte in each of 300.
+        s.set_compare(64 * TILE, 256);
+        let places: Vec<usize> = (0..300).map(|k| k * 256 + 7).collect();
+        for &at in &places {
+            card.mirror[at] = 0xC0 | (at % 13) as u8;
+        }
+        let range = (BASE, 2 * TILE);
+        let back = card.read_back(&s, 2, range.0, range.1);
+        let (set, out) = back.set.as_ref().expect("compared");
+        assert_eq!((set.cap, set.blocks), (256, 512));
+        // The title stores into a block the compare took and into one it left.
+        os.write(BASE + 100, &[5; 2]);
+        os.write(BASE + 299 * 256 + 100, &[6; 2]);
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        card.apply(&mem, &p);
+        let l = land_set(&s, set, out, 1, |a, b, _| os.write(a, b));
+        assert_eq!((l.found, l.stored, l.overflow), (300, 256, true), "256 blocks' bytes landed, the rest wait");
+        let handed = take_handed();
+        assert!(union(&handed).contains(&range), "the set's ranges are carried");
+        handed_back(handed, range);
+        // Harvest 3 compares the range again: exactly the 44 left.
+        let back = card.read_back(&s, 3, range.0, range.1);
+        let (set, out) = back.set.as_ref().expect("compared");
+        let p = s.harvest(3, &mut os, &ring, &mut mem, || false);
+        card.apply(&mem, &p);
+        let l = land_set(&s, set, out, 2, |a, b, _| os.write(a, b));
+        assert_eq!((l.found, l.stored, l.overflow), (44, 44, false), "none lost, none twice");
+        for &at in &places {
+            let title = os.mem[&(BASE + at as u64 / TILE * TILE)][at % TILE as usize];
+            assert_eq!(title, 0xC0 | (at % 13) as u8, "the card's byte at {at:#x} is in title memory");
+        }
+        assert_eq!((os.mem[&BASE][100], os.mem[&(BASE + TILE)][(299 * 256 + 100) % TILE as usize]), (5, 6), "the title's stores are kept");
+        let p = s.harvest(4, &mut os, &ring, &mut mem, || false);
+        card.apply(&mem, &p);
+        assert!(nothing(&s.harvest(5, &mut os, &ring, &mut mem, || false)));
+        for k in 0..2u64 {
+            assert!(card.settled(&s, BASE + k * TILE));
+            assert_eq!(card.mirror[(k * TILE) as usize..((k + 1) * TILE) as usize], os.mem[&(BASE + k * TILE)][..], "mirror and title memory agree");
+        }
+        // A buffer that cannot be read: nothing lands, the ranges are carried.
+        let l = land_set(&s, set, &out[..8], 3, |_, _, _| panic!("stored from a broken buffer"));
+        assert!(l.overflow && l.stored == 0);
+        handed_back(take_handed(), range);
+    }
+
+    /// Gives back to the hand-over what a test took that is not its own.
+    fn handed_back(taken: Vec<Arc<Vec<(u64, u64)>>>, mine: (u64, u64)) {
+        handed(taken.into_iter().filter(|r| !r.contains(&mine)));
     }
 
     /// Task 1 of 2.8b: a written range that finds no staging room is carried:
@@ -537,52 +789,57 @@ mod tests {
     }
 
     /// The landing tests' cases with one carry in between (copies, then
-    /// scatter records): the batch's range finds no room at harvest 2 and is
-    /// read by harvest 3. Title stores made meanwhile are kept, whichever
-    /// harvest sent them; only the card's bytes land; a later store of the
-    /// old value still goes up.
+    /// scatter records; read back whole, then found by the compare): the
+    /// batch's range finds no room at harvest 2 and is read by harvest 3.
+    /// Title stores made meanwhile are kept, whichever harvest sent them;
+    /// only the card's bytes land; a later store of the old value still goes
+    /// up.
     #[test]
     fn the_landing_of_a_carried_range_keeps_title_stores_made_meanwhile() {
-        for scatter in [false, true] {
-            let (s, mut os, ring, mut mem, mut mirror) = card_tiles(scatter, 1);
-            let mut stage = FakeStage::new(2 * TILE, TILE);
+        all_modes(|mode| {
+            let scatter = mode.scatter;
+            let (s, mut os, ring, mut mem, mut card) = card_tiles_in(mode, 1);
+            let mut stage = stage_in(mode, 2 * TILE, TILE);
             let range = (BASE, TILE);
             // Batch A (sent after harvest 1) writes 8..12 on the card.
-            mirror[8..12].copy_from_slice(&[9; 4]);
+            card.mirror[8..12].copy_from_slice(&[9; 4]);
             // Harvest 2: no room for A's range. The title stores 100..104,
             // and harvest 2 sends it.
             carried_once(&s, &mut stage, 2, range);
             os.write(BASE + 100, &[7; 4]);
             let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
             assert_eq!(p.copies.len() as u64 + p.records(), 1, "exactly the title's run, scatter {scatter}");
-            apply(&mut mirror, &mem, &p);
-            assert_eq!((&mirror[8..12], &mirror[100..104]), (&[9u8; 4][..], &[7u8; 4][..]), "the card's bytes wait in the mirror");
+            card.apply(&mem, &p);
+            assert_eq!((&card.mirror[8..12], &card.mirror[100..104]), (&[9u8; 4][..], &[7u8; 4][..]), "the card's bytes wait in the mirror");
             // Harvest 3 reads the range back (after harvest 2's sync, before its own).
             let (mut out, mut taken) = (Vec::new(), Taken::default());
             assert_eq!(read_back(&s, 3, &[range], &mut stage, &mut out, &mut taken), Step::default());
             let through = out[0].1;
             assert_eq!(through, HarvestEpoch(2));
-            let back = mirror[..TILE as usize].to_vec();
+            assert_eq!(stage.sets.len(), usize::from(mode.compare), "{mode:?}");
+            let back = card.read_back(&s, 3, BASE, TILE);
+            assert_eq!(back.compared(), mode.compare);
             // The title stores 200..204 after that copy; harvest 3 sends it
             // before the landing.
             os.write(BASE + 200, &[5; 4]);
             let p = s.harvest(3, &mut os, &ring, &mut mem, || false);
-            apply(&mut mirror, &mem, &p);
+            card.apply(&mem, &p);
             // The landing: only the card's bytes.
-            let stored = s.land(BASE, &back, through.0, |a, b| os.write(a, b));
-            assert_eq!(stored, 4, "only the card's bytes, scatter {scatter}");
+            let stored = back.land(&s, through.0, &mut os);
+            assert_eq!(stored, 4, "only the card's bytes, {mode:?}");
             let title = os.mem[&BASE].clone();
             assert_eq!(title[8..12], [9; 4], "the card's bytes landed");
             assert_eq!(title[100..104], [7; 4], "the store sent while the range was carried is kept");
             assert_eq!(title[200..204], [5; 4], "the store sent after the readback is kept");
             assert!(nothing(&s.harvest(4, &mut os, &ring, &mut mem, || false)), "last sent agrees with the mirror");
-            assert_eq!(mirror[..TILE as usize], title[..], "mirror and title memory agree, every byte");
+            assert_eq!(card.mirror[..TILE as usize], title[..], "mirror and title memory agree, every byte");
             // And a later same-value store still goes up.
             os.write(BASE + 8, &[0; 4]);
             let p = s.harvest(5, &mut os, &ring, &mut mem, || false);
-            apply(&mut mirror, &mem, &p);
-            assert_eq!(mirror[8..12], [0; 4]);
-        }
+            card.apply(&mem, &p);
+            assert_eq!(card.mirror[8..12], [0; 4]);
+            assert!(!mode.compare || card.settled(&s, BASE));
+        });
     }
 
     /// A byte the card wrote and the title stored while its range was
@@ -590,26 +847,27 @@ mod tests {
     /// (harvest 3) sees the title's byte, and it is the title's everywhere.
     #[test]
     fn a_byte_both_wrote_while_its_range_was_carried_ends_as_the_titles() {
-        for scatter in [false, true] {
-            let (s, mut os, ring, mut mem, mut mirror) = card_tiles(scatter, 1);
-            let mut stage = FakeStage::new(2 * TILE, TILE);
+        all_modes(|mode| {
+            let (s, mut os, ring, mut mem, mut card) = card_tiles_in(mode, 1);
+            let mut stage = stage_in(mode, 2 * TILE, TILE);
             let range = (BASE, TILE);
-            mirror[20] = 9;
-            mirror[40] = 4;
+            card.mirror[20] = 9;
+            card.mirror[40] = 4;
             carried_once(&s, &mut stage, 2, range);
             os.write(BASE + 20, &[7]);
             let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
-            apply(&mut mirror, &mem, &p);
+            card.apply(&mem, &p);
             let (mut out, mut taken) = (Vec::new(), Taken::default());
             read_back(&s, 3, &[range], &mut stage, &mut out, &mut taken);
-            let back = mirror[..TILE as usize].to_vec();
+            let back = card.read_back(&s, 3, BASE, TILE);
             let p = s.harvest(3, &mut os, &ring, &mut mem, || false);
-            apply(&mut mirror, &mem, &p);
-            assert_eq!(s.land(BASE, &back, out[0].1.0, |a, b| os.write(a, b)), 1, "the card's other byte alone");
-            assert_eq!((os.mem[&BASE][20], mirror[20]), (7, 7), "title and mirror agree on the title's");
-            assert_eq!((os.mem[&BASE][40], mirror[40]), (4, 4), "the card's other byte landed");
+            card.apply(&mem, &p);
+            assert_eq!(back.land(&s, out[0].1.0, &mut os), 1, "the card's other byte alone, {mode:?}");
+            assert_eq!((os.mem[&BASE][20], card.mirror[20]), (7, 7), "title and mirror agree on the title's");
+            assert_eq!((os.mem[&BASE][40], card.mirror[40]), (4, 4), "the card's other byte landed");
             assert!(nothing(&s.harvest(4, &mut os, &ring, &mut mem, || false)));
-        }
+            assert!(!mode.compare || card.settled(&s, BASE));
+        });
     }
 
     /// A carried range goes back into the hand-over: its tiles count as in

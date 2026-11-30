@@ -1,5 +1,6 @@
 //! The four mechanism proofs and what they share.
 
+mod compare;
 mod constants;
 mod copies;
 mod heaps;
@@ -25,7 +26,7 @@ use crate::gpu::{Gpu, Program, R, transition};
 #[derive(Debug, Clone)]
 pub struct Options {
     /// Proof names (`mirror`, `constants`, `views`, `copies`, `spine`, `textures`, `heaps`, `pipelines`, `scatter`,
-    /// `house`); empty: all but those that run only when named.
+    /// `compare`, `house`); empty: all but those that run only when named.
     pub only: Vec<String>,
     /// Mirror soak: rounds (a fresh mirror each round, like a process lifetime).
     pub soak_rounds: u32,
@@ -82,7 +83,7 @@ pub fn run(o: &Options) -> Vec<Report> {
         }
     };
     println!("device: {}", gpu.describe());
-    let all: [(&str, fn(&Gpu, &Options) -> Report); 11] = [
+    let all: [(&str, fn(&Gpu, &Options) -> Report); 12] = [
         ("views", views::run),
         ("constants", constants::run),
         ("copies", copies::run),
@@ -93,6 +94,7 @@ pub fn run(o: &Options) -> Vec<Report> {
         ("heaps", heaps::run),
         ("pipelines", pipelines::run),
         ("scatter", scatter::run),
+        ("compare", compare::run),
         ("house", house::run),
     ];
     let mut out = Vec::new();
@@ -100,7 +102,7 @@ pub fn run(o: &Options) -> Vec<Report> {
         let chosen = o.only.iter().any(|n| n == name);
         // The session soak, the spine, the textures and the heaps (which make the process-wide card
         // side) run only when named, each alone in its process.
-        if (!o.only.is_empty() || matches!(name, "session" | "spine" | "textures" | "heaps" | "pipelines" | "scatter" | "house")) && !chosen {
+        if (!o.only.is_empty() || matches!(name, "session" | "spine" | "textures" | "heaps" | "pipelines" | "scatter" | "compare" | "house")) && !chosen {
             continue;
         }
         println!("== {name}");

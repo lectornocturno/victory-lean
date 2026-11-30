@@ -280,8 +280,12 @@ pub(crate) enum N {
     RbDirtyR1500Bytes,
     RbViewBytes,
     RbViewAliasBytes,
+    /// With the card-side compare on: bytes of written ranges read back
+    /// whole because their tile has no ready slot of the reference (no room
+    /// in it, its whole send not yet on the card, "last sent" dropped).
+    RbNorefBytes,
 }
-const COUNT: usize = N::RbViewAliasBytes as usize + 1;
+const COUNT: usize = N::RbNorefBytes as usize + 1;
 
 const NAMES: [&str; COUNT] = [
     "asks",
@@ -346,6 +350,7 @@ const NAMES: [&str; COUNT] = [
     "rb_dirty_r1500_bytes",
     "rb_view_bytes",
     "rb_view_alias_bytes",
+    "rb_noref_bytes",
 ];
 
 /// Adds what a harvest's readback ranges cover to the line's counters.
@@ -431,6 +436,21 @@ pub(crate) fn list_ticks(stamps: [u64; 4], readback: bool) -> [u64; 5] {
         return [0; 5];
     }
     if readback { [0, 0, d - b, b - a, 0] } else { [c - b, b - a, 0, 0, d - c] }
+}
+
+/// The card time of a landed readback list that carries a compare, from its
+/// four timestamps (before its opening barrier; after the counter is zeroed
+/// and the barrier behind that; after the barrier behind the dispatches; at
+/// its end): (the compare, the copies to staging, the drain). The compare
+/// and the copies are our own passes (`compare_ms`, `readback_card_ms`, both
+/// in `card_ms`); the drain is the earlier work, in no budget. Stamps out of
+/// order (never written) count nothing.
+pub(crate) fn compare_ticks(stamps: [u64; 4]) -> [u64; 3] {
+    let [a, b, c, d] = stamps;
+    if !(a <= b && b <= c && c <= d) {
+        return [0; 3];
+    }
+    [c - b, d - c, b - a]
 }
 
 /// The budget line's `card_ms` of [`list_ticks`]' sums: the card time of all
@@ -663,6 +683,17 @@ mod tests {
         assert_eq!(list_ticks([0; 4], false), [0; 5]);
         assert_eq!(list_ticks([500, 400, 600, 700], false), [0; 5]);
         assert_eq!(list_ticks([500, 600, 550, 700], true), [0; 5]);
+    }
+
+    /// Step 7 of 2.8b: a readback list with a compare splits into the
+    /// compare (stamps 1 to 2), its copies to staging (2 to 3) and the drain.
+    #[test]
+    fn a_compare_lists_time_is_the_compare_the_copies_and_the_drain() {
+        assert_eq!(compare_ticks([100, 104, 150, 170]), [46, 20, 4]);
+        assert_eq!(compare_ticks([0; 4]), [0; 3]);
+        assert_eq!(compare_ticks([500, 400, 600, 700]), [0; 3]);
+        assert_eq!(compare_ticks([500, 600, 550, 700]), [0; 3]);
+        assert_eq!(NAMES[N::RbNorefBytes as usize], "rb_noref_bytes");
     }
 
     #[test]

@@ -26,6 +26,14 @@
 //!   share this load alone would make about 75,000 copies a frame, so the default is set for about
 //!   4,000 a frame and the share is printed.
 //!
+//! - `VICTORY_HOUSE_READBACK` (on with `VICTORY_COMPARE=1`, else off; `1`/`0` says otherwise): the
+//!   card stores' tiles, and `VICTORY_HOUSE_DECLARED` (420) more whole tiles before each harvest,
+//!   are handed over as written ranges, as the line does at a send (the house run: about 27 MB and
+//!   420 tiles a harvest). The harvests then read them back (the card-side compare, or whole
+//!   ranges) and the proof lands the entries: the card's bytes reach title memory, which is
+//!   checked at the end. The frame lines then print `compare_ms`, `compare_mb`, `readback_mb`,
+//!   `compare_blocks_found` and the compared tiles.
+//!
 //! Exactness: the first two bytes of every 16 are the card's (the proof's own lists store them
 //! into the mirror, twice a frame on some hundreds of tiles; they never land, so "last sent" never
 //! learns them), every other byte is the title's. A run sent with one byte too many, a record
@@ -38,7 +46,8 @@ use std::time::{Duration, Instant};
 use victory_gpu2::budget::{Counter, total};
 use victory_gpu2::memory::card::{self, Card};
 use victory_gpu2::memory::{
-    card_writes, harvested, landed, locate, make_resident, request_harvest, take_harvest, title_memory_allocated, title_memory_freed,
+    card_writes, harvested, landed, locate, make_resident, narrow, readback, readback_done, request_harvest, take_harvest,
+    title_memory_allocated, title_memory_freed,
 };
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::Win32::System::Memory::*;
@@ -119,7 +128,14 @@ fn cycle(gpu: &Gpu) -> R<()> {
     let h = take_harvest(e).ok_or("harvest not handed over")?;
     gpu.execute(&h.work.host);
     gpu.wait(LIMIT)?;
+    // As the line: the harvest's readback entries land, then `landed`, then they go.
+    for &(i, through) in &h.readbacks {
+        readback::land(i, through);
+    }
     landed(e);
+    for &(i, _) in &h.readbacks {
+        readback_done(i);
+    }
     drop(h);
     Ok(())
 }
@@ -195,6 +211,7 @@ fn card_stores(
     tiles: usize,
     spots: usize,
     model: &mut HashMap<u64, [u8; 2]>,
+    hand: bool,
 ) -> R<ID3D12Resource> {
     // One store a place in a list (a place drawn twice keeps the last value).
     let mut drawn: HashMap<u64, u32> = HashMap::new();
@@ -209,6 +226,13 @@ fn card_stores(
     for &(m, v) in &places {
         model.insert(m, [v as u8, (v >> 8) as u8]);
     }
+    if hand {
+        // The stores' tiles as written ranges (whole tiles), handed at the send.
+        let mut tiles: Vec<u64> = places.iter().filter_map(|&(m, _)| title_of(regions, m / TILE as u64 * TILE as u64)).collect();
+        tiles.sort_unstable();
+        tiles.dedup();
+        narrow::handed([std::sync::Arc::new(tiles.into_iter().map(|t| (t, TILE as u64)).collect::<Vec<_>>())]);
+    }
     let data: Vec<u32> = places.iter().map(|p| p.1).collect();
     let up = gpu.upload(&data)?;
     gpu.submit(|l| {
@@ -219,6 +243,11 @@ fn card_stores(
         Ok(())
     })?;
     Ok(up)
+}
+
+/// The title address of mirror offset `mirror`.
+fn title_of(regions: &[Region], mirror: u64) -> Option<u64> {
+    regions.iter().find(|g| mirror >= g.mirror && mirror < g.mirror + (g.tiles * TILE) as u64).map(|g| g.at as u64 + (mirror - g.mirror))
 }
 
 /// Compares every byte of every tile with title memory, the card's bytes laid over it. The
@@ -267,7 +296,7 @@ fn audit(gpu: &Gpu, card: &Card, regions: &[Region], model: &HashMap<u64, [u8; 2
 }
 
 /// The counters a frame line is made of.
-fn counters() -> [u64; 9] {
+fn counters() -> [u64; 16] {
     [
         total(Counter::SyncCopies),
         total(Counter::ScatterRecords),
@@ -278,6 +307,13 @@ fn counters() -> [u64; 9] {
         total(Counter::Harvests),
         total(Counter::SyncDrainNs),
         total(Counter::ReadbackCardNs),
+        total(Counter::CompareNs),
+        total(Counter::CompareBytes),
+        total(Counter::ReadbackBytes),
+        total(Counter::CompareBlocksFound),
+        total(Counter::CompareTiles),
+        total(Counter::CompareTilesAgain),
+        total(Counter::CompareOverflows),
     ]
 }
 
@@ -310,6 +346,25 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
         "mode: the scatter pass runs when VICTORY_SCATTER asks for it (any value but empty or 0)",
         !asked || card.sync_mode() != "copies",
         format!("{} (VICTORY_SCATTER={:?})", card.sync_mode(), std::env::var("VICTORY_SCATTER").unwrap_or_default()),
+    );
+    // How card results come back, and whether this proof hands written ranges over.
+    let compare_asked = Card::compare_asked();
+    let hand = match std::env::var("VICTORY_HOUSE_READBACK").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => compare_asked,
+    };
+    let declared = env_u64("VICTORY_HOUSE_DECLARED").unwrap_or(420);
+    r.say(format!(
+        "info readback mode: {} (VICTORY_COMPARE={}); written ranges handed over: {}",
+        card.readback_mode(),
+        std::env::var("VICTORY_COMPARE").unwrap_or_else(|_| "(not set)".into()),
+        if hand { format!("the card stores' tiles and {declared} more tiles a harvest; the entries land") } else { "none (no readback, no landing)".into() }
+    ));
+    r.check(
+        "mode: the card-side compare runs when VICTORY_COMPARE=1",
+        !compare_asked || card.readback_mode() == "compare",
+        format!("{} (compare_fallbacks {})", card.readback_mode(), total(Counter::CompareFallbacks)),
     );
     r.say(format!(
         "info load: {} tiles ({per_window} in each of windows {WINDOWS:?}), {} frames of 25-31 harvests, {}-{} tiles rewritten a harvest, {} runs per million over 256 bytes{}",
@@ -365,7 +420,7 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
         let before = counters();
         let frame_started = Instant::now();
         let (mut runs, mut long) = (0u64, 0u64);
-        in_flight.push(card_stores(gpu, card, &regions, &mut rng, 300, 8, &mut model)?);
+        in_flight.push(card_stores(gpu, card, &regions, &mut rng, 300, 8, &mut model, hand)?);
         let harvests = 25 + rng.below(7);
         for h in 0..harvests {
             let tiles = load.rewrite.0 + rng.below(load.rewrite.1 - load.rewrite.0 + 1);
@@ -384,18 +439,31 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
             }
             // Twice more a frame, right before the harvest is asked for.
             if h == harvests / 3 || h == 2 * harvests / 3 {
-                in_flight.push(card_stores(gpu, card, &regions, &mut rng, 100, 8, &mut model)?);
+                in_flight.push(card_stores(gpu, card, &regions, &mut rng, 100, 8, &mut model, hand)?);
+            }
+            if hand && declared > 0 {
+                // Declared and (mostly) not written by the card: whole tiles, as whole views are.
+                let mut tiles: Vec<u64> = (0..declared)
+                    .map(|_| {
+                        let g = &regions[rng.below(regions.len() as u64) as usize];
+                        (g.at + rng.below(g.tiles as u64) as usize * TILE) as u64
+                    })
+                    .collect();
+                tiles.sort_unstable();
+                tiles.dedup();
+                narrow::handed([std::sync::Arc::new(tiles.into_iter().map(|t| (t, TILE as u64)).collect::<Vec<_>>())]);
             }
             cycle(gpu)?;
             in_flight.clear();
         }
         let now = counters();
-        let d: [u64; 9] = std::array::from_fn(|i| now[i] - before[i]);
+        let d: [u64; 16] = std::array::from_fn(|i| now[i] - before[i]);
         // Our own passes: page copies (from after the sync list's opening barrier), the scatter
         // pass, readback copies (none in this proof). The drain before the opening barrier is
         // printed beside them: here it is the proof's own card stores.
         let (page_ms, scatter_ms, drain, readback_ms) = (d[3] as f64 / 1e6, d[4] as f64 / 1e6, d[7] as f64 / 1e6, d[8] as f64 / 1e6);
-        let own = page_ms + scatter_ms + readback_ms;
+        let compare_ms = d[9] as f64 / 1e6;
+        let own = page_ms + scatter_ms + readback_ms + compare_ms;
         worst_copies = worst_copies.max(d[0]);
         card_ms.push(own);
         drain_ms.push(drain);
@@ -411,6 +479,17 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
             d[5] as f64 / 1e6 / d[6].max(1) as f64,
             frame_started.elapsed().as_secs_f64(),
         ));
+        if hand {
+            r.say(format!(
+                "info frame {frame}: readback: compare_ms {compare_ms:.2} compare_mb {:.1} compare_tiles {} compare_tiles_again {} compare_blocks_found {} compare_overflows {} readback_mb {:.2} readback_card_ms {readback_ms:.2}",
+                d[10] as f64 / 1e6,
+                d[13],
+                d[14],
+                d[12],
+                d[15],
+                d[11] as f64 / 1e6,
+            ));
+        }
         if let Some(e) = gpu.removed() {
             return Err(format!("device removed in frame {frame}: {e}"));
         }
@@ -431,6 +510,37 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
         model.len(),
         total(Counter::ScatterFallbacks),
     ));
+    if hand {
+        // What is still handed over is read back and lands (two harvests: one takes it, and
+        // its entries land in its own cycle).
+        for _ in 0..3 {
+            cycle(gpu)?;
+        }
+        // Every card place is in title memory now.
+        let (mut missing, mut first) = (0u64, String::new());
+        for (&m, want) in &model {
+            let Some(t) = title_of(&regions, m) else { continue };
+            // SAFETY: inside a region's committed memory; nothing writes it now.
+            let got = unsafe { [(t as *const u8).read_volatile(), ((t + 1) as *const u8).read_volatile()] };
+            if got != *want {
+                missing += 1;
+                if first.is_empty() {
+                    first = format!("first: mirror {m:#x} (window {}): title memory holds {got:02x?}, the card stored {want:02x?}", m / GIB);
+                }
+            }
+        }
+        r.check(
+            "landed: every place the card stored is in title memory (the harvests' readback, landed)",
+            missing == 0,
+            if missing == 0 { format!("{} places ({})", model.len(), card.readback_mode()) } else { format!("{missing} of {} places missing; {first}", model.len()) },
+        );
+        r.say(format!(
+            "info readback totals: compare_overflows {} compare_fallbacks {} readback_stored_mb {:.2}",
+            total(Counter::CompareOverflows),
+            total(Counter::CompareFallbacks),
+            total(Counter::ReadbackStoredBytes) as f64 / 1e6
+        ));
+    }
     let (bad, first) = audit(gpu, card, &regions, &model)?;
     r.check(
         "exact: every byte of every tile in the mirror is the title's, with the card's bytes kept",
@@ -442,7 +552,7 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
     let mid = if card_ms.is_empty() { 0.0 } else { median(&mut card_ms) };
     let mid_drain = if drain_ms.is_empty() { 0.0 } else { median(&mut drain_ms) };
     r.check(
-        &format!("our own passes (page copies + scatter + readback copies) within {CARD_BUDGET_MS:.0} ms of card time a frame (median)"),
+        &format!("our own passes (page copies + scatter + compare + readback copies) within {CARD_BUDGET_MS:.0} ms of card time a frame (median)"),
         mid <= CARD_BUDGET_MS,
         format!(
             "median {mid:.2} ms, worst {worst:.2} ms, {over} of {} frames over; sync_drain_ms median {mid_drain:.2} (to the end of each sync list's opening barrier: earlier card work draining, in no budget; with it {:.2})",

@@ -37,6 +37,16 @@
 //! at all: the ring room for its records is reserved and its long runs'
 //! pieces taken before anything of it is committed.
 //!
+//! With the card-side compare on ([`Spine::set_compare`], `VICTORY_COMPARE`;
+//! [`super::compare`]), a card tile takes a slot of the reference `R` at its
+//! first whole send, and every copy of ours into its mirror tile is made
+//! into its slot too ([`Plan::refs`]: the whole send, long runs, and every
+//! run when the scatter pass is off; scatter records are stored into `R` by
+//! the scatter shader, through the slot table the whole send's list writes).
+//! The readback step then compares what it can on the card
+//! ([`Spine::compare_split`]) and lands found blocks whole
+//! ([`Spine::land_compared`]).
+//!
 //! Every reset and guard comes before the read, so a write during the harvest
 //! is seen by the next one. Copies to one tile never overlap within a
 //! harvest, so the sync list can run them in any order.
@@ -44,6 +54,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, RwLock};
 
+use super::compare::{self, TileRef};
 use super::directory::{Directory, RegionKind};
 use super::held::{At, Held, Watched};
 use super::instr::{self, By, Src};
@@ -78,6 +89,20 @@ pub(crate) struct SyncCopy {
     pub len: u64,
 }
 
+/// One copy of the sync list for the compare's reference: ring bytes to byte
+/// `at` of `R` (the second copy of a copy into a card tile with a slot), or
+/// (`table`) of the slot tables (a tile's entry, written by the list that
+/// carries its whole send).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RefCopy {
+    pub ring: u64,
+    pub at: u64,
+    pub len: u64,
+    pub table: bool,
+    /// The mirror tile it is for.
+    pub mirror: u64,
+}
+
 /// The records of one mirror window in a plan: `count` records of 8 bytes
 /// from ring byte `ring`, for the window at mirror offset `window`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +124,10 @@ pub(crate) struct Plan {
     /// has any (applied after the copies: a record may share a dword with a
     /// copy).
     pub scatter: Vec<ScatterPiece>,
+    /// The copies into the compare's reference and its slot tables (with the
+    /// copies, ahead of the records: a record finds its tile's slot in the
+    /// table).
+    pub refs: Vec<RefCopy>,
     pub runs: Vec<PageRun>,
     /// The dirty 4 KiB parts of every tile of `runs`, in address order (for
     /// the subscribers that look only at what was written).
@@ -360,6 +389,15 @@ pub(crate) struct Spine {
     /// ([`set_scatter`](Self::set_scatter): the card side turns it on once
     /// its pass is made, `VICTORY_SCATTER`; off: every run is a copy).
     scatter: std::sync::atomic::AtomicBool,
+    /// The slots of the compare's reference `R` (none: the compare is off,
+    /// [`set_compare`](Self::set_compare)). Taken under the card lock or
+    /// alone; nothing is waited for under it.
+    refs: Mutex<Option<compare::Slots>>,
+    /// The compare's cap rule (what the last compares found).
+    caps: Mutex<compare::Caps>,
+    /// The tiles the last harvest that compared looked at, and that
+    /// harvest's epoch (count only: [`compared_tiles`](Self::compared_tiles)).
+    compared: Mutex<(u64, std::collections::HashSet<u64>)>,
     /// The record buffers of the harvest (one harvest at a time; kept
     /// between harvests so that millions of records a second allocate
     /// nothing).
@@ -400,6 +438,9 @@ impl Spine {
             in_flight: Mutex::new(super::narrow::InFlight::default()),
             join_gaps: std::env::var("VICTORY_SYNC_JOIN").is_ok_and(|v| v == "1"),
             scatter: std::sync::atomic::AtomicBool::new(false),
+            refs: Mutex::new(None),
+            caps: Mutex::new(compare::Caps::new(compare::CAP_MAX)),
+            compared: Mutex::new((0, std::collections::HashSet::new())),
             scatter_bufs: Mutex::new(ScatterBufs::default()),
             landed_after: std::sync::atomic::AtomicU64::new(0),
             seq: std::sync::atomic::AtomicU64::new(0),
@@ -412,6 +453,124 @@ impl Spine {
     /// (only on while whoever records the sync list can apply records).
     pub fn set_scatter(&self, on: bool) {
         self.scatter.store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Turns the card-side compare on for the harvests to come: `R` holds
+    /// `bytes` bytes and the out buffer `cap_max` found blocks (only once
+    /// whoever records the lists can make the second copies, write the slot
+    /// tables and record the compare: `card::init`). Never turned off again:
+    /// slots handed out stay with their tiles.
+    pub fn set_compare(&self, bytes: u64, cap_max: u32) {
+        *self.caps.lock().unwrap_or_else(|e| e.into_inner()) = compare::Caps::new(cap_max);
+        let mut r = self.refs.lock().unwrap_or_else(|e| e.into_inner());
+        if r.is_none() {
+            *r = Some(compare::Slots::new(bytes));
+        }
+    }
+
+    /// Whether the card-side compare is on.
+    pub fn compares(&self) -> bool {
+        self.refs.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// Slots of `R` handed out, and how many it has (the log line).
+    pub fn compare_slots(&self) -> Option<(u32, u32)> {
+        self.refs.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| (s.used(), s.count()))
+    }
+
+    /// Harvest `epoch` compares `set` (its list is recorded): the tiles it
+    /// looks at, and how many of them the harvest numbered just below it
+    /// compared too. Count only.
+    pub fn compared_tiles(&self, epoch: u64, set: &compare::Set) -> (u64, u64) {
+        let tiles: std::collections::HashSet<u64> = set.tiles.iter().copied().collect();
+        let mut last = self.compared.lock().unwrap_or_else(|e| e.into_inner());
+        let again = if last.0 + 1 == epoch { tiles.iter().filter(|t| last.1.contains(t)).count() as u64 } else { 0 };
+        let n = tiles.len() as u64;
+        *last = (epoch, tiles);
+        (n, again)
+    }
+
+    /// The cap of a compare of `blocks` blocks ([`compare::Caps`]).
+    pub fn compare_cap(&self, blocks: u64) -> u32 {
+        self.caps.lock().unwrap_or_else(|e| e.into_inner()).cap(blocks)
+    }
+
+    /// The sync list of harvest `epoch` is never sent (its harvest panicked
+    /// or nobody took it): a slot its whole send would have filled holds
+    /// nothing to compare against. Not ready until the tile's next whole
+    /// send.
+    pub fn sync_unsent(&self, epoch: u64) {
+        let mut c = self.card.lock(At::PutBack);
+        for ct in c.values_mut() {
+            if ct.place.filled_in(epoch) {
+                ct.place.forget();
+            }
+        }
+    }
+
+    /// What harvest `epoch`'s readback step does with written range
+    /// `[at, at + len)`, tile by tile: the part on a card tile with a ready
+    /// slot ([`TileRef::ready`]: its whole send rode an earlier harvest's
+    /// sync list, and it still keeps "last sent") is compared on the card
+    /// (`pieces`; `compared`: those parts as ranges, joined where they follow
+    /// one another); every other part is read back whole as before
+    /// (`whole`, joined likewise). With the compare off everything is
+    /// `whole`, as one range.
+    pub fn compare_split(&self, epoch: u64, at: u64, len: u64, whole: &mut Vec<(u64, u64)>, pieces: &mut Vec<compare::Piece>, compared: &mut Vec<(u64, u64)>) {
+        let end = at.saturating_add(len);
+        if !self.compares() {
+            whole.push((at, end - at));
+            return;
+        }
+        // (Joined only with a part this call added: ranges that merely touch
+        // stay apart, they may lie in two regions.)
+        let (w0, c0) = (whole.len(), compared.len());
+        let join = |list: &mut Vec<(u64, u64)>, from: usize, a: u64, n: u64| {
+            let fresh = list.len() > from;
+            match list.last_mut() {
+                Some(last) if fresh && last.0 + last.1 == a => last.1 += n,
+                _ => list.push((a, n)),
+            }
+        };
+        let c = self.card.lock(At::CompareSplit);
+        let mut a = at;
+        while a < end {
+            let tile = a / TILE * TILE;
+            let to = (tile + TILE).min(end);
+            let ready = c
+                .get(&tile)
+                .filter(|ct| ct.sent.is_some())
+                .and_then(|ct| ct.place.ready(epoch))
+                .and_then(|slot| self.bound_mirror(tile).map(|m| (slot, m)));
+            match ready {
+                Some((slot, mirror)) => {
+                    pieces.push(compare::Piece { tile, mirror, slot, from: (a - tile) as u32, to: (to - tile) as u32 });
+                    join(compared, c0, a, to - a);
+                }
+                None => join(whole, w0, a, to - a),
+            }
+            a = to;
+        }
+    }
+
+    /// The landing of a compare's out buffer `out` ([`compare::decode`]):
+    /// every block the card found different is landed **whole**, as a
+    /// written entry's bytes are ([`land_traced`](Self::land_traced), with
+    /// the harvest's `after`): the bytes that differ from "last sent" as it
+    /// was then, and that no later harvest sent, are stored. The compare
+    /// took the whole block into `R`, so the whole block is offered here
+    /// (`compare`'s first departure). The cap rule is told what was found.
+    /// `Err`: the buffer cannot be read (nothing landed).
+    pub fn land_compared(&self, set: &compare::Set, out: &[u8], after: u64, mut store: impl FnMut(u64, &[u8], bool)) -> Result<Compared, String> {
+        let mut landing = Landing::default();
+        let decoded = compare::decode(set, out, |address, bytes| {
+            let l = self.land_traced(Landed::Written, address, bytes, after, &mut store);
+            landing.stored += l.stored;
+            landing.no_sent += l.no_sent;
+            landing.whole_undo += l.whole_undo;
+        })?;
+        self.caps.lock().unwrap_or_else(|e| e.into_inner()).saw(decoded.count);
+        Ok(Compared { decoded, landing })
     }
 
     pub fn physical(&self) -> Held<'_, Physical> {
@@ -438,6 +597,8 @@ impl Spine {
             ("in_flight", busy(&self.in_flight)),
             ("tracked", busy(&self.tracked)),
             ("scatter_bufs", busy(&self.scatter_bufs)),
+            ("refs", busy(&self.refs)),
+            ("caps", busy(&self.caps)),
             ("freeing(write)", matches!(self.freeing.try_read(), Err(std::sync::TryLockError::WouldBlock))),
         ]
     }
@@ -643,6 +804,7 @@ impl Spine {
                     dropped += u64::from(s.sent.is_some());
                     s.sent = None;
                     s.undo.clear();
+                    s.place.forget();
                 }
             }
         } else {
@@ -651,6 +813,7 @@ impl Spine {
                     dropped += u64::from(s.sent.is_some());
                     s.sent = None;
                     s.undo.clear();
+                    s.place.forget();
                 }
             }
         }
@@ -1202,6 +1365,7 @@ impl Spine {
         let mut scratch = vec![0u8; TILE as usize];
         let mut put_back: Vec<(u64, u16)> = Vec::new();
         let scatter_on = self.scatter.load(std::sync::atomic::Ordering::Acquire);
+        let compare_on = self.compares();
         let mut bufs = self.scatter_bufs.lock().unwrap_or_else(|e| e.into_inner());
         let ScatterBufs { windows, active, long } = &mut *bufs;
         // Every harvest starts with no record and no ring promise. A harvest
@@ -1257,8 +1421,10 @@ impl Spine {
                 continue;
             }
             match card.get_mut(&tile) {
-                Some(CardTile { sent: Some(sent), undo, both }) => {
+                Some(CardTile { sent: Some(sent), undo, both, place }) => {
                     plan.diffed += 1;
+                    // The slot of `R` that takes our copies into this tile too.
+                    let live = if compare_on { place.live() } else { None };
                     // (Instruments: how the tile came here.)
                     let origin = match forced_by.get(&tile) {
                         Some(&why) => {
@@ -1360,6 +1526,9 @@ impl Spine {
                                     let (at, len) = (*pieces.next().expect("a piece for every long run"), (b - a) as u64);
                                     memory.bytes(at, len).copy_from_slice(&scratch[a..b]);
                                     plan.copies.push(SyncCopy { ring: at, mirror: mirror + a as u64, len });
+                                    if let Some(slot) = live {
+                                        plan.refs.push(RefCopy { ring: at, at: u64::from(slot) * TILE + a as u64, len, table: false, mirror });
+                                    }
                                     plan.bytes += len;
                                 } else {
                                     // (The bytes sent, not the records' 8 a dword.)
@@ -1391,6 +1560,9 @@ impl Spine {
                             visit.push(a, &sent[a..b]);
                             sent[a..b].copy_from_slice(&scratch[a..b]);
                             plan.copies.push(SyncCopy { ring: at, mirror: mirror + a as u64, len });
+                            if let Some(slot) = live {
+                                plan.refs.push(RefCopy { ring: at, at: u64::from(slot) * TILE + a as u64, len, table: false, mirror });
+                            }
                             plan.counts.diffed_copies[origin] += 1;
                             plan.counts.card_copy(a, b, &mut last_dword);
                         }
@@ -1406,12 +1578,34 @@ impl Spine {
                     // sent". (Two reads would let a title write between them
                     // into "last sent" without reaching the mirror.)
                     os.read(tile as usize, &mut scratch, true);
+                    // With the compare on, the tile's entry of the slot
+                    // tables rides the same list (4 ring bytes, taken first
+                    // and not counted as title bytes).
+                    let entry = if compare_on { ring.lock().unwrap_or_else(|e| e.into_inner()).alloc(4) } else { None };
+                    if compare_on && entry.is_none() {
+                        put_back.push((tile, WHOLE));
+                        continue;
+                    }
                     let Some(at) = alloc(TILE, &mut plan, &mut || false) else {
                         put_back.push((tile, WHOLE));
                         continue;
                     };
                     memory.bytes(at, TILE).copy_from_slice(&scratch);
                     plan.copies.push(SyncCopy { ring: at, mirror, len: TILE });
+                    if let Some(entry) = entry {
+                        // Its slot (taken now if it has none and `R` has
+                        // room), filled by a second copy of the same bytes;
+                        // the table says the slot, or "no slot".
+                        let slot = match self.refs.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                            Some(slots) => ct.place.whole_send(slots, epoch),
+                            None => None,
+                        };
+                        memory.bytes(entry, 4).copy_from_slice(&slot.unwrap_or(compare::NO_SLOT).to_le_bytes());
+                        plan.refs.push(RefCopy { ring: entry, at: mirror / TILE * 4, len: 4, table: true, mirror });
+                        if let Some(slot) = slot {
+                            plan.refs.push(RefCopy { ring: at, at: u64::from(slot) * TILE, len: TILE, table: false, mirror });
+                        }
+                    }
                     plan.counts.card_first += 1;
                     plan.counts.card_copy(0, TILE as usize, &mut None);
                     ct.sent = Some(scratch.clone().into_boxed_slice());
@@ -1449,6 +1643,7 @@ impl Spine {
                         lost += u64::from(gone) * c.len;
                         !gone
                     });
+                    plan.refs.retain(|c| !mirrors.contains(&c.mirror));
                     plan.bytes -= lost + win.bytes;
                     let mut card = self.card.lock(At::HarvestWindow);
                     for &(t, _) in &win.tiles {
@@ -1522,6 +1717,14 @@ pub(crate) enum Landed {
     CopyDest,
 }
 
+/// What the landing of a compare's out buffer did
+/// ([`Spine::land_compared`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Compared {
+    pub decoded: compare::Decoded,
+    pub landing: Landing,
+}
+
 /// What one landing did, in bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Landing {
@@ -1540,7 +1743,12 @@ fn undo_epoch(card: &mut HashMap<u64, CardTile>, tile: u64, epoch: u64) {
     while ct.undo.last().is_some_and(|u| u.epoch == epoch) {
         let u = ct.undo.pop().expect("checked");
         match (&mut ct.sent, u.whole) {
-            (_, true) => ct.sent = None,
+            (_, true) => {
+                // (The whole send never ran: the slot it would have filled
+                // holds nothing to compare against.)
+                ct.sent = None;
+                ct.place.forget();
+            }
             (Some(sent), false) => {
                 for (at, old) in u.runs() {
                     sent[at..at + old.len()].copy_from_slice(old);
@@ -1665,6 +1873,9 @@ struct CardTile {
     undo: Vec<Undo>,
     /// Instruments (2.8b, the "both" set): what the title did to its parts.
     both: Both,
+    /// Its slot of the compare's reference `R`, and whether a whole send
+    /// filled it ([`TileRef`]). Not ready whenever `sent` is none.
+    place: TileRef,
 }
 
 /// Per 4 KiB part of a card tile, the harvest (the spine's count of them,
@@ -2002,6 +2213,133 @@ pub(crate) mod tests {
     fn both_modes(test: fn(bool)) {
         test(false);
         test(true);
+    }
+
+    /// How a test's spine sends and reads back: runs as copies or scatter
+    /// records; card results read back whole or found by the card-side
+    /// compare.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Mode {
+        pub scatter: bool,
+        pub compare: bool,
+    }
+
+    /// Runs a test in the four modes.
+    pub(crate) fn all_modes(test: fn(Mode)) {
+        for compare in [false, true] {
+            for scatter in [false, true] {
+                test(Mode { scatter, compare });
+            }
+        }
+    }
+
+    /// [`setup_in`], with the compare on or off (a reference of 64 slots).
+    pub(crate) fn setup_mode(mode: Mode) -> (Spine, FakeOs, Mutex<Ring>, Vec<u8>) {
+        let (s, os, ring, mem) = setup_in(mode.scatter);
+        if mode.compare {
+            s.set_compare(64 * TILE, compare::CAP_MAX);
+        }
+        (s, os, ring, mem)
+    }
+
+    /// The card: the mirror (64 tiles), the compare's reference `R` (64
+    /// slots) and its slot tables. `R` takes our writes as the sync list
+    /// makes them (the second copies; the records, through the tables, each
+    /// merged into `R`'s own dword); a compare reports the blocks where
+    /// mirror and `R` differ and sets `R` to the mirror there
+    /// (`compare::model`).
+    pub(crate) struct FakeCard {
+        pub mirror: Vec<u8>,
+        pub twin: Vec<u8>,
+        /// Mirror tile number → slot.
+        pub tables: HashMap<u64, u32>,
+    }
+
+    /// What a harvest's readback list brought back of one range.
+    pub(crate) struct Back {
+        /// Parts read whole: (title address, the mirror's bytes).
+        pub whole: Vec<(u64, Vec<u8>)>,
+        /// The compare's set and its out buffer.
+        pub set: Option<(compare::Set, Vec<u8>)>,
+    }
+
+    impl FakeCard {
+        pub fn new() -> FakeCard {
+            FakeCard { mirror: vec![0u8; 64 * TILE as usize], twin: vec![0u8; 64 * TILE as usize], tables: HashMap::new() }
+        }
+
+        /// The sync list of `plan`: the copies (mirror, `R`, tables), then
+        /// the records.
+        pub fn apply(&mut self, ring: &[u8], plan: &Plan) {
+            apply(&mut self.mirror, ring, plan);
+            for c in &plan.refs {
+                let from = &ring[c.ring as usize..(c.ring + c.len) as usize];
+                if c.table {
+                    assert_eq!((c.len, c.at % 4), (4, 0));
+                    self.tables.insert(c.at / 4, u32::from_le_bytes(from.try_into().unwrap()));
+                } else {
+                    self.twin[c.at as usize..(c.at + c.len) as usize].copy_from_slice(from);
+                }
+            }
+            for (at, mask, data) in records_of(ring, plan) {
+                let Some(&slot) = self.tables.get(&(at / TILE)) else { continue };
+                if slot == compare::NO_SLOT {
+                    continue;
+                }
+                let r = (u64::from(slot) * TILE + at % TILE) as usize;
+                let old = u32::from_le_bytes(self.twin[r..r + 4].try_into().unwrap());
+                self.twin[r..r + 4].copy_from_slice(&super::super::scatter::merge(old, mask, data).to_le_bytes());
+            }
+        }
+
+        /// The readback list of harvest `epoch` (its first card work: run
+        /// before its own sync list is applied) for `[at, at + len)`: whole
+        /// copies, and a compare where tiles have a ready slot.
+        pub fn read_back(&mut self, s: &Spine, epoch: u64, at: u64, len: u64) -> Back {
+            let (mut whole, mut pieces, mut compared) = (Vec::new(), Vec::new(), Vec::new());
+            s.compare_split(epoch, at, len, &mut whole, &mut pieces, &mut compared);
+            let whole = whole
+                .into_iter()
+                .map(|(a, n)| {
+                    let m = s.dir.mirror_of(a).expect("mirrored") as usize;
+                    (a, self.mirror[m..m + n as usize].to_vec())
+                })
+                .collect();
+            let set = (!pieces.is_empty()).then(|| {
+                let set = compare::Set::new(&pieces, compared, |b| s.compare_cap(b));
+                let out = compare::model(&set, &self.mirror, &mut self.twin);
+                (set, out)
+            });
+            Back { whole, set }
+        }
+
+        /// Whether `R` holds the mirror's bytes of title tile `tile` (which
+        /// must have a slot): true whenever no card write waits there.
+        pub fn settled(&self, s: &Spine, tile: u64) -> bool {
+            let m = s.dir.mirror_of(tile).expect("mirrored");
+            let slot = u64::from(self.tables[&(m / TILE)]);
+            let (m, r, t) = (m as usize, (slot * TILE) as usize, TILE as usize);
+            self.mirror[m..m + t] == self.twin[r..r + t]
+        }
+    }
+
+    impl Back {
+        /// The landing, with `through`: the bytes stored into title memory.
+        pub fn land(&self, s: &Spine, through: u64, os: &mut FakeOs) -> u64 {
+            let mut stored = 0;
+            for (a, bytes) in &self.whole {
+                stored += s.land(*a, bytes, through, |a, b| os.write(a, b));
+            }
+            if let Some((set, out)) = &self.set {
+                stored += s.land_compared(set, out, through, |a, b, _| os.write(a, b)).expect("a sound out buffer").landing.stored;
+            }
+            stored
+        }
+
+        /// Whether the card-side compare found these results.
+        pub fn compared(&self) -> bool {
+            self.set.is_some()
+        }
     }
 
     /// 2.8b, the bind switch: by default a bind forces every tile of its
@@ -2420,143 +2758,163 @@ pub(crate) mod tests {
 
     #[test]
     fn a_mixed_page_keeps_the_cards_bytes() {
-        both_modes(a_mixed_page_keeps_the_cards_bytes_in);
+        all_modes(a_mixed_page_keeps_the_cards_bytes_in);
     }
 
-    fn a_mixed_page_keeps_the_cards_bytes_in(scatter: bool) {
-        let (s, mut os, ring, mut mem) = setup_in(scatter);
-        let mut mirror = vec![0u8; 64 * TILE as usize];
+    fn a_mixed_page_keeps_the_cards_bytes_in(mode: Mode) {
+        let (s, mut os, ring, mut mem) = setup_mode(mode);
+        let mut card = FakeCard::new();
         s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
         s.dir.bind_mark(0, 1);
         os.write(0x100_0000, &[7; 64]);
         let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
-        apply(&mut mirror, &mem, &p);
+        card.apply(&mem, &p);
         s.card_writes(0x100_0000, TILE);
         let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
         assert_eq!(p.bytes, TILE, "the tile once more, as last sent");
-        apply(&mut mirror, &mem, &p);
+        card.apply(&mem, &p);
         // The card writes bytes 100..104 (in the mirror only).
-        mirror[100..104].copy_from_slice(&[0xAA; 4]);
+        card.mirror[100..104].copy_from_slice(&[0xAA; 4]);
         // The title writes bytes 0..4 of the same page.
         os.write(0x100_0000, &[1, 1, 1, 1]);
         let p = s.harvest(3, &mut os, &ring, &mut mem, || false);
         assert_eq!(p.diffed, 1);
-        apply(&mut mirror, &mem, &p);
-        assert_eq!(mirror[0..4], [1, 1, 1, 1]);
-        assert_eq!(mirror[100..104], [0xAA; 4], "the card's bytes stay");
-        assert_eq!(mirror[4..64], [7; 60]);
+        card.apply(&mem, &p);
+        assert_eq!(card.mirror[0..4], [1, 1, 1, 1]);
+        assert_eq!(card.mirror[100..104], [0xAA; 4], "the card's bytes stay");
+        assert_eq!(card.mirror[4..64], [7; 60]);
+        if mode.compare {
+            // The reference took the title's bytes and not the card's: the
+            // next compare finds exactly the card's block, and lands it.
+            assert_eq!(card.twin[0..4], [1, 1, 1, 1], "our write went into R too, {mode:?}");
+            assert_ne!(card.twin[100..104], [0xAA; 4]);
+            let back = card.read_back(&s, 4, 0x100_0000, TILE);
+            assert!(back.compared());
+            assert_eq!(back.land(&s, 3, &mut os), 4, "the card's four bytes, {mode:?}");
+            assert_eq!(os.mem[&0x100_0000][100..104], [0xAA; 4]);
+            assert!(card.settled(&s, 0x100_0000));
+        }
     }
 
     #[test]
     fn a_same_value_rewrite_reaches_the_mirror() {
-        both_modes(a_same_value_rewrite_reaches_the_mirror_in);
+        all_modes(a_same_value_rewrite_reaches_the_mirror_in);
     }
 
-    fn a_same_value_rewrite_reaches_the_mirror_in(scatter: bool) {
-        let (s, mut os, ring, mut mem) = setup_in(scatter);
-        let mut mirror = vec![0u8; 64 * TILE as usize];
+    fn a_same_value_rewrite_reaches_the_mirror_in(mode: Mode) {
+        let (s, mut os, ring, mut mem) = setup_mode(mode);
+        let mut card = FakeCard::new();
         s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
         s.dir.bind_mark(0, 1);
         s.card_writes(0x100_0000, TILE);
         let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
-        apply(&mut mirror, &mem, &p);
+        card.apply(&mem, &p);
         // The card bumps a counter at 0 (mirror only), read back and landed.
-        mirror[0..4].copy_from_slice(&[5, 0, 0, 0]);
-        let back = mirror[..TILE as usize].to_vec();
-        let stored = s.land(0x100_0000, &back, 1, |a, b| os.write(a, b));
-        assert_eq!(stored, 1, "only the card's byte is stored");
+        card.mirror[0..4].copy_from_slice(&[5, 0, 0, 0]);
+        let back = card.read_back(&s, 2, 0x100_0000, TILE);
+        assert_eq!(back.compared(), mode.compare, "{mode:?}");
+        let stored = back.land(&s, 1, &mut os);
+        assert_eq!(stored, 1, "only the card's byte is stored, {mode:?}");
         let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
         assert!(nothing(&p), "the landing's store goes nowhere");
         // The title resets it to 0.
         os.write(0x100_0000, &[0; 4]);
         let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
-        apply(&mut mirror, &mem, &p);
-        assert_eq!(mirror[0..4], [0; 4], "the title's reset is the last store");
+        card.apply(&mem, &p);
+        assert_eq!(card.mirror[0..4], [0; 4], "the title's reset is the last store, {mode:?}");
+        if mode.compare {
+            assert!(card.settled(&s, 0x100_0000), "R has the reset too");
+            let back = card.read_back(&s, 3, 0x100_0000, TILE);
+            assert_eq!(back.land(&s, 2, &mut os), 0, "nothing more to find");
+        }
     }
 
     #[test]
     fn the_landing_keeps_title_stores_to_bytes_the_card_did_not_change() {
-        both_modes(the_landing_keeps_title_stores_to_bytes_the_card_did_not_change_in);
+        all_modes(the_landing_keeps_title_stores_to_bytes_the_card_did_not_change_in);
     }
 
-    fn the_landing_keeps_title_stores_to_bytes_the_card_did_not_change_in(scatter: bool) {
-        let (s, mut os, ring, mut mem) = setup_in(scatter);
-        let mut mirror = vec![0u8; 64 * TILE as usize];
+    fn the_landing_keeps_title_stores_to_bytes_the_card_did_not_change_in(mode: Mode) {
+        let (s, mut os, ring, mut mem) = setup_mode(mode);
+        let mut card = FakeCard::new();
         s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
         s.dir.bind_mark(0, 1);
         s.card_writes(0x100_0000, TILE);
         let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
-        apply(&mut mirror, &mem, &p);
+        card.apply(&mem, &p);
         // While the batch runs the card writes bytes 8..12 and the title 100..104.
-        mirror[8..12].copy_from_slice(&[9; 4]);
+        card.mirror[8..12].copy_from_slice(&[9; 4]);
         os.write(0x100_0000 + 100, &[7; 4]);
-        let back = mirror[..TILE as usize].to_vec();
-        s.land(0x100_0000, &back, 1, |a, b| os.write(a, b));
-        assert_eq!(os.mem[&0x100_0000][8..12], [9; 4], "the card's bytes landed");
+        let back = card.read_back(&s, 2, 0x100_0000, TILE);
+        back.land(&s, 1, &mut os);
+        assert_eq!(os.mem[&0x100_0000][8..12], [9; 4], "the card's bytes landed, {mode:?}");
         assert_eq!(os.mem[&0x100_0000][100..104], [7; 4], "the title's store is kept");
         let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
-        apply(&mut mirror, &mem, &p);
-        assert_eq!(mirror[100..104], [7; 4], "and goes up");
-        assert_eq!(mirror[8..12], [9; 4]);
+        card.apply(&mem, &p);
+        assert_eq!(card.mirror[100..104], [7; 4], "and goes up");
+        assert_eq!(card.mirror[8..12], [9; 4]);
+        assert!(!mode.compare || card.settled(&s, 0x100_0000));
     }
 
     #[test]
     fn a_landing_leaves_what_a_later_harvest_sent() {
-        both_modes(a_landing_leaves_what_a_later_harvest_sent_in);
+        all_modes(a_landing_leaves_what_a_later_harvest_sent_in);
     }
 
-    fn a_landing_leaves_what_a_later_harvest_sent_in(scatter: bool) {
-        let (s, mut os, ring, mut mem) = setup_in(scatter);
-        let mut mirror = vec![0u8; 64 * TILE as usize];
+    fn a_landing_leaves_what_a_later_harvest_sent_in(mode: Mode) {
+        let (s, mut os, ring, mut mem) = setup_mode(mode);
+        let mut card = FakeCard::new();
         s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
         s.dir.bind_mark(0, 1);
         s.card_writes(0x100_0000, TILE);
         let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
-        apply(&mut mirror, &mem, &p);
+        card.apply(&mem, &p);
         // Batch A (sent after harvest 1) writes 8..12 on the card; meanwhile the
         // title stores 100..104, and harvest 2 (for batch B) sends it.
-        mirror[8..12].copy_from_slice(&[9; 4]);
-        let back = mirror[..TILE as usize].to_vec(); // A's read-back, before B's sync
+        card.mirror[8..12].copy_from_slice(&[9; 4]);
+        let back = card.read_back(&s, 2, 0x100_0000, TILE); // A's read-back, before B's sync
         os.write(0x100_0000 + 100, &[7; 4]);
         let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
-        apply(&mut mirror, &mem, &p);
+        card.apply(&mem, &p);
         // A lands now, after harvest 2 went out: its stale 100..104 must not land.
-        let stored = s.land(0x100_0000, &back, 1, |a, b| os.write(a, b));
-        assert_eq!(stored, 4, "only the card's bytes");
+        let stored = back.land(&s, 1, &mut os);
+        assert_eq!(stored, 4, "only the card's bytes, {mode:?}");
         assert_eq!(os.mem[&0x100_0000][100..104], [7; 4], "the title's store is kept");
         assert_eq!(os.mem[&0x100_0000][8..12], [9; 4]);
         let p = s.harvest(3, &mut os, &ring, &mut mem, || false);
         assert!(nothing(&p), "last sent agrees with the mirror");
-        assert_eq!(mirror[100..104], [7; 4]);
+        assert_eq!(card.mirror[100..104], [7; 4]);
         // And a later same-value store still goes up.
         os.write(0x100_0000 + 8, &[0; 4]);
         let p = s.harvest(4, &mut os, &ring, &mut mem, || false);
-        apply(&mut mirror, &mem, &p);
-        assert_eq!(mirror[8..12], [0; 4]);
+        card.apply(&mem, &p);
+        assert_eq!(card.mirror[8..12], [0; 4]);
+        assert!(!mode.compare || card.settled(&s, 0x100_0000));
     }
 
     #[test]
     fn a_byte_both_wrote_in_one_batch_ends_as_the_titles_everywhere() {
-        both_modes(a_byte_both_wrote_in_one_batch_ends_as_the_titles_everywhere_in);
+        all_modes(a_byte_both_wrote_in_one_batch_ends_as_the_titles_everywhere_in);
     }
 
-    fn a_byte_both_wrote_in_one_batch_ends_as_the_titles_everywhere_in(scatter: bool) {
-        let (s, mut os, ring, mut mem) = setup_in(scatter);
-        let mut mirror = vec![0u8; 64 * TILE as usize];
+    fn a_byte_both_wrote_in_one_batch_ends_as_the_titles_everywhere_in(mode: Mode) {
+        let (s, mut os, ring, mut mem) = setup_mode(mode);
+        let mut card = FakeCard::new();
         s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
         s.dir.bind_mark(0, 1);
         s.card_writes(0x100_0000, TILE);
         let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
-        apply(&mut mirror, &mem, &p);
+        card.apply(&mem, &p);
         // The card writes byte 20 = 9 while the title stores byte 20 = 7, sent by harvest 2.
-        mirror[20] = 9;
-        let back = mirror[..TILE as usize].to_vec();
+        card.mirror[20] = 9;
+        let back = card.read_back(&s, 2, 0x100_0000, TILE);
         os.write(0x100_0000 + 20, &[7]);
         let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
-        apply(&mut mirror, &mem, &p);
-        assert_eq!(s.land(0x100_0000, &back, 1, |a, b| os.write(a, b)), 0);
-        assert_eq!((os.mem[&0x100_0000][20], mirror[20]), (7, 7), "title and mirror agree");
+        card.apply(&mem, &p);
+        assert_eq!(back.land(&s, 1, &mut os), 0, "{mode:?}");
+        assert_eq!((os.mem[&0x100_0000][20], card.mirror[20]), (7, 7), "title and mirror agree");
         assert!(nothing(&s.harvest(3, &mut os, &ring, &mut mem, || false)));
+        assert!(!mode.compare || card.settled(&s, 0x100_0000), "and R agrees");
     }
 
     #[test]
@@ -2576,32 +2934,259 @@ pub(crate) mod tests {
 
     #[test]
     fn a_put_back_undoes_its_own_last_sent_and_resends_exactly() {
-        both_modes(a_put_back_undoes_its_own_last_sent_and_resends_exactly_in);
+        all_modes(a_put_back_undoes_its_own_last_sent_and_resends_exactly_in);
     }
 
-    fn a_put_back_undoes_its_own_last_sent_and_resends_exactly_in(scatter: bool) {
-        let (s, mut os, ring, mut mem) = setup_in(scatter);
-        let mut mirror = vec![0u8; 64 * TILE as usize];
+    fn a_put_back_undoes_its_own_last_sent_and_resends_exactly_in(mode: Mode) {
+        let scatter = mode.scatter;
+        let (s, mut os, ring, mut mem) = setup_mode(mode);
+        let mut card = FakeCard::new();
         s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
         s.dir.bind_mark(0, 1);
         s.card_writes(0x100_0000, TILE);
         let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
-        apply(&mut mirror, &mem, &p);
+        card.apply(&mem, &p);
         // A batch writes byte 30 on the card; the title stores byte 10; harvest 2's
         // sync list is lost.
-        mirror[30] = 9;
-        let back = mirror[..TILE as usize].to_vec();
+        card.mirror[30] = 9;
+        let back = card.read_back(&s, 2, 0x100_0000, TILE);
         os.write(0x100_0000 + 10, &[5]);
         let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
         s.put_back(&p);
         let p = s.harvest(3, &mut os, &ring, &mut mem, || false);
         assert_eq!(p.copies.len() as u64 + p.records(), 1, "exactly the title's byte again, not the tile whole");
         assert_eq!((p.copies.len(), p.records()), if scatter { (0, 1) } else { (1, 0) });
-        apply(&mut mirror, &mem, &p);
-        s.land(0x100_0000, &back, 1, |a, b| os.write(a, b));
-        assert_eq!((mirror[10], mirror[30]), (5, 9), "the card's byte survives in the mirror");
+        card.apply(&mem, &p);
+        back.land(&s, 1, &mut os);
+        assert_eq!((card.mirror[10], card.mirror[30]), (5, 9), "the card's byte survives in the mirror");
         assert_eq!((os.mem[&0x100_0000][10], os.mem[&0x100_0000][30]), (5, 9));
         assert!(nothing(&s.harvest(4, &mut os, &ring, &mut mem, || false)));
+        assert!(!mode.compare || card.settled(&s, 0x100_0000), "a put-back plan's writes reached neither the mirror nor R");
+    }
+
+    /// Step 7: a whole send whose sync list is put back fills no slot: the
+    /// tile's part of a range is read back whole until a whole send has run,
+    /// and is compared from the harvest after that one.
+    #[test]
+    fn a_put_back_whole_send_leaves_the_slot_not_ready() {
+        both_modes(|scatter| {
+            let (s, mut os, ring, mut mem) = setup_mode(Mode { scatter, compare: true });
+            let mut card = FakeCard::new();
+            s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
+            s.dir.bind_mark(0, 1);
+            s.card_writes(0x100_0000, TILE);
+            os.write(0x100_0000 + 40, &[3; 4]);
+            // Harvest 1 carries the whole send; its list is not recorded.
+            let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+            assert_eq!((p.counts.card_first, p.refs.len()), (1, 2), "the table entry and the slot's copy");
+            s.put_back(&p);
+            assert!(!card.read_back(&s, 2, 0x100_0000, TILE).compared(), "no slot is ready: whole");
+            // Harvest 2 sends it whole again; this one runs.
+            let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+            assert_eq!(p.counts.card_first, 1);
+            card.apply(&mem, &p);
+            assert!(card.settled(&s, 0x100_0000));
+            assert!(!card.read_back(&s, 2, 0x100_0000, TILE).compared(), "harvest 2's compare runs before its own sync list");
+            // From harvest 3 on the tile is compared.
+            card.mirror[50] = 8;
+            let back = card.read_back(&s, 3, 0x100_0000, TILE);
+            assert!(back.compared());
+            assert_eq!(back.land(&s, 2, &mut os), 1);
+            assert_eq!(os.mem[&0x100_0000][50], 8);
+            // A harvest whose lists are never sent (it panicked, or nobody
+            // took it) is the same for a slot its whole send would fill.
+            s.forget_sent(0x100_0000, TILE, Src::Other);
+            let p = s.harvest(4, &mut os, &ring, &mut mem, || false);
+            assert_eq!(p.counts.card_first, 1);
+            s.sync_unsent(4);
+            assert!(!card.read_back(&s, 5, 0x100_0000, TILE).compared(), "filled by a list never sent: not ready");
+        });
+    }
+
+    /// Step 7: a tile with no ready slot falls back to the whole copy: its
+    /// whole send is in this harvest's own sync list (the compare runs
+    /// before it), or the reference is full. A range over a ready tile and
+    /// one that is not is split between the two.
+    #[test]
+    fn a_tile_with_no_ready_slot_is_read_back_whole() {
+        let (s, mut os, ring, mut mem) = setup_in(true);
+        // A reference of one slot.
+        s.set_compare(TILE, compare::CAP_MAX);
+        let mut card = FakeCard::new();
+        s.dir.add(0x100_0000, 3 * TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 3);
+        s.card_writes(0x100_0000, 2 * TILE);
+        let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        card.apply(&mem, &p);
+        assert_eq!(s.compare_slots(), Some((1, 1)));
+        assert_eq!(card.tables[&1], compare::NO_SLOT, "the tile that found no room says so in its table");
+        // The same harvest: nothing is ready yet.
+        let (mut whole, mut pieces, mut compared) = (Vec::new(), Vec::new(), Vec::new());
+        s.compare_split(1, 0x100_0000 + 100, 2 * TILE, &mut whole, &mut pieces, &mut compared);
+        assert_eq!((whole, pieces.len(), compared.len()), (vec![(0x100_0000 + 100, 2 * TILE)], 0, 0));
+        // The next: tile 0 is compared, tile 1 (no slot) and tile 2 (not a
+        // card tile) are read whole, as one range.
+        let (mut whole, mut pieces, mut compared) = (Vec::new(), Vec::new(), Vec::new());
+        s.compare_split(2, 0x100_0000 + 100, 3 * TILE - 200, &mut whole, &mut pieces, &mut compared);
+        assert_eq!(whole, vec![(0x100_0000 + TILE, 2 * TILE - 100)]);
+        assert_eq!(compared, vec![(0x100_0000 + 100, TILE - 100)]);
+        assert_eq!(pieces, vec![compare::Piece { tile: 0x100_0000, mirror: 0, slot: 0, from: 100, to: TILE as u32 }]);
+        // Both halves land: the card wrote both tiles.
+        card.mirror[200] = 1;
+        card.mirror[TILE as usize + 200] = 2;
+        // A scatter record on the tile with no slot stores the mirror only.
+        os.write(0x100_0000 + TILE + 8, &[6]);
+        let back = card.read_back(&s, 2, 0x100_0000, 2 * TILE);
+        assert!(back.compared() && back.whole.len() == 1);
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        let twin = card.twin.clone();
+        card.apply(&mem, &p);
+        assert_eq!((card.mirror[TILE as usize + 8], card.twin == twin), (6, true), "R is not touched for a tile with no slot");
+        assert_eq!(back.land(&s, 1, &mut os), 2);
+        assert_eq!((os.mem[&0x100_0000][200], os.mem[&(0x100_0000 + TILE)][200]), (1, 2));
+    }
+
+    /// Step 7: "last sent" dropped between a compare and its landing (a
+    /// remap, a resend): the landing stores nothing there, the tile goes up
+    /// whole from title memory, its slot is filled again by that send and
+    /// later card writes are found again.
+    #[test]
+    fn a_forget_between_a_compare_and_its_landing_stores_nothing_and_fills_the_slot_again() {
+        both_modes(|scatter| {
+            let (s, mut os, ring, mut mem) = setup_mode(Mode { scatter, compare: true });
+            let mut card = FakeCard::new();
+            s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
+            s.dir.bind_mark(0, 1);
+            s.card_writes(0x100_0000, TILE);
+            let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+            card.apply(&mem, &p);
+            card.mirror[300] = 9;
+            let back = card.read_back(&s, 2, 0x100_0000, TILE);
+            assert!(back.compared());
+            s.forget_sent(0x100_0000, TILE, Src::Other);
+            os.write(0x100_0000 + 8, &[7; 4]);
+            assert_eq!(back.land(&s, 1, &mut os), 0, "nothing tells the card's bytes from stale ones");
+            assert_eq!(os.mem[&0x100_0000][300], 0);
+            assert!(!card.read_back(&s, 2, 0x100_0000, TILE).compared(), "not ready while last sent is gone");
+            let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+            assert_eq!(p.counts.card_first, 1, "whole, from title memory");
+            card.apply(&mem, &p);
+            assert_eq!(card.mirror[..TILE as usize], os.mem[&0x100_0000][..]);
+            assert!(card.settled(&s, 0x100_0000), "the slot is filled again");
+            // A later card write is found and lands.
+            card.mirror[301] = 4;
+            let back = card.read_back(&s, 3, 0x100_0000, TILE);
+            assert!(back.compared());
+            assert_eq!(back.land(&s, 2, &mut os), 1);
+            assert_eq!(os.mem[&0x100_0000][301], 4);
+            assert!(nothing(&s.harvest(3, &mut os, &ring, &mut mem, || false)));
+        });
+    }
+
+    /// Step 7, the first departure from the spec: a found block lands
+    /// whole. A card result in the block that lies outside the range this
+    /// harvest took (another batch's write, its range handed to the next
+    /// harvest) is taken into `R` by the compare, so it must land now: the
+    /// next compare no longer sees it.
+    #[test]
+    fn a_found_block_lands_whole_so_nothing_the_reference_took_is_lost() {
+        let (s, mut os, ring, mut mem) = setup_mode(Mode { scatter: true, compare: true });
+        let mut card = FakeCard::new();
+        s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 1);
+        s.card_writes(0x100_0000, TILE);
+        let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        card.apply(&mem, &p);
+        // Batch A wrote bytes 0..4, batch B bytes 100..104 of the same block;
+        // only A's range (0..50) is in harvest 2's hand-over.
+        card.mirror[0..4].copy_from_slice(&[1; 4]);
+        card.mirror[100..104].copy_from_slice(&[2; 4]);
+        let back = card.read_back(&s, 2, 0x100_0000, 50);
+        assert_eq!(back.land(&s, 1, &mut os), 8, "both batches' bytes land with the block");
+        assert_eq!((&os.mem[&0x100_0000][0..4], &os.mem[&0x100_0000][100..104]), (&[1u8; 4][..], &[2u8; 4][..]));
+        // B's range comes with harvest 3: nothing is left to find, and nothing is lost.
+        let back = card.read_back(&s, 3, 0x100_0000 + 100, 4);
+        assert_eq!(back.land(&s, 2, &mut os), 0);
+        assert!(nothing(&s.harvest(3, &mut os, &ring, &mut mem, || false)), "last sent has the card's bytes");
+        assert_eq!(card.mirror[..TILE as usize], os.mem[&0x100_0000][..], "mirror and title memory agree, every byte");
+    }
+
+    /// Step 7: random rounds of title stores (short and long runs), card
+    /// writes, compares landed at once or one harvest late, in both send
+    /// modes: at the end title memory, the mirror, "last sent" and `R` agree
+    /// on every byte.
+    #[test]
+    fn random_rounds_with_the_compare_end_exact() {
+        both_modes(|scatter| {
+            let (s, mut os, ring, mut mem) = setup_mode(Mode { scatter, compare: true });
+            let mut card = FakeCard::new();
+            let (base, tiles) = (0x100_0000u64, 3u64);
+            s.dir.add(base, tiles * TILE, RegionKind::Watched).unwrap();
+            s.dir.bind_mark(0, tiles);
+            s.card_writes(base, tiles * TILE);
+            let mut seed = 0xA076_1D64_78BD_642Fu64 ^ u64::from(scatter);
+            let mut next = move |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+            card.apply(&mem, &p);
+            // A readback taken by one harvest and landed after the next one's sync.
+            let mut late: Option<(Back, u64)> = None;
+            for epoch in 2..60u64 {
+                // The card writes (the batch sent after the last harvest).
+                for _ in 0..next(6) {
+                    let at = next(tiles * TILE - 8) as usize;
+                    for b in &mut card.mirror[at..at + 1 + next(8) as usize] {
+                        *b ^= 1 + next(255) as u8;
+                    }
+                }
+                // This harvest's readback list (before its sync list).
+                let back = card.read_back(&s, epoch, base, tiles * TILE);
+                assert!(back.compared() && back.whole.is_empty());
+                // The title stores, some over what the card wrote.
+                for _ in 0..next(5) {
+                    let len = if next(4) == 0 { 300 + next(400) } else { 1 + next(12) };
+                    let at = next(tiles * TILE - len);
+                    let bytes: Vec<u8> = (0..len).map(|_| next(256) as u8).collect();
+                    os.write(base + at, &bytes);
+                }
+                let p = s.harvest(epoch, &mut os, &ring, &mut mem, || false);
+                card.apply(&mem, &p);
+                ring.lock().unwrap().landed(epoch);
+                // Landings in send order: the late one first.
+                if let Some((b, through)) = late.take() {
+                    b.land(&s, through, &mut os);
+                }
+                if next(3) == 0 {
+                    late = Some((back, epoch - 1));
+                } else {
+                    back.land(&s, epoch - 1, &mut os);
+                }
+            }
+            if let Some((b, through)) = late.take() {
+                b.land(&s, through, &mut os);
+            }
+            // Two quiet harvests: the landings' stores and what they dirtied.
+            for epoch in 60..62 {
+                let back = card.read_back(&s, epoch, base, tiles * TILE);
+                let p = s.harvest(epoch, &mut os, &ring, &mut mem, || false);
+                card.apply(&mem, &p);
+                back.land(&s, epoch - 1, &mut os);
+            }
+            let p = s.harvest(62, &mut os, &ring, &mut mem, || false);
+            assert!(nothing(&p), "nothing left to send, scatter {scatter}");
+            for k in 0..tiles {
+                let t = base + k * TILE;
+                let m = (k * TILE) as usize;
+                let title = os.mem.get(&t).cloned().unwrap_or_else(|| vec![0; TILE as usize]);
+                assert!(card.mirror[m..m + TILE as usize] == title[..], "mirror and title memory, tile {k}, scatter {scatter}");
+                assert!(s.last_sent(t).unwrap() == title, "last sent, tile {k}");
+                assert!(card.settled(&s, t), "R and the mirror, tile {k}");
+            }
+        });
     }
 
     #[test]

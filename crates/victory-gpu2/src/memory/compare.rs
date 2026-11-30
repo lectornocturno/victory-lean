@@ -1,0 +1,1031 @@
+//! The card-side compare (session 2.8b, step 7; spec
+//! `s28b/COMPARE-SPEC.md`): what the card changed in the tiles it writes is
+//! found **on the card**, and only that crosses the bus.
+//!
+//! **Where this departs from the spec, and why** (each the smallest change
+//! that keeps the landing exact):
+//! 1. **A found block lands whole; nothing is clipped to the declared
+//!    range.** The shader sets `R := mirror` for the whole 256-byte block it
+//!    reports. With a clip, a card result in that block outside the range
+//!    (another batch's write that reached the card before this compare ran,
+//!    its range handed to the *next* harvest: harvests are done ahead of the
+//!    sends) would be taken into `R` and never offered to the landing; the
+//!    next compare would see `mirror == R` there and the result would never
+//!    reach title memory or "last sent". So every block taken into `R` is
+//!    offered whole to `Spine::land_as`, which stores only the bytes that
+//!    differ from "last sent" as it was at `through` and that no later
+//!    harvest sent: outside the declared range those are card results too
+//!    (the mirror differs from "last sent" nowhere else), landed a harvest
+//!    early with the right `through` (the compare ran after every sync list
+//!    up to `through`, whichever batch wrote the bytes).
+//! 2. **One entry per run of blocks, never two entries over one block.** The
+//!    ranges of a harvest on one tile are merged where their blocks (rounded
+//!    out) overlap or touch ([`Set::new`]). Two entries over one block in
+//!    one dispatch would race: one thread reports the block and sets
+//!    `R := mirror`, the other then sees no difference.
+//! 3. **A barrier between the dispatches of two windows** (on the out
+//!    buffer). They share its counter; vkd3d-proton puts no barrier between
+//!    dispatches (attack file of design C, finding 7).
+//! 4. **The 16 zero bytes for the counter come from a small upload buffer of
+//!    the pass's own**, not from the ring (no ring room to find, nothing to
+//!    fail). The same buffer holds the 64 KiB of `0xFF` that sets every slot
+//!    table to "no slot" when the pass is made (a fresh buffer's zeros would
+//!    read as slot 0).
+//! 5. **`R` is at most 1 GiB** (`VICTORY_REF_MB` clamped to 64..=1024): a
+//!    raw view of more than 2^28 dwords is unproven on this stack
+//!    (`scatter`'s windows are that size for the same reason).
+//! 6. **Slots are never given back.** A card tile is never un-told
+//!    (`Spine::card_writes`), so its slot stays with it; a tile that finds
+//!    `R` full has none and keeps the whole-range readback.
+//!
+//! **The scheme.** `R` is one card buffer cut into 64 KiB slots. A card tile
+//! takes a slot at its first whole send ([`TileRef::whole_send`]); from then
+//! on every write of ours into its mirror tile is made into its slot too, in
+//! the same sync list (the whole send and long runs by a second copy; scatter
+//! records by the scatter shader, which finds the slot in a per-window table:
+//! `scatter`). So `R == mirror` on every byte the card did not write since
+//! the last compare took that byte's block. A slot is **ready** for the
+//! compares of harvests after the one whose sync list carried its whole send
+//! ([`TileRef::ready`]).
+//!
+//! A harvest's compare ([`Set`]): one [`Entry`] per run of 256-byte blocks of
+//! a tile with a ready slot, one dispatch per 1 GiB mirror window, one group
+//! an entry, one thread a block. A thread whose block differs from `R` takes
+//! a place in the out buffer (`InterlockedAdd`); below the cap it writes the
+//! block's mirror bytes and its (entry, block) there and stores the bytes
+//! into `R`; at or above the cap it stores nothing (the block stays
+//! different and is found again). The out buffer ([`out_bytes`]: counter,
+//! ids, data) is copied to readback staging; [`decode`] reads it.
+
+use std::collections::VecDeque;
+
+use super::TILE;
+use super::scatter::{WINDOW, window_of};
+
+/// Bytes of a compare block.
+pub const BLOCK: u64 = 256;
+/// Blocks of a tile.
+pub const TILE_BLOCKS: u32 = (TILE / BLOCK) as u32;
+/// Bytes of an entry.
+pub const ENTRY_BYTES: u64 = 16;
+/// A table entry of a tile with no slot.
+pub const NO_SLOT: u32 = u32::MAX;
+/// The out buffer's head: the counter (4 bytes) and padding.
+pub const HEADER: u64 = 16;
+/// Bytes of one found block's id (entry, block).
+pub const ID_BYTES: u64 = 8;
+/// The cap's bounds (the spec's rule: [`Caps`]).
+pub const CAP_MIN: u32 = 256;
+pub const CAP_MAX: u32 = 16_384;
+/// Harvests the cap rule looks back over.
+pub const HISTORY: usize = 64;
+/// Tiles of a window, and the bytes of its slot table (one `u32` a tile).
+pub const WINDOW_TILES: u64 = WINDOW / TILE;
+pub const TABLE_BYTES: u64 = WINDOW_TILES * 4;
+/// Groups in x before a second row begins (a dimension holds 65,535).
+const ROW_GROUPS: u32 = 1024;
+
+/// The slots of `R`: handed out in order, never given back.
+#[derive(Debug)]
+pub struct Slots {
+    count: u32,
+    next: u32,
+}
+
+impl Slots {
+    /// The slots of an `R` of `bytes` bytes.
+    pub fn new(bytes: u64) -> Slots {
+        Slots { count: (bytes / TILE).min(u64::from(NO_SLOT - 1)) as u32, next: 0 }
+    }
+
+    /// A slot; None: `R` is full.
+    pub fn take(&mut self) -> Option<u32> {
+        (self.next < self.count).then(|| {
+            self.next += 1;
+            self.next - 1
+        })
+    }
+
+    pub fn used(&self) -> u32 {
+        self.next
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+}
+
+/// A card tile's place in `R`: its slot, and the harvest whose sync list
+/// carried the whole send that filled it (none: the slot holds nothing to
+/// compare against).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TileRef {
+    slot: Option<u32>,
+    init: Option<u64>,
+}
+
+impl TileRef {
+    /// The tile goes up whole in harvest `epoch`'s sync list: its slot (taken
+    /// now if it has none and `R` has room), which that list fills with the
+    /// same bytes. None: no slot (the tile keeps the whole-range readback).
+    pub fn whole_send(&mut self, slots: &mut Slots, epoch: u64) -> Option<u32> {
+        if self.slot.is_none() {
+            self.slot = slots.take();
+        }
+        self.init = self.slot.map(|_| epoch);
+        self.slot
+    }
+
+    /// The whole send that filled the slot is void: it never ran (its sync
+    /// list was put back or never sent), or the tile's "last sent" is
+    /// dropped (`Spine::forget_sent`). Not ready until the next whole send.
+    pub fn forget(&mut self) {
+        self.init = None;
+    }
+
+    /// The slot our own writes into the tile's mirror are made into too:
+    /// filled by a whole send (of this harvest or an earlier one).
+    pub fn live(&self) -> Option<u32> {
+        self.init.and(self.slot)
+    }
+
+    /// The slot harvest `epoch`'s compare may use: filled by the sync list
+    /// of an earlier harvest (the compare list is the first card work of its
+    /// harvest, ahead of its own sync list).
+    pub fn ready(&self, epoch: u64) -> Option<u32> {
+        match (self.slot, self.init) {
+            (Some(s), Some(e)) if e < epoch => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Whether the whole send that filled the slot rode harvest `epoch`'s
+    /// sync list.
+    pub fn filled_in(&self, epoch: u64) -> bool {
+        self.init == Some(epoch)
+    }
+}
+
+/// A written range's part on one card tile with a ready slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    /// The tile's title address (what [`decode`] gives back).
+    pub tile: u64,
+    /// The tile's mirror offset.
+    pub mirror: u64,
+    pub slot: u32,
+    /// Bytes `[from, to)` of the tile.
+    pub from: u32,
+    pub to: u32,
+}
+
+/// What the shader reads for one group: blocks `[from, to)` of a tile.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// The tile's first dword in its window.
+    pub base: u32,
+    pub slot: u32,
+    /// Blocks: `from` in bits 0-15, `to` in bits 16-31.
+    pub span: u32,
+    /// The entry's number in its set.
+    pub id: u32,
+}
+
+impl Entry {
+    pub fn blocks(&self) -> std::ops::Range<u32> {
+        self.span & 0xFFFF..self.span >> 16
+    }
+}
+
+/// The entries of one window: `count` from entry `first` of the set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dispatch {
+    /// The window's mirror offset.
+    pub window: u64,
+    pub first: u32,
+    pub count: u32,
+}
+
+/// One harvest's compare.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Set {
+    /// In dispatch order (by mirror offset); an entry's `id` is its index.
+    pub entries: Vec<Entry>,
+    /// By entry: its tile's title address.
+    pub tiles: Vec<u64>,
+    pub dispatches: Vec<Dispatch>,
+    /// Blocks compared.
+    pub blocks: u64,
+    /// The most found blocks the out buffer takes.
+    pub cap: u32,
+    /// The written ranges the set stands for (title address, bytes): in
+    /// flight until it lands, carried again when it overflows.
+    pub ranges: Vec<(u64, u64)>,
+}
+
+impl Set {
+    /// The set for `pieces` (any order). Pieces of one tile whose blocks
+    /// (rounded out) overlap or touch become one entry, so no block is in
+    /// two. `cap`: the cap for so many blocks ([`Caps::cap`]).
+    pub fn new(pieces: &[Piece], ranges: Vec<(u64, u64)>, cap: impl FnOnce(u64) -> u32) -> Set {
+        let mut p: Vec<Piece> = pieces.iter().copied().filter(|p| p.from < p.to).collect();
+        p.sort_unstable_by_key(|p| (p.mirror, p.from));
+        let mut set = Set { ranges, ..Set::default() };
+        // The open entry: (piece it began with, blocks from, to).
+        let mut open: Option<(Piece, u32, u32)> = None;
+        let close = |set: &mut Set, (p, from, to): (Piece, u32, u32)| {
+            let (window, base) = window_of(p.mirror);
+            let id = set.entries.len() as u32;
+            set.entries.push(Entry { base, slot: p.slot, span: from | to << 16, id });
+            set.tiles.push(p.tile);
+            set.blocks += u64::from(to - from);
+            match set.dispatches.last_mut() {
+                Some(d) if d.window == window => d.count += 1,
+                _ => set.dispatches.push(Dispatch { window, first: id, count: 1 }),
+            }
+        };
+        for piece in p {
+            assert!(piece.mirror.is_multiple_of(TILE) && u64::from(piece.to) <= TILE, "not a tile's piece: {piece:?}");
+            assert!(piece.slot != NO_SLOT, "a piece with no slot");
+            let (from, to) = (piece.from / BLOCK as u32, piece.to.div_ceil(BLOCK as u32));
+            match &mut open {
+                Some((o, _, end)) if o.mirror == piece.mirror && from <= *end => {
+                    assert!(o.slot == piece.slot && o.tile == piece.tile, "one mirror tile, two tiles: {o:?} {piece:?}");
+                    *end = (*end).max(to);
+                }
+                _ => {
+                    if let Some(o) = open.take() {
+                        close(&mut set, o);
+                    }
+                    open = Some((piece, from, to));
+                }
+            }
+        }
+        if let Some(o) = open {
+            close(&mut set, o);
+        }
+        set.cap = cap(set.blocks);
+        set
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Bytes of mirror compared.
+    pub fn bytes(&self) -> u64 {
+        self.blocks * BLOCK
+    }
+}
+
+/// Entries as the bytes the shader reads (little-endian dwords).
+pub fn as_bytes(entries: &[Entry]) -> &[u8] {
+    // SAFETY: `Entry` is four `u32`s with no padding; any bytes are valid `u8`s.
+    unsafe { std::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), std::mem::size_of_val(entries)) }
+}
+
+/// The dispatch for `count` entries: groups in x and y (z is 1). The shader
+/// numbers its groups `y * x_groups + x`; those past `count` return.
+pub fn groups(count: u32) -> (u32, u32) {
+    if count <= ROW_GROUPS { (count, count.min(1)) } else { (ROW_GROUPS, count.div_ceil(ROW_GROUPS)) }
+}
+
+/// Where the found blocks' data begins in the out buffer of cap `cap` (on 16
+/// bytes: the shader stores four dwords at a time).
+pub fn data_at(cap: u32) -> u64 {
+    HEADER + (u64::from(cap) * ID_BYTES).next_multiple_of(16)
+}
+
+/// Bytes of the out buffer for cap `cap`: what one compare copies to staging.
+pub fn out_bytes(cap: u32) -> u64 {
+    data_at(cap) + u64::from(cap) * BLOCK
+}
+
+/// The cap rule: `min(blocks compared, clamp(2 x the largest count found in
+/// the last 64 harvests, 256, max))`: the fixed copy to staging is about
+/// twice what is expected.
+#[derive(Debug)]
+pub struct Caps {
+    recent: VecDeque<u32>,
+    max: u32,
+}
+
+impl Caps {
+    /// `max`: the most the out buffer holds (at least [`CAP_MIN`]).
+    pub fn new(max: u32) -> Caps {
+        Caps { recent: VecDeque::with_capacity(HISTORY), max: max.max(CAP_MIN) }
+    }
+
+    pub fn cap(&self, blocks: u64) -> u32 {
+        let largest = self.recent.iter().copied().max().unwrap_or(0);
+        let want = largest.saturating_mul(2).clamp(CAP_MIN, self.max);
+        blocks.min(u64::from(want)) as u32
+    }
+
+    /// A compare found `count` blocks (all of them, taken or not).
+    pub fn saw(&mut self, count: u32) {
+        if self.recent.len() == HISTORY {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(count);
+    }
+}
+
+/// What [`decode`] read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Decoded {
+    /// Blocks the card found different (all of them).
+    pub count: u32,
+    /// Of them, those whose bytes are in the buffer (at most the cap).
+    pub taken: u32,
+    /// Records that name no block of the set (never from a sound pass):
+    /// skipped.
+    pub bad: u32,
+}
+
+impl Decoded {
+    /// More blocks differ than the buffer took: the rest stayed different in
+    /// `R`; the set's ranges must be compared again.
+    pub fn overflow(&self) -> bool {
+        self.count > self.taken + self.bad
+    }
+}
+
+/// Reads the out buffer of `set`'s compare: `found(title address of the
+/// block, its 256 bytes as the mirror held them)` for each block taken, in
+/// the buffer's order (the card's threads fill it in any order).
+pub fn decode<'a>(set: &Set, out: &'a [u8], mut found: impl FnMut(u64, &'a [u8])) -> Result<Decoded, String> {
+    if (out.len() as u64) < out_bytes(set.cap) {
+        return Err(format!("an out buffer of {} bytes for cap {} (needs {})", out.len(), set.cap, out_bytes(set.cap)));
+    }
+    let dword = |at: u64| u32::from_le_bytes(out[at as usize..at as usize + 4].try_into().expect("4 bytes"));
+    let count = dword(0);
+    let records = count.min(set.cap);
+    let data = data_at(set.cap);
+    let mut d = Decoded { count, taken: 0, bad: 0 };
+    for k in 0..u64::from(records) {
+        let (id, block) = (dword(HEADER + k * ID_BYTES), dword(HEADER + k * ID_BYTES + 4));
+        match set.entries.get(id as usize) {
+            Some(e) if e.blocks().contains(&block) => {
+                let at = (data + k * BLOCK) as usize;
+                found(set.tiles[id as usize] + u64::from(block) * BLOCK, &out[at..at + BLOCK as usize]);
+                d.taken += 1;
+            }
+            _ => d.bad += 1,
+        }
+    }
+    Ok(d)
+}
+
+/// What the compare shader does, on the CPU: the native tests' card. `mirror`
+/// and `twin` are the mirror and `R` from their first byte. Entries in order,
+/// blocks rising (the card's order is any).
+#[cfg(test)]
+pub(crate) fn model(set: &Set, mirror: &[u8], twin: &mut [u8]) -> Vec<u8> {
+    let mut out = vec![0u8; out_bytes(set.cap) as usize];
+    let data = data_at(set.cap);
+    let mut n = 0u32;
+    for d in &set.dispatches {
+        for e in &set.entries[d.first as usize..(d.first + d.count) as usize] {
+            for block in e.blocks() {
+                let m = (d.window + u64::from(e.base) * 4 + u64::from(block) * BLOCK) as usize;
+                let r = (u64::from(e.slot) * TILE + u64::from(block) * BLOCK) as usize;
+                let b = BLOCK as usize;
+                if mirror[m..m + b] == twin[r..r + b] {
+                    continue;
+                }
+                let k = u64::from(n);
+                n += 1;
+                if k >= u64::from(set.cap) {
+                    continue;
+                }
+                let id = (HEADER + k * ID_BYTES) as usize;
+                out[id..id + 4].copy_from_slice(&e.id.to_le_bytes());
+                out[id + 4..id + 8].copy_from_slice(&block.to_le_bytes());
+                let at = (data + k * BLOCK) as usize;
+                out[at..at + b].copy_from_slice(&mirror[m..m + b]);
+                twin[r..r + b].copy_from_slice(&mirror[m..m + b]);
+            }
+        }
+    }
+    out[..4].copy_from_slice(&n.to_le_bytes());
+    out
+}
+
+#[cfg(windows)]
+pub use card_side::Pass;
+
+#[cfg(windows)]
+mod card_side {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+
+    use super::super::card::{self, Card, R};
+    use super::super::scatter;
+    use super::super::TILE;
+    use super::{BLOCK, CAP_MIN, ENTRY_BYTES, HEADER, Set, TABLE_BYTES, TILE_BLOCKS, WINDOW_TILES, data_at, groups, out_bytes};
+
+    /// Root parameters: 0 the constants, 1 the entries (a root raw SRV at
+    /// their card address), 2 the mirror window (the scatter pass's table
+    /// view), 3 `R` and the out buffer (table views).
+    ///
+    /// Loads and stores of four dwords are at offsets on 16 bytes through
+    /// views that begin on 16 bytes (digest section 11); everything else is
+    /// one dword.
+    const SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), DescriptorTable(UAV(u0)), DescriptorTable(UAV(u1, numDescriptors=2))"
+cbuffer Part : register(b0) { uint count; uint width; uint cap; uint data; };
+ByteAddressBuffer entries : register(t0);
+RWByteAddressBuffer window : register(u0);
+RWByteAddressBuffer twin : register(u1);
+RWByteAddressBuffer found : register(u2);
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
+    uint e = gid.y * width + gid.x;
+    if (e >= count) return;
+    uint base = entries.Load(e * 16u);
+    uint slot = entries.Load(e * 16u + 4u);
+    uint span = entries.Load(e * 16u + 8u);
+    uint id = entries.Load(e * 16u + 12u);
+    uint block = tid.x;
+    if (block < (span & 0xFFFFu) || block >= (span >> 16)) return;
+    uint m = (base << 2) + (block << 8);
+    uint r = (slot << 16) + (block << 8);
+    uint4 v[16];
+    bool differs = false;
+    uint k;
+    for (k = 0u; k < 16u; k++) {
+        v[k] = window.Load4(m + k * 16u);
+        differs = differs || any(v[k] != twin.Load4(r + k * 16u));
+    }
+    if (!differs) return;
+    uint n;
+    found.InterlockedAdd(0u, 1u, n);
+    if (n >= cap) return;
+    found.Store(16u + n * 8u, id);
+    found.Store(20u + n * 8u, block);
+    uint d = data + (n << 8);
+    for (k = 0u; k < 16u; k++) {
+        found.Store4(d + k * 16u, v[k]);
+        twin.Store4(r + k * 16u, v[k]);
+    }
+}
+"#;
+
+    /// The compare on one mirror: `R`, the slot tables, the out buffer and
+    /// the shader. Made once ([`Pass::new`]); it adds the `R` store to the
+    /// scatter pass it is made on (`scatter::Pass::with_reference`).
+    pub struct Pass {
+        twin: ID3D12Resource,
+        tables: ID3D12Resource,
+        found: ID3D12Resource,
+        /// 64 KiB of `0xFF` (a window's table of "no slot"), then 16 zero
+        /// bytes (the counter's start).
+        init: ID3D12Resource,
+        /// The list that set the tables, kept for as long as the queue may
+        /// hold it.
+        _first: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
+        pipeline: scatter::Pipeline,
+        slots: u32,
+        cap_max: u32,
+        windows: u32,
+    }
+
+    // SAFETY: D3D12 objects are free-threaded.
+    unsafe impl Send for Pass {}
+    // SAFETY: as above.
+    unsafe impl Sync for Pass {}
+
+    fn err(e: windows::core::Error) -> String {
+        format!("{e}")
+    }
+
+    fn raw_uav(bytes: u64) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: (bytes / 4) as u32, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+            },
+        }
+    }
+
+    impl Pass {
+        /// Makes `R` (`ref_bytes`, at most 1 GiB, in whole tiles), the slot
+        /// tables (every entry "no slot": a list sent on the card's queue
+        /// now, ahead of every list that reads them), the out buffer (for at
+        /// most `cap_max` found blocks) and the shader, and gives `scatter`
+        /// its `R` store. `scatter` must be the pass whose window views the
+        /// compares and the sync lists use. An error leaves the caller with
+        /// the whole-range readback (and `scatter` as it was, unless the
+        /// last step failed: then its `R` store finds only "no slot").
+        pub fn new(card: &Card, scatter: &scatter::Pass, ref_bytes: u64, cap_max: u32) -> R<Pass> {
+            let device = card.device().clone();
+            let device = &device;
+            let slots = (ref_bytes.min(1 << 30) / TILE) as u32;
+            if slots == 0 || cap_max < CAP_MIN {
+                return Err(format!("a reference of {ref_bytes} bytes, a cap of {cap_max}"));
+            }
+            let windows = scatter.window_count();
+            let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            let (table_bytes, found_bytes) = (u64::from(windows) * TABLE_BYTES, out_bytes(cap_max).next_multiple_of(TILE));
+            let twin = card::committed_with(device, D3D12_HEAP_TYPE_DEFAULT, u64::from(slots) * TILE, uav, D3D12_RESOURCE_STATE_COMMON)
+                .map_err(|e| format!("the reference buffer ({} MiB): {e}", u64::from(slots) * TILE >> 20))?;
+            let tables = card::committed_with(device, D3D12_HEAP_TYPE_DEFAULT, table_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON)
+                .map_err(|e| format!("the slot tables: {e}"))?;
+            let found = card::committed_with(device, D3D12_HEAP_TYPE_DEFAULT, found_bytes, uav, D3D12_RESOURCE_STATE_COMMON)
+                .map_err(|e| format!("the out buffer: {e}"))?;
+            let init = card::committed_with(device, D3D12_HEAP_TYPE_UPLOAD, 2 * TABLE_BYTES, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)
+                .map_err(|e| format!("the init buffer: {e}"))?;
+            // SAFETY: a mappable buffer of 2 x 64 KiB, written whole, then left alone.
+            unsafe {
+                let mut p = std::ptr::null_mut();
+                init.Map(0, None, Some(&mut p)).map_err(err)?;
+                std::ptr::write_bytes(p.cast::<u8>(), 0xFF, TABLE_BYTES as usize);
+                std::ptr::write_bytes(p.cast::<u8>().add(TABLE_BYTES as usize), 0, TABLE_BYTES as usize);
+                init.Unmap(0, None);
+            }
+            // The views, in the scatter pass's heap (one heap a list).
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: (table_bytes / 4) as u32, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+                },
+            };
+            // SAFETY: valid descriptions; the slots are the heap's extra ones.
+            unsafe {
+                device.CreateShaderResourceView(&tables, Some(&srv), scatter.extra_cpu(scatter::EXTRA_TABLES));
+                device.CreateUnorderedAccessView(&twin, None, Some(&raw_uav(u64::from(slots) * TILE)), scatter.extra_cpu(scatter::EXTRA_TWIN));
+                device.CreateUnorderedAccessView(&found, None, Some(&raw_uav(found_bytes)), scatter.extra_cpu(scatter::EXTRA_FOUND));
+            }
+            // Every table entry "no slot", before anything reads one.
+            // SAFETY: valid arguments; out objects.
+            let alloc: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.map_err(err)?;
+            // SAFETY: as above.
+            let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.map_err(err)?;
+            let recorded = (|| {
+                card::before_copy(&list, &tables)?;
+                for w in 0..u64::from(windows) {
+                    // SAFETY: inside both buffers.
+                    unsafe { list.CopyBufferRegion(&tables, w * TABLE_BYTES, &init, 0, TABLE_BYTES) };
+                }
+                card::after_copy(&list, &tables)
+            })();
+            // SAFETY: the list is open; closed whatever was recorded.
+            let closed = unsafe { list.Close() }.map_err(err);
+            recorded?;
+            closed?;
+            let pipeline = scatter::compile(device, SOURCE, "compare")?;
+            {
+                use windows::core::Interface;
+                let l: ID3D12CommandList = list.cast().map_err(err)?;
+                // SAFETY: a closed list of this device; it and its allocator live in the pass.
+                unsafe { card.queue().ExecuteCommandLists(&[Some(l)]) };
+            }
+            // Last: from here on the scatter's dispatches look the slot up.
+            scatter.with_reference(device)?;
+            Ok(Pass { twin, tables, found, init, _first: (alloc, list), pipeline, slots, cap_max, windows })
+        }
+
+        /// Slots of `R`.
+        pub fn slots(&self) -> u32 {
+            self.slots
+        }
+
+        /// The most found blocks a compare may ask for ([`Set::cap`]).
+        pub fn cap_max(&self) -> u32 {
+            self.cap_max
+        }
+
+        /// `R` (slot `s` at byte `s * 64 KiB`): the destination of the sync
+        /// lists' second copies.
+        pub fn reference(&self) -> &ID3D12Resource {
+            &self.twin
+        }
+
+        /// The slot tables: window `w`'s at byte `w * 64 KiB`, one `u32` a
+        /// tile of the window (its slot, or [`super::NO_SLOT`]).
+        pub fn tables(&self) -> &ID3D12Resource {
+            &self.tables
+        }
+
+        /// The byte of the slot tables that holds the entry of the mirror
+        /// tile at `mirror`.
+        pub fn table_at(mirror: u64) -> u64 {
+            mirror / TILE * 4
+        }
+
+        /// Whether a copy of `len` bytes to byte `at` of `R` (`table`: of the
+        /// slot tables) stays inside it.
+        pub fn inside(&self, table: bool, at: u64, len: u64) -> bool {
+            let size = if table { u64::from(self.windows) * TABLE_BYTES } else { u64::from(self.slots) * TILE };
+            super::super::inside(at, len, size)
+        }
+
+        /// Opens the compare in a list: all earlier work, then the counter
+        /// set to zero, then the dispatches.
+        pub fn before(&self, l: &ID3D12GraphicsCommandList) -> R<()> {
+            card::barrier(l, &self.found, (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY), (D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST))?;
+            // SAFETY: inside both buffers.
+            unsafe { l.CopyBufferRegion(&self.found, 0, &self.init, TABLE_BYTES, HEADER) };
+            card::barrier(
+                l,
+                &self.found,
+                (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING),
+                (D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            )
+        }
+
+        /// Records `set`'s dispatches (one a window, a barrier between two:
+        /// they share the counter). Its entries are read at card address
+        /// `entries` (on 16 bytes: `as_bytes(&set.entries)`, kept until the
+        /// list ran). Between [`before`](Self::before) and
+        /// [`after_compares`](Self::after_compares). A set the pass cannot
+        /// take (a slot or a window outside its buffers, a cap over its out
+        /// buffer) is refused whole, nothing recorded.
+        pub fn record(&self, l: &ID3D12GraphicsCommandList, scatter: &scatter::Pass, entries: u64, set: &Set) -> R<()> {
+            if set.cap > self.cap_max || !entries.is_multiple_of(16) {
+                return Err(format!("a compare with cap {} (most {}) or entries off 16 bytes", set.cap, self.cap_max));
+            }
+            for e in &set.entries {
+                let b = e.blocks();
+                if e.slot >= self.slots || b.end > TILE_BLOCKS || b.start >= b.end || u64::from(e.base) + TILE / 4 > WINDOW_TILES * TILE / 4 {
+                    return Err(format!("a compare entry outside its buffers: {e:?}"));
+                }
+            }
+            if set.dispatches.iter().any(|d| d.window / scatter::WINDOW >= u64::from(self.windows) || !d.window.is_multiple_of(scatter::WINDOW)) {
+                return Err("a compare dispatch for no window".into());
+            }
+            let mut first = true;
+            for d in &set.dispatches {
+                if d.count == 0 {
+                    continue;
+                }
+                if !std::mem::take(&mut first) {
+                    card::barrier(
+                        l,
+                        &self.found,
+                        (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING),
+                        (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+                    )?;
+                }
+                let (x, y) = groups(d.count);
+                let constants = [d.count, x, set.cap, data_at(set.cap) as u32];
+                let window = scatter.window_gpu(d.window);
+                // SAFETY: live objects; the constants are copied at record
+                // time; the entries lie in a buffer the caller keeps until
+                // the list ran.
+                unsafe {
+                    l.SetDescriptorHeaps(&[Some(scatter.heap().clone())]);
+                    l.SetComputeRootSignature(&self.pipeline.root);
+                    l.SetPipelineState(&self.pipeline.pso);
+                    l.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    l.SetComputeRootShaderResourceView(1, entries + u64::from(d.first) * ENTRY_BYTES);
+                    l.SetComputeRootDescriptorTable(2, window);
+                    l.SetComputeRootDescriptorTable(3, scatter.extra_gpu(scatter::EXTRA_TWIN));
+                    l.Dispatch(x, y, 1);
+                }
+            }
+            Ok(())
+        }
+
+        /// Closes the dispatches: the compares, then copies (the out buffer
+        /// to staging; the caller's other copies).
+        pub fn after_compares(&self, l: &ID3D12GraphicsCommandList) -> R<()> {
+            card::barrier(
+                l,
+                &self.found,
+                (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY),
+                (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE),
+            )
+        }
+
+        /// Records the copy of the out buffer of a compare of cap `cap`
+        /// ([`out_bytes`]) to byte `at` of `staging`.
+        pub fn copy_out(&self, l: &ID3D12GraphicsCommandList, staging: &ID3D12Resource, at: u64, cap: u32) {
+            debug_assert!(cap <= self.cap_max && BLOCK == 256);
+            // SAFETY: inside the out buffer (cap at most its own); the caller's staging holds `out_bytes(cap)` from `at`.
+            unsafe { l.CopyBufferRegion(staging, at, &self.found, 0, out_bytes(cap.min(self.cap_max))) };
+        }
+
+        /// Closes the list's copies: then all later work.
+        pub fn after(&self, l: &ID3D12GraphicsCommandList) -> R<()> {
+            card::barrier(l, &self.found, (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL), (D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn piece(tile: u64, mirror: u64, slot: u32, from: u32, to: u32) -> Piece {
+        Piece { tile, mirror, slot, from, to }
+    }
+
+    #[test]
+    fn slots_are_handed_out_in_order_until_the_reference_is_full() {
+        let mut s = Slots::new(3 * TILE + 100);
+        assert_eq!(s.count(), 3);
+        assert_eq!([s.take(), s.take(), s.take(), s.take()], [Some(0), Some(1), Some(2), None]);
+        assert_eq!(s.used(), 3);
+        assert_eq!(Slots::new(0).take(), None);
+    }
+
+    #[test]
+    fn a_slot_is_ready_for_the_harvests_after_its_whole_send() {
+        let mut slots = Slots::new(2 * TILE);
+        let mut t = TileRef::default();
+        assert_eq!((t.ready(5), t.live()), (None, None), "no slot yet");
+        // Its whole send rides harvest 5's sync list.
+        assert_eq!(t.whole_send(&mut slots, 5), Some(0));
+        assert_eq!(t.live(), Some(0), "our writes go into the slot from this list on");
+        assert!(t.filled_in(5));
+        assert_eq!(t.ready(5), None, "harvest 5's compare runs before its own sync list");
+        assert_eq!(t.ready(4), None);
+        assert_eq!((t.ready(6), t.ready(9)), (Some(0), Some(0)));
+        // The list was put back (or "last sent" dropped): not ready, and our
+        // writes no longer go there, until the next whole send; the slot is kept.
+        t.forget();
+        assert_eq!((t.ready(6), t.live()), (None, None));
+        assert_eq!(t.whole_send(&mut slots, 7), Some(0), "the same slot");
+        assert_eq!((t.ready(7), t.ready(8)), (None, Some(0)));
+        assert_eq!(slots.used(), 1);
+    }
+
+    #[test]
+    fn a_tile_that_finds_the_reference_full_has_no_slot() {
+        let mut slots = Slots::new(TILE);
+        let (mut a, mut b) = (TileRef::default(), TileRef::default());
+        assert_eq!(a.whole_send(&mut slots, 1), Some(0));
+        assert_eq!(b.whole_send(&mut slots, 1), None);
+        assert_eq!((b.live(), b.ready(2), b.filled_in(1)), (None, None, false));
+        // It asks again at its next whole send.
+        assert_eq!(b.whole_send(&mut slots, 3), None);
+    }
+
+    #[test]
+    fn entries_are_blocks_rounded_out_and_one_dispatch_a_window() {
+        let t = 0x7000_0000u64;
+        let pieces = [
+            // Window 1, its last tile: bytes 300..1000 are blocks 1..4.
+            piece(t + TILE, 2 * WINDOW - TILE, 9, 300, 1000),
+            // Window 0, tile 3: the whole tile.
+            piece(t, 3 * TILE, 4, 0, TILE as u32),
+            // Window 51: one byte, the tile's last.
+            piece(t + 2 * TILE, 51 * WINDOW + 5 * TILE, 7, TILE as u32 - 1, TILE as u32),
+        ];
+        let ranges = vec![(t, TILE)];
+        let set = Set::new(&pieces, ranges.clone(), |blocks| {
+            assert_eq!(blocks, 256 + 3 + 1);
+            17
+        });
+        assert_eq!(
+            set.entries,
+            [
+                Entry { base: (3 * TILE / 4) as u32, slot: 4, span: 256 << 16, id: 0 },
+                Entry { base: ((WINDOW - TILE) / 4) as u32, slot: 9, span: 1 | 4 << 16, id: 1 },
+                Entry { base: (5 * TILE / 4) as u32, slot: 7, span: 255 | 256 << 16, id: 2 },
+            ]
+        );
+        assert_eq!(set.tiles, [t, t + TILE, t + 2 * TILE]);
+        assert_eq!(
+            set.dispatches,
+            [Dispatch { window: 0, first: 0, count: 1 }, Dispatch { window: WINDOW, first: 1, count: 1 }, Dispatch { window: 51 * WINDOW, first: 2, count: 1 }]
+        );
+        assert_eq!((set.blocks, set.cap, set.bytes()), (260, 17, 260 * 256));
+        assert_eq!(set.ranges, ranges);
+        assert_eq!(set.entries[1].blocks(), 1..4);
+        assert!(Set::new(&[], Vec::new(), |_| 0).is_empty());
+        // An empty piece makes no entry.
+        assert!(Set::new(&[piece(t, 0, 0, 5, 5)], Vec::new(), |_| 0).is_empty());
+    }
+
+    /// Two entries over one block in one dispatch would race (one reports
+    /// and sets `R`, the other sees no difference): pieces of a tile whose
+    /// blocks overlap or touch are one entry.
+    #[test]
+    fn no_block_is_in_two_entries() {
+        let t = 0x100_0000u64;
+        let pieces = [
+            piece(t, TILE, 2, 700, 800),   // blocks 2..4
+            piece(t, TILE, 2, 10, 20),     // block 0
+            piece(t, TILE, 2, 250, 260),   // blocks 0..2: touches both
+            piece(t, TILE, 2, 5000, 5001), // block 19
+            piece(t + TILE, 2 * TILE, 3, 0, 1),
+        ];
+        let set = Set::new(&pieces, Vec::new(), |b| b as u32);
+        let spans: Vec<(u32, std::ops::Range<u32>)> = set.entries.iter().map(|e| (e.slot, e.blocks())).collect();
+        assert_eq!(spans, [(2, 0..4), (2, 19..20), (3, 0..1)]);
+        assert_eq!(set.blocks, 6);
+        assert_eq!(set.dispatches, [Dispatch { window: 0, first: 0, count: 3 }]);
+        // Random pieces: every block of every piece is in exactly one entry.
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..200 {
+            let pieces: Vec<Piece> = (0..1 + next(12))
+                .map(|_| {
+                    let tile = next(3);
+                    let from = next(TILE - 1) as u32;
+                    let most = if next(2) == 0 { 600 } else { TILE };
+                    let to = (u64::from(from) + 1 + next(most)).min(TILE) as u32;
+                    piece(t + tile * TILE, WINDOW - TILE + tile * TILE, tile as u32, from, to)
+                })
+                .collect();
+            let set = Set::new(&pieces, Vec::new(), |b| b as u32);
+            let mut seen = std::collections::HashSet::new();
+            for e in &set.entries {
+                for b in e.blocks() {
+                    assert!(seen.insert((set.tiles[e.id as usize], b)), "a block in two entries");
+                }
+            }
+            for p in &pieces {
+                for b in p.from / 256..p.to.div_ceil(256) {
+                    assert!(seen.contains(&(p.tile, b)), "a block of a piece in no entry");
+                }
+            }
+            assert_eq!(set.blocks as usize, seen.len());
+            assert!(set.dispatches.iter().map(|d| d.count as usize).sum::<usize>() == set.entries.len());
+            assert!(set.dispatches.windows(2).all(|w| w[0].window < w[1].window && w[0].first + w[0].count == w[1].first));
+        }
+    }
+
+    #[test]
+    fn the_cap_is_twice_the_largest_recent_find_within_its_bounds() {
+        let mut c = Caps::new(CAP_MAX);
+        assert_eq!(c.cap(1_000_000), 256, "nothing seen: the least");
+        assert_eq!(c.cap(100), 100, "never more than the blocks compared");
+        assert_eq!(c.cap(0), 0);
+        c.saw(500);
+        c.saw(90);
+        assert_eq!(c.cap(1_000_000), 1000);
+        assert_eq!(c.cap(700), 700);
+        c.saw(100_000);
+        assert_eq!(c.cap(1_000_000), CAP_MAX, "never more than the out buffer holds");
+        // The largest leaves the window after 64 more harvests.
+        for _ in 0..HISTORY - 1 {
+            c.saw(10);
+        }
+        assert_eq!(c.cap(1_000_000), CAP_MAX);
+        c.saw(10);
+        assert_eq!(c.cap(1_000_000), 256);
+        // A pass with a larger out buffer (the harness's).
+        let mut big = Caps::new(300_000);
+        big.saw(120_000);
+        assert_eq!(big.cap(10_000_000), 240_000);
+    }
+
+    #[test]
+    fn the_out_buffer_is_counter_ids_and_data_on_16_bytes() {
+        assert_eq!((data_at(0), out_bytes(0)), (16, 16));
+        assert_eq!((data_at(1), out_bytes(1)), (32, 32 + 256));
+        assert_eq!((data_at(256), out_bytes(256)), (16 + 2048, 16 + 2048 + 65536));
+        for cap in [1u32, 2, 3, 255, 256, 257, CAP_MAX] {
+            assert!(data_at(cap).is_multiple_of(16) && data_at(cap) >= HEADER + u64::from(cap) * ID_BYTES);
+        }
+        assert_eq!(out_bytes(CAP_MAX), 16 + 131_072 + 4_194_304);
+    }
+
+    #[test]
+    fn dispatches_stay_under_the_group_limit() {
+        assert_eq!([groups(0), groups(1), groups(1024), groups(1025), groups(16_384)], [(0, 0), (1, 1), (1024, 1), (1024, 2), (1024, 16)]);
+        for count in [1u32, 1023, 1024, 1025, 65_535, 65_536, 1 << 22] {
+            let (x, y) = groups(count);
+            assert!(x <= 65_535 && y <= 65_535 && u64::from(x) * u64::from(y) >= u64::from(count));
+            assert!(u64::from(x) * u64::from(y - 1) < u64::from(count), "no whole row past the count");
+        }
+    }
+
+    #[test]
+    fn entries_are_sixteen_little_endian_bytes() {
+        let e = [Entry { base: 0x0403_0201, slot: 5, span: 1 | 4 << 16, id: 7 }];
+        assert_eq!(as_bytes(&e), [1, 2, 3, 4, 5, 0, 0, 0, 1, 0, 4, 0, 7, 0, 0, 0]);
+        assert_eq!(std::mem::size_of::<Entry>() as u64, ENTRY_BYTES);
+    }
+
+    /// A mirror of 4 tiles and an `R` of 4 slots, equal; tile `k` in slot `3 - k`.
+    fn bed() -> (Vec<u8>, Vec<u8>, Vec<Piece>) {
+        let mut mirror = vec![0u8; 4 * TILE as usize];
+        mirror.iter_mut().enumerate().for_each(|(i, b)| *b = (i * 7 + i / 256) as u8);
+        let mut twin = vec![0u8; 4 * TILE as usize];
+        for k in 0..4usize {
+            let t = TILE as usize;
+            twin[(3 - k) * t..(4 - k) * t].copy_from_slice(&mirror[k * t..(k + 1) * t]);
+        }
+        let pieces = (0..4u64).map(|k| piece(0x100_0000 + k * TILE, k * TILE, 3 - k as u32, 0, TILE as u32)).collect();
+        (mirror, twin, pieces)
+    }
+
+    fn found_of(set: &Set, out: &[u8]) -> (Decoded, Vec<(u64, Vec<u8>)>) {
+        let mut got = Vec::new();
+        let d = decode(set, out, |a, b| got.push((a, b.to_vec()))).unwrap();
+        (d, got)
+    }
+
+    /// The model of the shader and the decoder: every changed block is found
+    /// once with the mirror's bytes, no unchanged block is; `R` then equals
+    /// the mirror there and a second compare finds nothing.
+    #[test]
+    fn a_compare_finds_exactly_the_changed_blocks_and_takes_them_into_the_reference() {
+        let (mut mirror, mut twin, pieces) = bed();
+        // The card writes: the first and last block of tile 0, one byte in
+        // the middle of tile 2, two bytes across a block boundary of tile 3.
+        mirror[0] ^= 1;
+        mirror[TILE as usize - 1] ^= 0x80;
+        mirror[2 * TILE as usize + 1000] ^= 2;
+        mirror[3 * TILE as usize + 511] ^= 4;
+        mirror[3 * TILE as usize + 512] ^= 4;
+        let set = Set::new(&pieces, Vec::new(), |b| b as u32);
+        let out = model(&set, &mirror, &mut twin);
+        let (d, mut got) = found_of(&set, &out);
+        assert_eq!(d, Decoded { count: 5, taken: 5, bad: 0 });
+        assert!(!d.overflow());
+        got.sort();
+        let base = 0x100_0000u64;
+        let want = [base, base + TILE - 256, base + 2 * TILE + 768, base + 3 * TILE + 256, base + 3 * TILE + 512];
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), want);
+        for (a, bytes) in &got {
+            let m = (a - base) as usize;
+            assert_eq!(bytes[..], mirror[m..m + 256], "the mirror's bytes of the block at {a:#x}");
+        }
+        for k in 0..4usize {
+            let t = TILE as usize;
+            assert!(twin[(3 - k) * t..(4 - k) * t] == mirror[k * t..(k + 1) * t], "R is the mirror again, tile {k}");
+        }
+        let (d, got) = found_of(&set, &model(&set, &mirror, &mut twin));
+        assert_eq!((d.count, got.len()), (0, 0), "a second compare finds nothing");
+    }
+
+    /// A cap below the changes: exactly cap blocks come back, the rest stay
+    /// different in `R` and the next compares find them; none lost, none
+    /// twice.
+    #[test]
+    fn an_overflow_leaves_the_rest_for_the_next_compare() {
+        let (mut mirror, mut twin, pieces) = bed();
+        let changed: Vec<usize> = (0..40).map(|k| k * 6001 % (4 * TILE as usize)).collect();
+        let mut blocks = std::collections::BTreeSet::new();
+        for &at in &changed {
+            mirror[at] ^= 0x55;
+            blocks.insert(0x100_0000 + (at as u64 / 256) * 256);
+        }
+        assert_eq!(blocks.len(), 40);
+        let mut all = Vec::new();
+        for round in 0..3 {
+            let set = Set::new(&pieces, Vec::new(), |_| 16);
+            let (d, got) = found_of(&set, &model(&set, &mirror, &mut twin));
+            let left = 40 - 16 * round;
+            assert_eq!((d.count, d.taken, d.overflow()), (left, left.min(16), left > 16), "round {round}");
+            assert_eq!(got.len() as u32, left.min(16));
+            all.extend(got.into_iter().map(|g| g.0));
+        }
+        assert_eq!(all.len(), 40, "none twice");
+        assert_eq!(all.into_iter().collect::<std::collections::BTreeSet<_>>(), blocks, "none lost");
+        assert!(twin.len() == mirror.len());
+    }
+
+    /// Only the entries' blocks are looked at: a change outside them (and a
+    /// tile left out for want of a ready slot) is not reported and stays
+    /// different.
+    #[test]
+    fn blocks_outside_the_entries_are_left_alone() {
+        let (mut mirror, mut twin, _) = bed();
+        mirror[100] ^= 1; // block 0 of tile 0
+        mirror[300] ^= 1; // block 1
+        mirror[1100] ^= 1; // block 4
+        mirror[TILE as usize + 5] ^= 1; // tile 1: no piece
+        // Bytes 300..1000 of tile 0: blocks 1..4.
+        let set = Set::new(&[piece(0x100_0000, 0, 3, 300, 1000)], Vec::new(), |b| b as u32);
+        let (d, got) = found_of(&set, &model(&set, &mirror, &mut twin));
+        assert_eq!((d.count, got.len()), (1, 1));
+        assert_eq!(got[0].0, 0x100_0000 + 256);
+        let t = 3 * TILE as usize;
+        assert_ne!(twin[t + 100], mirror[100], "block 0 stays different");
+        assert_ne!(twin[t + 1100], mirror[1100]);
+        assert_eq!(twin[t + 300], mirror[300]);
+    }
+
+    #[test]
+    fn a_record_that_names_no_block_of_the_set_is_skipped_and_counted() {
+        let (mut mirror, mut twin, pieces) = bed();
+        mirror[5] ^= 1;
+        mirror[700] ^= 1;
+        let set = Set::new(&pieces[..1], Vec::new(), |_| 8);
+        let mut out = model(&set, &mirror, &mut twin);
+        // The second record's entry id is damaged.
+        out[(HEADER + ID_BYTES) as usize] = 9;
+        let (d, got) = found_of(&set, &out);
+        assert_eq!(d, Decoded { count: 2, taken: 1, bad: 1 });
+        assert_eq!(got.len(), 1);
+        // A buffer shorter than the cap's is refused.
+        assert!(decode(&set, &out[..out.len() - 1], |_, _| {}).is_err());
+    }
+}

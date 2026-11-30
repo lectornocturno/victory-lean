@@ -22,7 +22,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
-use super::harvest::{Ring, RingMemory, ScatterPiece, Staging, SyncCopy};
+use super::compare;
+use super::harvest::{RefCopy, Ring, RingMemory, ScatterPiece, Staging, SyncCopy};
 use super::scatter;
 use super::TILE;
 
@@ -70,6 +71,8 @@ struct Slot {
     /// A readback list (mirror → staging), not a sync list: its card time
     /// counts `ReadbackCardNs`, not `PageCopyNs`.
     readback: bool,
+    /// A readback list that begins with a compare (`instr::compare_ticks`).
+    compare: bool,
 }
 
 /// The card side. One per core ([`card`]).
@@ -101,6 +104,19 @@ pub struct Card {
     /// The scatter pass when `VICTORY_SCATTER` asked for it and it could be
     /// made ([`init`]); whether its windows are root views (`root`).
     scatter: std::sync::OnceLock<(scatter::Pass, bool)>,
+    /// A scatter pass made only for its window views, when the compare is
+    /// on and the scatter pass is not.
+    views: std::sync::OnceLock<scatter::Pass>,
+    /// The card-side compare when `VICTORY_COMPARE` asked for it and it
+    /// could be made ([`init`]).
+    compare: std::sync::OnceLock<compare::Pass>,
+}
+
+/// The size of the compare's reference: `VICTORY_REF_MB` (64 to 1024;
+/// default 1024).
+fn ref_bytes() -> u64 {
+    let mb = std::env::var("VICTORY_REF_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024).clamp(64, 1024);
+    mb << 20
 }
 
 /// What `VICTORY_SCATTER` asks for: `None` copies only (empty or `0`; unset is the pass, table windows),
@@ -165,6 +181,27 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
             }
         }
     }
+    // The card-side compare (2.8b step 7), behind its switch: the harvest
+    // takes slots and the readback step compares only once the pass is there.
+    if Card::compare_asked() {
+        let made = match c.scatter.get() {
+            Some((_, true)) => Err("VICTORY_SCATTER=root: the compare needs the windows' table views".to_string()),
+            Some((pass, false)) => compare::Pass::new(c, pass, ref_bytes(), compare::CAP_MAX),
+            None => scatter::Pass::new(c).and_then(|p| compare::Pass::new(c, c.views.get_or_init(|| p), ref_bytes(), compare::CAP_MAX)),
+        };
+        match made {
+            Ok(pass) => {
+                let (slots, cap) = (pass.slots(), pass.cap_max());
+                let _ = c.compare.set(pass);
+                super::spine().set_compare(u64::from(slots) * TILE, cap);
+                tracing::warn!(slots, mib = u64::from(slots) * TILE >> 20, cap, "mirror: VICTORY_COMPARE: card results are found by a compare on the card (a reference of the card tiles; only changed blocks are read back)");
+            }
+            Err(e) => {
+                crate::budget::add(crate::budget::Counter::CompareFallbacks, 1);
+                tracing::error!(error = e, "mirror: the card-side compare could not be made: FALLING BACK to the whole-range readback (VICTORY_COMPARE has no effect)");
+            }
+        }
+    }
     super::upload::bind_arena();
     Ok(c)
 }
@@ -191,6 +228,30 @@ fn committed(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, size: u64, state: D3D
             &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
             D3D12_HEAP_FLAG_NONE,
             &buffer_desc(size, D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR),
+            state,
+            None,
+            &mut r,
+        )
+    }
+    .map_err(err)?;
+    r.ok_or_else(|| "no resource".into())
+}
+
+/// A committed buffer of `size` bytes with `flags` (the compare pass's).
+pub(super) fn committed_with(
+    device: &ID3D12Device,
+    kind: D3D12_HEAP_TYPE,
+    size: u64,
+    flags: D3D12_RESOURCE_FLAGS,
+    state: D3D12_RESOURCE_STATES,
+) -> R<ID3D12Resource> {
+    let mut r: Option<ID3D12Resource> = None;
+    // SAFETY: valid descriptions; out pointer.
+    unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &buffer_desc(size, flags, D3D12_TEXTURE_LAYOUT_ROW_MAJOR),
             state,
             None,
             &mut r,
@@ -363,6 +424,8 @@ impl Card {
             ts_frequency,
             landed: AtomicU64::new(0),
             scatter: std::sync::OnceLock::new(),
+            views: std::sync::OnceLock::new(),
+            compare: std::sync::OnceLock::new(),
         })
     }
 
@@ -403,6 +466,28 @@ impl Card {
         !matches!(std::env::var("VICTORY_SCATTER").as_deref(), Ok("" | "0"))
     }
 
+    /// Whether `VICTORY_COMPARE` asks for the card-side compare: `1` (off
+    /// by default until its harness proofs and a house run have passed).
+    pub fn compare_asked() -> bool {
+        std::env::var("VICTORY_COMPARE").is_ok_and(|v| v.trim() == "1")
+    }
+
+    /// How card results come back: `compare` (found on the card, changed
+    /// blocks read back) or `whole ranges`.
+    pub fn readback_mode(&self) -> &'static str {
+        if self.compare.get().is_some() { "compare" } else { "whole ranges" }
+    }
+
+    /// Whether the card-side compare runs.
+    pub(crate) fn compares(&self) -> bool {
+        self.compare.get().is_some()
+    }
+
+    /// The pass whose window views dispatches use.
+    fn window_pass(&self) -> Option<&scatter::Pass> {
+        self.scatter.get().map(|p| &p.0).or(self.views.get())
+    }
+
     /// Card bytes bound so far (no lock).
     pub fn bound_bytes(&self) -> u64 {
         self.bound.load(Ordering::Relaxed)
@@ -435,6 +520,7 @@ impl Card {
                 s.epoch = 0;
                 s.timed = false;
                 s.readback = false;
+                s.compare = false;
             }
         }
     }
@@ -594,7 +680,7 @@ impl Card {
             unsafe { self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.map_err(err)?;
         // SAFETY: open after creation; closed until used.
         unsafe { list.Close() }.map_err(err)?;
-        slots.push(Slot { alloc, list, epoch, timed: false, readback: false });
+        slots.push(Slot { alloc, list, epoch, timed: false, readback: false, compare: false });
         Ok(slots.len() - 1)
     }
 
@@ -608,10 +694,20 @@ impl Card {
     /// list by then: the time between the two is "drain", not ours), after
     /// the barrier behind the copies (the copies' end, the scatter's start),
     /// and after the closing barrier.
-    pub(crate) fn record_sync(&self, epoch: u64, copies: &[SyncCopy], pieces: &[ScatterPiece]) -> R<Option<ID3D12GraphicsCommandList>> {
-        if copies.is_empty() && pieces.is_empty() {
+    ///
+    /// `refs`: the copies into the compare's reference and its slot tables
+    /// (ring → `R` / tables), recorded with the mirror's copies and so ahead
+    /// of the dispatches, whose records find their tile's slot in the tables.
+    pub(crate) fn record_sync(&self, epoch: u64, copies: &[SyncCopy], pieces: &[ScatterPiece], refs: &[RefCopy]) -> R<Option<ID3D12GraphicsCommandList>> {
+        if copies.is_empty() && pieces.is_empty() && refs.is_empty() {
             return Ok(None);
         }
+        let reference = match (refs.is_empty(), self.compare.get()) {
+            (true, _) => None,
+            (false, Some(c)) => Some(c),
+            // (The harvest makes them only once the compare is set.)
+            (false, None) => return Err("reference copies with no compare pass".into()),
+        };
         let pass = match (pieces.is_empty(), self.scatter.get()) {
             (true, _) => None,
             (false, Some(p)) => Some(p),
@@ -631,6 +727,17 @@ impl Card {
             }
             // SAFETY: ranges inside both buffers (checked above).
             unsafe { list.CopyBufferRegion(&self.mirror, c.mirror, &self.ring_res, c.ring, c.len) };
+        }
+        if let Some(cmp) = reference {
+            for c in refs {
+                // (Guard: a copy that would pass the reference, its tables or the ring.)
+                if !cmp.inside(c.table, c.at, c.len) || !super::inside(c.ring, c.len, RING_BYTES) {
+                    self.refused("reference copy", c.at, c.len);
+                    continue;
+                }
+                // SAFETY: ranges inside both buffers (checked above).
+                unsafe { list.CopyBufferRegion(if c.table { cmp.tables() } else { cmp.reference() }, c.at, &self.ring_res, c.ring, c.len) };
+            }
         }
         match pass {
             None => {
@@ -700,8 +807,37 @@ impl Card {
         use super::narrow::Copied;
         let mut plan = Vec::new();
         let mut got = vec![Copied::Lost; entries.len()];
+        // The compare of this harvest, if an entry is its set: the set, its
+        // out buffer's place in staging, its entries' place in the ring.
+        let mut compared: Option<(std::sync::Arc<compare::Set>, u64, u64)> = None;
         for (k, &index) in entries.iter().enumerate() {
             let Some(e) = super::readback::entry(index) else { continue };
+            if let Some(set) = super::readback::set_of(index) {
+                // No room now (ring, staging), or no pass: carried.
+                got[k] = Copied::NoRoom;
+                if self.compare.get().is_none() || self.window_pass().is_none() || compared.is_some() || set.is_empty() {
+                    continue;
+                }
+                let wire = compare::as_bytes(&set.entries);
+                // (Ring bytes taken before this harvest's own diff: they are
+                // closed with it and come back when it lands.)
+                let Some(ring_at) = self.ring.lock().unwrap_or_else(|e| e.into_inner()).alloc(wire.len() as u64) else { continue };
+                let Some(at) =
+                    super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(e.len))
+                else {
+                    continue;
+                };
+                // (Guard: staging past the staging buffer, entries past the ring.)
+                if !super::inside(at, e.len, self.rb_bytes) || !super::inside(ring_at, wire.len() as u64, RING_BYTES) || e.len != compare::out_bytes(set.cap) {
+                    self.refused("compare staging", at, e.len);
+                    continue;
+                }
+                // SAFETY: inside the mapped ring; the piece was handed out to this call alone.
+                unsafe { std::ptr::copy_nonoverlapping(wire.as_ptr(), (self.ring_ptr + ring_at as usize) as *mut u8, wire.len()) };
+                compared = Some((set, at, ring_at));
+                got[k] = Copied::Yes;
+                continue;
+            }
             let Some((m, _)) = super::spine().dir.locate(e.address, e.len) else { continue };
             // (Guard: a mirror range past the mirror cannot be read: lost.)
             if !super::inside(m, e.len, self.capacity) {
@@ -723,22 +859,45 @@ impl Card {
             plan.push((at, m, e.len));
             got[k] = Copied::Yes;
         }
-        if plan.is_empty() {
+        if plan.is_empty() && compared.is_none() {
             return Ok((None, got));
         }
         let mut rec = self.open(epoch)?;
         let (i, list) = (rec.i, rec.list.clone());
-        before_copy(&list, &self.mirror)?;
-        // SAFETY: an open list; the heap holds the slot's stamps.
-        unsafe { list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 1) };
-        for (at, m, len) in plan {
-            // SAFETY: ranges inside both buffers.
-            unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, m, len) };
+        let stamp = |n: usize| {
+            // SAFETY: an open list; the heap holds the slot's stamps.
+            unsafe { list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i + n) as u32) };
+        };
+        match (&compared, self.compare.get(), self.window_pass()) {
+            (Some((set, at, ring_at)), Some(cmp), Some(views)) => {
+                // All earlier work, the counter zeroed, [stamp] the compares
+                // (one dispatch a window), a barrier, [stamp] the out buffer
+                // and the whole ranges to staging, the closing barrier.
+                cmp.before(&list)?;
+                stamp(1);
+                cmp.record(&list, views, self.ring_address(*ring_at), set)?;
+                cmp.after_compares(&list)?;
+                stamp(2);
+                cmp.copy_out(&list, &self.rb_res, *at, set.cap);
+                for (at, m, len) in plan {
+                    // SAFETY: ranges inside both buffers.
+                    unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, m, len) };
+                }
+                cmp.after(&list)?;
+            }
+            _ => {
+                before_copy(&list, &self.mirror)?;
+                stamp(1);
+                for (at, m, len) in plan {
+                    // SAFETY: ranges inside both buffers.
+                    unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, m, len) };
+                }
+                after_copy(&list, &self.mirror)?;
+                stamp(2);
+            }
         }
-        after_copy(&list, &self.mirror)?;
         // SAFETY: recorded above.
         unsafe {
-            list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 2);
             self.stamp_end(&list, i);
             list.Close()
         }
@@ -748,6 +907,7 @@ impl Card {
             let mut s = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             s[i].timed = true;
             s[i].readback = true;
+            s[i].compare = compared.is_some();
         }
         rec.done = true;
         Ok((Some(list), got))
@@ -789,17 +949,29 @@ impl Card {
         // or its recording fails (`Recording`). With no list landed, every
         // sum is 0.
         let mut ticks = [0u64; 5];
+        // (the compares) in ticks.
+        let mut compare_ticks = 0u64;
         for (i, s) in self.slots.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().enumerate() {
             if s.timed && s.epoch != 0 && s.epoch <= epoch {
                 let at = self.ts_ptr + 8 * STAMPS * i;
                 // SAFETY: mapped readback memory of 32 bytes a slot, written by the card before the fence.
                 let stamps =
                     unsafe { [*(at as *const u64), *((at + 8) as *const u64), *((at + 16) as *const u64), *((at + 24) as *const u64)] };
-                for (sum, t) in ticks.iter_mut().zip(super::instr::list_ticks(stamps, s.readback)) {
-                    *sum += t;
+                if s.compare {
+                    // A readback list with a compare: the compare, its
+                    // copies to staging (readback copies), the drain.
+                    let [compare, copies, drain] = super::instr::compare_ticks(stamps);
+                    compare_ticks += compare;
+                    ticks[2] += copies;
+                    ticks[3] += drain;
+                } else {
+                    for (sum, t) in ticks.iter_mut().zip(super::instr::list_ticks(stamps, s.readback)) {
+                        *sum += t;
+                    }
                 }
                 s.timed = false;
                 s.readback = false;
+                s.compare = false;
             }
         }
         let ns = ticks.map(|t| t.saturating_mul(1_000_000_000) / self.ts_frequency);
@@ -809,7 +981,9 @@ impl Card {
         add(Counter::ReadbackDrainNs, ns[3]);
         add(Counter::ScatterNs, ns[4]);
         // `card_ms`: all of our own passes, and nothing else.
-        add(Counter::CardNs, super::instr::own_card(&ns));
+        let compare_ns = compare_ticks.saturating_mul(1_000_000_000) / self.ts_frequency;
+        add(Counter::CompareNs, compare_ns);
+        add(Counter::CardNs, super::instr::own_card(&ns) + compare_ns);
     }
 
     /// A title buffer copy of `len` bytes, `src` → `dst` (title addresses),
@@ -979,6 +1153,7 @@ impl Drop for Recording<'_> {
         s[self.i].epoch = 0;
         s[self.i].timed = false;
         s[self.i].readback = false;
+        s[self.i].compare = false;
     }
 }
 
