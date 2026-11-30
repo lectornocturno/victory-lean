@@ -33,6 +33,11 @@
 //! fetch brought its results already, and storing it could undo newer card
 //! results. Such landings skip the tile.
 //!
+//! shortcut: a title store in the microseconds between a fetch opening a
+//! tile and its own store is overwritten, and a kernel read of a sealed
+//! buffer (a syscall such as `WriteFile` from it, not wrapped) fails instead
+//! of faulting (ledger: labels).
+//!
 //! Aliases: a view page shown at two or more **mirror tiles** stays shared
 //! (card results must travel through title memory to the other mirror
 //! tiles). One shown at other addresses that are no mirror tile is sealed

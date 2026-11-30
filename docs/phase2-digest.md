@@ -1379,3 +1379,54 @@ f1 was meant to test it and crashed early. (3) Run marks on with the barrier onl
 that hangs anyway, to read the named dispatch.
 
 **Not merged:** the barrier candidates (h1, f1: backed out on the branch), the run-only trees.
+## 25. Session 2.8d: shrink readback (2026-11-30). Card tile labels; readback near the old core's, compare not yet in 3 ms
+
+Runs under `/mnt/M.2/gta6/victory-linux/runs/` (names `s28d-*`), proofs in `/mnt/M.2/gta6/victory-lean/p2/selftest/s28d-*`,
+design and handover in `/mnt/M.2/gta6/victory-lean/s28d/` (`DESIGN.md`, `HANDOVER.md`). House, headless, M unless said.
+
+**Step 0: 2.8b's compare fixes merged** (branch `s28b-review-fixes`, A-G). A fresh review found nothing to revert; one
+part of A was pulled back: the cap's history term reached the new 131,072-block ceiling, so one burst made every harvest
+copy a ~21 MB out buffer (~580 MB a frame). The history term stops at 16,384 now; only an overflow's count goes above.
+The house proof also fails now when any byte of a handed-over range is read back whole for want of a slot.
+
+**Step 1: `VICTORY_HANG_CHAIN_OFF=1`** (off by default) leaves out the twelve programs of 2.8c's hanging compute chain
+(ledger row, "until the hang session names the dispatch"); counted as `hang-chain dispatches`. On in every
+translation-on run here: none hung (eight 300 s runs).
+
+**Step 2: labels** (`VICTORY_SEAL=1`, off by default; `memory/harvest/seal.rs`). Each card tile is New, Sealed
+(card-only), Shared or Listed (fixed readback entries). At a harvest's readback step a new card tile is sealed when the
+title has left it alone (no unharvested store, nothing still to land, not dirtied within 300 harvests, not tracked) and
+no other mirror tile shows its page: its title memory becomes no-access at every address that shows it, and it is
+neither read back nor compared; landings skip it; harvests leave it. The title's first touch faults and fetches it (a
+copy behind everything sent on the host queue, a wait, then title memory and "last sent" take the mirror's bytes except
+what a later harvest sent; the compare's reference takes them too). Shared from then on. Hooks fetch before an
+unmapping, a second view, a kernel write, a track, and our own reads; a DMA into a sealed tile is fetched keeping its
+bytes. Exactness argument and limits: `DESIGN.md` and the module notes. Four fresh reviews; every must-fix and
+should-fix answered in code (send lock between a fetch and the line's sends; the reference across a fetch; aliases;
+DMA; unmap reopen).
+
+| House, per frame (medians, t >= 120 s) | labels off (`m0-on1`) | labels, single-address pages (`m1-seal1`) | labels incl. pages also shown at non-mirror addresses (`m2-seal1`) |
+|---|---|---|---|
+| Frames a second | 12 | 12 | 18 |
+| Readback to PC memory | 88 MB / 3.7 ms | 35 MB / 1.5 ms | 28 MB / 1.25 ms |
+| Compared | 543 MB / 8.0 ms | 464 MB / 7.45 ms | 278 MB / 4.3 ms |
+| Page copies | 55 MB / 1.15 ms | 54 MB / 1.2 ms | 65 MB / 1.4 ms |
+| Our card time (`card_ms`) | 12.9 ms | 10.3 ms | 7.0 ms |
+| Harvest worker | 37 ms | 37 ms | 35 ms |
+| First-touch fetches (run) | - | 98 (224 ms waited) | 140 (638 ms waited) |
+| Sealed tiles at the end | - | 2.5k | 4.2k |
+
+All: Xid 0, stuck_waits 0, invariants 0 but `find_passes` (the approved compare), sealed_ours / sealed_lost /
+fetch_failed 0. (2.8b's compare runs read 51 MB / 850 MB; those ran the hang chain.)
+
+**What is left (I).** Nearly every refused seal is a page shown at two or more **mirror tiles**: card results there
+must travel through title memory to the other tiles, so no exact label skips them, and they are most of the ~280 MB
+still compared (~4.3 ms at ~65 GB/s). Options for the PM: (a) back such aliases by the same card memory (tile mappings
+of one heap tile at both mirror addresses: changes "bound once, never rebound", since a remap must remap the mirror
+tile); (b) dirty bits from the translated stores (exact, cost follows real writes; changes the translation of every
+storing shader: the shader crate); (c) accept ~4.3 ms of compare.
+
+**Exit.** 300 s twice with the line healthy: met (see the final runs in the handover). Readback ~28 MB a frame against
+the old core's ~12.5 MB: near, not at. Compare + page copies + scatter ~5.8 ms against ~3 ms: not met. Harvest worker
+~35 ms a frame at ~55 ms frames: under a frame, not "well under". First-touch fetches counted: met. Translation stays off
+by default (the exit is not met in full).
