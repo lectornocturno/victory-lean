@@ -352,6 +352,19 @@ pub fn emit(
         for exact in [true, false] {
             if !exact {
                 // Before anything approximate, the exact forms that cost group barriers.
+                // A group of several console waves with no LDS or barrier of its own: first the
+                // per-lane branches around the places where the two host waves exchange taken
+                // as the console takes them ([`widen`], [`several_waves_alone`]). A console
+                // wave then walks a skipped body only when one of its lanes has something to do
+                // there, as on the console: on capture C (2026-11-29) the two costliest split
+                // programs took 0.35 and 0.16 ms this way, 0.50 and 0.23 ms in the selective
+                // form below.
+                if wide_on && several_waves_alone(native, p) {
+                    let again = widen(c, native, p);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
+                }
                 // Skips left out that the code after them cannot see ([`ir::without_skips`],
                 // `deep`), so that the places where the two host waves exchange are in code
                 // every lane runs. First only the skips around those places, found as the
@@ -504,9 +517,12 @@ fn wide_skipped(digest: &[u8; 16]) -> bool {
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
 /// (`lower::take_needs`), the branches whose regions hold them are widened, and so on until
-/// it translates or a branch cannot be widened. Only where a thread group is one console
-/// wave: with several, the waves of a group would decide differently and a barrier inside
-/// such a branch would wait for threads that never come.
+/// it translates or a branch cannot be widened. Where a thread group is one console wave,
+/// or ([`several_waves_alone`]) several whose program has no LDS access or barrier of its
+/// own.
+/// Otherwise the waves of a group decide differently, and a barrier inside such a branch
+/// would meet another wave's barrier at another place in the program, one that orders that
+/// wave's LDS accesses against the others'.
 fn widen(
     c: &Container,
     native: &NativeProgram,
@@ -520,6 +536,7 @@ fn widen(
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+        _ if several_waves_alone(native, p) => {}
         _ => return Err(NOT),
     }
     let mut wide = std::collections::HashSet::new();
@@ -548,6 +565,27 @@ fn widen(
         }
         wide.extend(more);
     }
+}
+
+/// A compute program whose thread group holds several console waves and that has no LDS
+/// access ([`split::lds_access`]) or barrier of its own: run as two host waves per console
+/// wave, its group barriers are then only the ones the two halves of a console wave exchange
+/// values at, in LDS slots of that console wave's own. Such a barrier needs no more than that both
+/// halves pass it, which they do together when they take every branch together ([`widen`]);
+/// which barrier the other console waves of the group pass meanwhile does not matter. The
+/// host (NVIDIA, the one host of 32-lane waves) matches a group's barriers by count and
+/// lets the waves that have ended pass: the console waves of the title's large lighting
+/// programs already took different numbers of barriers before this (a first-lane store
+/// behind a branch each console wave takes alone), with an unchanged picture.
+fn several_waves_alone(native: &NativeProgram, p: &ir::Program) -> bool {
+    matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64)
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && !p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| split::lds_access(i).is_some() || i.name() == "s_barrier")
 }
 
 /// The translated program, and the wave size it requires of the host.

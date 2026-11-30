@@ -486,3 +486,29 @@ Files: `/mnt/M.2/gta6/victory-lean/t1/m2/` (knob patch, variants), replays `t1/o
 - Builds through the runner needed `TMPDIR` set (`env -u TMP -u TEMP TMPDIR=/mnt/M.2/gta6/victory-lean/s23/tmp`):
   with all three empty in its shell, `blake3`'s assembly step failed (cc1as could not read its intermediate).
 - gamelab's digest does not parse the budget line yet (ledger, "outside the new core"). Read it from run.out.
+
+## 14. T1 third session: widen first in groups of several console waves (2026-11-29)
+Files: `/mnt/M.2/gta6/victory-lean/t1/m3/` (knob patch, sets, `regions.py`), replays `t1/out/m3-*`.
+- **Result: the six heavy split shaders 1.68 → 1.46 ms on capture C (M),** both detailed runs alike; the two
+  costliest 0.50 → 0.35 and 0.23 → 0.16. Frame (plain runs, median of 10 loops): base 41.75, 41.74, 42.23; new 41.36,
+  41.44, 41.56 (−0.3 ms, noise ±0.25). Picture held: 5 base against 5 new runs, 1 region of 57,600 differs repeatably
+  (`m3/regions.py`: every new-vs-base region difference above every within-group one; splits of the base runs alone
+  give 109-176). PSNR new-vs-base 39.2-40.5 dB, base-vs-base 39.4.
+- **What went in (R):** in `emit`, before the selective form, `widen` for a compute program whose group holds several
+  console waves and that has no LDS access or barrier of its own (`several_waves_alone`). The per-lane branches around
+  the places the halves exchange are taken as the console takes them, one decision per console wave, so a console
+  wave walks a skipped body only when one of its lanes has work there. `widen` was refused for such groups ("a barrier
+  would wait for threads that never come"). With no LDS of its own every barrier belongs to one console wave's
+  exchange, in its own slots, and the host matches barriers by count and lets ended waves pass. ab54 already relied on
+  that before this change: a first-lane store at its end sits behind a branch each console wave takes alone, with
+  exchanges inside. 18 programs change on C and 18 on A. No program newly fails (A: 1471 of 1471).
+- **Traced first (M):** the selective form's needs in ab54 are 5 blocks, all "a lane mask exchanged" (two
+  `vccz` on a uniform compare masked by EXEC, two `s_bcnt1`/`scc0` "some lane" tests, one at entry). They sit inside
+  nested skips, so the outer skips go too: one covers ~5,700 of the program's instructions.
+- **Ruled out (M):** widen first for every program reaching that point (36 on C, the 64-thread groups too): the
+  picture moved (36.8 dB against base in both runs), and one of the two runs did different work in the whole frame
+  (55.7 ms; ab54/191e got empty dispatches). Outside ab54/191e it bought 0.06 ms (7188). Not followed up. Doubling
+  every exchange barrier in the widened two: +0.03 ms, so barriers are not what is left.
+- **What is left (M):** the approximate per-wave form runs the two at 0.19 / 0.10 ms, now ~0.22 ms below. That is the
+  console's own granularity (a wave of 64 walks a body when any lane needs it) against 32. Only an approximate form
+  removes it, so the T1 lane stops here. The lane total is 2.57 → 1.46 ms in the six shaders, ~1.2 ms of frame.
