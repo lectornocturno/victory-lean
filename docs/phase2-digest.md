@@ -948,3 +948,59 @@ textures 3,622 MB, VRAM max 5,416 MB, victory-harvest 48 s: the same as main (`s
 - Keep the run-only "app default core-new" commit in its own worktree (`/mnt/M.2/gta6/victory-lean/s26/run-tree`), and
   run a control on main beside every new-core run: the first two runs here stalled on a main bug (fixed by 2.5,
   `1464694`), not on 2.6.
+
+## 20. Session 2.7: pipelines (2026-11-30)
+
+### Exit evidence (M)
+- **The pipelines of `house8` create on the new core.** `scripts/p1/tplay.sh` with the new core (build `lean-s27-new3`,
+  05ae6ff + the run-only "app default core-new" commit, own state folder `TPLAY_STATE=/mnt/M.2/gta6/victory-lean/s27/state3`
+  seeded with the old core's translations and early list, no library), run `s27-h8-c1`: rc 0, no loss. **84,242 title
+  pipelines created; 3,599 host pipelines made** (3,588 started at creation from the early list, the rest at first bind;
+  2,222 first binds in the frame), **0 refused by the host**, 2 refused because their shader does not translate (a
+  translator limit: "no wave32 lowering for this wave64 program"), 1,005 left out (the ray-tracing resolve and ray
+  activation shaders, as on the old core). Drained in 104 s at the play's end, library 602 KB.
+- **The library saves and reloads.** Second play on the same folder (`s27-h8-c2`): **3,599 loaded, 0 compiled.**
+  Harness proof `scripts/p2/selftest.sh <run> --only pipelines` with `PROOF_PIPELINE_CACHE`: `s27-pipe1/2` and
+  `s27-pipe5/6` PASS, 0 driver lines; the first run of a folder compiles and saves, the second loads (0 compiled).
+- **The test-only constructor works on the real stack.** `pipeline::from_native` made the constants probe's console
+  program into a host pipeline under the new core's root layout; run with the probe's data (CBV at +16 in a table,
+  root CBV at +16) it stored the right rows; a second pipeline shared the root signature object.
+- House boot on the new core, headless 150 s (`20261130-005555-s27-new3-house1`): ran to the end, ~30 fps, Xid 0,
+  `missing_calls` 0, `stuck_waits` 0, every invariant 0; 0 host refusals, 3,013 first binds, 1,913 made / 2,057 loaded.
+- Native tests: `cargo test -p victory-gpu2` 120 pass.
+
+### What was built (R)
+- Forked `pipeline.rs`, `pipeline/{host,make,library,known}.rs`, `shader_cache.rs` (~90 % kept); `draw::TablePlan`
+  moved to `pipeline/tables.rs` (without `needs_snapshot`: no per-draw tables).
+- Root signatures from `root_layout` for the constants path decided at device creation: user data as root constants,
+  root CBVs on the off-spec path, the title's root SRVs/UAVs as **root descriptors** (the old core's one-view tables are
+  gone: no host object per draw; ledger row for the PM), static samplers, heaps indexed directly. One host root
+  signature per distinct blob.
+- Host pipelines are queued **at first bind from the recorder** (`list/record.rs` `set_pipeline`, reset, list
+  creation: one queue push, no wait) or at creation from the early list, and made on workers. List translation (2.8)
+  asks `pipeline::info` (waits within the frame's budget: translation workers only, never the submit thread). For 2.8:
+  take `pipeline::hold(this)` at record time, not the address afterwards (the title may release a pipeline once its
+  list is recorded).
+- Before any translation (`settle_translator`): the host is made (constants decided), the translator is told the
+  host's waves, and 2.6's view-heap null slot is set.
+- `from_native` (harness), `constants::run_probe_as`, proof `pipelines`; tplay saves the new core's library at the
+  play's end after draining the workers (the watchdog stands down for it); `TPLAY_STATE` in `tplay.sh`.
+- Unknown pipeline slots 0x1c8/0x218 log the description's 16 words (when readable).
+
+### Found and fixed (M)
+- **The new core never told the translator the host's wave width** (the old core did at host creation). Wave64 compute
+  programs were translated asking for waves of 64; NVIDIA runs 32 only, so the host refused 197 pipelines
+  (`d3d12_device_validate_shader_meta: Required WaveSize range [64, 64]`, seen with `VKD3D_DEBUG=warn`). Now told at
+  host device creation, before the constants probe translates.
+- A shader translated before the constants decision kept the wrong translation for the run (fresh review): translation
+  now settles the translator first.
+- tplay "stalls" on the new core were the end-of-play drain under the player's 120 s no-call watchdog.
+- Four compute pipelines of the house never finish compiling on this driver (old core: "given up on" for the same four,
+  run `s29-cen1`); each holds a worker for the rest of the run. The drain now gives up on them past the give-up time
+  instead of waiting 40 s for progress.
+
+### Learned
+- A host refusal that returns at once (no compile) is vkd3d-proton's validation: run with `VKD3D_DEBUG=warn` and read
+  its `err:` line before guessing at root signatures.
+- Translations are kept in memory for the run and on disk by `host_settings`; anything that changes what the
+  translator is told (waves, constants, view limit) must happen before the first translation, not just before the key.

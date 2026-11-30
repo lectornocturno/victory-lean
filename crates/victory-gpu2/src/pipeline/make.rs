@@ -387,7 +387,17 @@ pub(crate) fn drain_for_player() {
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut last = (u64::MAX, Instant::now());
     while WAITING.load(Ordering::Relaxed) > 0 {
+        // A pipeline a worker has had past the give-up time is given up on,
+        // as a draw would: its compile may never end (four of the house's
+        // compute pipelines never do on this driver, on the old core too).
+        let stuck: Vec<Arc<Pending>> = IN_HAND.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(p, _)| p.clone()).collect();
+        for p in &stuck {
+            give_up(p);
+        }
         let waiting = WAITING.load(Ordering::Relaxed);
+        if waiting == 0 {
+            break;
+        }
         if waiting != last.0 {
             last = (waiting, Instant::now());
         } else if last.1.elapsed() > Duration::from_millis(GIVE_UP_AFTER * 2) {

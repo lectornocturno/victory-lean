@@ -85,6 +85,7 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 | `N/primitive.rs` | The fourth vertex of rectangle lists is computed from vertex inputs | 2.8 |
 | `N/console.rs` | Series S memory amount is from the first release | 2.10 |
 | `N/resource/sizes.rs` `resource_attributes` (forked in 2.3) | The page size and memory type of committed resources' memory are guessed, not the console runtime's (2.5 has nothing to read the runtime's choice from) | 2.12 |
+| `N/pipeline/make.rs` workers (forked in 2.7) | A worker whose driver compile never ends is lost for the run, its pipeline given up on after 20 s (house: 4 compute pipelines, on the old core too; 4 of 10 workers) | 2.12 |
 | `N/pipeline.rs` (forked in 2.7) | Only vertex/mesh + pixel pipelines from streams and compute pipelines get host pipelines (tessellation, geometry stages and the plain graphics description keep their containers); `CreateComputePipelineStateX`'s console extensions are ignored | 2.12 |
 | `N/descriptor/heap.rs` `create_heap` (forked) | A heap placed in the title's memory is recognised by its size matching the count | 2.12 (or keep, with the PM's word, if no title breaks it) |
 | `N/descriptor/host.rs` `HostHeap::new` (forked) | Title view slots past the host's cap read the null slot: the title's view heap has 1,245,184 slots, the host's (NVIDIA) 1,000,000, the last one the null slot | 2.12, or the PM (see digest section on 2.6) |
