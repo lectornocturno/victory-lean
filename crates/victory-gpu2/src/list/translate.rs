@@ -135,9 +135,19 @@ pub(crate) trait Sink {
     /// The current piece ends: its closed host list (None if nothing was
     /// recorded into it) and the readback landings that go first in its
     /// landing.
-    fn end_piece(&mut self) -> (Option<Arc<crate::line::HostList>>, Vec<Landing>);
+    fn end_piece(&mut self) -> PieceEnd;
     /// The recording ends: what the translation keeps.
     fn finish(self: Box<Self>, t: &mut Translated);
+}
+
+/// The end of a piece: its closed host list (None if nothing was recorded),
+/// the readback landings that go first in its landing, and the ranges it
+/// writes (merged; read back by the harvest after it is sent).
+#[derive(Default)]
+pub(crate) struct PieceEnd {
+    pub host: Option<Arc<crate::line::HostList>>,
+    pub landing: Vec<Landing>,
+    pub written: Arc<Vec<(u64, u64)>>,
 }
 
 /// No host lists (native builds and tests).
@@ -145,8 +155,8 @@ pub(crate) struct NoHost;
 
 impl Sink for NoHost {
     fn call(&mut self, _: u64, _: &[u64]) {}
-    fn end_piece(&mut self) -> (Option<Arc<crate::line::HostList>>, Vec<Landing>) {
-        (None, Vec::new())
+    fn end_piece(&mut self) -> PieceEnd {
+        PieceEnd::default()
     }
     fn finish(self: Box<Self>, _: &mut Translated) {}
 }
@@ -167,8 +177,9 @@ pub(crate) fn cut(recorded: &Recorded, mut sink: Box<dyn Sink>) -> Translated {
     let mut pieces = vec![Piece::default()];
     // A piece's end: its host list, its readbacks first in its landing.
     let end = |sink: &mut Box<dyn Sink>, p: &mut Piece| {
-        let (host, readbacks) = sink.end_piece();
+        let PieceEnd { host, landing: readbacks, written } = sink.end_piece();
         p.host = host;
+        p.written = written;
         if !readbacks.is_empty() {
             p.landing.splice(0..0, readbacks);
         }
@@ -288,9 +299,13 @@ mod tests {
         fn call(&mut self, op: u64, _: &[u64]) {
             self.calls.push(op);
         }
-        fn end_piece(&mut self) -> (Option<Arc<crate::line::HostList>>, Vec<Landing>) {
+        fn end_piece(&mut self) -> PieceEnd {
             self.pieces += 1;
-            (None, vec![Landing::Readback(crate::memory::ReadbackIndex(300 + self.pieces), crate::memory::HarvestEpoch(0))])
+            PieceEnd {
+                host: None,
+                landing: vec![Landing::Readback(crate::memory::ReadbackIndex(300 + self.pieces), crate::memory::HarvestEpoch(0))],
+                written: Arc::new(vec![(0x1000 * u64::from(self.pieces), 4)]),
+            }
         }
         fn finish(self: Box<Self>, t: &mut Translated) {
             assert_eq!(self.calls, vec![op::RESET, op::DRAW, op::DISPATCH], "work calls and the reset reach the sink");
@@ -316,6 +331,7 @@ mod tests {
             ]
         );
         assert_eq!(t.pieces[1].landing, vec![Landing::Readback(crate::memory::ReadbackIndex(302), crate::memory::HarvestEpoch(0))]);
+        assert_eq!(*t.pieces[1].written, vec![(0x2000, 4)], "each piece keeps its own written ranges");
     }
 
     #[test]

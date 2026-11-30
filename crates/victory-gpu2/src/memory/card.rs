@@ -451,6 +451,48 @@ impl Card {
         Ok(Some(list))
     }
 
+    /// Records the readback copies (mirror → staging) of written entries
+    /// `entries` as one host list for harvest `epoch` (2.8's narrow readback:
+    /// the first card work of the harvest). Which entries got a copy (an entry
+    /// whose range is not mirrored, or with no staging left, gets none).
+    pub(crate) fn record_readbacks(&self, epoch: u64, entries: &[super::ReadbackIndex]) -> R<(Option<ID3D12GraphicsCommandList>, Vec<bool>)> {
+        let mut plan = Vec::new();
+        let mut ok = vec![false; entries.len()];
+        for (k, &index) in entries.iter().enumerate() {
+            let Some(e) = super::readback::entry(index) else { continue };
+            let Some((m, _)) = super::spine().dir.locate(e.address, e.len) else { continue };
+            let Some(at) =
+                super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(e.len))
+            else {
+                continue;
+            };
+            plan.push((at, m, e.len));
+            ok[k] = true;
+        }
+        if plan.is_empty() {
+            return Ok((None, ok));
+        }
+        let i = self.slot(epoch)?;
+        let (alloc, list) = {
+            let s = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            (s[i].alloc.clone(), s[i].list.clone())
+        };
+        // SAFETY: the slot's last use has landed (or it is new).
+        unsafe {
+            alloc.Reset().map_err(err)?;
+            list.Reset(&alloc, None).map_err(err)?;
+        }
+        before_copy(&list, &self.mirror)?;
+        for (at, m, len) in plan {
+            // SAFETY: ranges inside both buffers.
+            unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, m, len) };
+        }
+        after_copy(&list, &self.mirror)?;
+        // SAFETY: recorded above.
+        unsafe { list.Close() }.map_err(err)?;
+        Ok((Some(list), ok))
+    }
+
     /// Batches up to harvest `epoch` have landed (the line, after their host
     /// fence): ring space and sync lists come back, and their card time is
     /// counted (`PageCopyNs`).

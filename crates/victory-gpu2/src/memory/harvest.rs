@@ -227,6 +227,10 @@ pub(crate) struct Spine {
     /// Mirror tiles tracked ([`Spine::track`]) → how many ask (each carries
     /// the directory's tracked bit while any does).
     tracked: Mutex<HashMap<u64, u32>>,
+    /// Card tiles some live translation writes, or whose written range's
+    /// readback has not landed ([`super::narrow`]): their sync copies stay
+    /// exact byte runs; others may be joined ([`join`]).
+    in_flight: Mutex<super::narrow::InFlight>,
     /// Held to read by a harvest's reads of title memory, to write by a free
     /// (`title_memory_freeing`): nothing is freed under a read.
     pub freeing: RwLock<()>,
@@ -240,6 +244,7 @@ impl Spine {
             forced: Mutex::new(BTreeSet::new()),
             card: Mutex::new(HashMap::new()),
             tracked: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(super::narrow::InFlight::default()),
             landed_after: std::sync::atomic::AtomicU64::new(0),
             freeing: RwLock::new(()),
         }
@@ -325,6 +330,17 @@ impl Spine {
         let mut c = self.card.lock().unwrap_or_else(|e| e.into_inner());
         for tile in at / TILE..at.saturating_add(len).div_ceil(TILE) {
             c.entry(tile * TILE).or_default();
+        }
+    }
+
+    /// A write over `[at, at + len)` is in flight (`true`: from a live
+    /// translation or a readback taken; `false`: it went or landed).
+    pub fn in_flight(&self, at: u64, len: u64, add: bool) {
+        let mut f = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if add {
+            f.add(at, len);
+        } else {
+            f.sub(at, len);
         }
     }
 
@@ -588,6 +604,7 @@ impl Spine {
         let mut plan = Plan { epoch, whole_unwatched, whole_views, whole_forced, all_parts, ..Plan::default() };
         let landed_after = self.landed_after.load(std::sync::atomic::Ordering::Acquire);
         let mut card = self.card.lock().unwrap_or_else(|e| e.into_inner());
+        let in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         for (&t, ct) in card.iter() {
             if ct.sent.is_none() {
                 tiles.entry(t).or_insert(0);
@@ -619,7 +636,11 @@ impl Spine {
                         let (from, to) = ((p0 * PAGE) as usize, (p1 * PAGE) as usize);
                         os.read(tile as usize + from, &mut scratch[from..to], checked.contains(&tile));
                     }
-                    for (a, b) in changed(&scratch, sent, mask) {
+                    let mut runs = changed(&scratch, sent, mask);
+                    if !in_flight.has(tile) {
+                        runs = join(&runs, mask);
+                    }
+                    for (a, b) in runs {
                         let len = (b - a) as u64;
                         let Some(at) = alloc(len, &mut plan, &mut room) else {
                             put_back.push((tile, mask));
@@ -658,6 +679,7 @@ impl Spine {
                 plan.touched.push(tile);
             }
         }
+        drop(in_flight);
         drop(card);
         if !put_back.is_empty() {
             let mut f = self.forced.lock().unwrap_or_else(|e| e.into_inner());
@@ -728,6 +750,54 @@ pub(crate) fn changed(now: &[u8], sent: &[u8], mask: u16) -> Vec<(usize, usize)>
             match out.last_mut() {
                 Some((_, e)) if *e == from + a => *e = from + b,
                 _ => out.push((from + a, from + b)),
+            }
+        }
+    }
+    out
+}
+
+/// Gaps shorter than this between changed runs of a tile with no write in
+/// flight are sent along (equal bytes).
+const JOIN_GAP: usize = 256;
+/// A 4 KiB part with more changed runs than this goes up whole.
+const JOIN_RUNS: usize = 8;
+
+/// Changed runs of a card tile with **no write in flight** joined across
+/// equal bytes: there the mirror holds "last sent" (every card result has
+/// landed into it), so sending an equal byte changes nothing. Within each
+/// dirty part, a part of more than [`JOIN_RUNS`] runs goes whole, else gaps
+/// under [`JOIN_GAP`] are closed; runs never reach into a part that is not
+/// dirty (its bytes were not read). A tile with a write in flight must keep
+/// [`changed`]'s exact runs.
+pub(crate) fn join(runs: &[(usize, usize)], mask: u16) -> Vec<(usize, usize)> {
+    let page = PAGE as usize;
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for p in 0..PARTS as usize {
+        if mask & (1 << p) == 0 {
+            continue;
+        }
+        let (from, to) = (p * page, (p + 1) * page);
+        let mine: Vec<(usize, usize)> =
+            runs.iter().filter(|&&(a, b)| a < to && b > from).map(|&(a, b)| (a.max(from), b.min(to))).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let part: Vec<(usize, usize)> = if mine.len() > JOIN_RUNS {
+            vec![(from, to)]
+        } else {
+            let mut j: Vec<(usize, usize)> = Vec::new();
+            for (a, b) in mine {
+                match j.last_mut() {
+                    Some((_, e)) if a - *e < JOIN_GAP => *e = b,
+                    _ => j.push((a, b)),
+                }
+            }
+            j
+        };
+        for (a, b) in part {
+            match out.last_mut() {
+                Some((_, e)) if *e == a => *e = b,
+                _ => out.push((a, b)),
             }
         }
     }
@@ -1210,6 +1280,49 @@ pub(crate) mod tests {
         // Same bytes again: nothing to send.
         os.write(0x100_0000 + 8, &[5; 4]);
         assert!(s.harvest(3, &mut os, &ring, &mut mem, || false).copies.is_empty());
+    }
+
+    #[test]
+    fn join_closes_short_gaps_and_takes_busy_parts_whole_within_dirty_parts() {
+        // Part 0: two runs 100 apart (joined), one 300 further (kept apart).
+        // Part 1: ten runs (whole). Part 2 not dirty: a run ending at part 1's
+        // end is not carried into it.
+        let mut runs = vec![(10, 20), (120, 130), (430, 440)];
+        for k in 0..10 {
+            runs.push((4096 + k * 100, 4096 + k * 100 + 3));
+        }
+        let mask = 0b011;
+        assert_eq!(join(&runs, mask), vec![(10, 130), (430, 440), (4096, 8192)]);
+        assert_eq!(join(&[(4000, 4096), (4096, 4100)], 0b11), vec![(4000, 4100)], "joined across a part edge");
+        assert!(join(&[(10, 20)], 0b10).is_empty(), "nothing outside the dirty parts");
+    }
+
+    /// A tile with a write in flight keeps exact runs; the same tile with
+    /// none in flight gets its gaps joined.
+    #[test]
+    fn only_tiles_with_no_write_in_flight_are_joined() {
+        for in_flight in [true, false] {
+            let (s, mut os, ring, mut mem) = setup();
+            let tile = 0x100_0000u64;
+            s.dir.add(tile, TILE, RegionKind::Watched).unwrap();
+            s.dir.bind_mark(0, 1);
+            os.write(tile, &[0u8; 64]);
+            s.harvest(1, &mut os, &ring, &mut mem, || false);
+            s.card_writes(tile, TILE);
+            s.harvest(2, &mut os, &ring, &mut mem, || false);
+            if in_flight {
+                s.in_flight(tile, 64, true);
+            }
+            os.write(tile + 10, &[1, 1]);
+            os.write(tile + 100, &[2, 2]);
+            let plan = s.harvest(3, &mut os, &ring, &mut mem, || false);
+            let spans: Vec<(u64, u64)> = plan.copies.iter().map(|c| (c.mirror % TILE, c.len)).collect();
+            if in_flight {
+                assert_eq!(spans, vec![(10, 2), (100, 2)], "exact runs while a write is in flight");
+            } else {
+                assert_eq!(spans, vec![(10, 92)], "joined across the equal bytes");
+            }
+        }
     }
 
     #[test]

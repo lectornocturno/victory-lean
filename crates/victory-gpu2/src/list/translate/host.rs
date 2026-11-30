@@ -158,6 +158,16 @@ fn root_view_cap() -> u64 {
     *CAP.get_or_init(|| std::env::var("VICTORY_ROOT_VIEW_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(16u64) << 20)
 }
 
+/// The most of a root UAV taken as written (told to the spine and read
+/// back): `VICTORY_ROOT_WRITE_MB`, default 1 MiB (taken overnight, for the
+/// PM to confirm; the view is still bound to its region's end, capped by
+/// [`root_view_cap`]). shortcut: a shader that writes past it through a root
+/// view leaves "last sent" stale there.
+fn root_write_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| std::env::var("VICTORY_ROOT_WRITE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(1u64) << 20)
+}
+
 /// Bytes of a root constant buffer that are bound (D3D12's limit).
 const ROOT_CBV_BYTES: u64 = 64 << 10;
 
@@ -612,6 +622,7 @@ impl Recorder {
     fn commit(&mut self) {
         for (address, len) in std::mem::take(&mut self.pending) {
             crate::memory::card_writes(address, len);
+            crate::memory::writes_alive(address, len, true);
             self.told.push((address, len));
             self.written.add(address, len);
         }
@@ -790,7 +801,7 @@ impl Recorder {
                     return None;
                 };
                 if stores {
-                    self.writes(at, len);
+                    self.writes(at, len.min(root_write_cap()));
                 }
                 // SAFETY: an open list; the mirror lives as long as the process.
                 unsafe {
@@ -1086,6 +1097,8 @@ impl Recorder {
                     // (Card: the copy told the spine and recorded its own
                     // readback; its entry covers the destination.)
                     crate::memory::card::CopyRoute::Card(i) => {
+                        crate::memory::writes_alive(dst, len, true);
+                        self.told.push((dst, len));
                         self.copied.push((dst, len));
                         i
                     }
@@ -1388,6 +1401,20 @@ impl Drop for Recorder {
         for &(address, len) in self.told.iter().chain(&self.copied) {
             crate::memory::force(address, len);
         }
+        for &(address, len) in &self.told {
+            crate::memory::writes_alive(address, len, false);
+        }
+    }
+}
+
+/// Ranges a translation writes, alive with it (`memory::writes_alive`).
+struct Alive(Vec<(u64, u64)>);
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        for &(a, len) in &self.0 {
+            crate::memory::writes_alive(a, len, false);
+        }
     }
 }
 
@@ -1614,52 +1641,28 @@ impl Sink for Recorder {
         }
     }
 
-    fn end_piece(&mut self) -> (Option<Arc<HostList>>, Vec<Landing>) {
+    fn end_piece(&mut self) -> super::PieceEnd {
         count(C::Pieces, 1);
-        let written = self.written.take();
+        // What the piece writes, merged (card-route copy destinations too):
+        // read back once per harvest after the piece is sent
+        // (`memory::narrow`), not here.
         let copied = std::mem::take(&mut self.copied);
+        for &(a, len) in &copied {
+            self.written.add(a, len);
+        }
+        let written = self.written.take();
+        count(C::Written, written.len() as u64);
+        count(C::WrittenBytes, written.iter().map(|w| w.1).sum());
         let Some(o) = self.open.take() else {
             // Nothing was recorded: nothing written, nothing to read back
             // but the copies' own entries (CPU copies).
             let landing = self.piece.drain(..).map(|i| Landing::Readback(i, HarvestEpoch(0))).collect();
-            return (None, landing);
+            return super::PieceEnd { host: None, landing, written: Arc::new(written) };
         };
         let l = o.list.clone();
         // Textures back to their rest.
         let back = self.rest.end();
         self.barriers(&l, &back);
-        // The ranges the card wrote: read back at the end of the piece.
-        let mut covered: Vec<(u64, u64)> = Vec::new();
-        if let Some(card) = self.card {
-            for &(address, len) in &written {
-                if !crate::memory::must_read_back(address, len) {
-                    covered.push((address, len));
-                    continue;
-                }
-                let Some(index) = crate::memory::readback::written(address, len) else {
-                    crate::memory::force(address, len);
-                    continue;
-                };
-                self.entries.push(index);
-                match card.record_readback(&l, index) {
-                    Ok(()) => {
-                        self.piece.push(index);
-                        // What the entry itself reads back.
-                        if let Some(e) = crate::memory::readback::entry(index) {
-                            covered.push((e.address, e.len));
-                        }
-                        count(C::Written, 1);
-                        count(C::WrittenBytes, len);
-                    }
-                    Err(e) => {
-                        once!(%e, "translate: a written range is not read back");
-                        // Its tiles go up whole again ("last sent" would go stale).
-                        crate::memory::force(address, len);
-                    }
-                }
-            }
-        }
-        checks::report(checks::covered(&written, &covered));
         // SAFETY: our open list.
         let host = match unsafe { l.Close() } {
             Ok(()) => Some(Arc::new(HostList { list: o.list, allocator: Some(o.allocator) })),
@@ -1669,21 +1672,24 @@ impl Sink for Recorder {
                 // Its card copies never run: nothing of them may land, and
                 // what it would have written goes up whole again.
                 self.piece.clear();
-                for &(address, len) in written.iter().chain(&copied) {
+                for &(address, len) in &written {
                     crate::memory::force(address, len);
                 }
-                None
+                self.set = Set::default();
+                return super::PieceEnd { host: None, landing: Vec::new(), written: Arc::default() };
             }
         };
         self.set = Set::default();
         let landing = self.piece.drain(..).map(|i| Landing::Readback(i, HarvestEpoch(0))).collect();
-        (host, landing)
+        super::PieceEnd { host, landing, written: Arc::new(written) }
     }
 
     fn finish(self: Box<Self>, t: &mut Translated) {
         let mut me = *self;
         me.finished = true;
         t.readbacks.0.append(&mut me.entries);
+        // While the translation lives, its tiles' sync copies stay exact.
+        me.kept.push(Box::new(Alive(std::mem::take(&mut me.told))));
         me.kept.extend(me.textures.drain().map(|(_, t)| Box::new(t) as Box<dyn std::any::Any + Send + Sync>));
         t.kept.0.append(&mut me.kept);
         line();

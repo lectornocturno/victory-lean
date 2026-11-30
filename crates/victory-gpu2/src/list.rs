@@ -195,6 +195,10 @@ pub struct Piece {
     /// The piece's host list (None: nothing for the card, landing only).
     pub host: Option<Arc<crate::line::HostList>>,
     pub landing: Vec<crate::line::Landing>,
+    /// The title ranges its host list writes on the card, merged: handed to
+    /// the spine when the piece is sent, read back by the next harvest
+    /// (`memory::narrow`).
+    pub written: Arc<Vec<(u64, u64)>>,
 }
 
 #[repr(C)]

@@ -65,6 +65,7 @@ use std::sync::{Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGu
 pub mod card;
 mod directory;
 pub(crate) mod harvest;
+pub mod narrow;
 mod physical;
 #[cfg(windows)]
 pub mod readback;
@@ -146,6 +147,11 @@ pub struct Harvest {
     pub through: HarvestEpoch,
     pub runs: Vec<PageRun>,
     pub work: CardWork,
+    /// Written entries this harvest's readback list (its first card work)
+    /// copies, each with its `through` ([`narrow`]): landed and released at
+    /// the landing of the batch that takes this harvest, before its
+    /// `Landing::Harvested`.
+    pub readbacks: Vec<(ReadbackIndex, HarvestEpoch)>,
 }
 
 /// Who else needs a harvest's dirty runs (2.5's texture trigger, 2.6's heap
@@ -288,6 +294,7 @@ impl Harvests {
                 #[cfg(windows)]
                 out.work.host.extend(h.work.host);
                 out.work.bytes += h.work.bytes;
+                out.readbacks.extend(h.readbacks);
             }
         }
         Some(out)
@@ -386,7 +393,7 @@ pub(crate) fn watch() {
     let (n, since) = (STAGE.load(Relaxed), STAGE_SINCE.load(Relaxed));
     if n != 0 && crate::line::now_ns() / 1_000_000 - since > 2000 && TOLD.swap(since, Relaxed) != since {
         crate::budget::add(crate::budget::Counter::StuckWaits, 1);
-        tracing::warn!(stage = n, "memory: a harvest has stood at one stage for over 2 s (1 remap lock, 2 spine, 3 sync list, 10+ subscriber)");
+        tracing::warn!(stage = n, "memory: a harvest has stood at one stage for over 2 s (1 remap lock, 2 spine, 3 sync list, 4 readback list, 10+ subscriber)");
     }
 }
 
@@ -409,6 +416,11 @@ fn harvest_staged(epoch: u64) -> Harvest {
         stage(2);
         let mut os = win::Win::new();
         if let Some(c) = card::card() {
+            // The narrow readback, first: the card's results of the batches
+            // sent since the last harvest (see `narrow`).
+            stage(4);
+            readbacks(c, epoch, &mut out);
+            stage(2);
             let mut memory = c.ring_memory();
             let plan = s.harvest(epoch, &mut os, &c.ring, &mut memory, || {
                 // The ring is full: wait for landings (on this worker, never
@@ -439,6 +451,7 @@ fn harvest_staged(epoch: u64) -> Harvest {
         } else {
             // No card side yet: nothing is bound, so nothing goes up; the
             // dirty state is still taken (guards, resets).
+            let _ = narrow::take_handed();
             let ring = Mutex::new(harvest::Ring::new(0));
             let plan = s.harvest(epoch, &mut os, &ring, &mut Vec::new(), || false);
             out.runs = plan.runs;
@@ -452,6 +465,81 @@ fn harvest_staged(epoch: u64) -> Harvest {
     }
     let _ = started;
     out
+}
+
+/// The readback list of harvest `epoch` (the first card work it carries):
+/// one written entry per range the batches sent since the last harvest
+/// wrote (unioned), copied mirror → staging. Ranges that get no copy go up
+/// whole at the next harvest ("last sent" would go stale).
+#[cfg(windows)]
+fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest) {
+    let ranges = narrow::union(&narrow::take_handed());
+    if ranges.is_empty() {
+        return;
+    }
+    let s = spine();
+    let mut entries = Vec::new();
+    let mut of = Vec::new();
+    for &(a, len) in &ranges {
+        if !must_read_back(a, len) {
+            continue;
+        }
+        match readback::written(a, len) {
+            Some(i) => {
+                entries.push(i);
+                of.push((a, len));
+            }
+            None => s.force(a, len),
+        }
+    }
+    let (list, ok) = match c.record_readbacks(epoch, &entries) {
+        Ok(x) => x,
+        Err(e) => {
+            tracing::error!(error = e, "harvest: readback list not recorded; its ranges go up whole");
+            (None, vec![false; entries.len()])
+        }
+    };
+    let mut covered = Vec::new();
+    for ((i, (a, len)), ok) in entries.into_iter().zip(of).zip(ok) {
+        if ok && list.is_some() {
+            s.in_flight(a, len, true);
+            out.readbacks.push((i, narrow::through_of(epoch)));
+            covered.push((a, len));
+        } else {
+            readback::release(i);
+            s.force(a, len);
+            covered.push((a, len));
+        }
+    }
+    crate::list::translate::checks::report(crate::list::translate::checks::covered(
+        &ranges.iter().copied().filter(|&(a, l)| must_read_back(a, l)).collect::<Vec<_>>(),
+        &covered,
+    ));
+    if let Some(list) = list {
+        out.work.host.insert(0, list);
+    }
+}
+
+/// A translation that writes `[at, at + len)` on the card came (`true`) or
+/// went (`false`): while one lives, the tiles' sync copies stay exact byte
+/// runs ([`narrow`]).
+pub fn writes_alive(at: u64, len: u64, add: bool) {
+    spine().in_flight(at, len, add);
+}
+
+/// A readback entry of a harvest landed (the landing, after
+/// `readback::land`): its tiles' write is no longer in flight, and the entry
+/// goes.
+pub fn readback_done(index: ReadbackIndex) {
+    #[cfg(windows)]
+    {
+        if let Some(e) = readback::entry(index) {
+            spine().in_flight(e.address, e.len, false);
+        }
+        readback::release(index);
+    }
+    #[cfg(not(windows))]
+    let _ = index;
 }
 
 /// The spine's own line (target `memory`), every 300th harvest.

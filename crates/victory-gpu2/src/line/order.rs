@@ -93,7 +93,7 @@ enum What {
     Submit(Vec<Arc<Recorded>>),
     /// One piece of a list: its host list and its landing. `keep` holds the
     /// recording (its host lists and readback entries) until the batch lands.
-    Piece { host: Option<Arc<super::HostList>>, landing: Vec<Landing>, keep: Arc<Recorded> },
+    Piece { host: Option<Arc<super::HostList>>, landing: Vec<Landing>, keep: Arc<Recorded>, written: Arc<Vec<(u64, u64)>> },
     /// A queue's signal: landing only, behind the queue's earlier work.
     Signal(Landing),
     /// A frame to show.
@@ -451,7 +451,7 @@ impl State {
                 Landing::Value { address, value, .. } => {
                     self.pending_values.insert(address, Pending { value, card });
                 }
-                Landing::Timestamp { .. } | Landing::Readback(..) | Landing::Harvested(_) => {}
+                Landing::Timestamp { .. } | Landing::Readback(..) | Landing::ReadbackOnce(..) | Landing::Harvested(_) => {}
             }
         }
     }
@@ -485,6 +485,8 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
         let mut landing: Vec<Landing> = Vec::new();
         let mut keep: super::landing::Keep = Vec::new();
         let mut queues: Vec<usize> = Vec::new();
+        // What the pieces taken write (handed to the spine at send).
+        let mut written: Vec<Arc<Vec<(u64, u64)>>> = Vec::new();
         let mut polling = false;
         loop {
             // The queue whose first entry came in first and may go.
@@ -509,23 +511,19 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
                         s.sent += 1;
                         went = true;
                     }
-                    Step::Piece { host, landing: mut l, keep: recording, harvest } => {
+                    Step::Piece { host, landing: mut l, keep: recording, harvest, written: w } => {
                         // The batch's harvest: its card work goes first, and
                         // its landing comes before the batch's readbacks.
-                        if let Some(h) = harvest.and_then(crate::memory::take_harvest) {
+                        if let Some(mut h) = harvest.and_then(crate::memory::take_harvest) {
                             crate::list::translate::checks::took();
+                            l = batch_landing(&h, l);
                             #[cfg(windows)]
-                            for list in h.work.host {
+                            for list in std::mem::take(&mut h.work.host) {
                                 lists.push(Arc::new(super::HostList { list, allocator: None }));
                             }
-                            lists.extend(h.work.lists.into_iter().map(Arc::new));
-                            for x in l.iter_mut() {
-                                if let Landing::Readback(_, through) = x {
-                                    *through = h.through;
-                                }
-                            }
-                            l.insert(0, Landing::Harvested(h.epoch));
+                            lists.extend(std::mem::take(&mut h.work.lists).into_iter().map(Arc::new));
                         }
+                        written.push(w);
                         s.pending(&l, u64::MAX);
                         lists.extend(host);
                         landing.extend(l);
@@ -538,7 +536,7 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
                         // Behind this queue's own earlier work only; if that
                         // was taken in this look, signal it first.
                         if queues.contains(&q) {
-                            s.flush(card, &mut lists, &mut landing, &mut keep, &mut queues);
+                            s.flush(card, &mut lists, &mut landing, &mut keep, &mut queues, &mut written);
                         }
                         let at = s.queues[q].last_card;
                         s.pending(std::slice::from_ref(&l), at);
@@ -547,7 +545,7 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
                         went = true;
                     }
                     Step::Present(job) => {
-                        s.flush(card, &mut lists, &mut landing, &mut keep, &mut queues);
+                        s.flush(card, &mut lists, &mut landing, &mut keep, &mut queues, &mut written);
                         s.sent += 1;
                         s.presents -= 1;
                         // The swap chain may block: not under the lock.
@@ -570,10 +568,27 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
                 break;
             }
         }
-        s.flush(card, &mut lists, &mut landing, &mut keep, &mut queues);
+        s.flush(card, &mut lists, &mut landing, &mut keep, &mut queues, &mut written);
         LINE.moved.notify_all();
         (s, polling)
     }
+}
+
+/// A batch's landing once it took harvest `h`: the harvests' readback
+/// entries first, each with its own `through` (`memory::narrow`: before
+/// `Harvested`, which lets later harvests drop the undo entries they need),
+/// then `Harvested`, then the pieces' own landing, whose readbacks take the
+/// take's `through`.
+fn batch_landing(h: &crate::memory::Harvest, mut l: Vec<Landing>) -> Vec<Landing> {
+    for x in l.iter_mut() {
+        if let Landing::Readback(_, through) = x {
+            *through = h.through;
+        }
+    }
+    let mut out: Vec<Landing> = h.readbacks.iter().map(|&(i, t)| Landing::ReadbackOnce(i, t)).collect();
+    out.push(Landing::Harvested(h.epoch));
+    out.extend(l);
+    out
 }
 
 impl State {
@@ -585,6 +600,7 @@ impl State {
         landing: &mut Vec<Landing>,
         keep: &mut super::landing::Keep,
         queues: &mut Vec<usize>,
+        written: &mut Vec<Arc<Vec<(u64, u64)>>>,
     ) {
         if queues.is_empty() {
             return;
@@ -593,9 +609,17 @@ impl State {
         doing(1);
         let at = card.send(&refs);
         doing(0);
+        // Sent: what these pieces write is read back by the next harvest
+        // (`memory::narrow`; `Arc` clones, no per-range work here).
+        crate::memory::narrow::handed(std::mem::take(written));
         // The readback protocol's checks: what this batch names.
-        let entries: Vec<u16> =
-            landing.iter().filter_map(|l| if let Landing::Readback(i, _) = l { Some(i.0) } else { None }).collect();
+        let entries: Vec<u16> = landing
+            .iter()
+            .filter_map(|l| match l {
+                Landing::Readback(i, _) | Landing::ReadbackOnce(i, _) => Some(i.0),
+                _ => None,
+            })
+            .collect();
         crate::list::translate::checks::sent(at, &entries);
         SENT.fetch_max(at, Relaxed);
         self.signalled(at);
@@ -646,7 +670,7 @@ impl State {
                         let mut e = Entry::new(
                             seq,
                             p.gates.clone(),
-                            What::Piece { host: p.host.clone(), landing: p.landing.clone(), keep: r.clone() },
+                            What::Piece { host: p.host.clone(), landing: p.landing.clone(), keep: r.clone(), written: p.written.clone() },
                         );
                         e.pre_met = e.gates.iter().filter(|g| self.met(g)).copied().collect();
                         pieces.push(e);
@@ -655,7 +679,7 @@ impl State {
                 if pieces.is_empty() {
                     let keep = lists.first().cloned();
                     if let Some(keep) = keep {
-                        pieces.push(Entry::new(seq, Vec::new(), What::Piece { host: None, landing: Vec::new(), keep }));
+                        pieces.push(Entry::new(seq, Vec::new(), What::Piece { host: None, landing: Vec::new(), keep, written: Arc::default() }));
                     }
                 }
                 if !pieces.is_empty() {
@@ -724,7 +748,7 @@ impl State {
         }
         let e = self.queues[q].entries.pop_front().expect("looked at");
         match e.what {
-            What::Piece { host, landing, keep } => Step::Piece { host, landing, keep, harvest: e.harvest },
+            What::Piece { host, landing, keep, written } => Step::Piece { host, landing, keep, harvest: e.harvest, written },
             What::Signal(l) => Step::Signal(l),
             What::Present(job) => Step::Present(job),
             What::Wait => {
@@ -759,6 +783,7 @@ enum Step {
         landing: Vec<Landing>,
         keep: Arc<Recorded>,
         harvest: Option<crate::memory::HarvestEpoch>,
+        written: Arc<Vec<(u64, u64)>>,
     },
     Signal(Landing),
     Present(PresentJob),
@@ -790,6 +815,25 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// A batch lands its harvests' readbacks (their own `through`) before
+    /// `Harvested`, then its pieces' landing with the take's `through`.
+    #[test]
+    fn a_batch_lands_the_harvest_readbacks_first_with_their_own_through() {
+        use crate::memory::{Harvest, HarvestEpoch as E, ReadbackIndex as I};
+        let h = Harvest { epoch: E(9), through: E(9), readbacks: vec![(I(300), E(4)), (I(301), E(7))], ..Harvest::default() };
+        let piece = vec![Landing::Value { address: 8, value: 1, wide: false }, Landing::Readback(I(5), E(0))];
+        assert_eq!(
+            batch_landing(&h, piece),
+            vec![
+                Landing::ReadbackOnce(I(300), E(4)),
+                Landing::ReadbackOnce(I(301), E(7)),
+                Landing::Harvested(E(9)),
+                Landing::Value { address: 8, value: 1, wide: false },
+                Landing::Readback(I(5), E(9)),
+            ]
+        );
     }
 
     /// A queue waiting for another queue's signal goes behind it (met by

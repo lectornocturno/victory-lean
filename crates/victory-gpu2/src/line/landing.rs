@@ -90,13 +90,24 @@ fn serve() {
         // The readback protocol's checks: the entries as landed (against the
         // order they were sent in).
         let mut landed = Vec::new();
+        let mut once = Vec::new();
         for l in what {
-            if let Landing::Readback(i, _) = l {
-                landed.push(i.0);
+            match l {
+                Landing::Readback(i, _) => landed.push(i.0),
+                Landing::ReadbackOnce(i, _) => {
+                    landed.push(i.0);
+                    once.push(i);
+                }
+                _ => {}
             }
             land(l, done);
         }
         crate::list::translate::checks::landed(key.0, &landed);
+        // A harvest's readback entries go once landed (after the checks).
+        for i in once {
+            crate::list::translate::checks::released(i.0);
+            crate::memory::readback_done(i);
+        }
         drop(keep);
         // Everything below the next item's value has landed.
         let next = items().by_value.keys().next().map(|k| k.0);
@@ -115,8 +126,10 @@ fn land(l: Landing, done: u64) {
         Landing::Harvested(epoch) => crate::memory::landed(epoch),
         #[cfg(windows)]
         Landing::Readback(index, through) => crate::memory::readback::land(index, through),
+        #[cfg(windows)]
+        Landing::ReadbackOnce(index, through) => crate::memory::readback::land(index, through),
         #[cfg(not(windows))]
-        Landing::Readback(..) => {}
+        Landing::Readback(..) | Landing::ReadbackOnce(..) => {}
         Landing::Value { address, value, wide } => store(address, value, wide, done),
         Landing::Timestamp { address, system } => {
             let value = if system { system_timestamp() } else { card_timestamp() };

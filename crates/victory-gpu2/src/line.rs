@@ -212,6 +212,10 @@ pub enum Landing {
     /// take (`readback::land`). Translation writes `HarvestEpoch(0)`; the
     /// line fills it in when it takes the harvest for the batch.
     Readback(crate::memory::ReadbackIndex, crate::memory::HarvestEpoch),
+    /// A harvest's readback entry (`memory::narrow`: the card results of
+    /// batches sent before it), landed with its own `through` and released
+    /// at once. Before the batch's `Harvested`.
+    ReadbackOnce(crate::memory::ReadbackIndex, crate::memory::HarvestEpoch),
     /// A bottom-of-pipe value, stored by the CPU (`WriteValueBottomOfPipe32X/64X`).
     Value { address: u64, value: u64, wide: bool },
     /// A bottom-of-pipe timestamp (64 bits): the card's clock, or with
