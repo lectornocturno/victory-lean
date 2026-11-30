@@ -83,9 +83,6 @@ enum C {
     FallbackHeap,
     /// Draws with a topology value the host does not know (left out).
     UnknownTopology,
-    /// Dispatches of compute lists whose ExecuteIndirect is left out (left
-    /// out too: 2.8c).
-    Starved,
     Failed,
 }
 const COUNTERS: usize = C::Failed as usize + 1;
@@ -123,7 +120,7 @@ fn line() {
     tracing::info!(
         target: "translate",
         "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} \
-         unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} starved-by-indirect dispatches {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
+         unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
          | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} | readbacks sent alone {} | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
         d(C::Recordings),
         d(C::Pieces),
@@ -142,7 +139,6 @@ fn line() {
         d(C::NotTarget),
         d(C::NotUploaded),
         d(C::BufferTextureCopies),
-        d(C::Starved),
         d(C::TargetViews),
         d(C::Written),
         d(C::WrittenBytes) as f64 / 1e6,
@@ -245,8 +241,6 @@ const RECTANGLES: u32 = 17;
 const LINE_LOOP: u32 = 18;
 const QUADS: u32 = 19;
 const QUAD_STRIP: u32 = 20;
-/// D3D12's compute list type.
-const COMPUTE_LIST: u32 = 2;
 /// `DispatchX` counted in threads.
 const THREAD_DIMENSIONS: u32 = 0x20;
 
@@ -501,9 +495,6 @@ pub(crate) struct Recorder {
     /// Every entry of the recording (released with it).
     entries: Vec<ReadbackIndex>,
     kept: Vec<Box<dyn std::any::Any + Send + Sync>>,
-    /// A compute list with an ExecuteIndirect, which translation leaves out:
-    /// its dispatches are left out too (see [`Recorder::dispatch`]).
-    starved: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the recorder is used by one
@@ -537,7 +528,6 @@ impl Recorder {
             piece: Vec::new(),
             entries: Vec::new(),
             kept: Vec::new(),
-            starved: recorded.kind == COMPUTE_LIST && crate::list::record::calls(&recorded.words).any(|(op, _)| op == op::EXECUTE_INDIRECT),
         })
     }
 
@@ -1478,18 +1468,6 @@ impl Recorder {
     }
 
     fn dispatch(&mut self, x: u32, y: u32, z: u32, flags: u32) {
-        // shortcut (ledger, 2.8c; goes with 2.9's ExecuteIndirect): a compute
-        // list whose ExecuteIndirect is left out runs none of its dispatches.
-        // Its other dispatches read, in this frame or the next, what the
-        // indirect work would have written; the house's per-frame compute
-        // chain run without it hung the card (Xid 109) at a random frame in
-        // every translation run of 2.8b and 2.8c, and ran 600 s clean with
-        // its dispatches left out (s28c-d5). Waits and writes still go.
-        if self.starved {
-            count(C::Starved, 1);
-            once!("translate: a dispatch of a compute list whose ExecuteIndirect is left out is left out too (counted: starved-by-indirect)");
-            return;
-        }
         let threads = flags & THREAD_DIMENSIONS != 0;
         let Some((l, p)) = self.prepare(true, false, threads.then_some(x)) else { return };
         let size = threads.then(|| p.stages.first().and_then(|s| s.translated().threads)).flatten();
