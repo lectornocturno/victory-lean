@@ -295,6 +295,9 @@ pub(crate) fn private_ready(at: usize, len: usize, across: bool) -> bool {
 /// `Err(None)` if the range is not ready (nothing asked of the host).
 pub(super) fn open_private(device: &ID3D12Device, at: usize, len: usize, across: bool) -> Result<ID3D12Heap, Option<windows::core::Error>> {
     let _asking = crate::watch::hold_pages(at, at + len);
+    // (Diagnostics: the read trap opens its pages and arms none meanwhile.)
+    #[cfg(feature = "diagnostics")]
+    let _placing = crate::readtrap::placing(at, len);
     if !private_ready(at, len, across) {
         return Err(None);
     }

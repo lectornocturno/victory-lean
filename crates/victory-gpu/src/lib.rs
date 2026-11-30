@@ -45,6 +45,11 @@ mod census;
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod readtrap;
+/// Diagnostics: for the loader's instruction emulation (`readtrap`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn readtrap_open(at: usize, len: usize) -> bool {
+    readtrap::open_for_emulation(at, len)
+}
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;

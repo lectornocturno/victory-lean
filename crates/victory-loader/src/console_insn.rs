@@ -289,6 +289,28 @@ pub fn set_memory_query(query: fn(usize) -> Option<windows_sys::Win32::System::M
     let _ = MEMORY_QUERY.set(query);
 }
 
+/// Diagnostics: the runtime's read trap (`victory_gpu::readtrap`) makes
+/// pages no-access for a while; asked to open those of `[va, va + bytes)`
+/// before memory is taken for not there. Whether it opened any.
+#[cfg(feature = "diagnostics")]
+static TRAP_OPENER: std::sync::OnceLock<fn(usize, usize) -> bool> = std::sync::OnceLock::new();
+
+/// Sets [`TRAP_OPENER`].
+#[cfg(feature = "diagnostics")]
+pub fn set_trap_opener(open: fn(usize, usize) -> bool) {
+    let _ = TRAP_OPENER.set(open);
+}
+
+/// Whether the read trap opened pages of `[va, va + bytes)` (then ask again).
+fn trap_opened(va: usize, bytes: usize) -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(open) = TRAP_OPENER.get() {
+        return open(va, bytes);
+    }
+    let _ = (va, bytes);
+    false
+}
+
 /// `VirtualQuery`, or the runtime's answer where it has one ([`MEMORY_QUERY`]).
 fn query(va: usize, m: &mut windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION) -> bool {
     if let Some(answer) = MEMORY_QUERY.get().and_then(|q| q(va)) {
@@ -303,8 +325,11 @@ fn readable(va: usize, bytes: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS};
     // SAFETY: plain data filled in by the query.
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    let found = query(va, &mut m);
+    let mut found = query(va, &mut m);
     ASKED.fetch_add(1, Relaxed);
+    if found && m.State == MEM_COMMIT && m.Protect & PAGE_NOACCESS != 0 && trap_opened(va, bytes) {
+        found = query(va, &mut m);
+    }
     found && m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && m.BaseAddress as usize + m.RegionSize >= va + bytes
 }
 
@@ -328,8 +353,11 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
     }
     // SAFETY: plain data filled in by the query.
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    let found = query(va, &mut m);
+    let mut found = query(va, &mut m);
     ASKED.fetch_add(1, Relaxed);
+    if found && m.State == MEM_COMMIT && m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) == 0 && trap_opened(va, end - va) {
+        found = query(va, &mut m);
+    }
     if !found || m.State != MEM_COMMIT || m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) == 0 {
         return None;
     }

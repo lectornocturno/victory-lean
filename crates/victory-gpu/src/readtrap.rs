@@ -125,6 +125,8 @@ impl Bits {
 
     /// The set bits of `[first, last)`, in order (pieces never made are skipped whole).
     fn each(&self, first: usize, last: usize, mut f: impl FnMut(usize)) {
+        // (Lengths may be saturated: nothing lies past the address space.)
+        let last = last.min(Bits::PIECES * Bits::WORDS * 64);
         let mut page = first;
         while page < last {
             let word = page / 64;
@@ -208,10 +210,18 @@ static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static READ: AtomicU64 = AtomicU64::new(0);
 
 fn log_event(at: usize, rip: usize, write: bool, ours: bool) {
-    let n = WRITTEN.fetch_add(1, Ordering::Relaxed);
-    if n.wrapping_sub(READ.load(Ordering::Relaxed)) >= RING as u64 {
-        add(N::Dropped, 1);
-        return;
+    // A slot is taken only while the ring has room, so a full ring loses
+    // events without leaving a slot nobody fills.
+    let mut n = WRITTEN.load(Ordering::Relaxed);
+    loop {
+        if n.wrapping_sub(READ.load(Ordering::Acquire)) >= RING as u64 {
+            add(N::Dropped, 1);
+            return;
+        }
+        match WRITTEN.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(now) => n = now,
+        }
     }
     let e = &EVENTS[n as usize % RING];
     e.at.store(at as u64, Ordering::Relaxed);
@@ -223,8 +233,12 @@ fn log_event(at: usize, rip: usize, write: bool, ours: bool) {
 
 /// Card results that landed and are not yet trapped.
 static PENDING: Mutex<Vec<(usize, usize, Kind)>> = Mutex::new(Vec::new());
-/// Serializes arming.
+/// Serializes arming, and keeps it off memory being placed in place
+/// ([`placing`]). Whoever holds it waits for nothing (no asking, no
+/// mapping), so it can be taken under those.
 static ARMING: Mutex<()> = Mutex::new(());
+/// Ranges the kernel writes now ([`kernel_begin`]): not armed. A leaf lock.
+static KERNEL: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 /// Of each page ever trapped, what landed there last (for the list).
 static OWNERS: Mutex<Option<HashMap<usize, Kind>>> = Mutex::new(None);
 
@@ -267,10 +281,15 @@ pub(crate) fn flush() {
             _ => merged.push((at, len, kind)),
         }
     }
+    let kernel = KERNEL.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
     let owners = owners.get_or_insert_with(HashMap::new);
     for (start, len, kind) in merged {
         let end = start + len;
+        if kernel.iter().any(|&(a, b)| a < end && start < b) {
+            add(N::SkipOther, len as u64);
+            continue;
+        }
         let mut at = start;
         while at < end {
             // SAFETY: plain data filled in by the query.
@@ -323,8 +342,9 @@ fn open(page: usize) -> bool {
             }
             std::hint::spin_loop();
         }
+        // Still being opened: a fault comes back here; a release says so.
         add(N::Waited, 1);
-        return true;
+        return !TRAPPED.test(page);
     }
     let mut old = 0;
     // SAFETY: a page the trap made no-access.
@@ -418,6 +438,79 @@ pub(crate) fn forget(at: usize, len: usize) {
             add(N::Forgotten, 1);
         }
     }
+    // Nor does the fallback open what comes to be at these addresses.
+    // (Left open: a landing armed between this and the free itself would
+    // leave bits on the next memory; it needs card results landing in
+    // memory the title frees at that moment.)
+    let mut ever = Vec::new();
+    EVER.each(first, last, |p| ever.push(p));
+    for p in ever {
+        EVER.clear(p);
+    }
+}
+
+/// Whether the trap is on (no environment read).
+pub(crate) fn active() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+/// The kernel writes `[at, at + len)` until [`kernel_end`] with the same
+/// range: its trapped pages are opened and none is armed meanwhile.
+pub(crate) fn kernel_begin(at: usize, len: usize) {
+    if !active() || len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    KERNEL.lock().unwrap_or_else(|e| e.into_inner()).push((at, end));
+    release(at, len);
+}
+
+pub(crate) fn kernel_end(at: usize, len: usize) {
+    if !active() || len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let mut k = KERNEL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = k.iter().position(|&r| r == (at, end)) {
+        k.swap_remove(i);
+    }
+}
+
+/// What [`placing`] holds.
+pub(crate) struct Placing(#[allow(dead_code)] Option<std::sync::MutexGuard<'static, ()>>);
+
+/// Memory `[at, at + len)` is about to be opened in place (the driver locks
+/// only writable pages): its trapped pages are opened, and none is armed
+/// until what this returns is dropped.
+pub(crate) fn placing(at: usize, len: usize) -> Placing {
+    if !active() {
+        return Placing(None);
+    }
+    let guard = ARMING.lock().unwrap_or_else(|e| e.into_inner());
+    release(at, len);
+    Placing(Some(guard))
+}
+
+/// For the loader's emulation of the title's instructions (`clzero` and
+/// the like), which asks whether memory is writable before it writes:
+/// opens the trapped pages of `[at, at + len)`, each logged as a write of
+/// the title's. Whether any was opened.
+pub fn open_for_emulation(at: usize, len: usize) -> bool {
+    if !active() || len == 0 {
+        return false;
+    }
+    let (first, last) = (at / KP, at.saturating_add(len).div_ceil(KP).min(at / KP + 1024));
+    let mut pages = Vec::new();
+    TRAPPED.each(first, last, |p| pages.push(p));
+    let mut any = false;
+    for p in pages {
+        if open(p) {
+            add(N::Opened, 1);
+            log_event(p * KP, 0, true, false);
+            any = true;
+        }
+    }
+    any
 }
 
 /// Who touched it, by the faulting instruction.
@@ -508,7 +601,7 @@ pub(crate) fn line(frames: f64) {
         events.push((e.at.load(Ordering::Relaxed) as usize, e.rip.load(Ordering::Relaxed) as usize, e.tid.load(Ordering::Relaxed), tag & 7));
         n += 1;
     }
-    READ.store(n, Ordering::Relaxed);
+    READ.store(n, Ordering::Release);
     let kinds: Vec<Option<Kind>> = {
         let owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
         events.iter().map(|&(at, ..)| owners.as_ref().and_then(|o| o.get(&(at / KP)).copied())).collect()
@@ -529,8 +622,9 @@ pub(crate) fn line(frames: f64) {
                 None => ("title".to_string(), rip),
                 Some((base, _, name)) => (name, rip - base),
             };
-            let p = report.places.entry(place).or_insert((0, who));
-            p.0 += 1;
+            if report.places.len() < 1 << 14 || report.places.contains_key(&place) {
+                report.places.entry(place).or_insert((0, who)).0 += 1;
+            }
             who
         };
         report.who[who as usize][usize::from(write)] += 1;
@@ -549,7 +643,9 @@ pub(crate) fn line(frames: f64) {
         } else {
             entry.reads += 1;
         }
-        entry.pages.insert(at / KP);
+        if entry.pages.len() < 1 << 16 {
+            entry.pages.insert(at / KP);
+        }
         entry.who[who as usize] += 1;
     }
     let c: Vec<u64> = COUNT.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();

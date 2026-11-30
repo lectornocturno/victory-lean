@@ -1657,7 +1657,7 @@ pub fn writing(at: usize, len: usize) {
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
-pub struct KernelWrite(usize, usize);
+pub struct KernelWrite(usize, usize, #[cfg(feature = "diagnostics")] (usize, usize));
 
 /// The runtime is about to have the kernel write title memory
 /// `[at, at + len)` (a file read): its guarded blocks are opened, as by
@@ -1669,7 +1669,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     #[cfg(feature = "diagnostics")]
     crate::tcapture::note(crate::tcapture::Note::KernelWriting, at as u64, len as u64, 0, 0);
     #[cfg(feature = "diagnostics")]
-    crate::readtrap::release(at, len);
+    crate::readtrap::kernel_begin(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -1687,11 +1687,18 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         }
     }
     crate::descriptor::host::remapped(at, len);
-    KernelWrite(first, if len == 0 { first } else { last })
+    KernelWrite(
+        first,
+        if len == 0 { first } else { last },
+        #[cfg(feature = "diagnostics")]
+        (at, len),
+    )
 }
 
 impl Drop for KernelWrite {
     fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        crate::readtrap::kernel_end(self.2.0, self.2.1);
         if self.0 == self.1 {
             return;
         }
@@ -2065,7 +2072,9 @@ pub fn title_memory_freed(at: usize, len: usize) {
     #[cfg(feature = "diagnostics")]
     crate::tcapture::note(crate::tcapture::Note::Freed, at as u64, len as u64, 0, 0);
     #[cfg(feature = "diagnostics")]
-    crate::readtrap::forget(at, if len != 0 { len } else { allocation_end(at, at) - at });
+    if crate::readtrap::active() {
+        crate::readtrap::forget(at, if len != 0 { len } else { allocation_end(at, at) - at });
+    }
     // Nothing stays in place over it (the address may be other memory's
     // the moment it is free).
     crate::inplace::title_memory_freeing(at, len);
