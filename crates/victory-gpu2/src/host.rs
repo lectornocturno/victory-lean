@@ -131,7 +131,13 @@ impl Host {
 impl Card for &'static Host {
     fn send(&self, lists: &[&crate::line::HostList]) -> u64 {
         if !lists.is_empty() {
-            let lists: Vec<Option<ID3D12CommandList>> = lists.iter().map(|l| l.list.cast::<ID3D12CommandList>().ok()).collect();
+            let lists: Vec<Option<ID3D12CommandList>> = lists
+                .iter()
+                .map(|l| match l.list.cast::<ID3D12CommandList>() {
+                    Ok(x) => Some(x),
+                    Err(e) => self.lost("list cast", &e),
+                })
+                .collect();
             // SAFETY: closed lists recorded on our device, sent on our queue.
             unsafe { self.queue.ExecuteCommandLists(&lists) };
         }

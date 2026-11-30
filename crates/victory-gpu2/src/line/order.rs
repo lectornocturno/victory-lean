@@ -110,11 +110,13 @@ struct Entry {
     harvest_asked: bool,
     /// The harvest the piece goes with ([`Gate::Harvest`]).
     harvest: Option<crate::memory::HarvestEpoch>,
-    /// The harvest asked for when its submission unfolded, and whether every
-    /// gate of the piece was met before that asking (then that harvest began
-    /// after anything the title may have written in response).
+    /// The harvest asked for when its submission unfolded, and the gates
+    /// that were met before that asking (that harvest began after anything
+    /// the title wrote in response to them). Emptied whenever any gate is
+    /// found unmet: value gates need not stay met (an "equal" can fall and
+    /// rise again after the title wrote in between).
     submission_harvest: Option<crate::memory::HarvestEpoch>,
-    pre_met: bool,
+    pre_met: Vec<Gate>,
     /// When it was first found blocked, and whether that was reported.
     blocked: Option<Instant>,
     told: bool,
@@ -129,7 +131,7 @@ impl Entry {
             harvest_asked: false,
             harvest: None,
             submission_harvest: None,
-            pre_met: false,
+            pre_met: Vec::new(),
             blocked: None,
             told: false,
         }
@@ -632,21 +634,21 @@ impl State {
                             p.gates.clone(),
                             What::Piece { host: p.host.clone(), landing: p.landing.clone(), keep: r.clone() },
                         );
-                        e.pre_met = e.gates.iter().all(|g| self.met(g));
+                        e.pre_met = e.gates.iter().filter(|g| self.met(g)).copied().collect();
                         pieces.push(e);
                     }
                 }
                 if pieces.is_empty() {
                     let keep = lists.first().cloned();
                     if let Some(keep) = keep {
-                        let mut e = Entry::new(seq, Vec::new(), What::Piece { host: None, landing: Vec::new(), keep });
-                        e.pre_met = true;
-                        pieces.push(e);
+                        pieces.push(Entry::new(seq, Vec::new(), What::Piece { host: None, landing: Vec::new(), keep }));
                     }
                 }
-                let asked = crate::memory::request_harvest();
-                for e in &mut pieces {
-                    e.submission_harvest = Some(asked);
+                if !pieces.is_empty() {
+                    let asked = crate::memory::request_harvest();
+                    for e in &mut pieces {
+                        e.submission_harvest = Some(asked);
+                    }
                 }
                 let entries = &mut self.queues[q].entries;
                 for p in pieces.into_iter().rev() {
@@ -668,7 +670,7 @@ impl State {
                         unmet = Some(g);
                         break;
                     }
-                    Met::Seen => seen |= matches!(g, Gate::Fence { .. } | Gate::Value { .. }),
+                    Met::Seen => seen |= matches!(g, Gate::Fence { .. } | Gate::Value { .. }) && !e.pre_met.contains(&g),
                     Met::Order => {}
                 }
             }
@@ -676,6 +678,18 @@ impl State {
         };
         let e = self.queues[q].entries.front_mut().expect("looked at");
         if let Some(gate) = first_unmet {
+            if !matches!(gate, Gate::Harvest(_)) {
+                // A gate that was met is not now: the harvest asked for (or
+                // the submission's) may predate what the title writes before
+                // it is met again, so both are forgotten.
+                e.pre_met.clear();
+                e.submission_harvest = None;
+                if e.harvest_asked {
+                    e.harvest_asked = false;
+                    e.harvest = None;
+                    e.gates.retain(|g| !matches!(g, Gate::Harvest(_)));
+                }
+            }
             return blocked(e, Some(&gate));
         }
         if !e.harvest_asked && matches!(e.what, What::Piece { .. }) {
@@ -685,7 +699,7 @@ impl State {
             // written memory in response, and only a harvest begun now
             // brings it (the harvest is the last gate).
             let epoch = match e.submission_harvest {
-                Some(asked) if e.pre_met || !seen => asked,
+                Some(asked) if !seen => asked,
                 _ => crate::memory::request_harvest(),
             };
             e.harvest = Some(epoch);
