@@ -1,12 +1,15 @@
 //! Host root signatures of translated shaders (T2; forked from the old core's
 //! `pipeline/host.rs`, the root-view part of `make`, and its `root_signature`).
 //!
-//! The new core translates with constant buffers as raw views
-//! (`victory_shader::emit::set_raw_constants`): a title constant buffer in a
-//! heap or table is a raw view at the title's own slot, read through the heap
-//! (no table ranges), and a title root constant buffer is a root SRV. So a
-//! root signature holds only:
+//! How the title's constant buffers are read is chosen at device creation
+//! (`crate::constants`): off-spec constant buffer views at 16-byte offsets
+//! where the stack allows it (root constant buffers stay root CBVs), T2's raw
+//! views otherwise (a title root constant buffer is then a root SRV). Heap and
+//! table constant buffers are read through the heap either way (no table
+//! ranges). So a root signature holds only:
 //! - each stage's user data as root constants (`b0` in `USER_DATA_SPACE`);
+//! - each root constant buffer (`b<slot>` in `ROOT_CBV_SPACE`) as a root CBV,
+//!   on the off-spec path;
 //! - each root view the stage reads (`t<slot>` / `u<slot>` in `ROOT_CBV_SPACE`)
 //!   as a **root descriptor**, bound at the view's address. The old core made
 //!   the title's root SRVs and UAVs one-view tables (a view made per draw, to
@@ -19,11 +22,11 @@
 //! [`layout`] is plain data (tested anywhere); [`serialize`] makes the blob on
 //! the host.
 //!
-//! Status (T2, `docs/phase2-digest.md` section 16): constants as raw views cost
-//! 1.7 ms on capture C and changed its picture; whether the new core keeps them
-//! is the PM's decision. Nothing uses this module yet.
+//! Nothing uses this module yet (2.7).
 
-use victory_shader::emit::{HostShader, ROOT_CBV_SPACE, USER_DATA_SPACE};
+use victory_shader::emit::HostShader;
+
+use crate::constants::Constants;
 
 /// Visibility of a parameter: a `D3D12_SHADER_VISIBILITY` value.
 pub type Visibility = i32;
@@ -33,6 +36,8 @@ pub type Visibility = i32;
 pub enum Param {
     /// The stage's user data: `dwords` root constants at `b0` in `USER_DATA_SPACE`.
     UserData { dwords: u32 },
+    /// A title root constant buffer at `b<slot>` in `ROOT_CBV_SPACE` (off-spec path).
+    Cbv { slot: u8 },
     /// A root SRV (a raw buffer) at `t<slot>` in `ROOT_CBV_SPACE`: a title root
     /// view the stage reads, a former root constant buffer among them, or one
     /// of ours (`SLOT_STRIDES`, `SLOT_TABLE_STRIDES`, `SLOT_MEMORY`).
@@ -46,6 +51,8 @@ pub enum Param {
 pub struct StageBinds {
     /// The user data's parameter and its dwords.
     pub user_data: Option<(u32, u32)>,
+    /// (title root slot, parameter) of each root CBV.
+    pub cbvs: Vec<(u8, u32)>,
     /// (title root slot, parameter) of each root SRV.
     pub srvs: Vec<(u8, u32)>,
     /// (title root slot, parameter) of each root UAV.
@@ -71,22 +78,22 @@ impl Layout {
             .iter()
             .map(|(p, _)| match p {
                 Param::UserData { dwords } => *dwords,
-                Param::Srv { .. } | Param::Uav { .. } => 2,
+                Param::Cbv { .. } | Param::Srv { .. } | Param::Uav { .. } => 2,
             })
             .sum()
     }
 }
 
 /// The root layout of a pipeline of `stages` (each shader with its stage's
-/// visibility). Refuses a shader translated with constant buffers as constant
-/// buffer views (a root CBV: not translated for the new core), and a layout
-/// past D3D12's 64 dwords.
-pub fn layout(stages: &[(&HostShader, Visibility)]) -> Result<Layout, String> {
+/// visibility), for shaders translated for `constants`. Refuses a root
+/// constant buffer on the raw path (a shader translated for the other path),
+/// and a layout past D3D12's 64 dwords.
+pub fn layout(stages: &[(&HostShader, Visibility)], constants: Constants) -> Result<Layout, String> {
     let mut out = Layout::default();
     for (shader, visibility) in stages {
-        if !shader.root_cbvs.is_empty() {
+        if constants == Constants::Raw && !shader.root_cbvs.is_empty() {
             return Err(format!(
-                "root constant buffers {:?}: a shader not translated with constants as raw views",
+                "root constant buffers {:?} with constants as raw views: a shader translated for off-spec views",
                 shader.root_cbvs
             ));
         }
@@ -95,6 +102,10 @@ pub fn layout(stages: &[(&HostShader, Visibility)]) -> Result<Layout, String> {
         if dwords > 0 {
             stage.user_data = Some((out.params.len() as u32, dwords));
             out.params.push((Param::UserData { dwords }, *visibility));
+        }
+        for &slot in &shader.root_cbvs {
+            stage.cbvs.push((slot, out.params.len() as u32));
+            out.params.push((Param::Cbv { slot }, *visibility));
         }
         for &slot in &shader.root_srvs {
             stage.srvs.push((slot, out.params.len() as u32));
@@ -120,6 +131,7 @@ pub fn serialize(
     samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<Vec<u8>> {
+    use victory_shader::emit::{ROOT_CBV_SPACE, USER_DATA_SPACE};
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     use windows::Win32::Graphics::Direct3D12::*;
     let params: Vec<D3D12_ROOT_PARAMETER1> = layout
@@ -149,6 +161,7 @@ pub fn serialize(
                     },
                     ShaderVisibility: D3D12_SHADER_VISIBILITY(visibility),
                 },
+                Param::Cbv { slot } => descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, slot),
                 Param::Srv { slot } => descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, slot),
                 Param::Uav { slot } => descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, slot),
             }
@@ -216,7 +229,7 @@ mod tests {
     fn root_views_are_root_descriptors() {
         let vs = shader(5, &[], &[3, SLOT_STRIDES], &[]);
         let ps = shader(0, &[], &[1], &[2, SLOT_FAULTS]);
-        let l = layout(&[(&vs, 1), (&ps, 5)]).unwrap();
+        let l = layout(&[(&vs, 1), (&ps, 5)], Constants::Raw).unwrap();
         assert_eq!(
             l.params,
             vec![
@@ -234,17 +247,21 @@ mod tests {
         assert_eq!(l.dwords(), 8 + 5 * 2);
     }
 
-    /// A shader with root constant buffers was not translated for the new
-    /// core: refused, not bound as a CBV.
+    /// Root constant buffers are root CBVs on the off-spec path, and refused
+    /// on the raw path (where the translator makes them root SRVs).
     #[test]
-    fn root_constant_buffers_are_refused() {
-        assert!(layout(&[(&shader(0, &[4], &[], &[]), 0)]).is_err());
+    fn root_constant_buffers_follow_the_constants_path() {
+        let s = shader(4, &[6], &[2], &[]);
+        let l = layout(&[(&s, 0)], Constants::OffSpecCbv).unwrap();
+        assert_eq!(l.params, vec![(Param::UserData { dwords: 4 }, 0), (Param::Cbv { slot: 6 }, 0), (Param::Srv { slot: 2 }, 0)]);
+        assert_eq!(l.stages[0].cbvs, vec![(6, 1)]);
+        assert!(layout(&[(&s, 0)], Constants::Raw).is_err());
     }
 
     #[test]
     fn a_layout_past_64_dwords_is_refused() {
         let srvs: Vec<u8> = (0..30).collect();
-        assert!(layout(&[(&shader(8, &[], &srvs, &[]), 0)]).is_err());
-        assert!(layout(&[(&shader(4, &[], &srvs, &[]), 0)]).is_ok());
+        assert!(layout(&[(&shader(8, &[], &srvs, &[]), 0)], Constants::OffSpecCbv).is_err());
+        assert!(layout(&[(&shader(4, &[], &srvs, &[]), 0)], Constants::OffSpecCbv).is_ok());
     }
 }

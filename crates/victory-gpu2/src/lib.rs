@@ -40,6 +40,7 @@ mod clock;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+pub mod constants;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod cores;

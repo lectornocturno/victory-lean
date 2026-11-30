@@ -80,6 +80,8 @@ fn create() -> windows::core::Result<Host> {
         let queue: ID3D12CommandQueue =
             device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        // Before the line starts and before anything is translated: how constants are read.
+        crate::constants::decide(&device, &queue);
         let reached = CreateEventW(None, false, false, None)?;
         let woken = CreateEventW(None, false, false, None)?;
         tracing::info!("host D3D12 device ready (new core)");
