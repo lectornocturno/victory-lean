@@ -1,6 +1,6 @@
 # Rewrite plan V2: a new core, and the card work beside it
 
-Owner: the PM. Written 2026-11-29 after Gate 0, Gate 1 and Phase 1. Replaces `REWRITE-PLAN.md` (kept as the record
+Owner: the PM. Written 2026-11-29 after Gate 0, Gate 1 and Phase 1; study results folded in the same evening. Replaces `REWRITE-PLAN.md` (kept as the record
 of how we got here). A session may change *how*; only the PM changes *what*, the budgets and the checkpoints.
 
 Labels: **M** measured, **I** inferred, **R** read from code. Numbers come from the reports named in section 8; this
@@ -30,14 +30,21 @@ game), so the true card numbers are, if anything, higher.
 **mid-to-high 30s**. That is a real gain, and every route to under 33 needs it. The last **3-6 ms** must come off the
 card's own work, so V2 runs card work beside the core instead of after it.
 
-Where those milliseconds can come from:
+Where those milliseconds come from, after the three studies (section 5.1):
 
 | Source | Size | Status |
 |---|---|---|
-| Buffers the card reads moved into card memory (the CPU-cached kind) | 3.6-3.8 ms on frame 1 (I from M parts) | Needs the room, and the memory design in section 3. Study lane C |
-| Narrower 64-to-32 split in six compute shaders | 1-2 ms of the 2.8 ms measured (I) | Correctness design work, known shaders (Gate 0 addendum) |
-| How efficiently our translated shaders run on this card overall | unknown | Never measured. Study lane B |
-| Lower scene resolution (fallback) | unknown | Study lane A. Use only by PM decision |
+| In-place title buffers moved into card memory (heaps > 256 KB first) | ~3.6 ms on frame 1, about half that on the driving frame (I from M parts) | **In the plan.** Fits: ~1.2-1.6 GB of room in the city, enough for these (lane C) |
+| Narrower 64-to-32 split in six compute shaders | 1-2 ms of the 2.8 ms measured (I) | **In the plan.** Correctness design work, known shaders (Gate 0 addendum) |
+| Mesh outputs written as computed (fewer registers) | ≤ 0.5 ms (M+I, lane B) | Later, if at all. Shader quality is not the card's problem: it does useful work ~16 % of the time and mostly waits on PC memory |
+| Copied 4-8 MiB windows into card memory | unmeasured, ~1.0-1.3 GB | Does not fit unless textures give up room. Not planned |
+| Lower scene resolution | 1080p→900p ≤ 1-3 ms (I, lane A) | A small margin at most, not a fallback. Only by PM decision |
+
+**Expectation (I):** card ~33-34.5 ms on the heaviest driving frame, ~30-31 on the lighter city frame. So the likely
+result is the low 30s in typical city play, with the heaviest driving moments at the line. Every risk points the
+same way: the replays measure low, the per-frame page copies are not costed yet, and texture pressure in 12 GB can
+take the buffers' room. **The 12 GB of card memory is the tightest constraint** (lane C): textures already fill the
+card to their line in the city.
 
 ## 3. Target design
 
@@ -53,7 +60,7 @@ Where those milliseconds can come from:
 
 | | Today (old core, R: `shadow.rs`, `watch.rs`) | V2 |
 |---|---|---|
-| Where the card's copy lives | PC memory: the card reads it across the bus | **Card memory**, for every buffer the title's CPU does not read back (nearly all of them, M: Gate 0 CPU sampling) |
+| Where the card's copy lives | Committed buffers: card memory already. Loose title memory (in-place heaps, copied windows): PC memory, read across the bus | **Card memory** for the in-place buffers, in the priority order of 5.3, as far as the 12 GB allows (lane C). The copied windows stay in PC memory. Only memory the title's CPU does not read back (check 1 in 5.2) |
 | How we find what the title wrote | The kernel's dirty bits per page (write watching), already in place | Same |
 | When copies are made | Before **every submission**, for the ranges each draw is worked out to read | **Once per batch**: every dirty page of a buffer the card uses, with no work per draw |
 | Who copies | The serial submit thread (most of its ~30 ms copy cost) | Worker threads and the copy queue, in parallel. The submit thread only waits on a fence |
@@ -78,27 +85,20 @@ time. The old core stays unedited as the behaviour reference, apart from fixes t
 | Submit thread | ≤ 5 ms worked per frame |
 | Title waiting on us | ≤ 3 ms per frame |
 | Card work of ours (copies, stitch, passes) | ≤ 3 ms per frame |
-| Card frame, capture C (driving) replay | ≤ 31 ms |
+| Card frame, capture C (driving) replay | ≤ 33 ms (expected 33-34.5, section 2: this is the tightest budget) |
 | **Frame** | **< 33 ms in a heavy city drive** |
 
 ## 5. Work
 
-### 5.1 Short studies (first; parallel; hard timebox)
+### 5.1 Short studies (DONE 2026-11-29)
 
-Three lanes, **one agent each, all started together**. Every lane puts its GPU jobs through
-`gamelab queue add --wait ...` and fences everything else with `scripts/heavy.sh`, so the lanes don't collide.
-**Timebox: 4 hours of wall time per lane.** At the limit the lane stops and reports what it has, labelled. A lane
-that cannot get its measurement working within its first hour stops and says why. Nobody builds tooling for a lane
-beyond that hour. Each lane delivers one page in `/mnt/M.2/gta6/victory-lean/v2-studies/<lane>/REPORT.md` that
-answers its question in its first line.
+Three lanes ran in parallel, one agent each, 4 hours each. Reports: `/mnt/M.2/gta6/victory-lean/v2-studies/<lane>/REPORT.md`.
 
-| Lane | Question | Method | Changes the plan how |
-|---|---|---|---|
-| **A. Resolution** | How much of the card's frame scales with resolution? | Live headless house runs, Series X profile against `--console series-s`, ≥ 2 runs each way, card clock per frame by view. Cheap: no code | Tells whether a lower scene resolution is a real fallback for the last ms, and how big |
-| **B. Shader efficiency** | Do our translated shaders run far below this card's ability? | Top ~30 pipelines by card time on capture C (existing `--timing detailed`). For each: the driver's own statistics (registers, spills, occupancy) through Vulkan pipeline executable properties or Nsight, whichever works within the first hour | A clear "registers/occupancy wreck the top pipelines" opens a translator work item with a measured size. "Nothing stands out" closes the question |
-| **C. Memory fit** | With the V2 memory design, do the GPU-read buffers fit in card memory beside what is there today? | Card memory used and budget in a live headless run (house) and on capture C. Sum the GPU-read buffers by kind (sizes from Gate 0), minus the copies V2 no longer keeps. City share inferred from capture C | Decides whether the 3.6-3.8 ms of cached-buffer moves is reachable, wholly or in part (and which buffers get priority) |
-
-The PM reads the three reports together. No lane result starts work on its own (rule 1).
+| Lane | Answer | Consequence |
+|---|---|---|
+| **A. Resolution** | Series S (56 % fewer scene pixels, plus lighter shadows, textures and ~8 % fewer draws) saved the card 1.4 ms in light house views and 5.6 ms in heavy ones (M). Resolution alone: less (I) | Resolution is a small margin, not a fallback |
+| **B. Shader efficiency** | Our mesh shaders use 2.6x the console's registers, compute 1.5x (M), but a 20 % register cut changed the frame by nothing (M). At most 0.5-2 ms (I). The card issues instructions ~16 % of the time; it mostly waits on PC memory (M, card sampling of 11-28) | No translator work item. Memory placement is the card's lever |
+| **C. Memory fit** | Fits in part: ~1.2-1.6 GB of ~3.0 GB wanted in the city (I). The in-place buffers carrying nearly all of the measured gain fit; the copied windows do not. V2 frees almost nothing on the card: the copies it drops are in PC memory (R/I) | Move in-place buffers in the priority order of 5.3; leave the copied windows in PC memory |
 
 ### 5.2 Phase 2: the new core (starts with the studies; does not wait for them)
 
@@ -110,12 +110,25 @@ Milestones are functional: **boots → first frame → menus → drives the city
 - Judged against the old core on the bench (comparison only: `phase2-digest.md` section 3) and by live headless runs.
   Bench cap: more than half a day of capture or player work for the new core, and it stops in favour of live runs.
 - Stability baseline to match: old core ~7 % card losses in headless house runs (M, 2 in 27).
+- **Two one-run checks before the memory move is relied on** (from lane C; checks, not studies):
+  1. The title's CPU does not read the in-place title memory that moves to the card. Gate 0's CPU sampling covered
+     only the committed buffers, never this memory. One sampled live run.
+  2. Texture churn with the buffers in card memory: re-makes and memory let go per run, against today's (city today:
+     114-179 k re-makes, 30-38 GB let go per run, M). If textures suffer, move fewer buffers.
+- The per-frame cost of the page copies counts against the ≤ 3 ms budget for our card work: measure it at the speed
+  check.
 
 ### 5.3 Card work (beside Phase 2)
 
+- **Card residency, in this order** (lane C, gain per GB copied; city sizes from capture C):
+  1. In-place buffers in heaps > 1 MB: ~1.07 GB, ~2.85-3.0 ms on frame 1 (I).
+  2. In-place buffers in heaps 256 KB-1 MB: ~0.5 GB, ~0.75 ms (I).
+  3. In-place buffers in heaps ≤ 256 KB: ~0.5-1.0 GB, unmeasured, as room allows.
+  The 174 MB descriptor buffer goes back to PC memory (gains nothing on the card, M). The copied 4-8 MiB windows stay
+  in PC memory.
 - The **narrower 64-to-32 split** in the six compute shaders the Gate 0 addendum names: barriers only where the two
-  halves exchange data. Correctness first: a shader that changes the picture is a failure, whatever it saves.
-- Anything study lanes B and C size and the PM approves.
+  halves exchange data, and less shared memory where possible (one of them is limited to 2 groups per SM by it).
+  Correctness first: a shader that changes the picture is a failure, whatever it saves.
 - Measured on the capture C replay: per-pipeline time before and after, frame card time, ≥ 3 runs each way.
 
 ### 5.4 Acceptance
@@ -148,10 +161,12 @@ The new core becomes the best build only by the PM's word.
 | Frame < 33, aim for the low 20s | Frame < 33 | The low 20s are not in reach of any measured part |
 | Ray tracing: open | Out | PM, 2026-11-29 |
 | Gates 0 and 1, Phase 1 | Done (with limits) | Reports below |
+| — | Studies A-C done: no translator item, resolution only a margin, residency in a priority order | Section 5.1 |
 
 ## 8. Evidence
 
 - Gate 0: `/mnt/M.2/gta6/victory-lean/p0/GATE0-REPORT.md`, `GATE0-ADDENDUM.md` (translator costs, split shaders).
 - Gate 1: `/mnt/M.2/gta6/victory-lean/gate1/GATE1-REPORT.md`.
+- V2 studies: `/mnt/M.2/gta6/victory-lean/v2-studies/{A-resolution,B-shader-efficiency,C-memory-fit}/REPORT.md`.
 - Phase 1 and everything a new-core agent needs: `docs/phase2-digest.md`.
 - Research of 2026-11-28: `/mnt/M.2/gta6/rewrite-research/research-2026-11-28.json`, `verify-2026-11-28.json`.
