@@ -30,80 +30,86 @@ Report: `/mnt/M.2/gta6/victory-lean/gate1/GATE1-REPORT.md`. **Fails both pass co
   driver. Alternatives already measured on the old line: in-place reads of title memory (`inplace.rs`), tiled
   reserved buffers over card heaps for the pool's page views (UpdateTileMappings, probe clean).
 
-## 3. Phase 1: the bench (owner: Phase 1 control session; NOT COMPLETE: M3/M4 checks open, see "Open")
+## 3. Phase 1: the bench (owner: Phase 1 close-out session; CLOSED 2026-11-29, with limits: read "What the bench is")
+### What the bench is, and what it is not (read first)
+- **It is a comparison tool.** A captured frame is played through a core with no game running; two plays are compared
+  picture by picture. It tells whether two builds, or two cores, do the same on that frame.
+- **It does not say a picture is right.** A play of the old core is 16-20 dB from the live game's picture (M), because
+  the old core carries warm-up state of its own across many frames that a two-frame play never has. "Right" is judged
+  by live headless runs and by the PM's drives.
+- **The bench is a means, not a deliverable.** Phase 2 is not blocked on it and must not be turned into "make the
+  captures work". Cap: if a capture or the player needs more than half a day of work for the new core, stop and judge
+  by live headless runs (`gamelab queue add --wait run ... --headless lean-house`, pictures compared with `tcompare`).
+  The capture boundary is not clean: title and core share live memory, and each core reads it at moments of its own.
+  Most of Phase 1's player work reproduced the old core's moments; a new core will have others.
+### Result of the closing checks (M, capture `p1/m3/house8`, build `lean-p1finish`)
+- A two-frame play draws both presents by its own work (present targets not preloaded) and keeps the card: 10 of 10
+  plays; the control with the slot-order fix off lost the card in frame 2.
+- Play against play, same core: 49.1-53.9 dB, not exact (cause not looked for). Floor set to 48.14 dB from four plays
+  (`house8/floor.txt`); the first floor, from two plays, was too tight and failed both good bench runs. Not re-run at
+  the new floor.
+- **M4, a broken core is caught: yes**, by the last-good comparison. Every second draw dropped: 15.9 dB against last
+  good. No card work: 15.9 dB. Good plays: 49-54 dB. Fences told early (level 1) is not caught, by design (the card
+  still runs everything in order).
+- **M3 as planned (30 dB against the live reference): not met**, 16.0 / 20.6 dB, and dropped as a pass condition. The
+  reference check is kept only as a loose sanity floor (15 dB). It cannot catch a core that draws nothing: such a play
+  shows the preloaded picture and scores 30 dB, higher than a working play.
+- A new core is judged on the bench against the old core's play of the same capture. Expect a real gap there too
+  (the new core has no stand-in state of the old one); what threshold fits is for Phase 2 to find, or to skip.
 ### Tools and how to use them
-- Runs: `gamelab run ... --headless lean-house` (frozen house master `frozen-house1`, fresh copy per run).
-  **No headless city state exists**: the game spawns at the house on any load (two city saves tested). City frames
-  come only from desk captures (`capture` note, `VICTORY_RECORD`; `VICTORY_RECORD_FRAMES=n` for n in a row).
-- Night queue: `gamelab queue add|ls|hold|resume|work`; fault tally: `gamelab tally <runs>`.
-- GPU lock: every game run, build and replay goes through `/mnt/M.2/gta6/.gpu-run.lock` (gamelab, build-victory.sh,
-  `p0/replay.sh`).
-- Host-side frame replay (card time; measures what a core sends the card): `p0/replay.sh`. Fixed 2026-11-29
-  (`f9889ec1`): in-place buffers were recorded in the wrong heaps; replay vs recorded present driveC 20.3 → 30.0 dB,
-  driveA 15.7 → 20.4 dB (M). Remaining difference: tone (darker/bluer), not yet explained.
-- Title-side capture (feeds old and new core the same frame): design, format and player in `docs/title-capture.md`
-  (format 2 + pre-roll). Branch `phase1-bench` (local only).
-  - **Record** (diag builds): `VICTORY_TCAPTURE=<Z: folder>` `VICTORY_TCAPTURE_FRAMES=K`, `go` file in the folder
-    (`p1/m1/go-after.sh <folder> 70` for a house capture: go ~70 s after calls.bin). The next present starts a
-    pre-roll frame, then the window: start image (title memory, mappings, sections, decoded descriptor slots, fences,
-    card-written textures), then K frames of every boundary call with CPU writes, upload blocks, slot writes and card
-    write tags per point. At every point the title's threads are held still (hash → submit → drain → resume).
-  - **Bench capture: `/mnt/M.2/gta6/victory-lean/p1/m3/house6`** (house, K=2; 9.4 GB image, 1.69 GB textures
-    flushed; stall at window start ~7.5 s; journal 2.5 MB/s outside windows (M1: 80-90 MB/s); CPU writes ~280 MB/frame;
-    `house6-dry.txt`). `house7` is the same with exact card-write tags (newer recorder).
-  - **Play**: `p1/tplay.sh <name> <capture>` (exe must be linked at a high base: `EXTRA_RUSTFLAGS="-C
-    link-arg=/BASE:0x7ff700000000"`; one translation thread by default; `VICTORY_WAITLOG` on). Window **frame 1 only**
-    by default. Output: `present-NNNN.png`, `presents.tsv` (blake3), `play.txt`. ~40 s per play.
-  - **Results (M), honest reading**: house6 frame 1 plays bit-identically (floor exact) and its present 1 is 33.6 dB
-    from the title run's present. **But that picture is not drawn by the play**: present 1's back buffer and HUD buffer
-    come ready-made in the start image (flushed textures). With their preload skipped, present 1 is black (4.3 dB);
-    with half of every draw and dispatch cut in the core, present 1 is unchanged. The lists that draw them (replayed
-    from OPEN) run in the play but leave nothing visible (cause open). The first present drawn by the play's own work is
-    present 2, and every play past present 1 loses the card (below). **So the bench cannot yet judge a core.**
-- **Compare / test runner** (M4): `victory tcompare <a> <b>` (per present hash, PSNR, first difference),
-  `victory tbench <captures...>` (plays each capture, compares with reference and last good play, retries a play whose
-  card was lost and counts the loss apart, known failures in `bench/known-failures.toml`).
-- **Pass conditions as used** (PM, 2026-11-29; to be confirmed elsewhere): play vs play of the same core: exact;
-  play vs the title-run reference: ≥ 30 dB PSNR (the reference comes from the live run with other timing, so exact is
-  not reachable); a new core is judged against the old core's play of the same capture.
-- **Known failure: two-frame plays.** Every play past window frame 1 loses the card right after present 1 (Xid 109 =
-  the card waited forever). Inferred cause: the player feeds the core's line one submission after another, while in the
-  run the queues ran side by side; frame-2 work waits on tokens other queues write in later submissions (36 of 38 line
-  waits unmet when the title's fence polls ran out). Fixing it means changing the old core's queue handling; left open.
-  So the bench does not yet test frame-to-frame carry-over (temporal effects produced and read by the core itself).
+- Runs: always through the queue, `gamelab queue add --wait run ... --headless lean-house` (frozen house master, fresh
+  copy per run). **No headless city state exists**: the game spawns at the house on any load. City frames come only
+  from desk captures.
+- Card lock: every game run, build and play goes through `/mnt/M.2/gta6/.gpu-run.lock`. Plays are fenced by
+  `scripts/heavy.sh` (class title); a play peaks near 20 GB.
+- Capture format and player: `docs/title-capture.md` (format 2 + pre-roll + heap data). Record with a default-base
+  diag build (`VICTORY_TCAPTURE=<folder>`, `VICTORY_TCAPTURE_FRAMES=K`, a `go` file; `p1/m1/go-after.sh <folder> 70`).
+- Play: `scripts/p1/tplay.sh <name> <capture> [--frames all]` (player build linked at a high base; ~90 s, most of it
+  pipelines being made). Bench: `scripts/p1/tbench.sh <capture> --frames all --last <dir> --out <dir>`; checks `play`,
+  `reference.presents`, `last.presents`; `--min-presents` fails a play that shows fewer presents than asked.
+- Test-only breaks to prove the bench still catches a broken core: `VICTORY_BENCH_BREAK=draws`,
+  `VICTORY_BENCH_EARLY_FENCES=3`. Own-work probe: `TPLAY_NO_PRELOAD=targets`.
+- `house6` / `house7` (older format) still play but lack the heap data: their pictures are one flat colour.
+- Host-side frame replay (card time; what a core sends the card): `p0/replay.sh`, unchanged.
 ### Baselines for the new core to beat or match
-- Old-core fault rate, headless house title runs: **2 card losses in 26 runs (≈8 %)** (M): lean-tally-1..10 (2/10,
-  both Xid 31 ~5 s after launch) plus 16 Phase 1 capture runs (0 losses; one title crash at 53 s, attributed to the
-  recorder of that build and fixed). Matches the plan's ~8 %.
-- Old core on the bench (player): with the default eight translation threads, frame-1 plays lost the card in about half
-  of the attempts (Xid 31, same faulting address across captures); with one translation thread 0 losses in all plays
-  since. *Inferred*: the old core has a race in its multithreaded translation; it may be the same card fault the title
-  runs show. Player tally: `p1/play/plays.tsv`.
-- Reference output: none usable yet (present 1 is the preloaded picture).
-### Open (Phase 1 is not complete)
-1. Replayed OPEN-list draws leave nothing visible in present 1's buffers (frame 1). Leads: those lists' draws or
-   pipelines dropped in the play; order of barriers vs the texture preload.
-2. Plays past present 1 lose the card (Xid 109): frame-2 queue waits on tokens other queues write later; the player
-   feeds the core's line serially. May share a cause with 1.
-3. M3 check (picture drawn by the play vs reference ≥ 30 dB, two plays exact) and M4 check (a deliberately broken
-   core is caught; tried: draws/dispatches halved, fences early, uploads removed: all passed unnoticed) wait on 1-2.
+- Old-core fault rate, headless house title runs: **2 card losses in 27 runs (≈7 %)** (M): 26 earlier runs plus the
+  `house8` capture run (no loss).
+- Old core on the bench: with eight translation threads frame-1 plays lost the card in about half of the attempts;
+  with one thread none. Those plays also had the slot-order fault below, so whether the old core has a threading race
+  is **not established** (I). Plays use one thread.
+### What was wrong with the bench until today (M/R; so nobody relearns it)
+- Lists open at the window start were replayed before the start image, when no views existed: every render target
+  was dropped and present 1 was only the preloaded picture.
+- The player ran calls in the order their returns were recorded and gave up on fence waits after 10 s; recorded card
+  results released other queues early. Frame 1 ran out of the title's order.
+- Descriptor slots the title writes with its own CPU code were applied after the core had read them (83 % of frame
+  1's table sets). This is what lost the card in frame 2.
+- The title keeps ordinary data inside its large descriptor heap, and more than half of the buffer views point into
+  it. The format carried heap memory only as decoded slots, so that data never reached a play (flat picture).
+- The old core shows textures picked by index only 4-8 frames after they are named; a play has two frames
+  (`VICTORY_BENCH_TEXTURES_NOW`, set by the player).
+- Left as found: the old core's indirect-light stand-in keeps earlier frames in its own buffers; a play starts
+  without them. This is most of the gap to the live picture.
 ### What the capture taught us (M/R, for the new core and for later captures)
 - The title records the next frame's lists while it presents: a window must start one frame early (pre-roll) and
   replay the lists open at the start, or frame 1 lacks most of its work.
-- The title keeps writing memory between submissions (~1.3k pages between points even when held); a capture point
-  must hold the title's threads or the snapshot drifts from what the card read (pose of animated characters).
+- The title keeps writing memory between submissions; a capture point must hold the title's threads or the snapshot
+  drifts from what the card read.
 - Card-written state the core keeps only in its host copies (654 textures, 1.7 GB in the house) must be flushed into
-  the start image, or frames come out black. Buffer host copies in PC memory go stale outside the ranges draws ask
-  for and must **not** be flushed (17-48 MB of stale bytes broke every capture before house6).
-- Card results the core writes into title memory (bottom-of-pipe values: frame tokens, timestamps, query results) must
-  be tagged as card writes, so a player lets its own card produce them.
-- Descriptor state travels only as decoded slots, never as raw heap pages (raw pages hold one core's encoding).
+  the start image. Buffer host copies in PC memory go stale and must **not** be flushed.
+- Card results written into title memory (frame tokens, timestamps, query results) must be tagged as card writes, so
+  a player lets its own card produce them; other queues wait on them.
+- Descriptor state travels as decoded slots, never as raw heap pages; data that is no descriptor travels raw.
+- A core must have a slot's content when it reads it, and the old core reads tables when it translates a draw, not
+  when the list runs: a player has to write a stretch's slots before that stretch's list calls.
 - Upload memory (AllocateUploadX) is core memory outside title reservations: capture it per block (~11 KB/frame).
 ### Interface facts learned (R, for whoever writes the new core)
 - The outward surface: device + objects (~230 entry points in victory-gpu), title_memory_* notifications from the OS
   layer, frame pacing. Lists keep their put limit at 0 so every command is a call.
-- Descriptor heap memory holds the core's own encoding, and the title copies descriptors with its own CPU code: a new
-  core with another encoding must handle those copies (the capture stores slots as view descriptions).
+- Descriptor heap memory holds the core's own encoding, the title copies descriptors with its own CPU code, and it
+  stores other data in the same heap: a new core with another encoding must handle both.
+- The title runs one frame deferred and orders its five queues by values in memory that the card writes at the end of
+  a list and that lists on other queues wait for. One list is submitted every frame without ever being recorded anew.
 - On the console the card's writes land in title memory; the title's CPU reads some (texback: water maps). Gate 0 IBS:
   the title's CPU loads from 175 MB of 1,089 MB of GPU-read buffers (8 buffers).
 

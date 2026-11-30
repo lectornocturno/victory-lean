@@ -86,6 +86,8 @@ Pass: no driver errors traced to our placement, and no speed loss. Fail: the mem
 mechanism *before* phase 2 builds on it. The rest of the plan stands.
 
 ### Phase 1: the test bench (can start alongside Gate 0)
+*Closed 2026-11-29 with limits: `docs/phase2-digest.md` section 3. The capture bench compares cores with each other; it
+does not judge the picture, and Phase 2 is not to be spent on making captures work.*
 The bench lets us judge a new core without guessing. Each item comes with its own pass condition.
 - Recorder and replay working on the best-build source; the replay picture comparison fixed.
 - A frozen parked-city state, launched from a fresh copy per run; a headless preset and a night queue for card jobs.
