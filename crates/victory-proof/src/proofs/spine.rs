@@ -414,7 +414,7 @@ fn out_of_order(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()>
     put(at, 0xC1, 0, 16);
     let e1 = request_harvest();
     wait(e1)?;
-    put(at + TILE, 0xC2, (TILE / 4) as u32, 16);
+    put(at, 0xC2, (TILE / 4) as u32, 16);
     let e2 = request_harvest();
     wait(e2)?;
     let h2 = take_harvest(e2).ok_or("second harvest not handed over")?;
@@ -440,7 +440,7 @@ fn decommit(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()> {
     let o = offset(at, 4 * TILE)?;
     cycle(gpu, |_| Ok(()))?;
     put(at, 0xD1, 0, 16);
-    put(at + 2 * TILE, 0xD3, (2 * TILE / 4) as u32, 16);
+    put(at, 0xD3, (2 * TILE / 4) as u32, 16);
     victory_gpu2::memory::title_memory_freed(at + 2 * TILE, 2 * TILE);
     // SAFETY: our allocation; its second half goes.
     let ok = unsafe { VirtualFree((at + 2 * TILE) as *mut _, 2 * TILE, MEM_DECOMMIT) }.is_ok();
