@@ -1553,6 +1553,15 @@ pub fn readback_done(index: ReadbackIndex) {
     let _ = index;
 }
 
+/// The compare's reference: slots taken, slots it has, and whole sends of
+/// card tiles that found it full (each such tile is read back whole). None
+/// with the compare off. (The house proof fails on tiles not compared and
+/// says why.)
+pub fn compare_state() -> Option<(u32, u32, u64)> {
+    let s = spine();
+    s.compare_slots().map(|(used, slots)| (used, slots, s.compare_no_room()))
+}
+
 /// The spine's own line (target `memory`), every 300th harvest.
 #[cfg(windows)]
 fn stats(plan: &harvest::Plan) {

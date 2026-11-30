@@ -32,21 +32,24 @@
 //!   420 tiles a harvest). The harvests then read them back (the card-side compare, or whole
 //!   ranges) and the proof lands the entries: the card's bytes reach title memory, which is
 //!   checked at the end. The frame lines then print `compare_ms`, `compare_mb`, `readback_mb`,
-//!   `compare_blocks_found` and the compared tiles.
+//!   `compare_blocks_found` and the compared tiles. With `VICTORY_COMPARE=1` the proof **fails**
+//!   when fewer tiles are compared than it handed over (a tile with no ready slot of the
+//!   reference is read back whole without a word, and everything else here passes all the same).
 //!
 //! Exactness: the first two bytes of every 16 are the card's (the proof's own lists store them
-//! into the mirror, twice a frame on some hundreds of tiles; they never land, so "last sent" never
-//! learns them), every other byte is the title's. A run sent with one byte too many, a record
+//! into the mirror, twice a frame on some hundreds of tiles; without written ranges handed over
+//! they never land, so "last sent" never learns them; with them they land, and title memory is
+//! checked too), every other byte is the title's. A run sent with one byte too many, a record
 //! with a wrong mask or a store in the wrong window shows as a difference at the end: every byte
 //! of every tile is compared with title memory, the card's bytes laid over it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use victory_gpu2::budget::{Counter, total};
 use victory_gpu2::memory::card::{self, Card};
 use victory_gpu2::memory::{
-    card_writes, harvested, landed, locate, make_resident, narrow, readback, readback_done, request_harvest, take_harvest,
+    card_writes, compare_state, harvested, landed, locate, make_resident, narrow, readback, readback_done, request_harvest, take_harvest,
     title_memory_allocated, title_memory_freed,
 };
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -211,7 +214,7 @@ fn card_stores(
     tiles: usize,
     spots: usize,
     model: &mut HashMap<u64, [u8; 2]>,
-    hand: bool,
+    hand: Option<&mut HashSet<u64>>,
 ) -> R<ID3D12Resource> {
     // One store a place in a list (a place drawn twice keeps the last value).
     let mut drawn: HashMap<u64, u32> = HashMap::new();
@@ -226,11 +229,13 @@ fn card_stores(
     for &(m, v) in &places {
         model.insert(m, [v as u8, (v >> 8) as u8]);
     }
-    if hand {
-        // The stores' tiles as written ranges (whole tiles), handed at the send.
+    if let Some(handed) = hand {
+        // The stores' tiles as written ranges (whole tiles), handed at the send (and noted:
+        // the next harvest must compare every one of them when the compare is asked for).
         let mut tiles: Vec<u64> = places.iter().filter_map(|&(m, _)| title_of(regions, m / TILE as u64 * TILE as u64)).collect();
         tiles.sort_unstable();
         tiles.dedup();
+        handed.extend(tiles.iter().copied());
         narrow::handed([std::sync::Arc::new(tiles.into_iter().map(|t| (t, TILE as u64)).collect::<Vec<_>>())]);
     }
     let data: Vec<u32> = places.iter().map(|p| p.1).collect();
@@ -296,7 +301,7 @@ fn audit(gpu: &Gpu, card: &Card, regions: &[Region], model: &HashMap<u64, [u8; 2
 }
 
 /// The counters a frame line is made of.
-fn counters() -> [u64; 16] {
+fn counters() -> [u64; 18] {
     [
         total(Counter::SyncCopies),
         total(Counter::ScatterRecords),
@@ -314,6 +319,8 @@ fn counters() -> [u64; 16] {
         total(Counter::CompareTiles),
         total(Counter::CompareTilesAgain),
         total(Counter::CompareOverflows),
+        total(Counter::CompareBlocksOverflowed),
+        total(Counter::FindPasses),
     ]
 }
 
@@ -415,12 +422,21 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
     // The upload buffers of card stores in flight (until the next cycle's wait).
     let mut in_flight: Vec<ID3D12Resource> = Vec::new();
     let (mut runs_total, mut long_total) = (0u64, 0u64);
+    // With the compare asked for, what was handed over must really be compared (a tile whose
+    // slot of the reference is not ready, or that has none, is silently read back whole, and the
+    // landing and the audit pass all the same): the tiles handed over before each harvest
+    // (a tile once a harvest, as the compare counts them), the tiles the compares looked at,
+    // and the frames in which no compare ran.
+    let compares = compare_asked && card.readback_mode() == "compare";
+    let mut handed: HashSet<u64> = HashSet::new();
+    let (mut handed_tiles, mut frames_not_compared) = (0u64, 0u32);
+    let compared_before = total(Counter::CompareTiles);
     let started = Instant::now();
     for frame in 0..load.frames {
         let before = counters();
         let frame_started = Instant::now();
         let (mut runs, mut long) = (0u64, 0u64);
-        in_flight.push(card_stores(gpu, card, &regions, &mut rng, 300, 8, &mut model, hand)?);
+        in_flight.push(card_stores(gpu, card, &regions, &mut rng, 300, 8, &mut model, hand.then_some(&mut handed))?);
         let harvests = 25 + rng.below(7);
         for h in 0..harvests {
             let tiles = load.rewrite.0 + rng.below(load.rewrite.1 - load.rewrite.0 + 1);
@@ -439,7 +455,7 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
             }
             // Twice more a frame, right before the harvest is asked for.
             if h == harvests / 3 || h == 2 * harvests / 3 {
-                in_flight.push(card_stores(gpu, card, &regions, &mut rng, 100, 8, &mut model, hand)?);
+                in_flight.push(card_stores(gpu, card, &regions, &mut rng, 100, 8, &mut model, hand.then_some(&mut handed))?);
             }
             if hand && declared > 0 {
                 // Declared and (mostly) not written by the card: whole tiles, as whole views are.
@@ -451,16 +467,23 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
                     .collect();
                 tiles.sort_unstable();
                 tiles.dedup();
+                handed.extend(tiles.iter().copied());
                 narrow::handed([std::sync::Arc::new(tiles.into_iter().map(|t| (t, TILE as u64)).collect::<Vec<_>>())]);
             }
+            // This harvest takes everything handed over since the last one.
+            handed_tiles += handed.len() as u64;
+            handed.clear();
             cycle(gpu)?;
             in_flight.clear();
         }
         let now = counters();
-        let d: [u64; 16] = std::array::from_fn(|i| now[i] - before[i]);
+        let d: [u64; 18] = std::array::from_fn(|i| now[i] - before[i]);
+        // (A frame hands tiles over before every harvest: with the compare on, some are compared.)
+        frames_not_compared += u32::from(compares && hand && (d[13] == 0 || d[10] == 0));
         // Our own passes: page copies (from after the sync list's opening barrier), the scatter
-        // pass, readback copies (none in this proof). The drain before the opening barrier is
-        // printed beside them: here it is the proof's own card stores.
+        // pass, and with written ranges handed over the compare and the readback copies (the
+        // compare's out buffer and the whole ranges, to staging). The drain before the opening
+        // barrier is printed beside them: here it is the proof's own card stores.
         let (page_ms, scatter_ms, drain, readback_ms) = (d[3] as f64 / 1e6, d[4] as f64 / 1e6, d[7] as f64 / 1e6, d[8] as f64 / 1e6);
         let compare_ms = d[9] as f64 / 1e6;
         let own = page_ms + scatter_ms + readback_ms + compare_ms;
@@ -481,12 +504,14 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
         ));
         if hand {
             r.say(format!(
-                "info frame {frame}: readback: compare_ms {compare_ms:.2} compare_mb {:.1} compare_tiles {} compare_tiles_again {} compare_blocks_found {} compare_overflows {} readback_mb {:.2} readback_card_ms {readback_ms:.2}",
+                "info frame {frame}: readback: compare_ms {compare_ms:.2} compare_mb {:.1} compare_tiles {} compare_tiles_again {} compare_blocks_found {} compare_blocks_overflowed {} compare_overflows {} find_passes {} readback_mb {:.2} readback_card_ms {readback_ms:.2}",
                 d[10] as f64 / 1e6,
                 d[13],
                 d[14],
                 d[12],
+                d[16],
                 d[15],
+                d[17],
                 d[11] as f64 / 1e6,
             ));
         }
@@ -535,11 +560,38 @@ fn house(gpu: &Gpu, r: &mut Report) -> R<()> {
             if missing == 0 { format!("{} places ({})", model.len(), card.readback_mode()) } else { format!("{missing} of {} places missing; {first}", model.len()) },
         );
         r.say(format!(
-            "info readback totals: compare_overflows {} compare_fallbacks {} readback_stored_mb {:.2}",
+            "info readback totals: compare_overflows {} compare_blocks_overflowed {} compare_fallbacks {} find_passes {} readback_stored_mb {:.2}",
             total(Counter::CompareOverflows),
+            total(Counter::CompareBlocksOverflowed),
             total(Counter::CompareFallbacks),
+            total(Counter::FindPasses),
             total(Counter::ReadbackStoredBytes) as f64 / 1e6
         ));
+    }
+    if compare_asked {
+        // The compare was asked for: it must have compared what was handed over, not fallen
+        // back to whole ranges tile by tile. Every tile here is a card tile sent whole in the
+        // setup, so each has a ready slot of the reference unless the reference is too small
+        // for the load, or slots lost their readiness: either way fewer tiles are compared
+        // than handed over, and this fails. (A tile carried for want of room, or after an
+        // overflow, is compared again at a later harvest: more compares, never fewer; the
+        // three harvests above took what was still carried.)
+        let compared = total(Counter::CompareTiles) - compared_before;
+        let (used, slots, no_room) = compare_state().unwrap_or((0, 0, 0));
+        r.say(format!(
+            "info reference: {used} of {slots} slots taken, {no_room} whole sends found it full (the load has {} tiles){}",
+            per_window * WINDOWS.len(),
+            if no_room != 0 { ": TILES WITH NO SLOT ARE READ BACK WHOLE (VICTORY_REF_MB is too small for VICTORY_HOUSE_TILES)" } else { "" }
+        ));
+        r.check(
+            "compared: with VICTORY_COMPARE=1, every tile handed over is compared on the card (none silently read back whole)",
+            compares && compared >= handed_tiles && frames_not_compared == 0,
+            format!(
+                "{compared} tile compares for {handed_tiles} tiles handed over (a tile once a harvest that names it; a compare not recorded for want of staging room or of a list shows here too); {frames_not_compared} of {} frames with no compare; reference {used}/{slots} slots, {no_room} whole sends with no room; mode {}",
+                load.frames,
+                card.readback_mode()
+            ),
+        );
     }
     let (bad, first) = audit(gpu, card, &regions, &model)?;
     r.check(
