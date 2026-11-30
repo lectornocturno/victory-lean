@@ -1,0 +1,480 @@
+//! The card side of the spine: the mirror (one reserved buffer, 64 KiB tiles
+//! bound once from card heaps and never rebound, each bound range's tiles
+//! contiguous in one heap: session 2.1's decision), the upload ring in
+//! mapped upload memory, the sync lists that copy a harvest up, card-side
+//! copies of title buffers at list position, and readback staging.
+//!
+//! Made by whoever owns the host device and queue ([`init`]: the line at
+//! device creation; the harness in tests). Binding is a queue call
+//! (`UpdateTileMappings`) made on the caller's thread, which is never the
+//! submit thread: resources and views bind when they are made (2.5, 2.6).
+//!
+//! Barriers: every card-side copy has one before it (all earlier work →
+//! copy) and one after (copy → all later work), as D3D12's enhanced buffer
+//! barriers on the mirror. The sync list is one such copy group.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::core::Interface;
+
+use super::harvest::{Ring, RingMemory, SyncCopy};
+use super::TILE;
+
+/// Tiles of a card heap (256 MiB), unless a bound range needs more.
+const HEAP_TILES: u64 = 4096;
+/// Upload ring and readback staging sizes.
+const RING_BYTES: u64 = 256 << 20;
+const READBACK_BYTES: u64 = 32 << 20;
+/// Sync lists kept for reuse (each with its two timestamps).
+const LISTS: usize = 64;
+
+pub type R<T> = Result<T, String>;
+
+fn err(e: windows::core::Error) -> String {
+    format!("{e}")
+}
+
+struct Heaps {
+    list: Vec<(ID3D12Heap, u64)>,
+    /// Next free tile of the last heap.
+    next: u64,
+    bound_bytes: u64,
+}
+
+struct Slot {
+    alloc: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    /// The harvest whose copies it holds (0: free); timestamps to read.
+    epoch: u64,
+    timed: bool,
+}
+
+/// The card side. One per core ([`card`]).
+pub struct Card {
+    device: ID3D12Device,
+    queue: ID3D12CommandQueue,
+    pub(crate) mirror: ID3D12Resource,
+    mirror_va: u64,
+    heaps: Mutex<Heaps>,
+    room: u64,
+    ring_res: ID3D12Resource,
+    ring_ptr: usize,
+    pub(crate) ring: Mutex<Ring>,
+    rb_res: ID3D12Resource,
+    rb_ptr: usize,
+    pub(crate) readback: Mutex<Ring>,
+    slots: Mutex<Vec<Slot>>,
+    ts_heap: ID3D12QueryHeap,
+    ts_res: ID3D12Resource,
+    ts_ptr: usize,
+    ts_frequency: u64,
+    landed: AtomicU64,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the mapped pointers are written
+// only under the rings' locks.
+unsafe impl Send for Card {}
+unsafe impl Sync for Card {}
+
+static CARD: std::sync::OnceLock<Card> = std::sync::OnceLock::new();
+
+/// The card side, once [`init`] made it.
+pub fn card() -> Option<&'static Card> {
+    CARD.get()
+}
+
+/// Makes the card side on `device` and `queue` (once; later calls give the
+/// first). `room`: card bytes the mirror may bind (the residency policy's
+/// limit; 2.11 sets it from the room textures leave).
+pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&'static Card> {
+    if let Some(c) = CARD.get() {
+        return Ok(c);
+    }
+    let c = Card::new(device, queue, super::spine().dir.capacity(), room)?;
+    let _ = CARD.set(c);
+    Ok(CARD.get().expect("set just now"))
+}
+
+fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS, layout: D3D12_TEXTURE_LAYOUT) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: layout,
+        Flags: flags,
+        ..Default::default()
+    }
+}
+
+fn committed(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> R<ID3D12Resource> {
+    let mut r: Option<ID3D12Resource> = None;
+    // SAFETY: valid descriptions; out pointer.
+    unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &buffer_desc(size, D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR),
+            state,
+            None,
+            &mut r,
+        )
+    }
+    .map_err(err)?;
+    r.ok_or_else(|| "no resource".into())
+}
+
+fn map(r: &ID3D12Resource) -> R<usize> {
+    let mut p = std::ptr::null_mut();
+    // SAFETY: a mappable buffer, subresource 0.
+    unsafe { r.Map(0, None, Some(&mut p)) }.map_err(err)?;
+    Ok(p as usize)
+}
+
+/// An enhanced barrier on the whole of `res`.
+fn barrier(
+    l: &ID3D12GraphicsCommandList,
+    res: &ID3D12Resource,
+    sync: (D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC),
+    access: (D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS),
+) -> R<()> {
+    let l7: ID3D12GraphicsCommandList7 = l.cast().map_err(err)?;
+    let b = D3D12_BUFFER_BARRIER {
+        SyncBefore: sync.0,
+        SyncAfter: sync.1,
+        AccessBefore: access.0,
+        AccessAfter: access.1,
+        pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+        Offset: 0,
+        Size: u64::MAX,
+    };
+    let g = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &b },
+    };
+    // SAFETY: the barrier lives through the call.
+    unsafe { l7.Barrier(&[g]) };
+    drop(std::mem::ManuallyDrop::into_inner(b.pResource));
+    Ok(())
+}
+
+const COPY_ACCESS: D3D12_BARRIER_ACCESS =
+    D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0);
+
+/// Before a card-side copy into the mirror: all earlier work, then the copy.
+fn before_copy(l: &ID3D12GraphicsCommandList, mirror: &ID3D12Resource) -> R<()> {
+    barrier(l, mirror, (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY), (D3D12_BARRIER_ACCESS_COMMON, COPY_ACCESS))
+}
+
+/// After it: the copy, then all later work.
+fn after_copy(l: &ID3D12GraphicsCommandList, mirror: &ID3D12Resource) -> R<()> {
+    barrier(l, mirror, (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL), (COPY_ACCESS, D3D12_BARRIER_ACCESS_COMMON))
+}
+
+/// How a title copy goes ([`Card::record_copy`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyRoute {
+    /// Mirror to mirror on the card, at list position.
+    Card,
+    /// The destination is not mirrored: the source went to readback staging
+    /// at list position; the landing stores it (readback list entry).
+    Readback(super::ReadbackIndex),
+    /// Neither is mirrored: a CPU copy at the landing (readback list entry).
+    Cpu(super::ReadbackIndex),
+}
+
+impl Card {
+    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, capacity: u64, room: u64) -> R<Card> {
+        let mut mirror: Option<ID3D12Resource> = None;
+        // SAFETY: valid description; out pointer.
+        unsafe {
+            device.CreateReservedResource(
+                &buffer_desc(capacity, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_TEXTURE_LAYOUT_ROW_MAJOR),
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut mirror,
+            )
+        }
+        .map_err(err)?;
+        let mirror = mirror.ok_or("no mirror")?;
+        // SAFETY: a buffer.
+        let mirror_va = unsafe { mirror.GetGPUVirtualAddress() };
+        let ring_res = committed(device, D3D12_HEAP_TYPE_UPLOAD, RING_BYTES, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        let ring_ptr = map(&ring_res)?;
+        let rb_res = committed(device, D3D12_HEAP_TYPE_READBACK, READBACK_BYTES, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let rb_ptr = map(&rb_res)?;
+        let mut ts_heap: Option<ID3D12QueryHeap> = None;
+        // SAFETY: valid description; out pointer.
+        unsafe {
+            device.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2 * LISTS as u32, NodeMask: 0 },
+                &mut ts_heap,
+            )
+        }
+        .map_err(err)?;
+        let ts_res = committed(device, D3D12_HEAP_TYPE_READBACK, 16 * LISTS as u64, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let ts_ptr = map(&ts_res)?;
+        // SAFETY: a queue.
+        let ts_frequency = unsafe { queue.GetTimestampFrequency() }.map_err(err)?.max(1);
+        Ok(Card {
+            device: device.clone(),
+            queue: queue.clone(),
+            mirror,
+            mirror_va,
+            heaps: Mutex::new(Heaps { list: Vec::new(), next: 0, bound_bytes: 0 }),
+            room,
+            ring_res,
+            ring_ptr,
+            ring: Mutex::new(Ring::new(RING_BYTES)),
+            rb_res,
+            rb_ptr,
+            readback: Mutex::new(Ring::new(READBACK_BYTES)),
+            slots: Mutex::new(Vec::new()),
+            ts_heap: ts_heap.ok_or("no query heap")?,
+            ts_res,
+            ts_ptr,
+            ts_frequency,
+            landed: AtomicU64::new(0),
+        })
+    }
+
+    /// The card address of mirror byte `offset` (for views and root views).
+    pub fn address(&self, offset: u64) -> u64 {
+        self.mirror_va + offset
+    }
+
+    /// Card bytes bound so far.
+    pub fn bound_bytes(&self) -> u64 {
+        self.heaps.lock().unwrap_or_else(|e| e.into_inner()).bound_bytes
+    }
+
+    /// Binds the mirror tiles of title range `[at, at + len)` that are not
+    /// bound yet (once: never rebound), each unbound run contiguous in one
+    /// heap. Their contents go up at the next harvest. False if the range is
+    /// not in one region, or the room is used up.
+    pub fn bind(&self, at: u64, len: u64) -> bool {
+        let spine = super::spine();
+        let Some((_, r)) = spine.dir.lookup(at) else { return false };
+        let r = *r;
+        let end = at.saturating_add(len).min(r.end());
+        let (m0, m1) = (r.mirror_of(at / TILE * TILE) / TILE, r.mirror_of(end.div_ceil(TILE) * TILE) / TILE);
+        let runs = spine.dir.unbound_runs(m0, m1);
+        if runs.is_empty() {
+            return true;
+        }
+        let need: u64 = runs.iter().map(|r| r.1 * TILE).sum();
+        let mut h = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
+        if h.bound_bytes + need > self.room {
+            tracing::warn!(need, bound = h.bound_bytes, room = self.room, "mirror: room used up, range not bound");
+            return false;
+        }
+        for (first, count) in runs {
+            let fits = h.list.last().is_some_and(|(_, tiles)| h.next + count <= *tiles);
+            if !fits {
+                let tiles = count.max(HEAP_TILES);
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: valid description; out pointer.
+                let made = unsafe {
+                    self.device.CreateHeap(
+                        &D3D12_HEAP_DESC {
+                            SizeInBytes: tiles * TILE,
+                            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                            Alignment: TILE,
+                            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                        },
+                        &mut heap,
+                    )
+                };
+                let Some(heap) = made.ok().and(heap) else {
+                    tracing::warn!(tiles, "mirror: card heap not made");
+                    return false;
+                };
+                h.list.push((heap, tiles));
+                h.next = 0;
+            }
+            let (heap, _) = h.list.last().expect("a heap is there").clone();
+            let start = h.next;
+            h.next += count;
+            h.bound_bytes += count * TILE;
+            let coord = D3D12_TILED_RESOURCE_COORDINATE { X: first as u32, Y: 0, Z: 0, Subresource: 0 };
+            let size = D3D12_TILE_REGION_SIZE { NumTiles: count as u32, ..Default::default() };
+            let flags = D3D12_TILE_RANGE_FLAG_NONE;
+            let (start32, count32) = (start as u32, count as u32);
+            // SAFETY: one region and one range, living through the call.
+            unsafe {
+                self.queue.UpdateTileMappings(
+                    &self.mirror,
+                    1,
+                    Some(&coord),
+                    Some(&size),
+                    &heap,
+                    1,
+                    Some(&flags),
+                    Some(&start32),
+                    Some(&count32),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            spine.dir.bind_mark(first, count);
+        }
+        drop(h);
+        // What the title holds there goes up at the next harvest.
+        let (a, b) = (at / TILE * TILE, end.div_ceil(TILE) * TILE);
+        spine.force(a, b - a);
+        spine.physical().all_dirty(a as usize, (b - a) as usize);
+        true
+    }
+
+    fn slot(&self, epoch: u64) -> R<usize> {
+        let landed = self.landed.load(Ordering::Acquire);
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = slots.iter().position(|s| s.epoch == 0 || (s.epoch <= landed && !s.timed)) {
+            slots[i].epoch = epoch;
+            return Ok(i);
+        }
+        if slots.len() >= LISTS {
+            return Err("every sync list is in flight".into());
+        }
+        // SAFETY: valid arguments; out objects.
+        let alloc: ID3D12CommandAllocator =
+            unsafe { self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.map_err(err)?;
+        // SAFETY: as above.
+        let list: ID3D12GraphicsCommandList =
+            unsafe { self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.map_err(err)?;
+        // SAFETY: open after creation; closed until used.
+        unsafe { list.Close() }.map_err(err)?;
+        slots.push(Slot { alloc, list, epoch, timed: false });
+        Ok(slots.len() - 1)
+    }
+
+    /// Records harvest `epoch`'s copies (ring → mirror) as one host list,
+    /// timed, with a barrier before and after. None when there is nothing.
+    pub(crate) fn record_sync(&self, epoch: u64, copies: &[SyncCopy]) -> R<Option<ID3D12GraphicsCommandList>> {
+        if copies.is_empty() {
+            return Ok(None);
+        }
+        let i = self.slot(epoch)?;
+        let (alloc, list) = {
+            let s = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            (s[i].alloc.clone(), s[i].list.clone())
+        };
+        // SAFETY: the slot's last use has landed (or it is new).
+        unsafe {
+            alloc.Reset().map_err(err)?;
+            list.Reset(&alloc, None).map_err(err)?;
+            list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * i as u32);
+        }
+        before_copy(&list, &self.mirror)?;
+        for c in copies {
+            // SAFETY: ranges inside both buffers.
+            unsafe { list.CopyBufferRegion(&self.mirror, c.mirror, &self.ring_res, c.ring, c.len) };
+        }
+        after_copy(&list, &self.mirror)?;
+        // SAFETY: as above.
+        unsafe {
+            list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * i as u32 + 1);
+            list.ResolveQueryData(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * i as u32, 2, &self.ts_res, 16 * i as u64);
+            list.Close().map_err(err)?;
+        }
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())[i].timed = true;
+        Ok(Some(list))
+    }
+
+    /// Batches up to harvest `epoch` have landed (the line, after their host
+    /// fence): ring space and sync lists come back, and their card time is
+    /// counted (`PageCopyNs`).
+    pub fn landed(&self, epoch: u64) {
+        self.landed.fetch_max(epoch, Ordering::AcqRel);
+        self.ring.lock().unwrap_or_else(|e| e.into_inner()).landed(epoch);
+        let mut ns = 0u64;
+        for (i, s) in self.slots.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().enumerate() {
+            if s.timed && s.epoch <= epoch {
+                // SAFETY: mapped readback memory of 16 bytes a slot, written by the card before the fence.
+                let (a, b) = unsafe { (*((self.ts_ptr + 16 * i) as *const u64), *((self.ts_ptr + 16 * i + 8) as *const u64)) };
+                ns += b.saturating_sub(a).saturating_mul(1_000_000_000) / self.ts_frequency;
+                s.timed = false;
+            }
+        }
+        crate::budget::add(crate::budget::Counter::PageCopyNs, ns);
+    }
+
+    /// A title buffer copy of `len` bytes, `src` → `dst` (title addresses),
+    /// recorded at its place in `list`. Mirror to mirror when both are
+    /// mirrored (the destination's tiles count as card-written from now on);
+    /// else a readback list entry the landing finishes.
+    pub fn record_copy(&self, list: &ID3D12GraphicsCommandList, dst: u64, src: u64, len: u64) -> R<CopyRoute> {
+        let spine = super::spine();
+        let (d, s) = (spine.dir.locate(dst, len), spine.dir.locate(src, len));
+        match (d, s) {
+            (Some((dm, _)), Some((sm, _))) => {
+                spine.card_writes(dst, len);
+                before_copy(list, &self.mirror)?;
+                // SAFETY: ranges inside the mirror (located).
+                unsafe { list.CopyBufferRegion(&self.mirror, dm, &self.mirror, sm, len) };
+                after_copy(list, &self.mirror)?;
+                Ok(CopyRoute::Card)
+            }
+            (None, Some((sm, _))) => {
+                let at = self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(len).ok_or("readback staging full")?;
+                before_copy(list, &self.mirror)?;
+                // SAFETY: ranges inside both buffers.
+                unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, sm, len) };
+                after_copy(list, &self.mirror)?;
+                Ok(CopyRoute::Readback(super::readback::copy_entry(dst, len, super::readback::From::Staging(at))))
+            }
+            (_, None) => Ok(CopyRoute::Cpu(super::readback::copy_entry(dst, len, super::readback::From::Title(src)))),
+        }
+    }
+
+    /// Records the card-side part of a fixed readback entry (a shader-result
+    /// buffer): mirror → staging at the end of the batch that writes it.
+    pub fn record_readback(&self, list: &ID3D12GraphicsCommandList, index: super::ReadbackIndex) -> R<()> {
+        let e = super::readback::entry(index).ok_or("no such readback entry")?;
+        let (m, _) = super::spine().dir.locate(e.address, e.len).ok_or("readback buffer not mirrored")?;
+        let at = self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(e.len).ok_or("readback staging full")?;
+        super::readback::staged(index, at);
+        before_copy(list, &self.mirror)?;
+        // SAFETY: ranges inside both buffers.
+        unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, m, e.len) };
+        after_copy(list, &self.mirror)?;
+        Ok(())
+    }
+
+    /// Readback staging bytes (mapped), for the landing.
+    pub(crate) fn staging(&self, at: u64, len: u64) -> &[u8] {
+        // SAFETY: inside the mapped readback buffer; the card wrote it before the fence.
+        unsafe { std::slice::from_raw_parts((self.rb_ptr + at as usize) as *const u8, len as usize) }
+    }
+
+    /// The upload ring's memory, for the harvest.
+    pub(crate) fn ring_memory(&self) -> CardRing {
+        CardRing { ptr: self.ring_ptr }
+    }
+
+    pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
+        &self.queue
+    }
+
+    pub(crate) fn device(&self) -> &ID3D12Device {
+        &self.device
+    }
+}
+
+/// The mapped upload ring.
+pub(crate) struct CardRing {
+    ptr: usize,
+}
+
+impl RingMemory for CardRing {
+    fn bytes(&mut self, at: u64, len: u64) -> &mut [u8] {
+        // SAFETY: inside the mapped ring; the piece was handed out by the
+        // ring's allocator to this harvest alone.
+        unsafe { std::slice::from_raw_parts_mut((self.ptr + at as usize) as *mut u8, len as usize) }
+    }
+}

@@ -192,6 +192,14 @@ pub fn reserve(start: usize, len: usize) {
     table_mut().reserved.insert(start, start + len);
 }
 
+/// The pool reservation holding `at`: (start, end).
+pub(crate) fn reservation_of(at: usize) -> Option<(usize, usize)> {
+    if !on() {
+        return None;
+    }
+    table().reservation(at)
+}
+
 /// Whether `[at, at + len)` lies in one pool reservation (views mapped there
 /// are native).
 pub fn in_pool(at: usize, len: usize) -> bool {

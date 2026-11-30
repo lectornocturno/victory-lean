@@ -42,11 +42,36 @@
 //! Budget line: `PageCopyBytes`, `PageCopyNs` (harvest and sync list),
 //! `CopybackBytes` (invariant, must stay 0).
 //!
-//! Today: the notifications are accepted and dropped (nothing is mirrored
-//! yet), but the remap/read exclusion is real, since the OS layer relies on
-//! it (`title_memory_remapping` against `title_memory_reading`).
+//! Parts: [`directory`] (address → mirror, lock-free), [`physical`] (pages,
+//! aliases, guards of view memory), [`harvest`] (one harvest, the "last
+//! sent" diff, the ring's space), `win` (write watching, protection, the
+//! fault handler), `card` (mirror, binds, sync lists, card-side copies,
+//! readback staging), `readback` (the list), `upload` (arenas).
+//!
+//! Where it stands (session 2.4): everything above works in the harness
+//! (`victory selftest --only spine`). Inside the game the card side waits
+//! for its maker: [`card::init`] is called by whoever owns the host device
+//! and queue (the line, 2.3), and nothing binds mirror tiles until resources
+//! and views ask ([`make_resident`], 2.5/2.6). Until then the notifications
+//! keep the directory and the pages up to date, and every harvest is empty.
 
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::collections::BTreeMap;
+use std::sync::{Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+#[cfg(windows)]
+pub mod card;
+mod directory;
+mod harvest;
+mod physical;
+#[cfg(windows)]
+pub mod readback;
+#[cfg(windows)]
+mod upload;
+#[cfg(windows)]
+mod win;
+
+use directory::RegionKind;
+use harvest::Spine;
 
 /// The memory device slots: 74 `RegisterPagePoolX`, 75
 /// `UnregisterPagePoolX`. Today none: stand-ins.
@@ -95,6 +120,10 @@ pub struct HarvestEpoch(pub u64);
 #[derive(Debug, Default)]
 pub struct CardWork {
     pub lists: Vec<crate::line::HostList>,
+    /// Host lists recorded by the memory spine and its subscribers, sent in
+    /// this order (the harvest's sync list first).
+    #[cfg(windows)]
+    pub host: Vec<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList>,
     pub bytes: u64,
 }
 
@@ -121,35 +150,18 @@ pub fn subscribe(s: &'static dyn DirtySubscriber) {
     SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner()).push(s);
 }
 
-/// Asks for the harvest of everything dirty up to now (the line, once a
-/// batch's fence and value gates are met). Returns at once. shortcut:
-/// nothing is tracked yet (2.4); every harvest is empty and done.
-pub fn request_harvest() -> HarvestEpoch {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    HarvestEpoch(NEXT.fetch_add(1, Relaxed))
-}
-
-/// Whether harvest `epoch` (and every subscriber's part of it) is done.
-pub fn harvested(epoch: HarvestEpoch) -> bool {
-    let _ = epoch;
-    true
-}
-
-/// The finished harvest `epoch` (once [`harvested`]), handed over once.
-pub fn take_harvest(epoch: HarvestEpoch) -> Option<Harvest> {
-    Some(Harvest { epoch, ..Harvest::default() })
-}
-
 /// What the title's CPU reads back of the card's writes: the only copy-back
 /// there is. Query results do not exist on this title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadbackKind {
-    /// Frame tokens and bottom-of-pipe values the CPU waits on.
+    /// Frame tokens and bottom-of-pipe values the CPU waits on (stored by
+    /// the landing as CPU stores: nothing to copy).
     FrameToken,
     Timestamp,
-    /// Readback buffers such as the water maps.
+    /// Shader-result buffers the title's CPU reads (named at creation).
     Buffer,
+    /// The destination of a title copy in memory no mirrored buffer covers.
+    CopyDest,
 }
 
 /// An entry of the readback list.
@@ -160,31 +172,310 @@ pub struct Readback {
     pub kind: ReadbackKind,
 }
 
-/// An entry's place in the readback list: the landing names entries by it,
-/// so nothing outside the list can be copied back.
+/// An entry's place in the readback list: the landing names entries by it
+/// (`line::Landing::Readback`), so nothing outside the list can be copied
+/// back. Fixed entries below 256, copy entries above.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ReadbackIndex(pub u16);
 
-/// The readback list, fixed at start-up. shortcut: empty until 2.4 (2.2's
-/// read trap says what belongs in it).
-pub fn readback_list() -> &'static [Readback] {
-    &[]
+/// The spine (made at the first use; the mirror's size from
+/// `VICTORY_MIRROR_GIB`, default 128, at most 256: session 2.1).
+fn spine() -> &'static Spine {
+    static SPINE: OnceLock<Spine> = OnceLock::new();
+    SPINE.get_or_init(|| {
+        let gib = std::env::var("VICTORY_MIRROR_GIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(128).clamp(1, 256);
+        Spine::new(gib << 30)
+    })
 }
 
-/// The mirror range of `[address, address + len)`. shortcut: no mirror yet
-/// (2.4).
+/// The spine if made (the fault handler: never makes it).
+fn spine_if_made() -> Option<&'static Spine> {
+    // (Made before any guard exists: a guard needs a view, which made it.)
+    Some(spine())
+}
+
+// ---- The harvest worker ----
+
+#[derive(Default)]
+struct Harvests {
+    /// Last epoch asked for; last done.
+    asked: u64,
+    done: u64,
+    /// Finished, not yet taken: one harvest serves every epoch asked before
+    /// it began (by epoch range: first, last).
+    ready: BTreeMap<u64, (u64, Option<Harvest>)>,
+    started: bool,
+}
+
+static HARVESTS: (Mutex<Harvests>, Condvar) = (Mutex::new(Harvests { asked: 0, done: 0, ready: BTreeMap::new(), started: false }), Condvar::new());
+
+fn harvests() -> std::sync::MutexGuard<'static, Harvests> {
+    HARVESTS.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Asks for the harvest of everything dirty up to now (the line, once a
+/// batch's fence and value gates are met). Returns at once; a worker does it.
+pub fn request_harvest() -> HarvestEpoch {
+    let mut h = harvests();
+    h.asked += 1;
+    let epoch = h.asked;
+    if !h.started {
+        h.started = true;
+        std::thread::Builder::new()
+            .name("victory-harvest".into())
+            .spawn(worker)
+            .expect("the harvest worker starts");
+    }
+    HARVESTS.1.notify_all();
+    HarvestEpoch(epoch)
+}
+
+/// Whether harvest `epoch` (and every subscriber's part of it) is done.
+pub fn harvested(epoch: HarvestEpoch) -> bool {
+    harvests().done >= epoch.0
+}
+
+/// The finished harvest `epoch` (once [`harvested`]), handed over once. One
+/// harvest serves every epoch asked before it began: the first of them to be
+/// taken gets its card work (and that batch goes first on the host queue);
+/// the others get an empty harvest.
+pub fn take_harvest(epoch: HarvestEpoch) -> Option<Harvest> {
+    let mut h = harvests();
+    if h.done < epoch.0 {
+        return None;
+    }
+    let first = h.ready.range(..=epoch.0).next_back().map(|(&f, _)| f);
+    let Some(first) = first else { return Some(Harvest { epoch, ..Harvest::default() }) };
+    let (last, slot) = h.ready.get_mut(&first).expect("found just now");
+    if epoch.0 > *last {
+        return Some(Harvest { epoch, ..Harvest::default() });
+    }
+    let taken = slot.take();
+    let out = taken.map(|mut x| {
+        x.epoch = epoch;
+        x
+    });
+    // Drop finished groups wholly before this epoch.
+    let old: Vec<u64> = h.ready.range(..first).map(|(&f, _)| f).collect();
+    for f in old {
+        h.ready.remove(&f);
+    }
+    Some(out.unwrap_or(Harvest { epoch, ..Harvest::default() }))
+}
+
+/// Waits for and does harvests, for ever.
+fn worker() {
+    loop {
+        let upto = {
+            let mut h = harvests();
+            while h.asked == h.done {
+                h = HARVESTS.1.wait(h).unwrap_or_else(|e| e.into_inner());
+            }
+            h.asked
+        };
+        let first = harvests().done + 1;
+        let harvest = harvest_now(first);
+        let mut h = harvests();
+        h.ready.insert(first, (upto, Some(harvest)));
+        h.done = upto;
+        HARVESTS.1.notify_all();
+    }
+}
+
+/// One harvest, numbered by the first epoch it serves.
+fn harvest_now(epoch: u64) -> Harvest {
+    let started = std::time::Instant::now();
+    let mut out = Harvest { epoch: HarvestEpoch(epoch), ..Harvest::default() };
+    #[cfg(windows)]
+    {
+        let s = spine();
+        // No remap while title memory is read.
+        let _reading = title_memory_reading();
+        let mut os = win::Win::new();
+        if let Some(c) = card::card() {
+            let mut memory = c.ring_memory();
+            let plan = s.harvest(epoch, &mut os, &c.ring, &mut memory, || {
+                // The ring is full: wait for landings (on this worker, never
+                // the submit thread), up to a second.
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                started.elapsed().as_secs() < 1
+            });
+            match c.record_sync(epoch, &plan.copies) {
+                Ok(Some(list)) => out.work.host.push(list),
+                Ok(None) => {}
+                Err(e) => tracing::error!(error = e, "harvest: sync list not recorded"),
+            }
+            crate::budget::add(crate::budget::Counter::PageCopyBytes, plan.bytes);
+            out.work.bytes += plan.bytes;
+            stats(&plan);
+            out.runs = plan.runs;
+        } else {
+            // No card side yet: nothing is bound, so nothing goes up; the
+            // dirty state is still taken (guards, resets).
+            let ring = Mutex::new(harvest::Ring::new(0));
+            let plan = s.harvest(epoch, &mut os, &ring, &mut Vec::new(), || false);
+            out.runs = plan.runs;
+        }
+    }
+    let subscribers: Vec<&'static dyn DirtySubscriber> = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for sub in subscribers {
+        sub.dirty(out.epoch, &out.runs, &mut out.work);
+    }
+    let _ = started;
+    out
+}
+
+/// The spine's own line (target `memory`), every 300th harvest.
+#[cfg(windows)]
+fn stats(plan: &harvest::Plan) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static N: AtomicU64 = AtomicU64::new(0);
+    static SUM: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    SUM[0].fetch_add(plan.tiles, Relaxed);
+    SUM[1].fetch_add(plan.diffed, Relaxed);
+    SUM[2].fetch_add(plan.copies.len() as u64, Relaxed);
+    if N.fetch_add(1, Relaxed) % 300 == 299 {
+        let s = spine();
+        let (orphaned, refused) = s.dir.losses();
+        let p = s.physical();
+        tracing::info!(
+            target: "memory",
+            "memory: harvests 300 tiles {} diffed {} copies {} | card tiles {} | bound_mb {:.1} | orphaned_mb {:.1} refused {} | guards {} faults {} many {} | readback_mb {:.1}",
+            SUM[0].swap(0, Relaxed),
+            SUM[1].swap(0, Relaxed),
+            SUM[2].swap(0, Relaxed),
+            s.card_tiles(),
+            card::card().map_or(0, |c| c.bound_bytes()) as f64 / 1e6,
+            orphaned as f64 / 1e6,
+            refused,
+            p.guards,
+            p.faults,
+            p.many,
+            readback::BYTES.load(Relaxed) as f64 / 1e6,
+        );
+    }
+}
+
+/// Batches up to harvest `epoch` have landed (the line, after their host
+/// fence): the ring's space and the sync lists come back.
+pub fn landed(epoch: HarvestEpoch) {
+    #[cfg(windows)]
+    if let Some(c) = card::card() {
+        c.landed(epoch.0);
+    }
+    let _ = epoch;
+}
+
+// ---- What others ask ----
+
+/// The readback list's fixed entries (shader-result buffers named at their
+/// creation, [`readback::buffer`]). Copy entries come and go per copy.
+pub fn readback_list() -> Vec<Readback> {
+    #[cfg(windows)]
+    {
+        readback::fixed()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// The mirror range of `[address, address + len)`: one region, every tile
+/// bound. None means not mirrored, never "split it". No lock.
 pub fn locate(address: u64, len: u64) -> Option<MirrorRange> {
-    let _ = (address, len);
-    None
+    spine().dir.locate(address, len).map(|(offset, len)| MirrorRange { buffer: MirrorBuffer(0), offset, len })
+}
+
+/// Binds the mirror tiles of `[address, address + len)` (once, never
+/// rebound) so that it can be [`locate`]d after the next harvest brings its
+/// contents up. False if it is not title memory the directory knows, there
+/// is no card side yet, or the room is used up. Resources and views call it
+/// when they are made (2.5, 2.6); shortcut: every one is bound, in the order
+/// asked, up to the room (the residency policy is 2.11's).
+pub fn make_resident(address: u64, len: u64) -> bool {
+    #[cfg(windows)]
+    {
+        card::card().is_some_and(|c| c.bind(address, len))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (address, len);
+        false
+    }
+}
+
+/// The card writes `[address, address + len)` in a list being translated
+/// (a UAV, a copy destination, a storing root view): from the next harvest
+/// on, only the bytes the title changes go up there (2.8 tells it).
+pub fn card_writes(address: u64, len: u64) {
+    spine().card_writes(address, len);
 }
 
 /// `AllocateUploadX` memory: `bytes` at `align`, outside title reservations
-/// and inside [4 GiB, 2^37) (translated shaders address 40 bits). shortcut:
-/// none yet (2.4).
+/// and inside [4 GiB, 2^37) (translated shaders address 40 bits), mirrored.
 pub fn allocate_upload(bytes: u64, align: u64) -> Option<u64> {
-    let _ = (bytes, align);
-    None
+    #[cfg(windows)]
+    {
+        upload::allocate(bytes, align)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (bytes, align);
+        None
+    }
 }
+
+/// Gives back memory from [`allocate_upload`].
+pub fn free_upload(address: u64, bytes: u64) {
+    #[cfg(windows)]
+    upload::free(address, bytes);
+    let _ = (address, bytes);
+}
+
+/// Reads title memory (what is not there reads as zeros).
+#[cfg(windows)]
+fn read_title(at: u64, dst: &mut [u8]) {
+    use harvest::Os;
+    let _reading = title_memory_reading_now();
+    win::Win::new().read(at as usize, dst, true);
+}
+
+/// Stores into title memory where it is there (a CPU store: write watching
+/// and the guards see it); what is not there is dropped, counted.
+#[cfg(windows)]
+fn write_title(at: u64, bytes: &[u8]) {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE};
+    let mut p = at as usize;
+    let end = p + bytes.len();
+    while p < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { crate::native::VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
+        let to = if n == 0 { (p | 0xfff) + 1 } else { (info.BaseAddress as usize).saturating_add(info.RegionSize) }.min(end).max(p + 1);
+        // A read-only page may be a guarded view: the store faults into the
+        // guards' handler, which opens it.
+        if n != 0 && info.State == MEM_COMMIT && matches!(info.Protect, PAGE_READWRITE | PAGE_READONLY) {
+            // SAFETY: committed title memory; the bytes are ours.
+            unsafe { std::ptr::copy_nonoverlapping(bytes[p - at as usize..].as_ptr(), p as *mut u8, to - p) };
+        } else {
+            tracing::debug!(len = to - p, "readback: title memory not there, store dropped");
+        }
+        p = to;
+    }
+}
+
+/// Holds remaps off if that can be had now.
+fn title_memory_reading_now() -> Option<Reading> {
+    match MAPPING.try_read() {
+        Ok(g) => Some(Reading(g)),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+// ---- The notifications (the OS layer) ----
 
 /// Title memory's mapping lock: remaps take it to write, readers that must
 /// not see a remap half done take it to read.
@@ -195,8 +486,33 @@ pub struct Remapping(#[allow(dead_code)] RwLockWriteGuard<'static, ()>);
 /// Held while reading title memory that must not be remapped meanwhile
 /// ([`title_memory_reading`]).
 pub struct Reading(#[allow(dead_code)] RwLockReadGuard<'static, ()>);
-/// Held while the kernel writes title memory for the title (file reads).
-pub struct KernelWrite(#[allow(dead_code)] usize, #[allow(dead_code)] usize);
+/// Held while the kernel writes title memory for the title (file reads):
+/// its view pages stay open and dirty until it drops.
+pub struct KernelWrite(usize, usize);
+
+impl Drop for KernelWrite {
+    fn drop(&mut self) {
+        let s = spine();
+        s.physical().kernel_end(self.0, self.1);
+        force_clipped(self.0, self.1);
+    }
+}
+
+/// Forces the tiles of `[at, at + len)` that lie in live regions (a length
+/// may be the title's, saturated: `fread`'s size times count).
+fn force_clipped(at: usize, len: usize) {
+    let s = spine();
+    let (a, b) = (at as u64, (at as u64).saturating_add(len as u64));
+    for r in s.dir.live_in(a, b) {
+        let (x, y) = (a.max(r.start), b.min(r.end()));
+        s.force(x, y - x);
+    }
+}
+
+#[cfg(windows)]
+fn protect() -> win::WinProtect {
+    win::WinProtect
+}
 
 /// The OS layer is about to change title mappings: until the guard drops.
 pub fn title_memory_remapping() -> Remapping {
@@ -208,65 +524,103 @@ pub fn title_memory_reading() -> Reading {
     Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// The title allocated graphics memory. shortcut: dropped until 2.4.
+/// The title allocated graphics memory: a mirror region (bound when
+/// resources and views there ask).
 pub fn title_memory_allocated(at: usize, len: usize) {
-    let _ = (at, len);
+    if let Err(e) = spine().dir.add(at as u64, len as u64, RegionKind::Watched) {
+        tracing::debug!(?e, len, "mirror: allocation not mirrored");
+    }
 }
 
-/// The title freed graphics memory. shortcut: dropped until 2.4.
+/// The title freed graphics memory (`len` 0: the whole allocation at `at`).
 pub fn title_memory_freed(at: usize, len: usize) {
-    let _ = (at, len);
+    let s = spine();
+    let _free = s.freeing.write().unwrap_or_else(|e| e.into_inner());
+    let len = if len != 0 {
+        len as u64
+    } else {
+        match s.dir.lookup(at as u64) {
+            Some((_, r)) if r.start == at as u64 => r.len,
+            _ => return,
+        }
+    };
+    s.forget_sent(at as u64, len);
+    s.dir.remove(at as u64, len);
 }
 
-/// The title is about to free memory. shortcut: dropped until 2.4.
+/// The title is about to free memory (nothing may read it from now on).
 pub fn title_memory_freeing(at: usize, len: usize) {
-    let _ = (at, len);
+    title_memory_freed(at, len);
 }
 
-/// Pages were remapped (now show other memory). shortcut: dropped until 2.4.
+/// Title memory now shows other pages (a view follows): its tiles take
+/// them whole at the next harvest.
 pub fn title_memory_remapped(at: usize, len: usize) {
-    let _ = (at, len);
+    let s = spine();
+    s.forget_sent(at as u64, len as u64);
+    force_clipped(at, len);
 }
 
-/// Pages are about to be unmapped. shortcut: dropped until 2.4.
+/// Title memory is about to be unmapped: it shows nothing from now on.
 pub fn title_memory_unmapping(at: usize, len: usize) {
-    let _ = (at, len);
+    let s = spine();
+    s.forget_sent(at as u64, len as u64);
+    s.physical().unmapping(at, len);
 }
 
-/// A placeholder is about to be split. shortcut: dropped until 2.4.
+/// A view is about to be split (the unmapping and the new views follow).
 pub fn title_memory_splitting(at: usize, len: usize) {
     let _ = (at, len);
 }
 
 /// A section (physical memory the title maps at several addresses) was
-/// made. shortcut: dropped until 2.4.
+/// made. Its pages are known by their views ([`title_memory_view`]).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     let _ = (section, bytes, committed);
 }
 
-/// A section is gone. shortcut: dropped until 2.4.
+/// A section is gone.
 pub fn title_memory_section_gone(section: usize) {
-    let _ = section;
+    spine().physical().section_gone(section);
 }
 
-/// A view of a section was mapped at `at`. shortcut: dropped until 2.4.
+/// A view of a section was mapped at `at`: the pool around it is a mirror
+/// region (made at its first view), and the pages' aliases are noted.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
-    let _ = (at, len, section, offset);
+    let s = spine();
+    #[cfg(windows)]
+    {
+        win::install();
+        if s.dir.lookup(at as u64).is_none() {
+            let (start, end) = win::pool_extent(at).unwrap_or((at, at + len));
+            if let Err(e) = s.dir.add(start as u64, (end - start) as u64, RegionKind::Pool) {
+                tracing::debug!(?e, len, "mirror: pool not mirrored");
+            }
+        }
+    }
+    s.physical().view(at, len, section, offset);
 }
 
-/// Title memory was written by a path write watching does not see.
-/// shortcut: dropped until 2.4.
+/// Title memory was written by a path write watching and the guards do not
+/// see (`pages`: a DMA into physical pages).
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
-    let _ = (at, len, pages);
+    let _ = pages;
+    #[cfg(windows)]
+    spine().physical().written(at, len, &mut protect());
+    force_clipped(at, len);
 }
 
-/// The kernel is about to write title memory for the title: until the
-/// guard drops. shortcut: nothing is guarded until 2.4.
+/// The kernel is about to write title memory for the title: until the guard
+/// drops, its view pages are open (the kernel does not fault into us).
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    #[cfg(windows)]
+    spine().physical().kernel_begin(at, len, &mut protect());
     KernelWrite(at, len)
 }
 
-/// The kernel will write title memory (no guard). shortcut: dropped until 2.4.
+/// The kernel will write title memory (no guard): its view pages are opened.
 pub fn writing(at: usize, len: usize) {
-    let _ = (at, len);
+    #[cfg(windows)]
+    spine().physical().written(at, len, &mut protect());
+    force_clipped(at, len);
 }

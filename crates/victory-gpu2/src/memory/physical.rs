@@ -1,0 +1,378 @@
+//! Physical pages and their aliases, and dirtiness of view memory.
+//!
+//! The title maps one physical 64 KiB page (a slice of a section) at several
+//! addresses. The kernel cannot write-watch views, so a page is **guarded**:
+//! every address that shows it is made read-only, and the first write
+//! through any of them faults ([`Physical::write_fault`]). The fault opens all
+//! of them (read-write) and notes the page dirty. Dirtiness belongs to the
+//! page, not the address: the harvest takes a dirty page once and sends it to
+//! the mirror tile of *every* address that shows it (each alias is a mirror
+//! tile of its own).
+//!
+//! The harvest's order per page: guard first (all addresses read-only), then
+//! read. A write after the guard faults and dirties the page again, so it is
+//! never lost ([`Physical::take_dirty`]).
+//!
+//! A page the kernel writes now ([`Physical::kernel_begin`]) is left open and
+//! dirty until the write ends: the kernel does not fault into our handler.
+//!
+//! A page shown in more than [`MANY`] places (what the title shows where it
+//! has nothing) is not guarded: it is dirty at every harvest (counted).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use super::TILE;
+
+/// Places past which a page is not guarded.
+pub(crate) const MANY: usize = 64;
+
+/// A physical page: section handle and byte offset of the 64 KiB slice.
+pub(crate) type Page = (usize, u64);
+
+/// Changes protection for the guards.
+pub(crate) trait Protect {
+    /// Makes `[at, at + len)` read-only or read-write; whether done.
+    fn protect(&mut self, at: usize, len: usize, readonly: bool) -> bool;
+}
+
+#[derive(Default)]
+pub(crate) struct Physical {
+    /// Views by address: length, section, offset.
+    views: BTreeMap<usize, (usize, usize, u64)>,
+    /// Page → the tile addresses that show it.
+    shown: HashMap<Page, Vec<usize>>,
+    /// Pages whose every address is read-only by our hand.
+    guarded: HashSet<Page>,
+    /// Pages written since their last harvest (or never harvested).
+    dirty: HashSet<Page>,
+    /// Ranges the kernel writes now (title addresses).
+    kernel: Vec<(usize, usize)>,
+    /// Write faults taken, pages guarded, pages too widely shown.
+    pub faults: u64,
+    pub guards: u64,
+    pub many: u64,
+}
+
+impl Physical {
+    /// The page shown at tile address `at`.
+    pub fn page_at(&self, at: usize) -> Option<Page> {
+        let (&base, &(len, section, offset)) = self.views.range(..=at).next_back()?;
+        (at < base + len).then(|| (section, offset + ((at - base) / TILE as usize * TILE as usize) as u64))
+    }
+
+    /// Every tile address that shows `page`.
+    pub fn aliases(&self, page: Page) -> &[usize] {
+        self.shown.get(&page).map_or(&[], |v| v)
+    }
+
+    /// The runtime mapped `len` bytes of `section` from `offset` at `at`.
+    /// The new addresses show the page with what it holds now: their tiles
+    /// take it whole at the next harvest, and a guarded page is no longer
+    /// guarded at every address (the new one is writable), so it is dirty.
+    pub fn view(&mut self, at: usize, len: usize, section: usize, offset: u64) {
+        let (at, len) = (at / TILE as usize * TILE as usize, len.div_ceil(TILE as usize) * TILE as usize);
+        self.drop_views(at, len);
+        self.views.insert(at, (len, section, offset));
+        for k in (0..len).step_by(TILE as usize) {
+            let page = (section, offset + k as u64);
+            self.shown.entry(page).or_default().push(at + k);
+            // Guarded no longer (the new address is writable), and the new
+            // address's tile takes the page: dirty either way.
+            self.guarded.remove(&page);
+            self.dirty.insert(page);
+        }
+    }
+
+    /// The runtime unmaps `[at, at + len)`: those addresses show nothing now
+    /// (their protection goes with the mapping). The page's other addresses
+    /// keep theirs.
+    pub fn unmapping(&mut self, at: usize, len: usize) {
+        self.drop_views(at / TILE as usize * TILE as usize, len.div_ceil(TILE as usize) * TILE as usize);
+    }
+
+    /// Removes the views over `[at, at + len)`, keeping the parts outside.
+    fn drop_views(&mut self, at: usize, len: usize) {
+        let end = at + len;
+        let first = self.views.range(..=at).next_back().filter(|(b, v)| **b + v.0 > at).map(|(b, _)| *b);
+        let hit: Vec<usize> = first.into_iter().chain(self.views.range(at + 1..end).map(|(b, _)| *b)).collect();
+        for base in hit {
+            let Some((vlen, section, offset)) = self.views.remove(&base) else { continue };
+            for k in (0..vlen).step_by(TILE as usize) {
+                let addr = base + k;
+                if addr < at || addr >= end {
+                    continue;
+                }
+                let page = (section, offset + k as u64);
+                if let Some(v) = self.shown.get_mut(&page) {
+                    v.retain(|&a| a != addr);
+                    if v.is_empty() {
+                        self.shown.remove(&page);
+                        self.guarded.remove(&page);
+                        self.dirty.remove(&page);
+                    }
+                }
+            }
+            if base < at {
+                self.views.insert(base, (at - base, section, offset));
+            }
+            if base + vlen > end {
+                self.views.insert(end, (base + vlen - end, section, offset + (end - base) as u64));
+            }
+        }
+    }
+
+    /// A section is gone: nothing of it is shown any more.
+    pub fn section_gone(&mut self, section: usize) {
+        let views: Vec<(usize, usize)> =
+            self.views.iter().filter(|(_, v)| v.1 == section).map(|(&b, v)| (b, v.0)).collect();
+        for (b, l) in views {
+            self.drop_views(b, l);
+        }
+    }
+
+    /// A write faulted at `at`: if it is a guarded page, every address of it
+    /// is opened and the page is dirty; whether it was ours.
+    pub fn write_fault(&mut self, at: usize, os: &mut impl Protect) -> bool {
+        let Some(page) = self.page_at(at / TILE as usize * TILE as usize) else { return false };
+        if !self.guarded.remove(&page) {
+            return false;
+        }
+        self.faults += 1;
+        self.dirty.insert(page);
+        // All before the write goes on: it is a write of every alias's bytes.
+        let mut all = true;
+        for &a in self.aliases(page) {
+            all &= os.protect(a, TILE as usize, false);
+        }
+        all
+    }
+
+    /// The kernel will write `[at, at + len)`: its pages are opened and dirty,
+    /// and not guarded again until [`kernel_end`](Self::kernel_end).
+    pub fn kernel_begin(&mut self, at: usize, len: usize, os: &mut impl Protect) {
+        self.kernel.push((at, at.saturating_add(len)));
+        self.written(at, len, os);
+    }
+
+    pub fn kernel_end(&mut self, at: usize, len: usize) {
+        let r = (at, at.saturating_add(len));
+        if let Some(i) = self.kernel.iter().position(|&k| k == r) {
+            self.kernel.swap_remove(i);
+        }
+        // What the kernel wrote: dirty (it was opened at the start, and
+        // stays dirty; the next harvest guards it again).
+        for page in self.pages_in(at, len) {
+            self.dirty.insert(page);
+        }
+    }
+
+    /// Something that does not fault wrote `[at, at + len)` (the kernel, a
+    /// DMA): its guarded pages are opened, and every page is dirty.
+    pub fn written(&mut self, at: usize, len: usize, os: &mut impl Protect) {
+        for page in self.pages_in(at, len) {
+            if self.guarded.remove(&page) {
+                for &a in self.aliases(page) {
+                    os.protect(a, TILE as usize, false);
+                }
+            }
+            self.dirty.insert(page);
+        }
+    }
+
+    fn pages_in(&self, at: usize, len: usize) -> Vec<Page> {
+        let end = at.saturating_add(len);
+        let mut out = Vec::new();
+        let first = self.views.range(..=at).next_back().filter(|(b, v)| **b + v.0 > at).map(|(b, _)| *b);
+        for base in first.into_iter().chain(self.views.range(at.saturating_add(1)..end).map(|(b, _)| *b)) {
+            let (vlen, section, offset) = self.views[&base];
+            let from = at.max(base) / TILE as usize * TILE as usize;
+            for addr in (from..end.min(base + vlen)).step_by(TILE as usize) {
+                out.push((section, offset + (addr - base) as u64));
+            }
+        }
+        out
+    }
+
+    /// The harvest's step for view memory, for the tiles `want` says the
+    /// mirror holds: every dirty page is guarded again (all its addresses
+    /// read-only), then handed out with every address that shows it, and the
+    /// addresses remapped since the last harvest with theirs. The caller
+    /// reads the bytes after this returns. Pages the kernel writes now, or
+    /// that could not be guarded, stay dirty for the next harvest (and are
+    /// handed out now as well).
+    pub fn take_dirty(&mut self, os: &mut impl Protect, want: impl Fn(usize) -> bool) -> Vec<(Page, Vec<usize>)> {
+        let mut out = Vec::new();
+        let dirty: Vec<Page> = self.dirty.drain().collect();
+        let mut again = Vec::new();
+        for page in dirty {
+            let addrs: Vec<usize> = self.aliases(page).to_vec();
+            if addrs.is_empty() {
+                continue;
+            }
+            let held = addrs.iter().any(|&a| self.kernel.iter().any(|&(k0, k1)| k0 < a + TILE as usize && a < k1));
+            let guarded = if held || addrs.len() > MANY {
+                if addrs.len() > MANY {
+                    self.many += 1;
+                }
+                false
+            } else {
+                let mut all = true;
+                for &a in &addrs {
+                    all &= os.protect(a, TILE as usize, true);
+                }
+                if !all {
+                    for &a in &addrs {
+                        os.protect(a, TILE as usize, false);
+                    }
+                }
+                all
+            };
+            if guarded {
+                self.guarded.insert(page);
+                self.guards += 1;
+            } else {
+                again.push(page);
+            }
+            let wanted: Vec<usize> = addrs.into_iter().filter(|&a| want(a)).collect();
+            if !wanted.is_empty() {
+                out.push((page, wanted));
+            }
+        }
+        self.dirty.extend(again);
+        out
+    }
+
+    /// Marks every page shown in `[at, at + len)` dirty (a range of the
+    /// mirror was just bound: its tiles take what the pages hold).
+    pub fn all_dirty(&mut self, at: usize, len: usize) {
+        for page in self.pages_in(at, len) {
+            self.dirty.insert(page);
+        }
+    }
+
+    pub fn is_guarded(&self, page: Page) -> bool {
+        self.guarded.contains(&page)
+    }
+
+    pub fn dirty_count(&self) -> usize {
+        self.dirty.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Protection as a map, for the tests.
+    #[derive(Default)]
+    struct Fake {
+        readonly: HashSet<usize>,
+        refuse: HashSet<usize>,
+    }
+
+    impl Protect for Fake {
+        fn protect(&mut self, at: usize, _len: usize, readonly: bool) -> bool {
+            if self.refuse.contains(&at) {
+                return false;
+            }
+            if readonly {
+                self.readonly.insert(at);
+            } else {
+                self.readonly.remove(&at);
+            }
+            true
+        }
+    }
+
+    const T: usize = TILE as usize;
+
+    #[test]
+    fn a_write_through_one_alias_dirties_the_page_at_every_address() {
+        let (mut p, mut os) = (Physical::default(), Fake::default());
+        p.view(0x100_0000, 2 * T, 7, 0);
+        p.view(0x200_0000, T, 7, T as u64); // second page again
+        let all = |_| true;
+        let first = p.take_dirty(&mut os, all);
+        assert_eq!(first.len(), 2);
+        assert!(os.readonly.contains(&(0x100_0000 + T)) && os.readonly.contains(&0x200_0000));
+        assert!(p.take_dirty(&mut os, all).is_empty(), "clean once guarded");
+        // Write through the second alias.
+        assert!(p.write_fault(0x200_0000 + 12, &mut os));
+        assert!(!os.readonly.contains(&(0x100_0000 + T)), "every address opened");
+        let d = p.take_dirty(&mut os, all);
+        assert_eq!(d.len(), 1);
+        let mut addrs = d[0].1.clone();
+        addrs.sort();
+        assert_eq!(addrs, vec![0x100_0000 + T, 0x200_0000]);
+        assert!(p.write_fault(0x100_0000 + 5, &mut os), "the first page is still guarded: its write is taken");
+        assert!(!p.write_fault(0x100_0000 + 6, &mut os), "and open after it: not ours any more");
+        assert!(!p.write_fault(0x900_0000, &mut os), "no view there");
+    }
+
+    #[test]
+    fn a_remap_hands_the_new_address_its_page_whole() {
+        let (mut p, mut os) = (Physical::default(), Fake::default());
+        p.view(0x100_0000, T, 1, 0);
+        p.take_dirty(&mut os, |_| true);
+        // The title maps another page at the same address.
+        p.unmapping(0x100_0000, T);
+        p.view(0x100_0000, T, 2, 0);
+        let d = p.take_dirty(&mut os, |_| true);
+        assert_eq!(d, vec![((2, 0), vec![0x100_0000])]);
+        // A guarded page shown anew at a second address.
+        p.view(0x300_0000, T, 2, 0);
+        assert!(!p.is_guarded((2, 0)));
+        let d = p.take_dirty(&mut os, |_| true);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].1.len(), 2);
+    }
+
+    #[test]
+    fn the_kernel_keeps_a_page_open_until_it_is_done() {
+        let (mut p, mut os) = (Physical::default(), Fake::default());
+        p.view(0x100_0000, T, 1, 0);
+        p.take_dirty(&mut os, |_| true);
+        p.kernel_begin(0x100_0000 + 100, 50, &mut os);
+        assert!(!os.readonly.contains(&0x100_0000));
+        assert_eq!(p.take_dirty(&mut os, |_| true).len(), 1);
+        assert!(!os.readonly.contains(&0x100_0000), "not guarded while the kernel writes");
+        assert_eq!(p.dirty_count(), 1, "stays dirty");
+        p.kernel_end(0x100_0000 + 100, 50);
+        assert_eq!(p.take_dirty(&mut os, |_| true).len(), 1);
+        assert!(os.readonly.contains(&0x100_0000));
+        assert_eq!(p.dirty_count(), 0);
+    }
+
+    #[test]
+    fn a_page_that_cannot_be_guarded_stays_dirty() {
+        let (mut p, mut os) = (Physical::default(), Fake::default());
+        p.view(0x100_0000, T, 1, 0);
+        p.view(0x400_0000, T, 1, 0);
+        os.refuse.insert(0x400_0000);
+        assert_eq!(p.take_dirty(&mut os, |_| true).len(), 1);
+        assert!(!os.readonly.contains(&0x100_0000), "none read-only if one cannot be");
+        assert_eq!(p.dirty_count(), 1);
+    }
+
+    #[test]
+    fn unmapping_part_of_a_view_keeps_the_rest() {
+        let (mut p, mut os) = (Physical::default(), Fake::default());
+        p.view(0x100_0000, 4 * T, 3, 0);
+        p.take_dirty(&mut os, |_| true);
+        p.unmapping(0x100_0000 + T, T);
+        assert_eq!(p.page_at(0x100_0000 + 2 * T), Some((3, 2 * T as u64)));
+        assert_eq!(p.page_at(0x100_0000 + T), None);
+        assert_eq!(p.page_at(0x100_0000), Some((3, 0)));
+        assert!(p.aliases((3, T as u64)).is_empty());
+    }
+
+    #[test]
+    fn only_wanted_addresses_are_handed_out() {
+        let (mut p, mut os) = (Physical::default(), Fake::default());
+        p.view(0x100_0000, T, 1, 0);
+        p.view(0x200_0000, T, 1, 0);
+        let d = p.take_dirty(&mut os, |a| a == 0x200_0000);
+        assert_eq!(d, vec![((1, 0), vec![0x200_0000])]);
+        assert!(os.readonly.contains(&0x100_0000), "guarded at every address all the same");
+    }
+}
