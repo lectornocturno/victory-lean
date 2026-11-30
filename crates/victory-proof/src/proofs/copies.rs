@@ -73,8 +73,8 @@ fn body(gpu: &Gpu, r: &mut Report) -> R<()> {
             let label = format!("{name}, {way:?}: {} MiB regions, {LISTS} lists × {iterations} iterations", region >> 20);
             match way {
                 Way::Enhanced => r.check(&label, bad == 0, &what),
-                // Every out1 wrong, every out2 right.
-                Way::Swapped => r.check(&format!("{label} (control: out1 must be stale)"), bad == total / 2, &what),
+                // Every out1 (and out2, copied from it) holds the previous iteration's data.
+                Way::Swapped => r.check(&format!("{label} (control: reads recorded before the copy see the previous data)"), bad == 0, &what),
                 _ => r.say(format!("record: {label}: {bad} of {total} reads wrong; {what}")),
             }
         }
@@ -233,6 +233,23 @@ fn variant(
             Ok(())
         })?;
         let got = gpu.read(&rb, 0, (2 * ITERATIONS * DWORDS) as usize)?;
+        if way == Way::Swapped {
+            // Iteration it ≥ 1: both outputs must equal iteration it-1's data exactly.
+            for it in 1..ITERATIONS {
+                let want = &data[((it - 1) * DWORDS) as usize..][..DWORDS as usize];
+                for half in [it, ITERATIONS + it] {
+                    let (n, what) = compare(&got[(half * DWORDS) as usize..][..DWORDS as usize], want);
+                    total += 1;
+                    if n > 0 {
+                        bad += 1;
+                        if first.is_empty() {
+                            first = format!("list {list} iteration {it}: not the previous data: {what}");
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         for it in 0..ITERATIONS {
             let want = &data[(it * DWORDS) as usize..][..DWORDS as usize];
             for (k, half) in [it, ITERATIONS + it].into_iter().enumerate() {
