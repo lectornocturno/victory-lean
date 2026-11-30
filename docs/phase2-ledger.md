@@ -15,6 +15,12 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 | `N/memory/mod.rs` `fill_device` | Page pool slots 74/75 are 2.3's stand-ins (`N/standin.rs` registers them); a pool becomes a mirror region at its first view | 2.11 |
 | `N/lib.rs` | `#![allow(dead_code)]` for the scaffold's parts nothing calls yet | 2.12 |
 
+## Shortcuts of session 2.8d (shrink readback)
+
+| Where | What stands in | Removed by |
+|---|---|---|
+| `N/list/translate/host.rs` `HANG_CHAIN`, `hang_chain_off` | `VICTORY_HANG_CHAIN_OFF=1` (off by default) leaves out every dispatch of the twelve programs of the title's per-frame compute chain that hangs the card with translation on (digest section 23; run s28c-d5). The chain's work is not done at all; counted as `hang-chain dispatches` on the translate line. Set on in every 2.8d translation-on run | until the hang session (2.8e) names the dispatch |
+
 ## Shortcuts of session 2.8b (instruments, readback carry, review 1)
 
 | Where | What stands in | Removed by |

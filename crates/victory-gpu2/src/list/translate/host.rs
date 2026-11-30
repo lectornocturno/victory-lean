@@ -85,6 +85,8 @@ enum C {
     FallbackHeap,
     /// Draws with a topology value the host does not know (left out).
     UnknownTopology,
+    /// Dispatches of the hanging compute chain left out (`VICTORY_HANG_CHAIN_OFF`).
+    HangChain,
     Failed,
 }
 const COUNTERS: usize = C::Failed as usize + 1;
@@ -123,7 +125,7 @@ fn line() {
         target: "translate",
         "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} \
          unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
-         | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} | readbacks sent alone {} (harvests asked for carried ranges {}) | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
+         | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} hang-chain dispatches {} | readbacks sent alone {} (harvests asked for carried ranges {}) | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
         d(C::Recordings),
         d(C::Pieces),
         d(C::Draws),
@@ -150,6 +152,7 @@ fn line() {
         d(C::Outside),
         d(C::FallbackHeap),
         d(C::UnknownTopology),
+        d(C::HangChain),
         crate::line::order::ALONE.load(Relaxed),
         crate::line::order::CARRIED_ASKS.load(Relaxed),
         v[0],
@@ -161,6 +164,26 @@ fn line() {
 }
 
 // ---------------------------------------------------------------- settings
+
+/// The twelve programs of the title's per-frame compute chain that hangs the
+/// card with translation on (digest section 23: run s28c-d5 left them out and
+/// ran 600 s clean; every card-stuck report named this chain).
+const HANG_CHAIN: [&str; 12] = [
+    "17af15c4015cb4b6", "24317e785c8688e3", "4fb416369fc50b6e", "55679a0547649d0b",
+    "91b10a73e48b2192", "b83629b90cd2b7bc", "c1488f485ad606fb", "89d08e561897d4e5",
+    "9209777e8face9dd", "42f717f1b4d18e94", "1c4b3c0547e3e6fa", "fdd56d97a806bcca",
+];
+
+/// `VICTORY_HANG_CHAIN_OFF=1` (off by default) leaves out every dispatch of
+/// the twelve programs above, so translation-on runs are stable while the
+/// hang is found. shortcut: the chain's work is not done at all (ledger:
+/// until the hang session names the dispatch). Counted on the translate line
+/// as `hang-chain dispatches`.
+fn hang_chain_off() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_HANG_CHAIN_OFF").is_ok_and(|v| v == "1"))
+}
+
 
 /// The most of a root view that is bound and, when written, read back:
 /// `VICTORY_ROOT_VIEW_MB`, default 16 MiB. shortcut: a root view has no
@@ -1491,6 +1514,11 @@ impl Recorder {
     fn dispatch(&mut self, x: u32, y: u32, z: u32, flags: u32) {
         let threads = flags & THREAD_DIMENSIONS != 0;
         let Some((l, p)) = self.prepare(true, false, threads.then_some(x)) else { return };
+        if hang_chain_off() && HANG_CHAIN.iter().any(|h| p.name.contains(h)) {
+            count(C::HangChain, 1);
+            once!(pipeline = p.name, "translate: VICTORY_HANG_CHAIN_OFF: a dispatch of the hanging compute chain is left out");
+            return;
+        }
         let size = threads.then(|| p.stages.first().and_then(|s| s.translated().threads)).flatten();
         if threads && size.is_none() {
             count(C::WrongKind, 1);
