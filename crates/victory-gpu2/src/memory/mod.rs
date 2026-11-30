@@ -48,15 +48,11 @@
 //! fault handler), `card` (mirror, binds, sync lists, card-side copies,
 //! readback staging), `readback` (the list), `upload` (arenas).
 //!
-//! shortcut: in the game the card side is not made yet (`card::init` waits
-//! for the line's host device and queue, 2.3), so nothing is mirrored there.
-//!
-//! Where it stands (session 2.4): everything above works in the harness
-//! (`victory selftest --only spine`). Inside the game the card side waits
-//! for its maker: [`card::init`] is called by whoever owns the host device
-//! and queue (the line, 2.3), and nothing binds mirror tiles until resources
-//! and views ask ([`make_resident`], 2.5/2.6). Until then the notifications
-//! keep the directory and the pages up to date, and every harvest is empty.
+//! Where it stands (session 2.8): the card side is made at host device
+//! creation (`host.rs`, `card::init`); resources and views bind their tiles
+//! from the bind worker or at translation ([`make_resident`]); the line takes
+//! each batch's harvest, sends its card work before the batch, and lands
+//! [`landed`] then the readback entries after the host fence.
 
 use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};

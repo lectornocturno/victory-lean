@@ -18,10 +18,8 @@
 //! A texture whose subresources do not fit the ring now has its tiles forced
 //! dirty again: it goes up at the next harvest.
 //!
-//! shortcut: nothing here runs without the card side (`memory::card`): in
-//! the game that is made with the line's host lists (2.8); until then
-//! textures are made and tracked but nothing is uploaded (the harvest has no
-//! card work to send either).
+//! Nothing here runs without the card side (`memory::card`), made at host
+//! device creation since 2.8.
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};

@@ -100,7 +100,7 @@ fn make_view(device: &ID3D12Device, view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE
                 let f = unsafe { twin.colour.GetDesc() }.Format.0 as u32;
                 (&twin.colour, Some(f))
             }
-            // shortcut: no twin, no view (2.8 keeps twins alike in lists).
+            // shortcut: no twin, no view (2.9 keeps twins alike in lists).
             None if t.host.flags & 0x2 != 0 => {
                 NOT_MADE[1].fetch_add(1, Relaxed);
                 return None;
