@@ -1,0 +1,156 @@
+//! The landing thread: after the host fence passes what was sent, in host
+//! fence order, it does what the title sees of that work: the readback list
+//! entries, bottom-of-pipe values and timestamps as CPU stores, fence sets.
+//! Nothing else (design: `docs/PHASE2-PLAN.md` section 2, "Landing").
+//!
+//! Items are kept by (host value, the order they came in): a queue's signal
+//! with nothing of its queue on the card lands at once, ahead of other
+//! queues' work still on the card.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use super::Landing;
+
+struct Items {
+    by_value: BTreeMap<(u64, u64), Vec<Landing>>,
+    next: u64,
+}
+
+static ITEMS: Mutex<Items> = Mutex::new(Items { by_value: BTreeMap::new(), next: 0 });
+static READY: Condvar = Condvar::new();
+/// The host value everything up to which has landed.
+static LANDED: AtomicU64 = AtomicU64::new(0);
+
+fn items() -> std::sync::MutexGuard<'static, Items> {
+    ITEMS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Lands `what` once the host fence reaches `value`.
+pub(crate) fn put(value: u64, what: Vec<Landing>) {
+    let mut i = items();
+    let first = i.by_value.keys().next().copied();
+    let key = (value, i.next);
+    i.next += 1;
+    i.by_value.insert(key, what);
+    drop(i);
+    READY.notify_one();
+    // The thread may be waiting on the card for something later.
+    if first.is_some_and(|f| key < f) {
+        super::order::card().interrupt();
+    }
+}
+
+/// The host value everything up to which has landed.
+pub(crate) fn landed() -> u64 {
+    LANDED.load(Ordering::Acquire)
+}
+
+pub(crate) fn start() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("victory-landing".into()).spawn(serve);
+        if let Err(e) = spawned {
+            crate::failed(&format!("no landing thread: {e}"));
+        }
+    });
+}
+
+fn serve() {
+    let card = super::order::card();
+    loop {
+        let (key, what) = {
+            let mut i = items();
+            loop {
+                if let Some((&key, _)) = i.by_value.iter().next() {
+                    if card.completed() >= key.0 {
+                        let what = i.by_value.remove(&key).unwrap_or_default();
+                        break (key, what);
+                    }
+                    drop(i);
+                    card.wait(key.0);
+                    i = items();
+                    continue;
+                }
+                i = READY.wait(i).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let done = super::now_ns();
+        for l in what {
+            land(l, done);
+        }
+        // Everything below the next item's value has landed.
+        let next = items().by_value.keys().next().map(|k| k.0);
+        let upto = match next {
+            Some(n) if n <= key.0 => n.saturating_sub(1),
+            _ => key.0,
+        };
+        LANDED.fetch_max(upto, Ordering::AcqRel);
+        super::order::wake();
+    }
+}
+
+/// Does one landing item; `done` is when the card was seen to finish.
+fn land(l: Landing, done: u64) {
+    match l {
+        // The readback list is empty until 2.4 (`memory::readback_list`).
+        Landing::Readback(_) => {}
+        Landing::Value { address, value, wide } => store(address, value, wide, done),
+        Landing::Timestamp { address, system } => {
+            let value = if system { system_timestamp() } else { card_timestamp() };
+            store(address, value, true, done);
+        }
+        Landing::FenceSet { fence, value } => super::fence::set(fence.0 as *const _, value, done),
+    }
+}
+
+fn store(address: u64, value: u64, wide: bool, done: u64) {
+    if address == 0 {
+        return;
+    }
+    // SAFETY: the title names writable memory of its own (GPU addresses are
+    // CPU addresses).
+    unsafe {
+        if wide {
+            (address as *mut u64).write_unaligned(value);
+        } else {
+            (address as *mut u32).write_unaligned(value as u32);
+        }
+    }
+    super::fence::wake_address(address as *const _);
+    super::fence::stored(address, done);
+}
+
+/// The card's clock: [`super::TIMESTAMP_FREQUENCY`] ticks a second since the
+/// start (our card work is on the CPU's timeline).
+fn card_timestamp() -> u64 {
+    super::now_ns() / (1_000_000_000 / super::TIMESTAMP_FREQUENCY)
+}
+
+fn system_timestamp() -> u64 {
+    #[cfg(windows)]
+    {
+        let mut count = 0;
+        // SAFETY: a valid out pointer.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count) };
+        count as u64
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+/// Waits until nothing is left to land (bench only); whether that happened
+/// before `deadline`.
+pub(crate) fn settle(deadline: Instant) -> bool {
+    loop {
+        if items().by_value.is_empty() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}

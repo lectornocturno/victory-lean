@@ -11,6 +11,7 @@ publish.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 victory-tcapture.workspace = true
+victory-formats.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

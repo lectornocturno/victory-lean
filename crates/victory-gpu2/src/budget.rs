@@ -9,7 +9,7 @@
 //! new core budget: t 12 s, frames 30 (+30) | per frame: submit_ms 0.00 title_wait_ms 0.00 card_ms 0.00
 //!   page_copy_mb 0.0 page_copy_ms 0.00 heap_sync_slots 0 heap_sync_ms 0.00 | invariants (since start):
 //!   per_draw_objects 0 deferred_steps 0 submit_other_ms 0.00 find_passes 0 copyback_bytes 0 sync_points 0
-//!   | missing_calls 0 pace_wait_ms 0.00
+//!   | missing_calls 0 pace_wait_ms 0.00 stuck_waits 0
 //! ```
 //!
 //! (one line in the log; wrapped here). Budgets are per frame over the last
@@ -36,9 +36,9 @@
 //! | `CopybackBytes` | invariant | shader writes copied back outside the readback list (2.4) |
 //! | `SyncPoints` | invariant | waits on the card inside a frame that we added (2.3) |
 //!
-//! Plus two for reading the line: calls of methods not written yet
-//! (`object::MISSING_CALLS`) and the frame pacing's sleeps (`PaceWaitNs`, not
-//! a wait on us).
+//! Plus three for reading the line: calls of methods not written yet
+//! (`object::MISSING_CALLS`), the frame pacing's sleeps (`PaceWaitNs`, not
+//! a wait on us), and waits that stood over 2 s (`StuckWaits`, a total).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -65,15 +65,20 @@ pub enum Counter {
     SyncPoints,
     // For reading the line.
     PaceWaitNs,
+    /// Waits that stood over 2 s: a title thread on a fence, or an entry of
+    /// the line at its gates (2.3's exit: none).
+    StuckWaits,
 }
 
-const COUNT: usize = Counter::PaceWaitNs as usize + 1;
+const COUNT: usize = Counter::StuckWaits as usize + 1;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Budget,
     Invariant,
     Info,
+    /// For reading the line, a total since the start.
+    Total,
 }
 
 /// How a counter is shown: its name on the line, its kind and its unit.
@@ -103,6 +108,7 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::CopybackBytes, "copyback_bytes", Kind::Invariant, Unit::Bytes),
     (Counter::SyncPoints, "sync_points", Kind::Invariant, Unit::N),
     (Counter::PaceWaitNs, "pace_wait_ms", Kind::Info, Unit::Ns),
+    (Counter::StuckWaits, "stuck_waits", Kind::Total, Unit::N),
 ];
 const _: () = {
     let mut i = 0;
@@ -180,6 +186,11 @@ fn line(now: &[u64; COUNT], before: &[u64; COUNT], frames: u64, new_frames: u64,
         if kind == Kind::Info {
             let i = c as usize;
             shown(&mut s, name, unit, now[i].saturating_sub(before[i]) as f64 / per);
+        }
+    }
+    for &(c, name, kind, unit) in &SHOWN {
+        if kind == Kind::Total {
+            shown(&mut s, name, unit, now[c as usize] as f64);
         }
     }
     s

@@ -397,8 +397,11 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
 
 /// The host device's state: the console's device is removed when the host's
 /// is (VIctory 13185f5: the default answer, E_NOTIMPL, reads as a lost device).
-/// shortcut: the new core has no host device yet (session 2.3); never removed.
 extern "system" fn removed_reason(_: This) -> HRESULT {
+    #[cfg(windows)]
+    if let Some(e) = crate::host::removed() {
+        return e.code().0;
+    }
     S_OK
 }
 
@@ -410,7 +413,9 @@ extern "system" fn removed_reason(_: This) -> HRESULT {
 pub(crate) static FUNCTIONS: Table<160> = {
     let mut f = object::d3d12_object(object::missing_table::<{ object::DEVICE }, 160>());
     // Each part fills its own slots (see `families`), so sessions do not
-    // edit the same lines.
+    // edit the same lines. The stand-ins of 2.3 go first, so that an
+    // owner's own slots win over them.
+    f = crate::standin::fill_device(f);
     f = crate::line::fill_device(f); // 8, 36, 48
     f = crate::list::fill_device(f); // 9, 12, 73
     f = crate::memory::fill_device(f); // 74, 75

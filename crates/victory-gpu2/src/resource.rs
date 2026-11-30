@@ -17,6 +17,8 @@
 //! device (outward: `victory-hle` calls the `use_*` functions before device
 //! creation).
 
+pub(crate) mod sizes;
+
 use std::ffi::c_void;
 use std::sync::OnceLock;
 

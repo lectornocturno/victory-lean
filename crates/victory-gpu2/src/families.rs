@@ -153,25 +153,38 @@ mod tests {
     /// slot in the table's own layout, or a written method.
     #[test]
     fn every_slot_is_filled_in_its_layout() {
-        let tables: [(&[*const ()], usize, u8); 10] = [
-            (&resource::HEAP.0, K_HEAP, OLD),
-            (&resource::RESOURCE.0, K_RESOURCE, OLD),
-            (&line::FENCE.0, K_FENCE, OLD),
-            (&line::QUEUE.0, K_QUEUE, OLD),
-            (&line::NEWER_QUEUE.0, K_QUEUE, L_NEWER_QUEUE),
-            (&list::ALLOCATOR.0, K_ALLOCATOR, OLD),
-            (&list::LIST.0, K_LIST, OLD),
-            (&list::NEWER_LIST.0, K_LIST, L_NEWER_LIST),
-            (&descriptor::DESCRIPTOR_HEAP.0, K_DESCRIPTOR_HEAP, OLD),
-            (&pipeline::PIPELINE.0, K_PIPELINE, OLD),
+        // (table, family, layout, whether its session wrote it yet)
+        let tables: [(&[*const ()], usize, u8, bool); 10] = [
+            (&resource::HEAP.0, K_HEAP, OLD, false),
+            (&resource::RESOURCE.0, K_RESOURCE, OLD, false),
+            (&line::FENCE.0, K_FENCE, OLD, true),
+            (&line::QUEUE.0, K_QUEUE, OLD, true),
+            (&line::NEWER_QUEUE.0, K_QUEUE, L_NEWER_QUEUE, true),
+            (&list::ALLOCATOR.0, K_ALLOCATOR, OLD, true),
+            (&list::LIST.0, K_LIST, OLD, true),
+            (&list::NEWER_LIST.0, K_LIST, L_NEWER_LIST, true),
+            (&descriptor::DESCRIPTOR_HEAP.0, K_DESCRIPTOR_HEAP, OLD, false),
+            (&pipeline::PIPELINE.0, K_PIPELINE, OLD, false),
         ];
-        for (t, kind, l) in tables {
+        for (t, kind, l, written) in tables {
             assert!(t.len() <= MAX_SLOTS);
             for (i, f) in t.iter().enumerate() {
                 assert!(!f.is_null(), "{} slot {i}", object::KINDS[kind]);
-                if i > 7 {
+                if i > 7 && !written {
                     assert!(is_missing(kind, l, i, *f), "{} slot {i}", object::KINDS[kind]);
                 }
+                // A stand-in names its own slot in its own layout, never another's.
+                for other in 0..t.len() {
+                    if other != i {
+                        assert!(!is_missing(kind, l, other, *f), "{} slot {i}", object::KINDS[kind]);
+                    }
+                }
+            }
+        }
+        // The slots that return values are written in the families 2.3 wrote.
+        for (t, kind) in [(&line::FENCE.0[..], K_FENCE), (&list::LIST.0[..], K_LIST)] {
+            for i in [8usize, 12].into_iter().filter(|&i| kind == K_FENCE || i == 8) {
+                assert!(!is_missing(kind, OLD, i, t[i]), "{} slot {i}", object::KINDS[kind]);
             }
         }
         // The newer layouts' stand-ins name the method the slot holds there.

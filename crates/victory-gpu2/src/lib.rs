@@ -17,7 +17,8 @@
 //! | [`object`], [`device`], [`dxgi`], [`console`], [`frame`], [`root`], [`signature`], [`query`] | objects, device, DXGI, pacing (forked from the old core) | 2.0 |
 //! | [`families`] | the object layouts the title reads, and every family's table | 2.0, filled by 2.3-2.8 |
 //! | [`budget`] | the budget line and invariant counters | 2.0 |
-//! | [`line`] | queues, the submission line, gates, landing, present | 2.3 |
+//! | [`line`], `host`, `compose` | queues, fences, the submission line, gates, landing, present | 2.3 |
+//! | [`standin`] | stand-ins for 2.4-2.7's families so the title boots (shortcuts) | 2.3, emptied by 2.4-2.7 |
 //! | [`memory`] | title memory: mirror, dirty pages, harvest, readback list | 2.4 |
 //! | [`resource`], [`texture`] | heaps, resources, textures | 2.5 |
 //! | [`descriptor`] | descriptor heaps as data, the diff worker | 2.6 |
@@ -36,6 +37,8 @@ pub mod bench;
 pub mod budget;
 #[allow(dead_code)]
 mod clock;
+#[cfg(windows)]
+mod compose;
 pub mod console;
 #[cfg(windows)]
 #[allow(dead_code)]
@@ -45,6 +48,8 @@ pub mod device;
 pub mod dxgi;
 pub mod families;
 pub mod frame;
+#[cfg(windows)]
+mod host;
 pub mod line;
 pub mod list;
 pub mod memory;
@@ -62,6 +67,7 @@ pub mod root;
 #[allow(dead_code)]
 mod sampler;
 pub mod shader_cache;
+pub mod standin;
 pub mod signature;
 #[cfg(windows)]
 #[allow(dead_code)]
@@ -124,7 +130,8 @@ pub(crate) fn failed(what: &str) -> ! {
 }
 
 /// What the frame is at, for the sampling profiler (the old core's
-/// `copystat::phase`). shortcut: always 0 until the line has phases (2.3).
+/// `copystat::phase`): presents made so far, modulo 2^32 (the line has no
+/// phases inside a frame).
 pub fn frame_phase() -> u32 {
-    0
+    line::presents() as u32
 }

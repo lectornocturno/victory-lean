@@ -35,3 +35,13 @@ impl crate::memory::DirtySubscriber for UploadTrigger {
         let _ = (epoch, runs, into);
     }
 }
+
+/// A title texture's host copy and the state it is in, for a present to
+/// show. shortcut: no host textures yet (2.5), so presents show black.
+#[cfg(windows)]
+pub(crate) fn presentable(
+    resource: crate::resource::ResourceRef,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)> {
+    let _ = resource;
+    None
+}

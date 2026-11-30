@@ -241,7 +241,7 @@ pub fn set_display_size(width: u32, height: u32) {
 /// plugged into, else 3840x2160.
 /// shortcut: not yet the host display's own size by default; make it so
 /// once a title is seen to render for the mode it is given.
-fn display_size() -> (u32, u32) {
+pub(crate) fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
         let size = ASKED_SIZE.get().copied().unwrap_or((3840, 2160));
