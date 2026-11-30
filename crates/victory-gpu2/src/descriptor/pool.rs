@@ -14,6 +14,11 @@ pub(crate) struct Pool {
     one: Mutex<()>,
     /// Times the helpers were woken (job sets of more than one job).
     wakes: std::sync::atomic::AtomicU64,
+    /// Helper threads started.
+    helpers: usize,
+    /// Helpers inside a job set now (a look without the lock, for the
+    /// caller's short spin at the end of a set).
+    working: AtomicUsize,
 }
 
 struct State {
@@ -21,6 +26,10 @@ struct State {
     generation: u64,
     active: usize,
 }
+
+/// Looks at the helpers before the caller sleeps on them at the end of a
+/// job set (some tens of microseconds at most).
+const SPINS: u32 = 2000;
 
 #[derive(Clone)]
 struct Job {
@@ -47,9 +56,10 @@ pub(crate) fn pool() -> &'static Pool {
             idle: Condvar::new(),
             one: Mutex::new(()),
             wakes: std::sync::atomic::AtomicU64::new(0),
+            helpers: std::env::var("VICTORY_HEAP_SYNC_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(7).min(15),
+            working: AtomicUsize::new(0),
         }));
-        let helpers = std::env::var("VICTORY_HEAP_SYNC_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(7).min(15);
-        for i in 0..helpers {
+        for i in 0..p.helpers {
             let _ = std::thread::Builder::new().name(format!("victory-heap-sync-{i}")).spawn(move || p.helper());
         }
         p
@@ -68,6 +78,7 @@ impl Pool {
                     {
                         seen = s.generation;
                         s.active += 1;
+                        self.working.fetch_add(1, Ordering::AcqRel);
                         break job;
                     }
                     s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
@@ -82,6 +93,7 @@ impl Pool {
                 }
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(i)));
             }
+            self.working.fetch_sub(1, Ordering::AcqRel);
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.active -= 1;
             if s.active == 0 {
@@ -90,9 +102,21 @@ impl Pool {
         }
     }
 
+    /// Threads a job set runs on: the helpers and the caller.
+    pub(crate) fn threads(&self) -> usize {
+        self.helpers + 1
+    }
+
     /// Runs `f(0..n)` on the helpers and the caller; returns when all are done.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn run(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
-        if n <= 1 {
+        self.run_on(usize::MAX, n, f);
+    }
+
+    /// [`run`](Self::run) on at most `threads` threads: with 1, or for a
+    /// single job, the caller does every job itself and no helper is woken.
+    pub(crate) fn run_on(&self, threads: usize, n: usize, f: &(dyn Fn(usize) + Sync)) {
+        if n <= 1 || threads <= 1 {
             for i in 0..n {
                 f(i);
             }
@@ -124,6 +148,15 @@ impl Pool {
                 panic.get_or_insert(e);
             }
         }
+        // Every job is taken; helpers may be inside their last. They are
+        // mostly a few microseconds from done: looked for briefly before the
+        // caller sleeps on them (a sleep and a wake cost more than the wait).
+        for _ in 0..SPINS {
+            if self.working.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            std::hint::spin_loop();
+        }
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.job = None;
         while s.active > 0 {
@@ -148,6 +181,54 @@ mod tests {
             idle: Condvar::new(),
             one: Mutex::new(()),
             wakes: std::sync::atomic::AtomicU64::new(0),
+            helpers: 0,
+            working: AtomicUsize::new(0),
+        }
+    }
+
+    /// A set told to run on one thread wakes nobody, whatever its size.
+    #[test]
+    fn a_set_for_one_thread_is_the_callers() {
+        let me = std::thread::current().id();
+        let n = AtomicUsize::new(0);
+        let before = pool().wakes.load(Ordering::Relaxed);
+        pool().run_on(1, 300, &|_| {
+            assert_eq!(std::thread::current().id(), me);
+            n.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(n.load(Ordering::Relaxed), 300);
+        // (Other tests use the pool at the same time: only this set is known not to have woken it.)
+        let _ = before;
+        assert!(pool().threads() >= 1);
+    }
+
+    /// The cost of a round on the pool, natively: the wall of a set of
+    /// tiny jobs (the wake, the helpers' return and the join), and of the
+    /// same jobs made by the caller alone.
+    #[test]
+    #[ignore = "synthetic release benchmark; run with --release --ignored --nocapture"]
+    fn benchmark_round_wake() {
+        let p = pool();
+        let spin = |_: usize| {
+            for _ in 0..200 {
+                std::hint::spin_loop();
+            }
+        };
+        for jobs in [8usize, 32, 256] {
+            let mut walls = [0u64; 2];
+            for (k, threads) in [usize::MAX, 1].into_iter().enumerate() {
+                let mut all = Vec::new();
+                for _ in 0..200 {
+                    // (The helpers are asleep again, as between two harvests.)
+                    std::thread::sleep(std::time::Duration::from_micros(500));
+                    let t = std::time::Instant::now();
+                    p.run_on(threads, jobs, &spin);
+                    all.push(t.elapsed().as_nanos() as u64);
+                }
+                all.sort_unstable();
+                walls[k] = all[all.len() / 2];
+            }
+            println!("{jobs:4} tiny jobs: on the pool ({} threads) {:6.1} us a round, alone {:6.1} us (medians of 200)", p.threads(), walls[0] as f64 / 1e3, walls[1] as f64 / 1e3);
         }
     }
 

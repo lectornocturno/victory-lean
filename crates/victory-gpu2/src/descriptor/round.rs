@@ -512,6 +512,52 @@ pub(crate) fn grains(ranges: &[(u32, u32)], n: u32) -> Vec<Vec<(u32, u32)>> {
     out
 }
 
+/// How a sync's round is cut ([`shape`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shape {
+    /// The harvest worker makes the whole round itself: the helpers are not woken.
+    pub inline: bool,
+    /// Records a compare job looks at.
+    pub grain: u32,
+    /// Slots a slot job makes.
+    pub slots: u32,
+}
+
+/// A round the harvest worker makes alone when its work is estimated under
+/// this (nanoseconds of one thread): waking the helpers is one condition
+/// variable broadcast and seven threads coming back (measured in the
+/// harness under Wine: 26-30 us a round before the first helper's job is
+/// done), so a round shorter than about twice that is faster alone.
+const INLINE_NS: u64 = 60_000;
+/// The estimate's costs: a record looked at (one in three is made, at the
+/// cut cost of a make), a slot of a slot list (read under its lock and
+/// made, often by the plan path).
+const RECORD_NS: u64 = 15;
+const SLOT_NS: u64 = 300;
+/// Jobs a thread of the pool should find in a round that is not made
+/// alone: threads that come late, and jobs of uneven cost (a grain with
+/// every record changed against one with none), still leave every thread
+/// with work until the end.
+const JOBS_A_THREAD: u64 = 4;
+
+/// The shape of a round over `records` records to compare and `slots` slots
+/// of slot lists, for a pool of `threads` threads (the caller counted), with
+/// grains of at most `grain` records.
+pub(crate) fn shape(records: u64, slots: u64, threads: usize, grain: u32) -> Shape {
+    let threads = threads.max(1) as u64;
+    let inline = threads == 1 || records * RECORD_NS + slots * SLOT_NS < INLINE_NS;
+    if inline {
+        // (One job a list: nothing to share out.)
+        return Shape { inline, grain: grain.max(1), slots: 512 };
+    }
+    let jobs = threads * JOBS_A_THREAD;
+    Shape {
+        inline,
+        grain: records.div_ceil(jobs).clamp(128, u64::from(grain.max(128))) as u32,
+        slots: slots.div_ceil(jobs).clamp(32, 512) as u32,
+    }
+}
+
 /// Record keys whose memory was not in the mirror when their slot was made
 /// (the slot got the null of its kind), remembered until something becomes
 /// locatable (`memory::locatable_epoch`): a new copy of such a record is one
@@ -1052,6 +1098,35 @@ mod tests {
         let small: Vec<(u32, u32)> = (0..300).map(|i| (i * 2048, i * 2048 + 3)).collect();
         assert_eq!(grains(&small, 2048).len(), 1);
         assert!(grains(&[], 2048).is_empty());
+    }
+
+    #[test]
+    fn a_small_round_is_made_alone_and_a_large_one_has_jobs_for_every_thread() {
+        // Nothing, one dirty part, a handful of API writes: alone, no wake.
+        assert!(shape(0, 0, 8, 2048).inline);
+        assert!(shape(128, 0, 8, 2048).inline);
+        assert!(shape(0, 100, 8, 2048).inline);
+        assert!(shape(2048, 50, 8, 2048).inline);
+        // A pool with no helpers: always alone.
+        assert!(shape(1 << 20, 1 << 16, 1, 2048).inline);
+        // The three large syncs of a house frame (some 30 dirty tiles' worth
+        // of parts each, 100k records): on every thread, four jobs a thread or more.
+        let s = shape(100_000, 0, 8, 2048);
+        assert_eq!(s, Shape { inline: false, grain: 2048, slots: 32 });
+        assert!(100_000 / s.grain >= 4 * 8);
+        // A middling one: smaller grains, so that all eight threads have work.
+        let s = shape(16_000, 0, 8, 2048);
+        assert_eq!((s.inline, s.grain), (false, 500));
+        // Never grains smaller than a part's worth of records, nor larger than asked.
+        assert_eq!(shape(4_500, 0, 8, 2048).grain, 141);
+        assert_eq!(shape(4_100, 0, 8, 2048).grain, 129);
+        assert_eq!(shape(1 << 20, 0, 8, 512).grain, 512);
+        assert_eq!(shape(1 << 20, 0, 8, 64).grain, 128);
+        // Slot lists (the title-like frame's 34k API writes, a retexture): shared out too.
+        let s = shape(0, 1700, 8, 2048);
+        assert_eq!((s.inline, s.slots), (false, 54));
+        assert_eq!(shape(0, 1 << 20, 8, 2048).slots, 512);
+        assert_eq!(shape(0, 300, 8, 2048).slots, 32);
     }
 
     #[test]

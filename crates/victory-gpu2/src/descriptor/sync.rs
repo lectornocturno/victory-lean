@@ -59,9 +59,6 @@ pub(crate) fn walls() -> (u64, u64, usize) {
     WALLS.lock().unwrap_or_else(|e| e.into_inner()).percentiles(crate::line::now_ns())
 }
 
-/// Slots made per slot job of the pool.
-const PER_JOB: usize = 512;
-
 /// Asks for every texture slot to be made again at the next sync (2.5, when
 /// host textures come or change).
 static RETEXTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -108,9 +105,10 @@ enum Job {
     Slots { work: usize, slots: Vec<u32>, force: bool, api: bool },
 }
 
-/// Records a compare job looks at: grains of this many records across all
-/// the dirty ranges of a heap (`VICTORY_HEAP_GRAIN`), not one job per dirty
-/// 64 KiB tile.
+/// The most records a compare job looks at: grains of at most this many
+/// records across all the dirty ranges of a heap (`VICTORY_HEAP_GRAIN`), not
+/// one job per dirty 64 KiB tile; fewer when the round is small
+/// (`round::shape`).
 fn grain() -> u32 {
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("VICTORY_HEAP_GRAIN").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(2048).clamp(64, 1 << 20))
@@ -137,7 +135,10 @@ pub(crate) fn sync(runs: &[PageRun], parts: &[TileParts]) {
     super::heap::sweep_retired();
     super::host::sweep_retired();
     let mut works: Vec<Work> = Vec::new();
-    let mut jobs: Vec<Job> = Vec::new();
+    // (Per heap with work: its dirty record ranges; its slot lists, with
+    // `force` and whether they are API writes.)
+    let mut compares: Vec<(usize, Vec<(u32, u32)>)> = Vec::new();
+    let mut slots: Vec<(usize, Vec<u32>, bool, bool)> = Vec::new();
     // (Every dirty tile whole: made once, if a heap needs it.)
     let mut whole: Option<Vec<TileParts>> = None;
     for heap in visible_heaps() {
@@ -175,24 +176,38 @@ pub(crate) fn sync(runs: &[PageRun], parts: &[TileParts]) {
             dirty_in(&heap, parts)
         };
         let work = works.len();
-        // 1. Records copied as bytes: grains of records across the dirty ranges.
+        // 1. Records copied as bytes: the dirty ranges, cut into grains below.
         let per_tile = (TILE / u64::from(heap.step.max(1))) as u32;
         DONE[RANGES].fetch_add(ranges.iter().map(|&(a, b)| u64::from((b - a).div_ceil(per_tile))).sum(), Ordering::Relaxed);
-        jobs.extend(super::round::grains(&ranges, grain()).into_iter().map(|pieces| Job::Compare { work, pieces }));
+        compares.push((work, ranges));
         // 2. Slots written by API (read last, under their locks).
-        jobs.extend(asked.chunks(PER_JOB).map(|c| Job::Slots { work, slots: c.to_vec(), force: false, api: true }));
+        slots.push((work, asked.clone(), false, true));
         // 3. Slots that could not be made before and now may be.
         let mut again = ready_slots;
         again.extend(unmirrored);
         if retexture && host.textures.len() > 0 {
             again.extend(host.textures.all());
         }
-        jobs.extend(again.chunks(PER_JOB).map(|c| Job::Slots { work, slots: c.to_vec(), force: true, api: false }));
+        slots.push((work, again, true, false));
         works.push(Work { heap, asked });
+    }
+    // The round's shape, from all its work: a small sync is made here, on
+    // the harvest worker alone (waking the helpers costs more than it
+    // saves); a large one is cut so that every thread of the pool has
+    // several jobs to take, whatever each turns out to cost.
+    let records: u64 = compares.iter().flat_map(|(_, r)| r.iter()).map(|&(a, b)| u64::from(b - a)).sum();
+    let writes: u64 = slots.iter().map(|(_, s, ..)| s.len() as u64).sum();
+    let shape = super::round::shape(records, writes, pool().threads(), grain());
+    let mut jobs: Vec<Job> = Vec::new();
+    for (work, ranges) in compares {
+        jobs.extend(super::round::grains(&ranges, shape.grain).into_iter().map(|pieces| Job::Compare { work, pieces }));
+    }
+    for (work, list, force, api) in slots {
+        jobs.extend(list.chunks(shape.slots.max(1) as usize).map(|c| Job::Slots { work, slots: c.to_vec(), force, api }));
     }
     let (looked, made_bytes, made_api, retried) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     JOBS.fetch_add(jobs.len() as u64, Ordering::Relaxed);
-    pool().run(jobs.len(), &|n| {
+    pool().run_on(if shape.inline { 1 } else { usize::MAX }, jobs.len(), &|n| {
         // The makes' stores into the host heap are streaming stores: out of
         // this core's buffers before the job is counted done, so before the
         // pool lets its caller (the harvest) go on. (A drop guard: a job
