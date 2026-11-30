@@ -44,9 +44,9 @@
 //! | `Fetches`, `FetchWaitNs` | total, budget | sealed card tiles fetched (2.8d, `VICTORY_SEAL`: a title thread's first touch of a card-only tile, an unmapping of its only address, a kernel write, a track) since the start, and the card wait in them per frame: a once-a-tile wait the PM asked to see (not a sync point of the line) |
 //! | `CompareFallbacks` | total | the compare was asked for and could not be made: whole ranges are read back (2.8b) |
 //! | `HarvestNs` | info | the harvest worker's time in the spine's harvest and the recording of its sync list (2.8b) |
-//! | `HarvestWatchNs` | info | of `HarvestNs`: the harvest's step 1, asking write watching of every watched region (2.8f) |
+//! | `HarvestWatchNs` | info | the harvest's step 1, asking write watching of every watched region; inside `HarvestNs` once the card side is up (before it, harvests count here and not there) (2.8f) |
 //! | `HarvestReadbackNs` | info | the harvest worker's time in a harvest's readback stage (the narrow readback list), outside `HarvestNs` (2.8f) |
-//! | `HarvestBusyNs` | info | the harvest worker's whole wall in harvests (every stage, its locks and its hand-over), outside its idle waits: every batch waits on this one thread, so this over the frame is its load (2.8f) |
+//! | `HarvestBusyNs` | info | the harvest worker's whole wall in harvests (every stage, its locks and its hand-over), from leaving its idle wait with a harvest asked to the end of that harvest: every batch waits on this one thread, so this plus `HeapPreNs` (pre-rounds, not in it) over the frame is its load (2.8f) |
 //! | `PresentWaitNs` | info | title threads blocked in `PresentX` until the present before is sent (the line holds one unsent present): a wait on us that `TitleWaitNs` does not see (2.8f) |
 //! | `EventLagNs` | info | title events handed to `SetEventOnCompletion`, from the asking to the set, summed: an upper bound of the title's waits on fence events, which happen in its own code and are not seen (2.8f) |
 //! | `ScatterFallbacks` | total | the scatter pass was asked for and could not be made: copies are used (2.8b) |
@@ -74,8 +74,8 @@
 //! and every millisecond an entry spends before the card (translation, its
 //! gates, the harvest worker) never reach it: at speed check 1 it read 0
 //! while the frame was paced on the PC side. `present_wait_ms`,
-//! `event_lag_ms` and `harvest_busy_ms` (over the frame: the one thread
-//! every batch waits on) are the line's view of that time.
+//! `event_lag_ms` and `harvest_busy_ms` + `heap_pre_ms` (over the frame:
+//! the load of the one thread every batch waits on) are the line's view of that time.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -174,8 +174,9 @@ pub enum Counter {
     /// The harvest worker's time in a harvest's readback stage, outside
     /// `HarvestNs` (2.8f).
     HarvestReadbackNs,
-    /// The harvest worker's whole wall in harvests, outside its idle waits
-    /// (2.8f): its load, since every batch waits on it.
+    /// The harvest worker's whole wall in harvests (not its pre-rounds,
+    /// which are `HeapPreNs`) (2.8f): with them, its load, since every
+    /// batch waits on it.
     HarvestBusyNs,
     /// Title threads blocked in `PresentX` (the line holds one unsent
     /// present): a wait on us, before the card, that `TitleWaitNs` cannot
