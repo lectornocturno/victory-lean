@@ -237,3 +237,76 @@ Session T1 (translator lane). Files: `/mnt/M.2/gta6/victory-lean/t1/` (scripts, 
   so compare against several base runs, per 8x8 screen region: a real change repeats in the same regions on every run.
 - **Native route (M):** `emit::translate` runs on Linux; a small out-of-tree probe (`t1/probe`) gives the same bytes as
   the Wine `--retranslate` for all 1,498 programs of capture C, in seconds. Use it to iterate on translator changes.
+
+## 10. Session 2.2: old-core memory censuses and the read trap (2026-11-29)
+
+Diagnostics only, on the old core: `VICTORY_CENSUS=1` (a `census:` line about every 5 s,
+`crates/victory-gpu/src/census.rs`) and `VICTORY_READTRAP=1` (`readtrap.rs`: pages where card results landed are
+made no-access; the first touch is logged with its code and thread, then let through). Nothing changes with the
+variables unset. Parser: `/mnt/M.2/gta6/victory-lean/p22/census.py <run> --skip <lines>` (a line is ~5 s).
+Runs: house `p22-cen1`, `p22-cen2` (headless, 300 s, first minute skipped); city `p22-cen-city2` (PM desk drive,
+from the `in city` mark, ~7 min, 13 fps); trap `p22-trap1`, `p22-trap2` (house, build `lean-p22b`).
+
+### Numbers (M, per frame unless said)
+
+| | House | City |
+|---|---|---|
+| Submissions | 17 | 26 |
+| Write-watch resets (askings) | 258-263 (max ~500) | 255 (max 580) |
+| Distinct 64 KiB pages the CPU wrote, in memory the card reads (askings + view blocks) | 620-650 | 825 (max 1,160) |
+| of which view blocks (guard faults; views can't be write-watched) | ~287 | ~493 |
+| 4 KiB parts per written 64 KiB page (watched memory) | 6.4 | 7.3 |
+| Distinct pages per submission, mean / max | 25 / ~400 | 22 / ~520 |
+| Remapped 64 KiB pages / inside buffer extents | 117 / 0 | 664 / 0.1 |
+| Value writes / distinct pages / inside card-read buffers or in-place views | 105 / 7 / 0 | 171 / 7 / 0 |
+| Card results landed in title memory (census / old core's own counter) | 29 MB / 46-64 MB | 38 MB / 78-90 MB |
+| Card-written 64 KiB pages also CPU-written within the same ~5 s | 44 % (495 of 1,140) | 49 % (746 of 1,525) |
+| Old core's "checked-changed" (independent check of the CPU-dirty volume) | 36 MB | 47 MB |
+| Bus traffic into the card today (nvidia-smi) | | 250 MB |
+
+- Title buffer extents: 1.14 GB, of which 0.84 GB is view memory (covered by guard faults, not write watching).
+  Dirty pages in watched extents that no asking reached: ~4-5 MB standing, 6-11 new 4 KiB pages a frame. **The old
+  core's askings already see nearly every CPU write to buffers**, so its counts are the harvest V2 will make (M).
+- No card result lands in in-place memory (shader write-back into in-place buffers: 0 MB, house and city) (M).
+
+### Expected page-copy volume for V2 (I)
+
+Every CPU-dirty page of the buffers the card uses, once per batch:
+- **64 KiB unit: ~42 MB a frame at the house, ~54 MB in the city.**
+- **4 KiB unit where memory is write-watched (views stay 64 KiB): at most ~31 MB (house) and ~48 MB (city).**
+- Against the ≤ 3 ms budget for our card work: at 20-25 GB/s, 48-54 MB is 1.9-2.7 ms. That fits, but leaves under
+  a millisecond for the clamps and the stitch. Copies on the copy queue overlap the frame, so the card-time cost is
+  lower than the transfer time. **Copy in 4 KiB units where watched; batch per frame, not per submission.** Resets:
+  one per batch instead of ~260 a frame.
+- Per-frame figures assume one batch per frame. Per submission the same page is often dirty again (about 1.3
+  findings per distinct page a frame).
+
+### The readback list (M, house: two trap runs that agree; I where said)
+
+What the title's CPU touches of memory where card results landed:
+1. **Bottom-of-pipe value pages** (7 pages, the frame tokens): read and written by the title. Known, as expected.
+2. **Results of the title's own copy commands into loose memory** (no title buffer covers it; the old core runs
+   these copies on the CPU): **read heavily by eight title worker threads**, ~35 regions of 64 KiB in the top 40
+   alone, every 4 KiB page of each read. About 4 MB a frame of copy results land there.
+3. **Shader results** (merged pieces of card copies): the title's CPU **writes** into them (the "both" pages
+   above) but **no read was seen**. Only our own copies read them.
+4. **In-place buffers (V2 check 1):** no card result lands there, so there is nothing card-written for the title to
+   read. Moving those buffers to the card is safe on this count.
+
+Limits: house only (no trap city drive); **card results that land in view memory are not trapped** (one physical
+page at several addresses): ~12 of the ~19 MB a frame that landed in the trap runs, so the list covers ~40 % of the
+card-result bytes (the private, write-watched part); the who-split is a sample (the fault ring dropped events);
+1 of 3 trap runs crashed at a trapped page (a trap race; the fault-handling fix is in `lean-p22d`).
+
+### Go / no-go: "shader writes stay on the card"
+
+**Go, with one condition (I, moderate-to-low confidence: house only, ~40 % of card-result bytes covered).** No title CPU read of
+shader-written memory was found. Copy-back is needed only for the value pages and **the destinations of title copy
+commands that land in memory no card buffer reads**. Those copies must stay CPU copies, as today, or have their
+destinations on the readback list. They are recognisable at the copy: the destination is not inside a mirrored
+buffer. V2's "title buffer copies run card-side" applies only to copies between mirrored buffers.
+
+**Still open before the go is relied on:** card results in view memory (most of the bytes) were not trapped. A
+trap there needs every alias of the physical page closed at once (the guards' `cover`/`open` already do this for
+writes). Until that check is done, the new core keeps card results that land in view memory on the readback side,
+or a session adds the view trap. Also one trap city drive (the city lands ~30 % more card results).
