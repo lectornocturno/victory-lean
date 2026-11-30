@@ -359,6 +359,7 @@ pub(crate) fn start() {
                         crate::constants::chosen()
                     )
                 );
+                tracing::info!(target: "budget", "{}", crate::gauges::line(frames));
                 (before, frames_before) = (now, frames);
             }
         });

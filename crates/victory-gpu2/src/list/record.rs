@@ -464,7 +464,10 @@ pub(super) extern "system" fn allocate_upload(this: This, size: u64, alignment: 
     }
     let at = crate::memory::allocate_upload(size, alignment)
         .map(|a| a as *mut u8)
-        .unwrap_or_else(|| crate::standin::upload(size, alignment));
+        .unwrap_or_else(|| {
+            crate::gauges::UPLOAD_STANDIN.add(1);
+            crate::standin::upload(size, alignment)
+        });
     if !at.is_null() {
         front(this).put(op::UPLOAD, &[at as u64, size]);
     }

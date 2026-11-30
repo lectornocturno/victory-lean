@@ -74,8 +74,19 @@ pub(crate) fn allocate(bytes: u64, align: u64) -> Option<u64> {
     let mut at = (a.base + a.next).next_multiple_of(align);
     if at + bytes > a.base + ARENA {
         at = a.base;
+        crate::gauges::UPLOAD_WRAPS.add(1);
+        tracing::warn!(frame = crate::frame::current(), wraps = crate::gauges::UPLOAD_WRAPS.get(), "upload arena wrapped");
+    }
+    {
+        use crate::gauges::*;
+        UPLOAD_CALLS.add(1);
+        UPLOAD_BYTES.add(bytes as u64);
+        UPLOAD_PAD.add((at - (a.base + a.next).min(at)) as u64);
+        UPLOAD_MAX_ALIGN.max(align as u64);
+        UPLOAD_MAX_BYTES.max(bytes as u64);
     }
     a.next = at + bytes - a.base;
+    crate::gauges::UPLOAD_NEXT.set(a.next as u64);
     Some(at as u64)
 }
 
