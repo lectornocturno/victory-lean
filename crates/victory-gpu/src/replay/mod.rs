@@ -11,6 +11,7 @@ mod gpu;
 mod hook;
 pub mod play;
 mod pso;
+mod rawconst;
 pub mod record;
 mod snap;
 mod states;

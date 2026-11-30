@@ -112,6 +112,8 @@ pub struct Options {
     pub breadcrumbs: bool,
     /// Card-time experiments (`edit::experiment`) and `census`.
     pub experiments: Vec<String>,
+    /// Constant buffers as raw views, for shaders translated so (`rawconst`).
+    pub raw_constants: bool,
 }
 
 impl Default for Options {
@@ -144,6 +146,7 @@ impl Default for Options {
             debug: false,
             breadcrumbs: false,
             experiments: Vec::new(),
+            raw_constants: false,
         }
     }
 }
@@ -501,6 +504,10 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
     Ok(out)
 }
 
+/// `--raw-constants`: constant buffer views that could not become raw views (not on 16 bytes
+/// in their buffer), made null raw views instead.
+static RAW_CONSTANTS_NULLED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 struct Object {
     res: ID3D12Resource,
     va: u64,
@@ -563,6 +570,8 @@ pub struct Player {
     second: Option<(ID3D12CommandQueue, bool)>,
     fences: Vec<ID3D12Fence>,
     fenced: [u64; 2],
+    /// `Options::raw_constants`: what changes (`rawconst`).
+    raw: Option<rawconst::Plan>,
 }
 
 /// What a command of a list is timed as.
@@ -641,8 +650,20 @@ impl Player {
             second: None,
             fences: Vec::new(),
             fenced: [0; 2],
+            raw: None,
         };
         player.check()?;
+        if options.raw_constants {
+            let plan = rawconst::plan(&player.frame.roots, &mut player.commands, &mut player.frame.signatures)?;
+            player.notes.push(format!(
+                "raw constants: {} root parameters, {} root binds and {} command-signature arguments as SRVs; {} slots of our own passes kept as CBVs",
+                plan.params,
+                plan.binds,
+                plan.arguments,
+                plan.keep.len()
+            ));
+            player.raw = Some(plan);
+        }
         let mut steps: Vec<(&str, std::time::Duration)> = Vec::new();
         let mut step = |what: &'static str, at: &mut Instant| {
             steps.push((what, at.elapsed()));
@@ -655,6 +676,10 @@ impl Player {
         step("pipelines", &mut at);
         player.make_descriptors()?;
         step("descriptors", &mut at);
+        if player.raw.is_some() {
+            let nulled = RAW_CONSTANTS_NULLED.swap(0, std::sync::atomic::Ordering::Relaxed);
+            player.notes.push(format!("raw constants: {nulled} constant buffer views off 16 bytes made null"));
+        }
         player.load_contents()?;
         step("contents", &mut at);
         player.make_masters(options.buffers, options.restore)?;
@@ -993,8 +1018,9 @@ impl Player {
                 // (Made for another set of shaders: the root signatures are the same.)
                 continue;
             }
-            // SAFETY: a blob the host took.
-            let root = unsafe { self.device.CreateRootSignature(0, &blob.0) }
+            let blob = self.raw.as_ref().and_then(|p| p.blobs.get(id)).unwrap_or(&blob.0);
+            // SAFETY: a blob the host took (or the same with root SRVs, `rawconst`).
+            let root = unsafe { self.device.CreateRootSignature(0, blob) }
                 .with_context(|| format!("root signature {id}"))?;
             self.roots.insert(*id, root);
         }
@@ -1147,7 +1173,8 @@ impl Player {
     ///
     /// # Safety
     /// `at` is a slot of a heap of the view's type.
-    unsafe fn view(&self, s: &Slot, at: D3D12_CPU_DESCRIPTOR_HANDLE, sampler: bool) {
+    /// `place`: the view's heap and slot.
+    unsafe fn view(&self, s: &Slot, at: D3D12_CPU_DESCRIPTOR_HANDLE, sampler: bool, place: (u32, u32)) {
         let gone = s.res != NONE && !self.objects.contains_key(&s.res);
         let res = self.objects.get(&s.res).map(|o| &o.res);
         let counter = self.objects.get(&s.counter).map(|o| &o.res);
@@ -1164,6 +1191,34 @@ impl Player {
                             .cast::<D3D12_CONSTANT_BUFFER_VIEW_DESC>()
                             .read_unaligned();
                         d.BufferLocation = o.va + s.address();
+                    }
+                    // `--raw-constants`: a raw view of the same bytes, except where our own
+                    // passes read a constant buffer view.
+                    if let Some(plan) = &self.raw
+                        && !plan.keep.contains(&place)
+                    {
+                        let raw = self.objects.get(&s.res).filter(|_| described).and_then(|o| {
+                            let width = o.res.GetDesc().Width;
+                            rawconst::raw_view(&d, o.va, width).map(|r| (o, r))
+                        });
+                        match raw {
+                            Some((o, r)) => self.device.CreateShaderResourceView(&o.res, Some(&r), at),
+                            None => {
+                                if described {
+                                    RAW_CONSTANTS_NULLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                let null = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                        Buffer: D3D12_BUFFER_SRV { Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() },
+                                    },
+                                };
+                                self.device.CreateShaderResourceView(None, Some(&null), at);
+                            }
+                        }
+                        return;
                     }
                     self.device.CreateConstantBufferView(Some(&d), at);
                 }
@@ -1307,7 +1362,7 @@ impl Player {
                 let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
                     ptr: start.ptr + i as usize * step,
                 };
-                self.view(&Slot::EMPTY, start, sampler);
+                self.view(&Slot::EMPTY, start, sampler, (h.id, 0));
                 let mut filled = 1;
                 while filled < h.count {
                     let n = filled.min(h.count - filled).min(1 << 16);
@@ -1317,8 +1372,13 @@ impl Player {
                     filled += n;
                 }
                 for (first, n, s) in &h.runs {
-                    self.view(s, at(*first), sampler);
+                    self.view(s, at(*first), sampler, (h.id, *first));
                     for i in 1..*n {
+                        if self.raw.is_some() && s.kind == slot::CBV {
+                            // (Kept or not, slot by slot.)
+                            self.view(s, at(first + i), sampler, (h.id, first + i));
+                            continue;
+                        }
                         self.device
                             .CopyDescriptorsSimple(1, at(first + i), at(*first), kind);
                     }
@@ -1329,7 +1389,7 @@ impl Player {
                         changes.iter().filter(|(id, _, _)| *id == h.id).collect();
                     for (_, i, s) in &mine {
                         if *i < h.count {
-                            self.view(s, at(*i), sampler);
+                            self.view(s, at(*i), sampler, (h.id, *i));
                         }
                     }
                     if mine.is_empty()
