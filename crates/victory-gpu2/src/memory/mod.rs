@@ -479,11 +479,11 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                 // The ring is full: wait for landings (on this worker, never
                 // the submit thread) if any are out, briefly; else the rest
                 // goes up at the next harvest.
-                if !c.ring.lock().unwrap_or_else(|e| e.into_inner()).in_flight() {
+                if started.elapsed().as_millis() >= 50 || !c.ring.lock().unwrap_or_else(|e| e.into_inner()).in_flight() {
                     return false;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
-                started.elapsed().as_millis() < 50
+                true
             });
             stage(3);
             match c.record_sync(epoch, &plan.copies) {

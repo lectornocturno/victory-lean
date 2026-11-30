@@ -532,6 +532,19 @@ impl Spine {
         mut room: impl FnMut() -> bool,
     ) -> Plan {
         let _reads = self.freeing.read().unwrap_or_else(|e| e.into_inner());
+        // Once `room` says no, the ring stays full for this harvest: every
+        // later tile that does not fit is put back at once. (Before, each one
+        // asked again, and the caller slept a millisecond per ask: with tens
+        // of thousands of dirty tiles at a scene load, one harvest took
+        // minutes and the line stood at its harvest gate; run s28i-pic.)
+        let mut full = false;
+        let mut room = move || {
+            if full {
+                return false;
+            }
+            full = !room();
+            !full
+        };
         // Tile → dirty parts.
         let mut tiles: BTreeMap<u64, u16> = BTreeMap::new();
         let mut whole_unwatched = 0u64;
@@ -1279,6 +1292,27 @@ pub(crate) mod tests {
         let q = s.harvest(2, &mut os, &ring, &mut mem, || false);
         assert_eq!(q.copies.len(), 2, "the two put back go up whole (forced)");
         assert_eq!(q.bytes, 2 * TILE);
+    }
+
+    /// A full ring is asked about once a harvest: after `room` says no,
+    /// every other tile is put back without asking (a harvest of many tiles
+    /// must not wait once per tile).
+    #[test]
+    fn a_full_ring_is_asked_about_once() {
+        let s = Spine::new(64 * TILE);
+        let (mut os, ring, mut mem) = (FakeOs::default(), Mutex::new(Ring::new(PAGE)), vec![0; PAGE as usize]);
+        s.dir.add(0x100_0000, 16 * TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 16);
+        for k in 0..16 {
+            os.write(0x100_0000 + k * TILE, &[1; 64]);
+        }
+        let asked = std::cell::Cell::new(0);
+        let p = s.harvest(1, &mut os, &ring, &mut mem, || {
+            asked.set(asked.get() + 1);
+            false
+        });
+        assert_eq!(p.copies.len(), 1, "one part fits");
+        assert_eq!(asked.get(), 1, "asked once, not once per tile");
     }
 
     #[test]
