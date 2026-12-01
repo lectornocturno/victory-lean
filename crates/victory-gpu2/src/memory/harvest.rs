@@ -782,13 +782,23 @@ impl Spine {
         // (One clock pair per set, not per block: 2.8h.)
         let held = std::time::Instant::now();
         let mut blocks = 0u64;
-        let decoded = compare::decode(set, out, |address, bytes| {
-            let l = self.land_untimed(Landed::Written, address, bytes, after, &mut store);
-            blocks += 1;
-            landing.stored += l.stored;
-            landing.no_sent += l.no_sent;
-            landing.whole_undo += l.whole_undo;
-        });
+        let decoded = if self.small_fixes() {
+            // 2.8h A2: the blocks grouped by tile, each tile landed under one
+            // take of the card lock.
+            let mut found: Vec<(u64, &[u8])> = Vec::new();
+            let d = compare::decode(set, out, |address, bytes| found.push((address, bytes)));
+            blocks = found.len() as u64;
+            landing = self.land_blocks(&mut found, after, &mut store);
+            d
+        } else {
+            compare::decode(set, out, |address, bytes| {
+                let l = self.land_untimed(Landed::Written, address, bytes, after, &mut store);
+                blocks += 1;
+                landing.stored += l.stored;
+                landing.no_sent += l.no_sent;
+                landing.whole_undo += l.whole_undo;
+            })
+        };
         crate::budget::add_since(crate::budget::Counter::LandCardHoldNs, held);
         crate::budget::add(crate::budget::Counter::LandBlocks, blocks);
         let decoded = decoded?;
@@ -1147,6 +1157,134 @@ impl Spine {
         crate::budget::add(crate::budget::Counter::LandTakes, 1);
         let out = self.land_held(&mut c, kind, at, bytes, after, store);
         drop(c);
+        out
+    }
+
+    /// A compare set's blocks (written entries, as `compare::decode` found
+    /// them) landed tile by tile, one take of the card lock a tile
+    /// (2.8h A2; before: one a block, ~40k a frame at the house).
+    ///
+    /// Exact: what a landing does to a tile is per tile (its "last sent",
+    /// its undo log, the stores of its bytes), and blocks of one tile do not
+    /// overlap, so landing a tile's blocks under one take is the order
+    /// today's per-block takes allow when nothing comes between them.
+    /// Blocks of one tile keep their order among themselves (a stable sort).
+    /// A tile named twice for one block (decode does not refuse it) lands
+    /// block by block, in decode order, as before. Two mirror tiles showing
+    /// one view page land in the card's thread order today, so any order of
+    /// tiles is valid.
+    fn land_blocks(&self, found: &mut [(u64, &[u8])], after: u64, store: &mut impl FnMut(u64, &[u8], bool)) -> Landing {
+        let mut out = Landing::default();
+        self.landed_after.fetch_max(after, std::sync::atomic::Ordering::AcqRel);
+        found.sort_by_key(|&(a, _)| a);
+        let mut scratch = LandScratch::default();
+        let mut i = 0;
+        while i < found.len() {
+            let tile = found[i].0 / TILE * TILE;
+            let mut j = i + 1;
+            while j < found.len() && found[j].0 / TILE * TILE == tile {
+                j += 1;
+            }
+            let blocks = &found[i..j];
+            let twice = blocks.windows(2).any(|w| w[0].0 + w[0].1.len() as u64 > w[1].0);
+            let mut c = self.card.lock(At::Land);
+            crate::budget::add(crate::budget::Counter::LandTakes, 1);
+            let l = if twice {
+                let mut l = Landing::default();
+                for &(a, b) in blocks {
+                    let k = self.land_held(&mut c, Landed::Written, a, b, after, store);
+                    l.stored += k.stored;
+                    l.no_sent += k.no_sent;
+                    l.whole_undo += k.whole_undo;
+                }
+                l
+            } else {
+                self.land_tile(&mut c, tile, blocks, after, store, &mut scratch)
+            };
+            drop(c);
+            out.stored += l.stored;
+            out.no_sent += l.no_sent;
+            out.whole_undo += l.whole_undo;
+            i = j;
+        }
+        out
+    }
+
+    /// The written blocks `blocks` of card tile `tile` (addresses rising,
+    /// not overlapping, all in the tile), card lock held: what
+    /// [`land_held`](Self::land_held) does for each in turn, with one
+    /// `undo.retain` and one replay of the undo log over their span.
+    fn land_tile(
+        &self,
+        c: &mut HashMap<u64, CardTile>,
+        tile: u64,
+        blocks: &[(u64, &[u8])],
+        after: u64,
+        store: &mut impl FnMut(u64, &[u8], bool),
+        scratch: &mut LandScratch,
+    ) -> Landing {
+        let mut out = Landing::default();
+        let total: u64 = blocks.iter().map(|b| b.1.len() as u64).sum();
+        if blocks.is_empty() || self.dir.mirror_of(tile).is_none() {
+            return out;
+        }
+        match c.get(&tile) {
+            Some(ct) if ct.label == Label::Sealed => {
+                instr::add(instr::N::LandSkipSealedBytes, total);
+                return out;
+            }
+            Some(ct) if after < ct.fetched => {
+                instr::add(instr::N::LandSkipFetchedBytes, total);
+                return out;
+            }
+            _ => {}
+        }
+        let Some(CardTile { sent: Some(sent), undo, .. }) = c.get_mut(&tile) else {
+            out.no_sent += total;
+            return out;
+        };
+        undo.retain(|u| u.epoch > after);
+        if undo.iter().any(|u| u.whole) {
+            out.whole_undo += total;
+            return out;
+        }
+        let lo = (blocks[0].0 - tile) as usize;
+        let hi = (blocks[blocks.len() - 1].0 - tile) as usize + blocks[blocks.len() - 1].1.len();
+        // "Last sent" over the span when the batch ran, and which bytes later harvests sent.
+        let (then, later) = (&mut scratch.then, &mut scratch.later);
+        then.clear();
+        then.extend_from_slice(&sent[lo..hi]);
+        later.clear();
+        later.resize(hi - lo, false);
+        for u in undo.iter().rev() {
+            for (f, old) in u.runs() {
+                let t = f + old.len();
+                let (f2, t2) = (f.max(lo), t.min(hi));
+                if f2 < t2 {
+                    then[f2 - lo..t2 - lo].copy_from_slice(&old[f2 - f..t2 - f]);
+                    later[f2 - lo..t2 - lo].fill(true);
+                }
+            }
+        }
+        for &(a, now) in blocks {
+            let off = (a - tile) as usize;
+            let (x0, len) = (off - lo, now.len());
+            let (then, later) = (&then[x0..x0 + len], &later[x0..x0 + len]);
+            for (x, y) in differing(now, then) {
+                let mut i = x;
+                while i < y {
+                    if later[i] {
+                        i += 1;
+                        continue;
+                    }
+                    let j = (i..y).find(|&k| later[k]).unwrap_or(y);
+                    store(a + i as u64, &now[i..j], false);
+                    sent[off + i..off + j].copy_from_slice(&now[i..j]);
+                    out.stored += (j - i) as u64;
+                    i = j;
+                }
+            }
+        }
         out
     }
 
@@ -2447,6 +2585,13 @@ fn forget_tile(dir: &Directory, s: &mut CardTile, gone: bool) -> bool {
     had
 }
 
+/// Buffers [`Spine::land_tile`] reuses from tile to tile.
+#[derive(Default)]
+struct LandScratch {
+    then: Vec<u8>,
+    later: Vec<bool>,
+}
+
 /// A card-written tile: "last sent", and what harvests changed in it since
 /// the oldest landing still to come ([`Spine::land`]).
 #[derive(Default)]
@@ -2801,6 +2946,131 @@ pub(crate) mod tests {
     /// Whether a plan sends nothing, by copy or by record.
     pub(crate) fn nothing(p: &Plan) -> bool {
         p.copies.is_empty() && p.scatter.is_empty()
+    }
+
+    /// 2.8h A2: a compare set landed tile by tile (one take a tile, one
+    /// undo replay over the tile's blocks) stores exactly what the landing
+    /// block by block stores, and leaves "last sent" and the undo logs the
+    /// same, over random tiles (no "last sent", undo logs of runs and whole
+    /// sends above and below `after`, sealed, fetched since, freed) and
+    /// random blocks (duplicates included).
+    #[test]
+    fn a_compare_set_landed_tile_by_tile_stores_what_block_by_block_stores() {
+        use std::collections::BTreeMap;
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let base = 0x100_0000u64;
+        let (tiles, blocks_a_tile) = (6u64, TILE / compare::BLOCK);
+        for round in 0..300 {
+            let after = 10 + rnd(3);
+            // One random state, given to both spines.
+            let mut states = Vec::new();
+            for k in 0..tiles {
+                let kind = rnd(8);
+                let sent: Vec<u8> = (0..TILE).map(|_| rnd(3) as u8).collect();
+                let mut undo = Vec::new();
+                for e in 0..rnd(4) {
+                    let epoch = after - 1 + e + rnd(3);
+                    if rnd(10) == 0 {
+                        undo.push((epoch, None));
+                    } else {
+                        let mut runs = Vec::new();
+                        let mut at = rnd(4096) as usize;
+                        while at < TILE as usize && runs.len() < 6 {
+                            let len = (1 + rnd(700) as usize).min(TILE as usize - at);
+                            runs.push((at, (0..len).map(|_| rnd(3) as u8).collect::<Vec<u8>>()));
+                            at += len + rnd(9000) as usize;
+                        }
+                        undo.push((epoch, Some(runs)));
+                    }
+                }
+                states.push((k, kind, sent, undo));
+            }
+            let make = |small: bool| {
+                let s = Spine::new(64 * TILE);
+                s.set_card_lock(if small { card_lock::SMALL } else { 0 });
+                s.dir.add(base, (tiles - 1) * TILE, RegionKind::Watched).unwrap();
+                let mut c = s.card.lock(At::Test);
+                for (k, kind, sent, undo) in &states {
+                    let ct = c.entry(base + k * TILE).or_default();
+                    if *kind != 0 {
+                        ct.sent = Some(sent.clone().into_boxed_slice());
+                    }
+                    match kind {
+                        1 => ct.label = Label::Sealed,
+                        2 => ct.fetched = after + 1,
+                        _ => {}
+                    }
+                    for (epoch, runs) in undo {
+                        ct.undo.push(match runs {
+                            None => Undo::whole(*epoch),
+                            Some(runs) => {
+                                let mut u = Undo::new(*epoch, &[]);
+                                for (at, old) in runs {
+                                    u.push(*at, old);
+                                }
+                                u
+                            }
+                        });
+                    }
+                }
+                drop(c);
+                s
+            };
+            // Random blocks, in a random order, some named twice; bytes near "last sent".
+            let mut found: Vec<(u64, Vec<u8>)> = Vec::new();
+            for _ in 0..rnd(40) {
+                let (k, b) = (rnd(tiles), rnd(blocks_a_tile));
+                let at = base + k * TILE + b * compare::BLOCK;
+                let off = (b * compare::BLOCK) as usize;
+                let mut bytes = states[k as usize].2[off..off + compare::BLOCK as usize].to_vec();
+                for _ in 0..rnd(6) {
+                    let i = rnd(compare::BLOCK) as usize;
+                    bytes[i] = rnd(4) as u8;
+                }
+                found.push((at, bytes));
+                if rnd(8) == 0 {
+                    let mut again = found.last().unwrap().1.clone();
+                    again[rnd(compare::BLOCK) as usize] ^= 1;
+                    found.push((at, again));
+                }
+            }
+            let (one, two) = (make(false), make(true));
+            let mut mem_one: BTreeMap<u64, u8> = BTreeMap::new();
+            let mut l1 = Landing::default();
+            for (a, b) in &found {
+                let l = one.land_untimed(Landed::Written, *a, b, after, &mut |at, bytes: &[u8], _| {
+                    for (i, &x) in bytes.iter().enumerate() {
+                        mem_one.insert(at + i as u64, x);
+                    }
+                });
+                l1.stored += l.stored;
+                l1.no_sent += l.no_sent;
+                l1.whole_undo += l.whole_undo;
+            }
+            let mut mem_two: BTreeMap<u64, u8> = BTreeMap::new();
+            let mut refs: Vec<(u64, &[u8])> = found.iter().map(|(a, b)| (*a, &b[..])).collect();
+            let l2 = two.land_blocks(&mut refs, after, &mut |at, bytes: &[u8], _| {
+                for (i, &x) in bytes.iter().enumerate() {
+                    mem_two.insert(at + i as u64, x);
+                }
+            });
+            assert_eq!(mem_one, mem_two, "round {round}: the stores");
+            assert_eq!((l1.stored, l1.no_sent, l1.whole_undo), (l2.stored, l2.no_sent, l2.whole_undo), "round {round}");
+            let (c1, c2) = (one.card.lock(At::Test), two.card.lock(At::Test));
+            for k in 0..tiles {
+                let t = base + k * TILE;
+                let (a, b) = (&c1[&t], &c2[&t]);
+                assert_eq!(a.sent, b.sent, "round {round}, tile {k}: last sent");
+                let undo = |x: &CardTile| x.undo.iter().map(|u| (u.epoch, u.whole, u.old.clone())).collect::<Vec<_>>();
+                assert_eq!(undo(a), undo(b), "round {round}, tile {k}: undo");
+            }
+        }
     }
 
     /// 2.8b review: the worker survives a harvest that panics. One that
