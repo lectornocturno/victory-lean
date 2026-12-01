@@ -7,6 +7,7 @@ mod heaps;
 mod house;
 mod mirror;
 mod pipelines;
+mod ringcopy;
 mod scatter;
 mod session;
 mod spine;
@@ -26,7 +27,7 @@ use crate::gpu::{Gpu, Program, R, transition};
 #[derive(Debug, Clone)]
 pub struct Options {
     /// Proof names (`mirror`, `constants`, `views`, `copies`, `spine`, `textures`, `heaps`, `pipelines`, `scatter`,
-    /// `compare`, `house`); empty: all but those that run only when named.
+    /// `compare`, `house`, `ringcopy`); empty: all but those that run only when named.
     pub only: Vec<String>,
     /// Mirror soak: rounds (a fresh mirror each round, like a process lifetime).
     pub soak_rounds: u32,
@@ -83,7 +84,7 @@ pub fn run(o: &Options) -> Vec<Report> {
         }
     };
     println!("device: {}", gpu.describe());
-    let all: [(&str, fn(&Gpu, &Options) -> Report); 12] = [
+    let all: [(&str, fn(&Gpu, &Options) -> Report); 13] = [
         ("views", views::run),
         ("constants", constants::run),
         ("copies", copies::run),
@@ -96,13 +97,14 @@ pub fn run(o: &Options) -> Vec<Report> {
         ("scatter", scatter::run),
         ("compare", compare::run),
         ("house", house::run),
+        ("ringcopy", ringcopy::run),
     ];
     let mut out = Vec::new();
     for (name, f) in all {
         let chosen = o.only.iter().any(|n| n == name);
         // The session soak, the spine, the textures and the heaps (which make the process-wide card
         // side) run only when named, each alone in its process.
-        if (!o.only.is_empty() || matches!(name, "session" | "spine" | "textures" | "heaps" | "pipelines" | "scatter" | "compare" | "house")) && !chosen {
+        if (!o.only.is_empty() || matches!(name, "session" | "spine" | "textures" | "heaps" | "pipelines" | "scatter" | "compare" | "house" | "ringcopy")) && !chosen {
             continue;
         }
         println!("== {name}");
