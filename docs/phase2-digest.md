@@ -1707,3 +1707,61 @@ own work beside the waits is ~32 ms (watch 7.4, views 5.1, step 4 without waits 
 put the frame near ~35-40 ms with the worker close to pacing again; below that needs fewer harvests a frame (26, ~0.55
 ms of OS calls each). Also open: R4 (the final set at one thread) and P (one physical take for step 4's sealed checks;
 physical waits 4.4 ms).
+
+## 30. Session 2.8i: sharded card lock (2026-11-30). S works and is safe; 23.0 fps / p50 42.5 ms; the worker still waits 7.7 ms, on the same tiles as the landing
+
+Branch `parallel-harvest` on opti (not merged, the PM's call). Brief: `docs/2.8i-sharded-card-lock-brief.md`. Commits
+`f378c3e` (the card lock's take/release trace of every main path, written against the code before S), `da0124c` (S:
+`harvest/cards.rs`, `VICTORY_CARD_SHARDS=N`), `7ecaff1` / `895e003` (stress test: shards), `4369895` (review fixes).
+Runs: release, headless house, 300 s, fresh `frozen-house1`, speed check 1's switches, the merged default (small fixes,
+2 harvest threads): `*-s28i-r3` (S, N = 16), `*-s28i-r4` (R3 at 1 harvest thread) under `/mnt/M.2/gta6/victory-linux/runs/`;
+numbers by `s28i/pace.py` (medians t >= 120 s); reasoning before each run in `s28i/runs-plan.md`. M unless marked.
+
+**Offline, before building** (R2's counters per second, `s28i/offline.py`): the worker's card waits track the landing's
+hold (r 0.97) and its compare blocks (0.94), not the number of items (0.01) nor the busy-ness of the second (watch 0.06):
+the holder is the landing's compare sets. New counters split the worker's card waits by where the holder took the
+lock as the wait began (read before the wait, contended path only).
+
+**What S is.** N watched maps, shard = (tile / TILE / 16) % N; at N = 1 one map, every take and release where it was
+(the trace test, written first and unchanged). One shard a thread at most, checked always (a thread-local count kept
+outside the lock, an error log, a debug assert); `held_by_this_thread` reads that count; `fetch_range` and
+`title_memory_written` check it before taking any lock (only when anything is sealed: no new work on the default hooks).
+Walks let go of a shard before they take the next (a cursor that lives across ranges: the labels); whole-map work goes
+shard by shard; landings walk tiles descending at N > 1 (step 4 ascending). Each shard on cache lines of its own. The
+stall line names the longest-held shard.
+
+**Exactness.** Native tests 310 pass at N 1 / 4 / 16 / 64, a shard a tile or 16, settings off, lanes. Stress test
+(`harvest/stress.rs`) with N in {1, 4, 64} a shard a tile and N = 4 of groups of 4 tiles: 48,000 runs pass (500 rounds,
+optimized build with debug assertions; 1 round runs in the default suite). It fails under five mutations: the landing's
+stores outside its shard, A2 without the undo replay, a cursor that takes the next shard before letting go, a
+descending walk that keeps its first tile's shard, step 4 taking another shard than its tile's. A fresh review found no
+deadlock, no second shard, no exactness gap; its points fixed (`4369895`). One behaviour change at N > 1, stated: a
+whole entry's tiles reach title memory high tiles first (the card gives no order either). Not covered by the stress
+test: view memory, frees and remaps, `sync_unsent`, the Windows-only hooks. Harness proofs at `43a73c3`: spine and
+textures pass, house fails only its card-time case, with S off and on alike. Windows type check clean.
+
+| | R2 (2.8h, the merged default) | R3 (S, N = 16) | R4 (S, 1 thread) |
+|---|---|---|---|
+| fps | 21.9 | **23.0** | 22.6 |
+| frame p50 / p90 / p99 (ms) | 44.0 / 59.0 / 87.4 | **42.5 / 54.3 / 68.8** | 42.1 / 55.8 / 71.1 |
+| lag-1 / under 25 ms / over 80 ms | -0.04 / 1.5 % / 1.3 % | -0.01 / 0.6 % / 0.6 % | +0.04 / 0.5 % / 0.7 % |
+| `harvest_busy_ms` / load | 44.7 / 0.99 | 42.5 / 0.99 | 43.5 / 0.99 |
+| `present_wait_ms` | 21.0 | 18.4 | 20.5 |
+| worker's waits: card (of it behind a landing) / physical | 12.5 (-) / 4.4 | 7.7 (7.5) / 5.6 | 7.7 (7.6) / 5.4 |
+| `land_ms` / takes a frame | 14.3 / 108 | 13.5 / 109 | 12.8 / 100 |
+| title threads' card waits (summed) | 30.8 | 24.8 | 19.5 |
+
+All runs to time, Xid 0, no device loss, stuck_waits 0, no "second shard" line; stored landing bytes as R2's.
+
+**What it says.**
+- **S works, but not to the bar** (M): the worker's card waits went from 12.5 to 7.7 ms (bar: under 3), the frame from
+  44.0 to 42.5 ms p50 and 59 to 54 ms p90, with frame times even (lag-1 -0.01). The worker still paces (load 0.99).
+- **The rest is not chance** (I from M): 98 % of what is left is behind a landing. Meeting by chance over 16 shards would
+  leave ~1/16 of the wait; ~60 % is left. `land_takes` did not grow, so the landing's holds are the same tiles'
+  compare landings as before. Likely: a landing's own stores dirty its tiles, so the next step 4 visits exactly the
+  tiles the landings are on (same tile, same shard): sharding cannot split that. Not tested.
+- **R4 (helpers off on the final set):** 22.6 fps, p50 42.1, p90 55.8 against R3's 23.0 / 42.5 / 54.3: about the same (the p50 within noise; R3 a little better at p90 and in fps). The helpers' gain of 2.8g (~5 ms) is gone on this set: the worker's waits, not its own work, set its pace, and they are the same with and without helpers (7.7 / 5.4-5.6). Keeping 2 threads costs nothing measurable.
+- **What would remove the rest (for the PM).** (a) The landing does less under the tile's lock: copy "last sent" and
+  the undo span under it, diff outside, re-check and store under it only where something changed (digest 28 (a)); this
+  is the same-tile overlap S cannot reach. (b) P (one physical take for step 4's sealed checks): physical waits 5.6 ms.
+  (c) Fewer harvests a frame (26). None is small.
