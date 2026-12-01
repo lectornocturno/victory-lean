@@ -180,6 +180,8 @@ review found, and tests that could not fail); bench cap half a day, then judge b
 
 ### Wave C: to the city
 
+**Superseded 2026-12-01 by `docs/WAVE-C-PLAN.md`** (the PM's decision after 2.9a, digest 35). Kept below as the record; no session starts from these rows.
+
 | # | Scope | Exit criteria | Read / reuse |
 |---|---|---|---|
 | **2.9a Textures on: measure first** (added 2026-12-01, the PM's decision, digest 34; first in Wave C, one session) | Texture views are off in every measured run (`VICTORY_TEXTURE_VIEWS` unset: every texture slot a null view). In 2.6 turning them on doubled the harvest CPU, took textures 3.6 -> 7.5 GB and the house from 30 to 22 fps; with them on, pre-rounds are off and the whole descriptor sync is on the batch path again (ledger). It is the largest known cost not in our numbers: learn its size on today's main before coverage is built on top. Speed check 1a's configuration with and without `VICTORY_TEXTURE_VIEWS=1`, headless house; pair runs by `land_blocks`; the old core's 1a runs are the control (no rerun). **A measurement, not a tuning session.** Budget: at most 3 game runs. | In the digest, on and off: frame p50/p90/p99, worker busy and load, `present_wait`, heap sync and gate, harvests, our card work, card busy, texture card memory against the old core's (the 2.5 ledger row), right textures in the picture (a screenshot check against the old core). The texture-view policy and default go to the PM with the numbers. If the house frame with views on is worse than the old core's (p50 43-46), stop and report before 2.9. Any fix larger than a setting: named with its measured cause, not built here. **Done (digest 35), stop rule fired:** views on p50 59.1 / p90 122 / p99 152 against off 34.9 / 44.0 / 55.9 and the old core's 43-46, 14 fps, frames alternate; card memory full (11.98 of 12.28 GB, textures 7.2 GB against 3.6 off and the old core's 5.1), card busy 33 -> 61 %, the worker 35 -> 57 ms (texture slots made at every sight, ~9.5k a frame: made texture views bypass the key cache; heap sync 5.6 -> 12.7 ms), the texture budget thrashes (~1.9k evictions / 1.2k re-makes per 10 s), landing blocks 2.4x. Picture: 2D (intro, loading art, HUD) right with views on, blank off; the 3D world black either way (its indirect draws are left out: 2.9). Two runs of three. **2.9 waits for the PM's texture-view policy and default.** | Digest 19, 32-35, ledger rows on texture views (2.5, 2.6), `N/descriptor/make.rs`, `N/descriptor/texture.rs`, `N/texture/mod.rs`, `sc1/sc1.py`, `s28l/bmed.py` |
@@ -189,6 +191,8 @@ review found, and tests that could not fail); bench cap half a day, then judge b
 | **Speed check 2** (PM desk drive) | One measured city drive each side: frame, all three limits, page-copy cost, card time from a replay of a new-core capture. No tuning before it. | Goes to the PM with the ledger. | — |
 
 ### Carried into Wave C (2026-12-01, from the close of 2.8, digest 34)
+
+**Superseded 2026-12-01 by `docs/WAVE-C-PLAN.md`** (the PM's decision after 2.9a, digest 35). Kept below as the record; no session starts from these rows.
 
 Not to be built before speed check 2 unless a Wave C session finds the frame blocked by one of them (then: to the PM).
 
@@ -207,6 +211,8 @@ Not to be built before speed check 2 unless a Wave C session finds the frame blo
   pages 5.7x.
 
 ### Wave D: to the goal
+
+**Superseded 2026-12-01 by `docs/WAVE-C-PLAN.md`** (the PM's decision after 2.9a, digest 35). Kept below as the record; no session starts from these rows.
 
 | # | Scope | Exit criteria |
 |---|---|---|

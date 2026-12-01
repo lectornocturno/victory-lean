@@ -1,0 +1,115 @@
+# Wave C plan: a complete frame that fits, measured honestly
+
+Owner: the PM. Drafted 2026-12-01 after session 2.9a. Replaces Wave C and Wave D of `PHASE2-PLAN.md`. The goal and
+budgets are `REWRITE-PLAN-V2.md`'s; the design is `PHASE2-PLAN.md` section 2; facts are in `phase2-digest.md`
+(sections 33-35 first).
+
+## 1. Where we are
+
+| | Measured at the house |
+|---|---|
+| The design's bet | Holds: submit thread 1.3-3.6 ms against the old core's 42; every invariant 0 in every run |
+| The frame we measured | Partial: 2D only. Textures off, ~4.8k indirect draws a frame left out, a compute chain switched off |
+| Textures on | p50 59 ms (off 34.9; old core, full frame, 43-46); frames alternate |
+| Card memory, textures on | Full: 11.98 of 12.28 GB. Ours besides textures ~5.3 GB (mirror ~3.0 and rising, compare 1.07, ring 0.26, rest ~1.3); the desktop holds 1.1 |
+| The pacing thread | ~35 ms of serial work a frame on the partial frame, 57 with textures |
+
+Two of the texture costs have plain causes: made texture views are rebuilt at every sight (~9.5k a frame), and the
+texture budget is below the house's working set, so textures are evicted and re-made all run.
+
+## 2. The mandate
+
+`PHASE2-PLAN.md` section 1 applies in full (invariants at their stated values on the budget line, budgets on the
+same line, no old-core mechanism back without the PM, the shortcut ledger, speed judged at fixed points, V2's rules
+and `CLAUDE.md`). Wave C adds four rules:
+
+1. **A speed number counts only on a parity frame**: a frame whose picture matches the old core's, with no left-out
+   counts on the translate line. Until then every session reports the budget line as "cost arriving". Nobody tunes
+   it and nobody reports it as a result.
+2. **Card memory is a budget.** The budget line carries our process's card memory against the system's budget for
+   it, texture memory, and texture re-makes. Limits: under the system's budget with margin; textures at or below
+   the old core's on the same run; no thrash (re-makes near 0 once the scene has settled).
+3. **Fix causes, not numbers.** A session builds what its row names. Anything it finds that is larger than a setting
+   is named with its measured cause and goes to the design gate or the PM.
+4. **Every row has a run budget, a stop rule and a fallback.** Runs: one hypothesis each, stated before the run.
+
+## 3. Stages
+
+Paths: `N/` = `crates/victory-gpu2/src/`, `G/` = `crates/victory-gpu/src/`. **∥** = can run at the same time in
+separate worktrees. Every session: a fresh-eyes review before its first game run of new code; both cores build;
+`cargo xtask policy --staged` before each commit; digest section and ledger updated at close.
+
+### Stage 1: textures usable, the frame fits (three sessions, ∥)
+
+| # | Scope | Exit | Read / reuse |
+|---|---|---|---|
+| **C1 Texture views made once** | Made texture views enter the key cache, keyed by record and the texture's serial, so a slot re-made from a record seen before is a descriptor copy (as buffer views are). Invalidation on eviction and re-make; a "waiting for first upload" result is never cached. Runs: 1. | With views on: texture slots made a frame at the count of new records (from ~9.5k), sync wall within ~1 ms of views off. Exact: native cases for evicted, re-made and waiting textures; mutations caught. | Digest 35 cause 1. `N/descriptor/fast.rs`, `round.rs` (`Cached`, `KeyTable`), `book.rs` `Session::quick`, `host.rs` `make_locked` / `evict_textures`, `N/texture/mod.rs` `sweep` |
+| **C2 Fit on the card** | (a) Ask the system for our card budget; card memory, texture memory and re-makes on the budget line. (b) Written textures made at first use, not at creation (3.45 GB held against the old core's 1.9). (c) Texture room and budget follow the system's budget instead of fixed 7 GiB / 5,000 MB. (d) The compare's reference sized to its use (1,024 MiB reserved, ~491 used). (e) Offline only, no fix: why the mirror's bound memory keeps rising, why the landing's blocks are 2.4x with views on, and a paper estimate of the city's fit from study C's sizes. Runs: 2. | House, views on: under the system's budget with margin, no "filled textures refused" line, re-makes near 0 after settling, textures <= the old core's 5.1 GB. The city estimate in the digest, marked I. First use must not be found per draw (mandate): if that is the only way, stop and report. | Digest 35 causes 2-3; study C report. `N/texture/mod.rs` (`room`, `for_card_written`), `N/texture/policy.rs`, `N/budget.rs`, `N/memory/card.rs`, `G/texture.rs` (`room`, `room_cut`, `let_go_idle`) for the old policy |
+| **C3 The compute chain** | The 12-program chain hangs the card and is switched off (`VICTORY_HANG_CHAIN_OFF=1`); the old core runs it, so parity needs it. Follow the two open leads: heap sync rewriting slots the card still uses; cross-queue pieces in one submission with no barrier. **Timebox: one session, 3 runs.** | Two 600 s house runs clean with the chain on, the switch out of the run configuration, cause written down. At the cap: what was ruled out, to the PM; Wave C goes on with the chain off and the gap named at the parity check. | Digest 23-24. `N/list/translate/host.rs` `dispatch` (`HANG_CHAIN`), `N/descriptor/sync.rs`, `N/line/order.rs` |
+
+After C1 and C2 merge, C2's exit run is repeated once on `main` with both in (1 run). **The PM then decides the
+texture-view default.** Recommendation written into the row: on from here, whatever the frame reads, because nothing
+after this can be judged without a picture. The frame is recorded, not judged.
+
+### Stage 2: complete the frame (four to six sessions)
+
+Opens with a one-commit preparation by the C4 session, merged before the others start: the per-op arms of
+`N/list/translate/host.rs` `apply` (1,902 lines, every item below hooks into it) moved into one file per family, no
+behaviour change.
+
+| # | Scope | Exit | Read / reuse |
+|---|---|---|---|
+| **C4 Indirect draws** (1-2 sessions) | `ExecuteIndirect` and indirect mesh dispatch with the argument clamps (kept card work, design page). ~4.8k a frame at the house. | The 3D world draws. Indirect left-out count 0. The clamps' card ms on the budget line; the resubmitted list's budget re-zeroed. | `G/indirect.rs`, `G/indirect/batch.rs`, `G/draw.rs` (`execute_indirect`) |
+| **C5 Memory by address, copies, readbacks ∥** | The by-address directory for raw-address shaders; buffer<->texture copies (the exposure readbacks are two of them); the water readback. | Their left-out counts 0. Readback MB a frame and landing ms reported. By-address stores must not turn write sets into "all": if they do, stop and report. | `G/memory.rs`, `G/texback.rs`, `G/host.rs` (`backs`, `read_backs`), `N/memory/readback.rs` |
+| **C6 Small picture items ∥** | Ambient stand-in, the scaled compose plane, castable views, textures with plane != 0 or in the swizzle modes, draws lost from the resubmitted list. **Picture tooling, half a day at most:** new-core frames captured at fixed moments of the frozen house and compared with `tcompare`; fallback: the by-eye grid 2.9a used. | Each item's stand-in line gone from the log and its ledger row removed. | `G/ambient.rs`, `G/compose.rs`, `G/cast.rs`, `N/host.rs` `same_shape`, `N/texture/mod.rs` (`at`, `filled_parts`), `apps/victory/src/tplay/` |
+| **C7 Twins kept alike** (after C4) | Depth/colour twins kept in step where shaders write them. The old core does it by tracking use per draw, which the mandate forbids: design first (from the title's barriers and the list's write set), one page, to the PM if only per-draw tracking works. | Twin stand-in gone; unordered views of depth textures no longer null. | `G/host.rs` ~900-1373, `N/texture/mod.rs` `Twin`, `N/descriptor/texture.rs` |
+
+Each session reports the budget line and card memory before and after its item, as cost arriving.
+
+### Stage 3: the honest check (one session)
+
+| # | Scope | Exit |
+|---|---|---|
+| **Parity check** | House gameplay headless 300 s on `main`: no missing-call or left-out lines; picture against the old core (C6's tool or the grid); then one PM desk look at the house. | The PM's word that the house looks right, or the list of what does not. |
+| **Speed check 1b** | Four alternated headless house runs, new core against the frozen old-core binary, the full frame: views on, chain on, nothing left out. Frame, all budgets, card memory, card busy, the pacing thread's breakdown, card losses. No tuning before it. | To the PM. This is the first like-for-like number. |
+
+### Stage 4: the design gate (one session, read-only, with the PM)
+
+With 1b's numbers, decide what stands between the full frame and the goal, and write the rows for the rest. On the
+table, each with its measured size by then:
+
+- **The pacing thread**: the harvest count (ours: ~27 a frame where the title needs perhaps 5-12), dirty tracking
+  past Wine (3-5 ms estimated), overlapping its stages (a redesign). Digest 34.
+- **Card memory in the city**: the mirror binds every title buffer at creation and has no PC-memory side; V2 planned
+  for only ~1.2-1.6 GB of buffers on the card in the city. Bind at first use, or bring back V2's priority order.
+- **Our card work** (5.25 ms against 3 before the clamps): the alias decision of digest 25.
+- **The landing** under real textures.
+- **The open decisions** on the ledger (about 18, from texture states to root-view bounds): one sheet, cleared in
+  one sitting.
+
+### Stage 5: to the city and the goal (rows written at the gate)
+
+In outline, as before: city readiness (page mappings in queue order, streaming churn, residency against the city's
+textures, a soak), speed check 2 on a PM desk drive (it must be able to read below the title's 33.3 ms clock, or be
+judged on the budget line), the ledger emptied and budgets closed, parity and stability against the old core,
+acceptance by PM drives.
+
+## 4. Size and risks
+
+- **Size:** about 10 sessions to speed check 1b (3 + 4-6 + 1), then the gate. Stage 5 is sized at the gate.
+- **Card memory is the largest risk to the goal.** The house fills 12 GB before the 3D world is drawn. C2 gives the
+  first city estimate; if it says the city cannot fit, that goes to the PM at once, not at the gate.
+- **The pacing thread will probably need a structural change.** Wave C does not start it before 1b, so that the
+  redesign is sized against the real frame.
+- **The compute chain** may not yield in its box. Then parity carries a named gap.
+- **Indirect draws name more textures and add card work.** The frame will get worse before the gate. That is
+  expected and is not a reason to tune early.
+- **Twins** may have no design inside the mandate. Then it is the PM's choice.
+
+## 5. Verification
+
+- Exactness per session: native tests, mutations, the harness proofs (`scripts/p2/selftest.sh`), one fresh review.
+- Live runs: `gamelab queue add --wait run victory-linux <run> 300 --build <name> --config LEAN3 --headless
+  lean-house`, fresh `frozen-house1`, through the runner agent; pair house runs by `land_blocks`.
+- Numbers: `sc1/sc1.py`, `s28k/pace.py`, `s28l/bmed.py` under `/mnt/M.2/gta6/victory-lean/`.
+- Picture: `tcompare` where frames line up, the by-eye grid otherwise, the PM's desk look at the parity check.
