@@ -502,6 +502,10 @@ impl Held {
     pub fn made(&self) -> Option<Arc<PipelineInfo>> {
         make::made(&self.0)
     }
+    /// One of the ray-tracing structure builder's ([`is_builder`]).
+    pub fn builder(&self) -> bool {
+        self.0.builder
+    }
     /// Made, refused, left out or given up on: no longer being made (C6:
     /// a recording that missed it can be translated again).
     pub fn settled(&self) -> bool {

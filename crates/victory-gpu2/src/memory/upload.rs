@@ -78,6 +78,16 @@ impl Chunks {
         None
     }
 
+    /// The handed-out chunks from the one holding `address` on, as long as
+    /// they run (old core `upload::block`): (start, bytes). None if that
+    /// chunk is not handed out.
+    pub(crate) fn block(&self, address: usize) -> Option<(usize, usize)> {
+        let (base, taken) = self.arenas.iter().find(|(b, _)| (*b..*b + ARENA).contains(&address))?;
+        let first = (address - base) / CHUNK;
+        let n = taken[first..].iter().take_while(|t| **t).count();
+        (n > 0).then_some((base + first * CHUNK, n * CHUNK))
+    }
+
     /// Gives back the `n` chunks at `at` from [`Self::take`]. False (and
     /// nothing changed) if they are not all handed out chunks of one arena.
     pub(crate) fn give(&mut self, at: usize, n: usize) -> bool {
@@ -104,7 +114,7 @@ static CHUNKS: Mutex<Chunks> = Mutex::new(Chunks { arenas: Vec::new(), used: 0 }
 
 /// Fresh, zeroed, write-watched memory in [4 GiB, 2^37).
 #[cfg(windows)]
-fn reserve(len: usize) -> Option<usize> {
+pub(crate) fn reserve(len: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
         PAGE_READWRITE, VirtualAlloc2,
@@ -189,6 +199,14 @@ pub(crate) fn allocate(bytes: u64, align: u64) -> Option<u64> {
     at
 }
 
+/// The handed-out upload memory from the chunk holding `address` on
+/// ([`Chunks::block`]): (start, bytes).
+#[cfg(windows)]
+pub(crate) fn block(address: u64) -> Option<(u64, u64)> {
+    let chunks = CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+    chunks.block(address as usize).map(|(a, n)| (a as u64, n as u64))
+}
+
 /// The card side was made after the arenas: they are bound now.
 #[cfg(windows)]
 pub(crate) fn bind_arena() {
@@ -234,6 +252,23 @@ mod tests {
         // A hole of one chunk does not hold two.
         assert_eq!(c.take(2, CHUNK), Some(B + 4 * CHUNK));
         assert_eq!(c.take(1, CHUNK), Some(B), "the hole is reused");
+    }
+
+    #[test]
+    fn a_block_runs_from_its_chunk_over_the_chunks_handed_out_after_it() {
+        // (Old core `upload::block`: what a structure's instances may lie in.)
+        let mut c = Chunks::default();
+        assert_eq!(c.block(B), None, "no arena");
+        c.add(B);
+        let a = c.take(2, CHUNK).unwrap();
+        let b = c.take(1, CHUNK).unwrap();
+        assert_eq!((a, b), (B, B + 2 * CHUNK));
+        assert_eq!(c.block(B + 5), Some((B, 3 * CHUNK)), "two allocations side by side run on");
+        assert_eq!(c.block(B + CHUNK + 9), Some((B + CHUNK, 2 * CHUNK)), "from the chunk holding the address");
+        assert_eq!(c.block(B + 3 * CHUNK), None, "not handed out");
+        assert!(c.give(b, 1));
+        assert_eq!(c.block(B), Some((B, 2 * CHUNK)));
+        assert_eq!(c.block(B + ARENA), None, "past the arena");
     }
 
     #[test]

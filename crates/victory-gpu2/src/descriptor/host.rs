@@ -91,6 +91,9 @@ pub(crate) struct HostHeap {
     fast: Option<super::fast::Fast>,
     /// The typed null block ([`Nulls`]); none: nulls are made in place.
     nulls: Option<Nulls>,
+    /// View heaps: the first slot of the run of title memory by address
+    /// (`USER_MEMORY_BASE`), if its views are made.
+    pub memory_base: Option<u32>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the strides mapping is written
@@ -232,8 +235,18 @@ impl HostHeap {
         } else {
             (D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, probe_view_limit(device))
         };
-        // The last view slot is the null slot shaders clamp to.
-        let count = if sampler { title_count.min(size) } else { title_count.min(size - 1) };
+        // The last view slot is the null slot shaders clamp to; below it the
+        // run of title memory by address (M3: a null view, then a view of
+        // each window of the mirror; `memory::address`). shortcut: (carried
+        // over from the old core, whose dynamic slots came out of the
+        // title's the same way) title slots at the run read it, not the null
+        // slot; the title's highest seen is about 720,000.
+        let run = crate::memory::address::run(crate::memory::mirror_capacity());
+        let base = (!sampler).then(|| size - 1 - run);
+        let count = match base {
+            None => title_count.min(size),
+            Some(base) => title_count.min(base),
+        };
         // shortcut: (carried over from the old core) title slots past the
         // host's cap read the null slot.
         if count < title_count {
@@ -269,6 +282,7 @@ impl HostHeap {
             upload_wait: Mutex::new(Default::default()),
             fast,
             nulls: Nulls::new(device, sampler),
+            memory_base: None,
         };
         let started = std::time::Instant::now();
         match h.fill_null(device, kind, size) {
@@ -277,6 +291,12 @@ impl HostHeap {
                 h.book.show_all(round::shown(if sampler { round::NullKind::Sampler } else { round::NullKind::VIEW }, 0));
             }
             Err(e) => tracing::warn!(error = %e, "host descriptor heap not made null"),
+        }
+        let mut h = h;
+        if let Some(base) = base
+            && crate::memory::address::write_run(device, |i| h.cpu(i), base)
+        {
+            h.memory_base = Some(base);
         }
         tracing::info!(size, count, sampler, ms = started.elapsed().as_millis() as u64, "host descriptor heap");
         Some(h)

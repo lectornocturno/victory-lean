@@ -84,3 +84,12 @@ pub const V_LSHLREV_B32: u32 = 0x1A;
 pub const V_ADD_NC_U32: u32 = 0x25;
 
 pub const S_ENDPGM: u32 = 0xBF81_0000;
+
+/// GLOBAL ops (FLAT encoding, segment global).
+pub const GLOBAL_LOAD_DWORD: u32 = 0x0C;
+pub const GLOBAL_STORE_DWORD: u32 = 0x1C;
+
+/// `global_{load,store}_dword vdst|vdata, v[addr:addr+1], off` (no scalar base).
+pub const fn global(op: u32, vdst: u32, addr: u32, data: u32) -> [u32; 2] {
+    [0xDC00_8000 | op << 18, vdst << 24 | 0x7D << 16 | data << 8 | addr]
+}

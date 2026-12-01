@@ -49,6 +49,9 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// One of the ray-tracing structure builder's (`pipeline::is_builder`):
+    /// never run (M3, the old core's rule).
+    pub(crate) builder: bool,
     /// When a worker began making it (`host::now_ms`, 0: not begun).
     began_ms: AtomicU64,
     /// Given up on: its making took past [`give_up_after`]; draws no longer
@@ -136,6 +139,7 @@ impl Pending {
             LEFT_OUT.fetch_add(1, Ordering::Relaxed);
         }
         Pending {
+            builder: super::of_builder(&shaders),
             screen,
             scene_input,
             left_out,
