@@ -10,6 +10,7 @@
 //!   page_copy_mb 0.0 page_copy_ms 0.00 heap_sync_slots 0 heap_sync_ms 0.00 heap_gate_ms 0.00 texture_upload_mb 0.0 | invariants
 //!   (since start): per_draw_objects 0 deferred_steps 0 submit_other_ms 0.00 find_passes 0 (the approved compare)
 //!   copyback_bytes 0 sync_points 0 | missing_calls 0 pace_wait_ms 0.00 stuck_waits 0 texture_card_mb 0.0
+//!   texture_remakes 0 texture_refused 0 card_budget_mb 0.0 card_used_mb 0.0
 //! ```
 //!
 //! (one line in the log; wrapped here). Budgets are per frame over the last
@@ -73,6 +74,8 @@
 //! | `HeapPreSlots` | info | the slots the pre-rounds made, apart from `HeapSyncSlots`: with `HeapPreNs` the pre-rounds' pair (that wall includes the write-watch look and the empty rounds). Every slot made over all the time it took: (`HeapSyncSlots` + `HeapPreSlots`) over (`HeapSyncNs` + `HeapPreNs`) (2.8b) |
 //! | `TextureUploadBytes` | budget | texture uploads by dirty page (2.5) |
 //! | `TextureCardBytes` | gauge (total) | card bytes of host textures now (2.5) |
+//! | `TextureRemakes`, `TextureRefused` | total | filled textures made again after being let go, and refused for want of room, since the start (C2) |
+//! | `CardBudgetBytes`, `CardUsedBytes` | gauge (total) | the system's budget for this process in the card's own memory and our use of it, asked each second (`cardmem`, C2) |
 //! | `PerDrawObjects` | invariant | any host object or descriptor made while translating a draw (2.5-2.8) |
 //! | `DeferredSteps` | invariant | a CPU step moved from a draw to submission (2.8) |
 //! | `SubmitOtherNs` | invariant | submit-thread time that is not order, gates, stitch or send (2.3) |
@@ -289,9 +292,19 @@ pub enum Counter {
     /// Card bytes host textures take now (a gauge: added at making, taken
     /// off when one goes, `sub`) (2.5).
     TextureCardBytes,
+    /// Filled textures made again after being let go, and filled textures
+    /// refused for want of room, since the start (C2: "no thrash" is
+    /// re-makes near 0 once the scene has settled).
+    TextureRemakes,
+    TextureRefused,
+    /// The system's budget for this process in the card's own memory, and
+    /// what the process uses of it, as the system counts them (gauges, set
+    /// each second: `cardmem`) (C2).
+    CardBudgetBytes,
+    CardUsedBytes,
 }
 
-const COUNT: usize = Counter::TextureCardBytes as usize + 1;
+const COUNT: usize = Counter::CardUsedBytes as usize + 1;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -400,6 +413,10 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::CompareFallbacks, "compare_fallbacks", Kind::Total, Unit::N),
     (Counter::StuckWaits, "stuck_waits", Kind::Total, Unit::N),
     (Counter::TextureCardBytes, "texture_card_mb", Kind::Total, Unit::Mb),
+    (Counter::TextureRemakes, "texture_remakes", Kind::Total, Unit::N),
+    (Counter::TextureRefused, "texture_refused", Kind::Total, Unit::N),
+    (Counter::CardBudgetBytes, "card_budget_mb", Kind::Total, Unit::Mb),
+    (Counter::CardUsedBytes, "card_used_mb", Kind::Total, Unit::Mb),
 ];
 const _: () = {
     let mut i = 0;
@@ -415,6 +432,12 @@ static TOTALS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 #[inline]
 pub fn add(counter: Counter, n: u64) {
     TOTALS[counter as usize].fetch_add(n, Relaxed);
+}
+
+/// Sets a gauge (`CardBudgetBytes`, `CardUsedBytes`).
+#[inline]
+pub fn set(counter: Counter, n: u64) {
+    TOTALS[counter as usize].store(n, Relaxed);
 }
 
 /// Takes `n` off a gauge (`TextureCardBytes`).
@@ -536,6 +559,8 @@ pub(crate) fn start() {
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 crate::line::watch();
+                // The system's budget and our use of it, fresh for the line.
+                crate::cardmem::refresh();
                 let now = snapshot();
                 let frames = crate::frame::current();
                 let missing = crate::object::MISSING_CALLS.load(Relaxed);

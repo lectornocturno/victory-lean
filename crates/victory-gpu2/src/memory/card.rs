@@ -113,10 +113,11 @@ pub struct Card {
 }
 
 /// The size of the compare's reference: `VICTORY_REF_MB` (64 to 1024;
-/// default 1024).
+/// default 1024). Its card memory is bound as slots are handed out (C2:
+/// `compare::Slots::grow`, 64 MiB a step), not all at init.
 ///
 /// shortcut: at most 1 GiB (16,384 slots, never given back: `compare::Slots`),
-/// and card memory committed beside the mirror's room, not counted in it
+/// and card memory bound beside the mirror's room, not counted in it
 /// (ledger: `ref_bytes`; said at init).
 fn ref_bytes() -> u64 {
     let mb = std::env::var("VICTORY_REF_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024).clamp(64, 1024);
@@ -209,13 +210,16 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
             Ok(pass) => {
                 let (slots, cap) = (pass.slots(), pass.cap_max());
                 // Its card memory, said where the card's memory is said
-                // (the mirror's room, the ring): committed now, whole, for
-                // the life of the process, beside what the mirror binds.
+                // (the mirror's room, the ring): the tables and out buffer
+                // committed now for the life of the process, R's first step
+                // bound now and the rest as slots are handed out (C2), all
+                // beside what the mirror binds.
                 let [r, tables, out] = pass.card_bytes();
                 tracing::warn!(
                     target: "memory",
-                    "memory: card memory of the compare, beside the mirror: reference R {} MiB ({slots} slots; VICTORY_REF_MB) + slot tables {} MiB + out buffer {} MiB (cap {cap} blocks; VICTORY_COMPARE_CAP_BLOCKS) = {} MiB, committed now | the mirror may bind {} MiB (its room, which does not count these, nor the upload ring's {} MiB when that is in card memory)",
+                    "memory: card memory of the compare, beside the mirror: reference R {} MiB bound now of {} MiB ({slots} slots; VICTORY_REF_MB; grows 64 MiB a step as slots are handed out) + slot tables {} MiB + out buffer {} MiB (cap {cap} blocks; VICTORY_COMPARE_CAP_BLOCKS) = {} MiB now | the mirror may bind {} MiB (its room, which does not count these, nor the upload ring's {} MiB when that is in card memory)",
                     r >> 20,
+                    (u64::from(slots) * TILE) >> 20,
                     tables >> 20,
                     out >> 20,
                     (r + tables + out) >> 20,
@@ -240,7 +244,7 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
     Ok(c)
 }
 
-fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS, layout: D3D12_TEXTURE_LAYOUT) -> D3D12_RESOURCE_DESC {
+pub(super) fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS, layout: D3D12_TEXTURE_LAYOUT) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size,
@@ -553,8 +557,16 @@ impl Card {
         self.compare.get().is_some()
     }
 
-    /// Card memory the compare holds beside the mirror (its reference, slot
-    /// tables and out buffer), in bytes; 0 with the compare off.
+    /// Binds slots `[from, to)` of the compare's reference (C2,
+    /// `memory::bind_reference`): the bound mark reached (`to`, or `from`
+    /// when the step could not be bound; `to` with no compare pass).
+    pub(crate) fn bind_reference(&self, from: u32, to: u32) -> u32 {
+        self.compare.get().map_or(to, |p| p.bind_reference(&self.device, &self.queue, from, to))
+    }
+
+    /// Card memory the compare holds beside the mirror (its reference as
+    /// bound so far, slot tables and out buffer), in bytes; 0 with the
+    /// compare off.
     pub fn compare_card_bytes(&self) -> u64 {
         self.compare.get().map_or(0, |p| p.card_bytes().iter().sum())
     }

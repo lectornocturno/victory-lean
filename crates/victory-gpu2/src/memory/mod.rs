@@ -2374,6 +2374,23 @@ pub(crate) fn region_kind_name(address: u64) -> &'static str {
     }
 }
 
+/// Binds card memory under slots `[from, to)` of the compare's reference
+/// (C2: `compare::Slots::grow`, on the harvest thread that handed a slot
+/// out, before its sync list is sent): the bound mark reached. With no card
+/// side or no compare pass (native tests, the harness's spine alone) the
+/// slots need none, and `to` is given.
+pub(crate) fn bind_reference(from: u32, to: u32) -> u32 {
+    #[cfg(windows)]
+    {
+        card::card().map_or(to, |c| c.bind_reference(from, to))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = from;
+        to
+    }
+}
+
 /// Binds the mirror tiles of `[address, address + len)` (once, never
 /// rebound) so that it can be [`locate`]d after the next harvest brings its
 /// contents up. False if it is not title memory the directory knows, there

@@ -35,6 +35,7 @@
 
 pub mod bench;
 pub mod budget;
+pub mod cardmem;
 pub(crate) mod capture;
 #[allow(dead_code)]
 mod clock;

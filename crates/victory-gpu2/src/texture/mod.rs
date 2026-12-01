@@ -341,27 +341,45 @@ mod host {
         })
     }
 
-    /// Card bytes host textures may take: `VICTORY_TEXTURE_ROOM_MB`, default
-    /// 7 GiB (study C: 5.0-5.3 GB of host textures in the city on the old
-    /// core, of a ~9.5 GB budget). shortcut: a fixed room; the residency
-    /// policy that shares the card between textures and the mirror is 2.11's.
-    pub fn room() -> u64 {
-        static ROOM: OnceLock<u64> = OnceLock::new();
-        *ROOM.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_ROOM_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(7 << 10) << 20
-        })
+    /// A fixed texture room or budget in MiB from the environment, if set
+    /// (`VICTORY_TEXTURE_ROOM_MB`, `VICTORY_TEXTURE_BUDGET_MB`: for runs that
+    /// must hold them still; by default both follow the system's budget).
+    fn fixed(var: &'static str, cell: &'static OnceLock<Option<u64>>) -> Option<u64> {
+        *cell.get_or_init(|| std::env::var(var).ok().and_then(|v| v.parse::<u64>().ok()).map(|mb| mb << 20))
     }
 
-    /// Card bytes host textures should stay under, written ones included
-    /// (`VICTORY_TEXTURE_BUDGET_MB`, default 5,000: the old core held ~5.1 GB
-    /// of textures on the same house run, 1.9 GB written and 3.2 GB filled;
-    /// the exit is total texture card memory at or below it). Filled textures
-    /// go, least recently used first, to keep under it (`policy`). 0: no
-    /// budget (only the idle time lets go). taken overnight, for the PM to
-    /// confirm.
+    /// (texture budget, room) from the system's budget for the process
+    /// (`cardmem::texture_lines`: what our other card memory leaves, up to
+    /// 90 % and 95 % of it), or the fixed 5,000 MB / 7 GiB of before C2 when
+    /// the system does not answer (said once, at its first failure).
+    fn lines() -> (u64, u64) {
+        match crate::cardmem::sample() {
+            Some(s) => crate::cardmem::texture_lines(s.budget, s.used, budget::total(Counter::TextureCardBytes)),
+            None => (5000 << 20, 7 << 30),
+        }
+    }
+
+    /// Card bytes host textures may take before a filled one is refused:
+    /// what our other card memory leaves of 95 % of the system's budget for
+    /// the process (C2: before it a fixed 7 GiB, which with the core's other
+    /// card memory was past the card at the house, digest 35), or
+    /// `VICTORY_TEXTURE_ROOM_MB`. A written texture is made past it all the
+    /// same.
+    pub fn room() -> u64 {
+        static FIXED: OnceLock<Option<u64>> = OnceLock::new();
+        fixed("VICTORY_TEXTURE_ROOM_MB", &FIXED).unwrap_or_else(|| lines().1)
+    }
+
+    /// Card bytes host textures should stay under, written ones included:
+    /// what our other card memory leaves of 90 % of the system's budget for
+    /// the process (C2: before it a fixed 5,000 MB, under the house's
+    /// working set with views on, so textures were evicted and made again
+    /// all run, digest 35), or `VICTORY_TEXTURE_BUDGET_MB` (0: no budget,
+    /// only the idle time lets go). Filled textures go, least recently used
+    /// first, to keep under it (`policy`).
     pub fn budget() -> u64 {
-        static BUDGET: OnceLock<u64> = OnceLock::new();
-        *BUDGET.get_or_init(|| std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(5000) << 20)
+        static FIXED: OnceLock<Option<u64>> = OnceLock::new();
+        fixed("VICTORY_TEXTURE_BUDGET_MB", &FIXED).unwrap_or_else(|| lines().0)
     }
 
     /// How long a filled texture may go unasked for before it is let go, in
@@ -434,11 +452,13 @@ mod host {
             // SAFETY: a plain query.
             unsafe { device.GetResourceAllocationInfo(0, &[d]) }.SizeInBytes
         };
-        if budget::total(Counter::TextureCardBytes) + wanted > room() {
+        let room = room();
+        if budget::total(Counter::TextureCardBytes) + wanted > room {
             sweep(true);
-            if budget::total(Counter::TextureCardBytes) + wanted > room() {
+            if budget::total(Counter::TextureCardBytes) + wanted > room {
                 if filled {
                     REFUSED.fetch_add(1, Relaxed);
+                    budget::add(Counter::TextureRefused, 1);
                     once_warn("texture room used up: filled textures are refused (their views stay empty)");
                     return None;
                 }
@@ -497,6 +517,7 @@ mod host {
                 MADE.fetch_add(1, Relaxed);
                 if r.evicted.remove(&key) {
                     REMADE.fetch_add(1, Relaxed);
+                    budget::add(Counter::TextureRemakes, 1);
                 }
             }
             r.serial = r.serial.wrapping_add(1).max(1);
@@ -560,8 +581,8 @@ mod host {
         OFF.get_or_init(|| std::env::var("VICTORY_S25_OFF").unwrap_or_default()).split(',').any(|w| w == what)
     }
 
-    /// The host copy of a texture the card writes, made when the title
-    /// creates the resource (`resource::hand_out_resource`).
+    /// The host copy of a texture the card writes, made at its first use
+    /// ([`of_resource`]; C2, before it at the resource's creation).
     pub(crate) fn for_card_written(address: u64, title: &ResourceDesc, state: u32, clear: Option<[u32; 5]>) -> Option<Arc<HostTexture>> {
         if off("textures") {
             return None;
@@ -600,10 +621,21 @@ mod host {
     }
 
     /// The host copy of resource `r`'s texture, shown from level `first` on:
-    /// the one made at creation (written textures), else [`at`].
+    /// for a texture the card writes, the resource's own, made at its first
+    /// ask here (C2: a view's making, a list's translation, a present: the
+    /// callers that asked before; nothing is tracked per draw for it); else
+    /// [`at`].
     pub fn of_resource(r: ResourceRef, first: u32) -> Option<Arc<HostTexture>> {
         let res = crate::resource::of(r)?;
-        if let Some(h) = &res.host {
+        if let Some((state, clear)) = res.written {
+            let h = res.host.get_or_init(|| {
+                let made = for_card_written(res.data() as u64, &res.desc, state, clear);
+                if made.is_some() {
+                    WRITTEN_FIRST_USE.fetch_add(1, Relaxed);
+                }
+                made
+            });
+            let h = h.as_ref()?;
             h.touch();
             return Some(h.clone());
         }
@@ -612,6 +644,9 @@ mod host {
         }
         at(res.data() as u64, &desc::key_words(&res.desc), first)
     }
+
+    /// Written textures made at their first use (C2), since the start.
+    pub static WRITTEN_FIRST_USE: AtomicU64 = AtomicU64::new(0);
 
     /// The host texture with serial `h` while something holds it.
     pub fn by_serial(h: HostResource) -> Option<Arc<HostTexture>> {
@@ -667,6 +702,8 @@ mod host {
 
     fn sweep_with(now: bool, idle: u64, limited: bool) {
         let t = now_ms();
+        // Asked outside the registry's lock (it may ask the system).
+        let line = budget();
         let gone: Vec<Arc<HostTexture>> = registry(|r| {
             if limited && t.saturating_sub(r.swept) < if now { 100 } else { 500 } {
                 return Vec::new();
@@ -695,7 +732,7 @@ mod host {
                     ids.push(*k);
                 }
             }
-            let chosen: HashSet<u32> = super::policy::choose(&entries, used, t, budget(), idle).into_iter().map(|i| i as u32).collect();
+            let chosen: HashSet<u32> = super::policy::choose(&entries, used, t, line, idle).into_iter().map(|i| i as u32).collect();
             for (k, h) in &r.by_key {
                 if chosen.contains(&h.serial) && Arc::strong_count(h) == 1 {
                     ids.push(*k);
@@ -742,7 +779,8 @@ mod host {
         static ASKED: AtomicU64 = AtomicU64::new(0);
         let refused = REFUSED.load(Relaxed);
         let used = budget::total(Counter::TextureCardBytes);
-        let line = if budget() == 0 { room() } else { room().min(budget()) };
+        let (b, room) = (budget(), room());
+        let line = if b == 0 { room } else { room.min(b) };
         if refused > ASKED.load(Relaxed) && used < line / 100 * 90 {
             ASKED.store(refused, Relaxed);
             crate::descriptor::retexture();
@@ -773,9 +811,10 @@ mod host {
             made = d(0), evicted = d(1), remade = d(2), refused = d(3),
             made_total = cur[0], evicted_total = cur[1], remade_total = cur[2], gave_up = GAVE_UP.load(Relaxed),
             null_slots = crate::descriptor::evicted_slots(),
-            alive, card_mb = bytes >> 20, filled_mb, written_mb, budget_mb = budget() >> 20,
-            "textures (10 s): made {} evicted {} remade {} refused {}, {} given up, {} slots null from eviction, {} alive, {} MB on the card ({} filled, {} written, budget {} MB)",
-            d(0), d(1), d(2), d(3), GAVE_UP.load(Relaxed), crate::descriptor::evicted_slots(), alive, bytes >> 20, filled_mb, written_mb, budget() >> 20
+            alive, card_mb = bytes >> 20, filled_mb, written_mb, budget_mb = budget() >> 20, room_mb = room() >> 20,
+            written_first_use = WRITTEN_FIRST_USE.load(Relaxed),
+            "textures (10 s): made {} evicted {} remade {} refused {}, {} given up, {} slots null from eviction, {} alive, {} MB on the card ({} filled, {} written, budget {} MB, room {} MB)",
+            d(0), d(1), d(2), d(3), GAVE_UP.load(Relaxed), crate::descriptor::evicted_slots(), alive, bytes >> 20, filled_mb, written_mb, budget() >> 20, room() >> 20
         );
         *last = Some((now, cur));
     }

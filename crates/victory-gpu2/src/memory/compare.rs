@@ -120,16 +120,63 @@ const ROW_GROUPS: u32 = 1024;
 /// finds it full ([`TileRef::whole_send`] gives None) has no slot and falls
 /// back to the whole-range readback at every harvest that names it (ledger:
 /// `Slots`; said loudly once, counted `rb_noref_bytes` and `ref_no_room`).
+///
+/// C2: `R` is a reserved buffer whose tiles are bound as slots are handed
+/// out ([`grow_to`]): `bound` slots have card memory under them (the first
+/// [`GROW_SLOTS`] from the start), and it is kept at least [`AHEAD_SLOTS`]
+/// past the last slot handed out. Before C2 all of `R` (1 GiB) was committed
+/// at init, about twice what the house used (digest 35).
 #[derive(Debug)]
 pub struct Slots {
     count: u32,
     next: u32,
+    bound: u32,
+}
+
+/// Slots of `R` bound in one step (64 MiB of card memory, one tile-mapping
+/// call).
+pub const GROW_SLOTS: u32 = 1024;
+/// Slots kept bound past the last one handed out: a step is bound when the
+/// slot handed out comes within this of the bound mark, so the slot itself
+/// is always under card memory, and a step that cannot be bound still
+/// leaves every slot handed out bound.
+pub const AHEAD_SLOTS: u32 = 256;
+
+/// The bound mark to reach after slot `taken` is handed out with `bound` of
+/// `count` slots bound; None: far enough ahead already (or all bound).
+pub fn grow_to(taken: u32, bound: u32, count: u32) -> Option<u32> {
+    if bound >= count || taken.saturating_add(AHEAD_SLOTS) < bound {
+        return None;
+    }
+    Some(((taken.saturating_add(AHEAD_SLOTS) / GROW_SLOTS).saturating_add(1)).saturating_mul(GROW_SLOTS).min(count))
 }
 
 impl Slots {
-    /// The slots of an `R` of `bytes` bytes.
+    /// The slots of an `R` of `bytes` bytes, the first [`GROW_SLOTS`] of
+    /// them bound.
     pub fn new(bytes: u64) -> Slots {
-        Slots { count: (bytes / TILE).min(u64::from(NO_SLOT - 1)) as u32, next: 0 }
+        let count = (bytes / TILE).min(u64::from(NO_SLOT - 1)) as u32;
+        Slots { count, next: 0, bound: count.min(GROW_SLOTS) }
+    }
+
+    /// Slots with card memory under them.
+    pub fn bound(&self) -> u32 {
+        self.bound
+    }
+
+    /// Slot `taken` was just handed out: binds what [`grow_to`] asks through
+    /// `bind` (from the bound mark to the new one; it gives the mark it
+    /// reached). A step that could not be bound ends `R` there: no slot past
+    /// the mark is handed out (those tiles keep the whole-range readback, as
+    /// with a full `R`).
+    pub fn grow(&mut self, taken: u32, bind: impl FnOnce(u32, u32) -> u32) {
+        if let Some(want) = grow_to(taken, self.bound, self.count) {
+            let got = bind(self.bound, want).clamp(self.bound, want);
+            if got < want {
+                self.count = got;
+            }
+            self.bound = got;
+        }
     }
 
     /// A slot; None: `R` is full.
@@ -532,7 +579,7 @@ mod card_side {
     use super::super::card::{self, Card, R};
     use super::super::scatter;
     use super::super::TILE;
-    use super::{BLOCK, CAP_MIN, ENTRY_BYTES, HEADER, Set, TABLE_BYTES, TILE_BLOCKS, WINDOW_TILES, data_at, groups, out_bytes};
+    use super::{BLOCK, CAP_MIN, ENTRY_BYTES, GROW_SLOTS, HEADER, Set, TABLE_BYTES, TILE_BLOCKS, WINDOW_TILES, data_at, groups, out_bytes};
 
     /// Root parameters: 0 the constants, 1 the entries (a root raw SRV at
     /// their card address), 2 the mirror window (the scatter pass's table
@@ -731,6 +778,9 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         slots: u32,
         cap_max: u32,
         windows: u32,
+        /// `R`'s card memory (C2: `R` is reserved; one heap a step) and the
+        /// slots bound so far.
+        bound: std::sync::Mutex<(Vec<ID3D12Heap>, u32)>,
     }
 
     // SAFETY: D3D12 objects are free-threaded.
@@ -740,6 +790,34 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 
     fn err(e: windows::core::Error) -> String {
         format!("{e}")
+    }
+
+    /// A card heap of `tiles` 64 KiB tiles for `R`.
+    fn make_heap(device: &ID3D12Device, tiles: u32) -> R<ID3D12Heap> {
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: a valid description; out pointer.
+        unsafe {
+            device.CreateHeap(
+                &D3D12_HEAP_DESC {
+                    SizeInBytes: u64::from(tiles) * TILE,
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    Alignment: TILE,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                },
+                &mut heap,
+            )
+        }
+        .map_err(err)?;
+        heap.ok_or_else(|| "no heap".to_string())
+    }
+
+    /// Maps tiles `[first, first + count)` of `r` onto `heap` from its start.
+    fn map_tiles(queue: &ID3D12CommandQueue, r: &ID3D12Resource, heap: &ID3D12Heap, first: u32, count: u32) {
+        let coord = D3D12_TILED_RESOURCE_COORDINATE { X: first, Y: 0, Z: 0, Subresource: 0 };
+        let size = D3D12_TILE_REGION_SIZE { NumTiles: count, ..Default::default() };
+        let (flag, start) = (D3D12_TILE_RANGE_FLAG_NONE, 0u32);
+        // SAFETY: one region and one range, living through the call.
+        unsafe { queue.UpdateTileMappings(r, 1, Some(&coord), Some(&size), heap, 1, Some(&flag), Some(&start), Some(&count), D3D12_TILE_MAPPING_FLAG_NONE) };
     }
 
     fn raw_uav(bytes: u64) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -771,8 +849,24 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             let windows = scatter.window_count();
             let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             let (table_bytes, found_bytes) = (u64::from(windows) * TABLE_BYTES, out_bytes(cap_max).next_multiple_of(TILE));
-            let twin = card::committed_with(device, D3D12_HEAP_TYPE_DEFAULT, u64::from(slots) * TILE, uav, D3D12_RESOURCE_STATE_COMMON)
-                .map_err(|e| format!("the reference buffer ({} MiB): {e}", u64::from(slots) * TILE >> 20))?;
+            // `R` is reserved (C2): card memory goes under it a step at a
+            // time as slots are handed out (`Slots::grow`); the first step
+            // is bound below, before anything is sent.
+            let twin = {
+                let mut r: Option<ID3D12Resource> = None;
+                // SAFETY: a valid description; out pointer.
+                unsafe {
+                    device.CreateReservedResource(
+                        &card::buffer_desc(u64::from(slots) * TILE, uav, D3D12_TEXTURE_LAYOUT_ROW_MAJOR),
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut r,
+                    )
+                }
+                .map_err(|e| format!("the reference buffer ({} MiB, reserved): {e}", (u64::from(slots) * TILE) >> 20))?;
+                r.ok_or("no reference buffer")?
+            };
+            let first_heap = make_heap(device, slots.min(GROW_SLOTS)).map_err(|e| format!("the reference's first {} MiB: {e}", (u64::from(slots.min(GROW_SLOTS)) * TILE) >> 20))?;
             let tables = card::committed_with(device, D3D12_HEAP_TYPE_DEFAULT, table_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON)
                 .map_err(|e| format!("the slot tables: {e}"))?;
             let found = card::committed_with(device, D3D12_HEAP_TYPE_DEFAULT, found_bytes, uav, D3D12_RESOURCE_STATE_COMMON)
@@ -839,6 +933,8 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             {
                 use windows::core::Interface;
                 let l: ID3D12CommandList = list.cast().map_err(err)?;
+                // `R`'s first step, ahead of every list that writes it.
+                map_tiles(card.queue(), &twin, &first_heap, 0, slots.min(GROW_SLOTS));
                 // SAFETY: a closed list of this device; it and its allocator live in the pass.
                 unsafe { card.queue().ExecuteCommandLists(&[Some(l)]) };
             }
@@ -846,7 +942,36 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             scatter.with_reference(with_reference);
             let first = first_variant();
             let variant = std::sync::atomic::AtomicUsize::new(if pipelines[first].is_ok() { first } else { 0 });
-            Ok(Pass { mirror: card.mirror.clone(), twin, tables, found, init, _first: (alloc, list), pipelines, variant, slots, cap_max, windows })
+            let bound = std::sync::Mutex::new((vec![first_heap], slots.min(GROW_SLOTS)));
+            Ok(Pass { mirror: card.mirror.clone(), twin, tables, found, init, _first: (alloc, list), pipelines, variant, slots, cap_max, windows, bound })
+        }
+
+        /// Binds card memory under slots `[from, to)` of `R` (one heap of
+        /// `device`, one tile-mapping call on `queue`, ordered before every list sent
+        /// after it): the bound mark reached, `from` if the heap could not
+        /// be made (said once). A step already bound (`from` below the mark)
+        /// binds only what is new.
+        pub fn bind_reference(&self, device: &ID3D12Device, queue: &ID3D12CommandQueue, from: u32, to: u32) -> u32 {
+            let mut b = self.bound.lock().unwrap_or_else(|e| e.into_inner());
+            let to = to.min(self.slots);
+            let from = from.max(b.1);
+            if to <= from {
+                return b.1;
+            }
+            match make_heap(device, to - from) {
+                Ok(heap) => {
+                    map_tiles(queue, &self.twin, &heap, from, to - from);
+                    b.0.push(heap);
+                    b.1 = to;
+                    tracing::info!(target: "memory", bound_mib = (u64::from(to) * TILE) >> 20, of_mib = (u64::from(self.slots) * TILE) >> 20, "mirror: the compare's reference grew");
+                    to
+                }
+                Err(e) => {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| tracing::error!(error = e, bound_mib = (u64::from(b.1) * TILE) >> 20, "mirror: THE COMPARE'S REFERENCE COULD NOT GROW: no slot past its bound card memory is handed out (those tiles are read back whole)"));
+                    b.1
+                }
+            }
         }
 
         /// The shader's variants, by number: what each reads.
@@ -887,7 +1012,8 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         /// slot tables, the out buffer (all three committed in the default
         /// heap for the life of the process).
         pub fn card_bytes(&self) -> [u64; 3] {
-            [u64::from(self.slots) * TILE, u64::from(self.windows) * TABLE_BYTES, out_bytes(self.cap_max).next_multiple_of(TILE)]
+            let bound = self.bound.lock().unwrap_or_else(|e| e.into_inner()).1;
+            [u64::from(bound) * TILE, u64::from(self.windows) * TABLE_BYTES, out_bytes(self.cap_max).next_multiple_of(TILE)]
         }
 
         /// `R` (slot `s` at byte `s * 64 KiB`): the destination of the sync
@@ -1050,6 +1176,45 @@ mod tests {
         assert_eq!([s.take(), s.take(), s.take(), s.take()], [Some(0), Some(1), Some(2), None]);
         assert_eq!(s.used(), 3);
         assert_eq!(Slots::new(0).take(), None);
+    }
+
+    #[test]
+    fn the_reference_is_bound_ahead_of_the_slots_handed_out() {
+        // 1 GiB: 16,384 slots, the first 1,024 bound.
+        let mut s = Slots::new(1 << 30);
+        assert_eq!((s.count(), s.bound()), (16_384, GROW_SLOTS));
+        let mut calls = Vec::new();
+        for _ in 0..3000 {
+            let t = s.take().unwrap();
+            s.grow(t, |from, to| {
+                calls.push((t, from, to));
+                to
+            });
+            assert!(t + AHEAD_SLOTS <= s.bound() || s.bound() == s.count(), "slot {t} bound {}", s.bound());
+        }
+        // A step each time a slot came within 256 of the mark.
+        assert_eq!(calls, vec![(768, 1024, 2048), (1792, 2048, 3072), (2816, 3072, 4096)]);
+        assert_eq!(grow_to(10, 1024, 16_384), None);
+        // Never past the count.
+        assert_eq!(grow_to(16_300, 16_000, 16_384), Some(16_384));
+        assert_eq!(grow_to(16_383, 16_384, 16_384), None);
+    }
+
+    #[test]
+    fn a_step_not_bound_ends_the_reference_at_the_mark() {
+        let mut s = Slots::new(1 << 30);
+        for _ in 0..769 {
+            let t = s.take().unwrap();
+            s.grow(t, |from, _| from);
+        }
+        // Slot 768 asked for a step; none was bound: R ends at 1,024, and
+        // every slot handed out is under card memory.
+        assert_eq!((s.count(), s.bound(), s.used()), (1024, 1024, 769));
+        while s.take().is_some() {}
+        assert_eq!(s.used(), 1024);
+        // A small R is bound whole from the start.
+        let small = Slots::new(64 * TILE);
+        assert_eq!((small.count(), small.bound()), (64, 64));
     }
 
     #[test]

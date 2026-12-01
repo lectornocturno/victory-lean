@@ -2463,8 +2463,12 @@ impl Spine {
                         let slot = match self.refs.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                             Some(slots) => {
                                 let slot = ct.place.whole_send(slots, epoch);
-                                if slot.is_none() {
-                                    self.ref_full(slots.count());
+                                match slot {
+                                    // `R`'s tiles are bound ahead of the
+                                    // slots handed out (C2), before this
+                                    // harvest's sync list is sent.
+                                    Some(s) => slots.grow(s, super::bind_reference),
+                                    None => self.ref_full(slots.count()),
                                 }
                                 slot
                             }

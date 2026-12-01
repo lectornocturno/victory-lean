@@ -90,9 +90,10 @@ pub struct Described {
     pub flags: u32,
     /// Where its bytes are in title memory (a texture's too).
     pub address: u64,
-    /// The host texture made at creation (textures the card writes), or
-    /// none: a buffer (it lives in the mirror), or a texture the title fills
-    /// (its host copy is made when asked for, `texture::of_resource`).
+    /// The host texture of a texture the card writes, once something has
+    /// asked for it (C2: made at first use, `texture::of_resource`), or none:
+    /// not asked for yet, a buffer (it lives in the mirror), or a texture the
+    /// title fills (its host copy is made when asked for too).
     pub host: Option<HostResource>,
 }
 
@@ -118,7 +119,7 @@ pub fn describe(resource: ResourceRef) -> Option<Described> {
         flags: d.flags,
         address: r.data() as u64,
         #[cfg(windows)]
-        host: r.host.as_ref().map(|h| HostResource(h.serial)),
+        host: r.host.get().and_then(|h| h.as_ref()).map(|h| HostResource(h.serial)),
         #[cfg(not(windows))]
         host: None,
     })
@@ -175,11 +176,20 @@ pub(crate) struct Resource {
     heap: HeapProperties,
     heap_flags: u32,
     backing: Backing,
-    /// The host copy of a texture the card writes, made at creation (held
-    /// here while the title holds the resource; lists and slots that name it
-    /// hold it past that).
+    /// The host copy of a texture the card writes, made at its first use
+    /// (Wave C, C2): the first `texture::of_resource` for it, which a view's
+    /// making, a list's translation or a present already calls (the lookup
+    /// was there before; nothing new is tracked per draw). Before C2 it was
+    /// made at creation, and the house held 3.45 GB of them against the old
+    /// core's 1.9 (digest 35). Held here while the title holds the resource;
+    /// lists and slots that name it hold it past that.
     #[cfg(windows)]
-    pub(crate) host: Option<std::sync::Arc<crate::texture::HostTexture>>,
+    pub(crate) host: std::sync::OnceLock<Option<std::sync::Arc<crate::texture::HostTexture>>>,
+    /// What a texture the card writes is made with at its first use: the
+    /// title's state and clear value at creation. None: a buffer, or a
+    /// texture the title fills.
+    #[cfg(windows)]
+    pub(crate) written: Option<(u32, Option<[u32; 5]>)>,
 }
 
 impl Resource {
@@ -249,19 +259,14 @@ fn hand_out_resource(
         heap_flags,
         backing,
         #[cfg(windows)]
-        host: None,
+        host: std::sync::OnceLock::new(),
+        #[cfg(windows)]
+        written: (desc.dimension != BUFFER && !crate::texture::desc::fills(&desc)).then(|| {
+            // SAFETY: the title passes a whole clear value or null.
+            (state, (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }))
+        }),
     });
     let at = r.data() as u64;
-    #[cfg(windows)]
-    let r = {
-        let mut r = r;
-        if desc.dimension != BUFFER && !crate::texture::desc::fills(&desc) {
-            // SAFETY: the title passes a whole clear value or null.
-            let clear = (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() });
-            r.host = crate::texture::for_card_written(at, &desc, state, clear);
-        }
-        r
-    };
     #[cfg(not(windows))]
     let _ = (state, clear);
     if desc.dimension == BUFFER {
