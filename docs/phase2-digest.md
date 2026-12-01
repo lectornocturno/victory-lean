@@ -2540,6 +2540,9 @@ refused).
 | Indirect a 10 s: ran / left out | 0 / 1.46-1.85 M | 1.07-1.14 M / 0.30-0.32 M (dispatches, `off`) |
 | `stuck_waits` (since start); invariants | 0; 0 | 1; 0 |
 
+Both runs predate C8's texture policy (merged after them, digest 40): the texture rows and card memory will read
+differently on today's `main`; the clamp rows do not depend on it.
+
 **What it says.**
 - **The clamps are cheap and safe:** ~1.1 ms of card time a frame for ~115 passes (the design's estimate: ~1 ms), no
   record emptied by the budget, no hang from them in three live runs.

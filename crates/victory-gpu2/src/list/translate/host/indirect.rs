@@ -60,7 +60,7 @@ impl Drop for Chunks {
 /// draws), `mesh`, `dispatch`; the others are left out, counted `off`.
 /// shortcut: unset is `draw,mesh`: indirect dispatches are left out by
 /// default, because one of the title's programs run that way hangs the card
-/// at the house (digest 40: `c4-pic3`, a loop on its inputs, as the compute
+/// at the house (digest 41: `c4-pic3`, a loop on its inputs, as the compute
 /// chain's; ledger, C4).
 fn on(kind: u32) -> bool {
     static KINDS: OnceLock<[bool; 3]> = OnceLock::new();
