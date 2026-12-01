@@ -169,6 +169,17 @@ impl Recorder {
                     let Some(v) = values.get_mut(u.index as usize) else { continue };
                     *v = self.user_word(compute, u, threads_x);
                 }
+                #[cfg(feature = "diagnostics")]
+                if crate::list::probe::view_check_on() {
+                    let chain = super::draw::HANG_CHAIN.iter().any(|h| p.name.contains(h));
+                    for u in tr.host.user_data.iter().filter(|u| u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS)) {
+                        if let Root::Table(table) = self.t.root(compute, u.slot) {
+                            let handle = table + u64::from(u.dword) * 4;
+                            let address = crate::descriptor::buffer_view(handle).map(|(a, _, _)| a);
+                            crate::list::probe::view_taken(self.list_id, self.marks.0, handle, address, chain, &p.name);
+                        }
+                    }
+                }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
                     if compute {

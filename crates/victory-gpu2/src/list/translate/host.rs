@@ -344,6 +344,9 @@ pub(crate) struct Recorder {
     /// dispatches so far.
     #[cfg(feature = "diagnostics")]
     marks: (u64, u32),
+    /// The recording's list (chain probe and view check: numbers count per list).
+    #[cfg(feature = "diagnostics")]
+    list_id: usize,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the recorder is used by one
@@ -379,6 +382,13 @@ impl Recorder {
             kept: Vec::new(),
             #[cfg(feature = "diagnostics")]
             marks: (recorded.number, 0),
+            #[cfg(feature = "diagnostics")]
+            list_id: {
+                if crate::list::probe::view_check_on() {
+                    crate::list::probe::views_begin(recorded.list, recorded.number);
+                }
+                recorded.list
+            },
         })
     }
 

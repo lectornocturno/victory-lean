@@ -7,7 +7,7 @@ use super::*;
 /// The twelve programs of the title's per-frame compute chain that hangs the
 /// card with translation on (digest section 23: run s28c-d5 left them out and
 /// ran 600 s clean; every card-stuck report named this chain).
-const HANG_CHAIN: [&str; 12] = [
+pub(super) const HANG_CHAIN: [&str; 12] = [
     "17af15c4015cb4b6", "24317e785c8688e3", "4fb416369fc50b6e", "55679a0547649d0b",
     "91b10a73e48b2192", "b83629b90cd2b7bc", "c1488f485ad606fb", "89d08e561897d4e5",
     "9209777e8face9dd", "42f717f1b4d18e94", "1c4b3c0547e3e6fa", "fdd56d97a806bcca",
@@ -123,7 +123,8 @@ impl Recorder {
 
     pub(super) fn dispatch(&mut self, x: u32, y: u32, z: u32, flags: u32) {
         let threads = flags & THREAD_DIMENSIONS != 0;
-        let Some((l, p)) = self.prepare(true, false, threads.then_some(x)) else { return };
+        let threads_x = threads.then_some(x);
+        let Some((l, p)) = self.prepare(true, false, threads_x) else { return };
         if hang_chain_off() && HANG_CHAIN.iter().any(|h| p.name.contains(h)) {
             count(C::HangChain, 1);
             once!(pipeline = p.name, "translate: VICTORY_HANG_CHAIN_OFF: a dispatch of the hanging compute chain is left out");
@@ -140,6 +141,10 @@ impl Recorder {
             once!(x, y, z, "translate: a dispatch of more groups than the host takes: cut to 65,535");
         }
         #[cfg(feature = "diagnostics")]
+        if crate::list::probe::on() && HANG_CHAIN.iter().any(|h| p.name.contains(h)) {
+            self.probe(&p, [x, y, z], threads_x);
+        }
+        #[cfg(feature = "diagnostics")]
         let mark = {
             self.marks.1 += 1;
             crate::list::marks::before(&self.device, &l, self.marks.0, self.marks.1, &p.name, [x, y, z])
@@ -150,6 +155,60 @@ impl Recorder {
         crate::list::marks::after(&l, mark);
         self.commit();
         count(C::Dispatches, 1);
+    }
+
+    /// Chain probe (C9, diagnostics): this dispatch's root constants and
+    /// the buffers it reads or writes, kept for the card-stuck report.
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn probe(&self, p: &PipelineInfo, groups: [u32; 3], threads_x: Option<u32>) {
+        use crate::list::probe::{Probe, note, view};
+        let mut constants = Vec::new();
+        let mut views = Vec::new();
+        for stage in &p.stages {
+            let tr = stage.translated();
+            if let Some((_, dwords)) = stage.user_data {
+                let mut values = vec![0u32; dwords as usize];
+                for u in &tr.host.user_data {
+                    if let Some(v) = values.get_mut(u.index as usize) {
+                        *v = self.user_word(true, u, threads_x);
+                    }
+                }
+                constants.extend(values);
+            }
+            let roots = [("cbv", &stage.root_cbvs), ("srv", &stage.root_srvs), ("uav", &stage.root_uavs)];
+            for (kind, slots) in roots {
+                for &(slot, _) in slots.iter() {
+                    if let Root::View(address) = self.t.root(true, slot) {
+                        views.push(view(kind, u32::from(slot), *address, 0));
+                    }
+                }
+            }
+            for group in &tr.tables.groups {
+                let Root::Table(table) = self.t.root(true, group.slot) else { continue };
+                for u in &group.entries {
+                    let kind = match u.kind {
+                        victory_shader::ResourceType::Uav => "t-uav",
+                        victory_shader::ResourceType::Srv => "t-srv",
+                        victory_shader::ResourceType::Cbv => "t-cbv",
+                        _ => continue,
+                    };
+                    let handle = *table + u64::from(u.table_offset_dwords) * 4;
+                    if let Some((address, bytes, _)) = crate::descriptor::buffer_view(handle) {
+                        views.push(view(kind, u.table_offset_dwords, address, bytes));
+                    }
+                }
+            }
+        }
+        note(Probe {
+            list: self.list_id,
+            recording: self.marks.0,
+            index: self.marks.1 + 1,
+            program: p.name.clone(),
+            groups,
+            frame: crate::frame::current(),
+            constants,
+            views,
+        });
     }
 
     pub(super) fn dispatch_mesh(&mut self, x: u32, y: u32, z: u32) {

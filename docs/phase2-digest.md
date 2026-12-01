@@ -2337,3 +2337,55 @@ windows, so its 4.6 / 14.1 read here as 6.0 / 12.4):
   C2's; "waiting" is 2.5's upload timing. A negative cache would be wrong, because `retexture` and uploads must make
   those slots again. (2) The compare on the texture path, which walks every record of every dirty tile while textures are
   kept (2.6's `seen_again` design). Its share of the 6.4 ms wall gap is unmeasured.
+
+## 39. Session C9: the compute chain, second box (2026-12-01). Not fixed; the diagnostic is built but named nothing; two leads refuted; the box is spent
+
+Wave C row C9, timeboxed to one session and two game runs. Run trees: `/mnt/M.2/gta6/victory-lean/c9/` (`run1-tree`,
+`run2-tree`; run-only, never merged). Both runs: diag builds, `--headless lean-house`, fresh `frozen-house1`, LEAN3,
+`VICTORY_TRANSLATE=1 VICTORY_ROOT_VIEW_MB=1 VICTORY_COMPARE=1 VICTORY_SEAL=1`, chain on (`VICTORY_HANG_CHAIN_OFF` not
+set), texture views off (as C3), 600 s asked. M unless marked.
+
+**Built (merged, diagnostics builds only, off unless asked; two fresh reviews, every finding fixed):**
+- **Chain probe** (`VICTORY_CHAIN_PROBE=1`, `N/list/probe.rs`): every chain dispatch keeps its root constants and, for
+  each buffer it reads or writes (root CBV/SRV/UAV, buffer views of its tables), the address, mirror place, reach to its
+  region's end and the title's first 1 KiB at translation. The card-stuck report prints, per view, the title's bytes at
+  translation, the title's bytes now and the card's bytes now, read through a copy queue of its own, because the host
+  queue is the stuck one. It adds no card work.
+- **View check** (`VICTORY_VIEW_CHECK=1`): every view address a shader takes out of a descriptor (`USER_VIEW_ADDRESS`,
+  a root word read from the heap at translation) is read again at every send of its recording, and the ones that differ
+  are counted and logged.
+
+**Offline, before the runs (R, from the code):** the brief's 64 KiB cap is a misreading (digest 36 carried it). The old
+core caps **root constant buffers** at 64 KiB (`G/draw.rs` `root_view`, the non-SRV path). The new core already does the
+same (`ROOT_CBV_BYTES`). The old core binds root **UAVs and SRVs** as one-view tables reaching to the title buffer's end,
+with no 64 KiB cap. What does differ: the old core's tables are **bounded** (a read past the end gives 0, a write past
+it is dropped). The new core's root descriptors are not (ledger, `N/pipeline/root_layout.rs`). `VICTORY_ROOT_VIEW_MB`
+only sets how much is located, made resident and told written. It does not bound what a shader reaches.
+
+| Run | Hypothesis (stated before) | Change | Result |
+|---|---|---|---|
+| `20261201-102341-c9-run1-on` | The PM's: a root UAV reaches past 64 KiB into memory the old core never let it reach. Wrong if it hangs with root UAVs capped at 64 KiB | Root UAVs capped at 64 KiB (run-only `VICTORY_ROOT_UAV_KB`) + chain probe on | **600 s clean**, 8,074 frames, Xid 0. **The cap never ran**: no dispatch at the house binds a root UAV (its once-line never printed). So the run was in effect the probe alone, and the probe had nothing to print |
+| `20261201-103910-c9-run2-on` | The chain is fed view addresses read from the descriptor heap at translation (the list's close) that the slots no longer, or not yet, hold at send (the old core read them at submission). Wrong if no chain view address differs | View check on, probe off (normal translation timing, so a hang can come) | **HUNG** ~196 s (frame ~2,939), card-stuck in the chain (both stuck batches: chain programs only), Xid 109 then 31, then a null write in the title. **The view check found no view address taken at all**: no program at the house uses `USER_VIEW_ADDRESS`. Refuted |
+
+**What that settles:**
+- **The 64 KiB root-UAV cap: ruled out**, first by the code and then by run 1. Nothing at the house binds a root UAV,
+  and the old core has no such cap.
+- **View addresses resolved at translation: ruled out** (run 2). The chain takes none.
+- **The diagnostic named nothing.** The probe was on only in the run that did not hang. Run 2 was meant to bring the
+  hang back, so the probe was off there. In hindsight the probe should have ridden on run 2 too. Its cost is CPU work at
+  translation, not card work.
+
+**One pattern, for whoever takes it up (I, small numbers).** The chain has run 600 s clean in two runs: 2.8e `m1-on1`
+(marks) and C9 run 1 (probe). Both were diag builds that added **CPU work on the translation worker at the chain's
+dispatches**. Marks add a lock and a name per dispatch; the probe adds descriptor lookups and a 1 KiB title read per
+view. Without that, diag builds hang: 2.8e `c1-nomarks` at ~263 s, C9 run 2 at ~196 s. So do release builds: C3's three
+runs, 2.8c, 2.8e. Card-side ordering was ruled out in C3, and this points the same way: at a race on the CPU side between
+translating the chain's recording and the title writing what that translation reads. Two clean runs out of about
+fifteen with the chain on is still compatible with luck. The probe's title reads could also touch the memory layer's
+guards. Next, at no run cost: the probe on in every chain-on run, so the next hang prints its inputs. Then one run with
+the probe's CPU work kept and its reads removed (a sleep of the same length), which would tell timing from
+memory-touching.
+
+**Consequence for Wave C.** The chain stays off (`VICTORY_HANG_CHAIN_OFF=1` in the run line) and stays the named gap at
+the parity check. No wider fault in the memory layer was found. None was cleared either: the probe never saw the card's
+copy of the chain's inputs at a hang.

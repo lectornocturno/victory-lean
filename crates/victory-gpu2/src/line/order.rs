@@ -826,6 +826,12 @@ impl State {
                 // a piece whose gate the title could see met later asks again
                 // (`step`). That is about one harvest a submission, not one a
                 // piece (2.6 measured ~245 a frame at the house).
+                #[cfg(all(windows, feature = "diagnostics"))]
+                if crate::list::probe::view_check_on() {
+                    for r in &lists {
+                        crate::list::probe::views_sent(r.list, r.number);
+                    }
+                }
                 let mut pieces = Vec::new();
                 for r in &lists {
                     for p in &r.translated().expect("checked").pieces {

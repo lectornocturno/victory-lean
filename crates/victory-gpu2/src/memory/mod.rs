@@ -2584,6 +2584,18 @@ pub(crate) fn read_title(at: u64, dst: &mut [u8]) {
     safe::read(at as usize, dst);
 }
 
+/// Title bytes as the CPU sees them, with no fetch of sealed tiles (the
+/// chain probe reads while the card is stuck). False if some were not there.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn read_title_plain(at: u64, dst: &mut [u8]) -> bool {
+    // (A sealed tile is not read: our read would be refused and counted as
+    // a bug, `sealed_ours`.)
+    if spine().sealed_bits_in(at, dst.len() as u64) != 0 {
+        return false;
+    }
+    safe::read(at as usize, dst)
+}
+
 /// Stores into title memory where it is there (a CPU store: write watching
 /// and the guards see it; a guarded view page is opened by the handler);
 /// what cannot be stored is dropped, counted in the log.

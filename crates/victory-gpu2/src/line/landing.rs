@@ -157,6 +157,8 @@ pub(crate) fn watch() {
         tracing::error!(value = r.value, recording = r.number, "card stuck: the recording's calls:{}", r.ops);
     }
     #[cfg(all(windows, feature = "diagnostics"))]
+    crate::list::probe::report(recs.iter().map(|r| (r.list, r.number)).collect());
+    #[cfg(all(windows, feature = "diagnostics"))]
     if let Some(m) = crate::list::marks::report() {
         tracing::error!("card stuck: dispatch marks: {m}");
     }
