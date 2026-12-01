@@ -211,6 +211,8 @@ impl Drop for Resource {
         // never looked up again; the diff worker holds the object while it
         // makes a slot, `descriptor::record::view_held`).
         crate::descriptor::forget(std::ptr::from_ref(self) as usize);
+        // (C6: a castable view's written texture is no longer there.)
+        crate::cast::forget(std::ptr::from_ref(self) as usize, self.data() as u64, &self.desc);
         if let Backing::Placed { heap, .. } = self.backing {
             heap_release(heap);
         }
@@ -267,6 +269,8 @@ fn hand_out_resource(
         }),
     });
     let at = r.data() as u64;
+    // (C6: written textures a view placed in their memory may read cast.)
+    crate::cast::note(std::ptr::from_ref(&*r) as usize, at, &desc);
     #[cfg(not(windows))]
     let _ = (state, clear);
     if desc.dimension == BUFFER {

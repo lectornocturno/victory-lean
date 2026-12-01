@@ -547,6 +547,13 @@ mod host {
         // A clear value: format, then colour or depth and stencil (5 words),
         // as D3D12_CLEAR_VALUE.
         let clear_ptr = clear.as_ref().map(|c| std::ptr::from_ref(c).cast::<D3D12_CLEAR_VALUE>());
+        // C6: a texture of a castable pair's write format is made castable
+        // to the read format (`crate::cast`), when the driver takes it.
+        if let Some(t) = crate::cast::create(device, &heap, &desc, D3D12_RESOURCE_STATES(state as i32), clear_ptr) {
+            // SAFETY: a plain query.
+            let bytes = unsafe { device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
+            return Some((t, bytes));
+        }
         // SAFETY: valid descriptions; the out pointer is ours.
         let made = unsafe {
             device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATES(state as i32), clear_ptr, &mut texture)
@@ -873,10 +880,13 @@ mod host {
     /// tracked and uploaded before the next batch). For views (2.6) and lists
     /// (2.8); never the submit thread.
     ///
-    /// shortcut: a view placed in another format over the memory of a texture
-    /// the card writes gets a host texture of its own, filled from title
-    /// memory the card never wrote (the old core's `alias_of` showed the
-    /// written texture through it): castable views, 2.9.
+    /// A view placed in a castable pair's read format over the memory of a
+    /// written texture of the same shape shows that texture (C6, `crate::cast`:
+    /// it waits, as a shader view of it would, until the texture is named).
+    /// shortcut: a view placed in another format over a written texture's
+    /// memory that is not such a pair still gets a host texture of its own,
+    /// filled from title memory the card never wrote (the old core copied
+    /// for those; not brought back).
     ///
     /// shortcut (C2): a view placed in memory over a written texture's
     /// memory, asked before its resource's first use, makes the texture
@@ -893,6 +903,23 @@ mod host {
         let title = desc::from_words(desc_words);
         if title.dimension == sizes::BUFFER || address == 0 {
             return Looked::No;
+        }
+        // C6: a view in a castable pair's read format over a written texture
+        // of the pair: that texture, by its own rules (a shader view).
+        if let Some(source) = crate::cast::source_for(address, &title) {
+            let looked = look(source, first, if ask == super::Ask::PlacedShader { super::Ask::ShaderView } else { ask });
+            match &looked {
+                Looked::Ready(t) if !crate::cast::castable(&t.texture) => {
+                    crate::cast::COUNTS[3].fetch_add(1, Relaxed);
+                    once_warn("castable views: a written texture of a pair was not made castable: the view keeps a texture of its own");
+                }
+                _ => {
+                    crate::cast::COUNTS[2].fetch_add(1, Relaxed);
+                    return looked;
+                }
+            }
+        } else if crate::cast::PAIRS.iter().any(|p| p.1 == title.format) {
+            crate::cast::COUNTS[3].fetch_add(1, Relaxed);
         }
         let written = !desc::fills(&title);
         if written {
@@ -1199,6 +1226,7 @@ mod host {
             reduced = ld(&super::REDUCED), reduced_saved_mb = ld(&super::REDUCED_SAVED) >> 20, from_first = ld(&super::FROM_FIRST),
             grown = ld(&super::GROWN), refused_top = ld(&super::REFUSED_TOP), refused_shape = ld(&super::REFUSED_SHAPE),
             smaller_left_out = ld(&super::SMALLER_LEFT_OUT),
+            cast = ?crate::cast::COUNTS.each_ref().map(|c| c.load(Relaxed)),
             "written textures (C8): first asked by (count) {} | (MB) {} | alive: named by a list or present {} MB, only by unordered views {} MB, by neither {} ({} MB) | filled (since the start): made smaller for room {} (saved {} MB), from their first shown level {}, grown {}, refused at the top {}, refused as not reducible {}; copies of a smaller copy left out of lists {}",
             by(&super::WRITTEN_BY, 0), by(&super::WRITTEN_BY_BYTES, 20), listed_mb, uv_only_mb, unnamed, unnamed_mb,
             ld(&super::REDUCED), ld(&super::REDUCED_SAVED) >> 20, ld(&super::FROM_FIRST), ld(&super::GROWN), ld(&super::REFUSED_TOP), ld(&super::REFUSED_SHAPE), ld(&super::SMALLER_LEFT_OUT)
