@@ -256,6 +256,25 @@ pub(crate) fn pool_extent(at: usize) -> Option<(usize, usize)> {
     Some((base, end))
 }
 
+/// A fault of the landing thread under the card lock, timed until it drops.
+struct LandFault(std::time::Instant);
+
+impl LandFault {
+    fn start() -> Option<LandFault> {
+        if !super::held::is_landing() {
+            return None;
+        }
+        let s = super::spine_if_made()?;
+        s.card_held_by_this_thread().then(|| LandFault(std::time::Instant::now()))
+    }
+}
+
+impl Drop for LandFault {
+    fn drop(&mut self) {
+        crate::budget::add_since(crate::budget::Counter::LandFaultNs, self.0);
+    }
+}
+
 /// Installs the handler that takes writes to guarded pages (once, first).
 pub(crate) fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
@@ -266,6 +285,9 @@ pub(crate) fn install() {
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         let ours = super::safe::failing_exit(r.ExceptionAddress as usize);
+        // (2.8h) A fault of the landing thread while it holds the card lock
+        // (a store into guarded title memory) is timed: `land_fault_ms`.
+        let _landing = LandFault::start();
         // Diagnostics (2.8b): an access violation that is not ours goes on
         // to whoever handles it; the first two a process show the last
         // stores of landings (`trace`), marked where one holds the fault's

@@ -219,6 +219,7 @@ pub(crate) fn start() {
 }
 
 fn serve() {
+    crate::memory::held::landing_is_me();
     let card = super::order::card();
     loop {
         let (key, (what, keep)) = {

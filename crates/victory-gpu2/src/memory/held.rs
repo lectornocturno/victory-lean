@@ -228,6 +228,22 @@ pub(crate) fn helper_is_me(marker: &'static Marker) {
     MINE.set(Some(marker));
 }
 
+std::thread_local! {
+    /// Whether this thread is the landing thread (2.8h: its card-lock waits
+    /// and its faults under the card lock are counted apart).
+    static LANDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The calling thread is the landing thread from now on.
+pub(crate) fn landing_is_me() {
+    LANDING.set(true);
+}
+
+/// Whether the calling thread is the landing thread.
+pub(crate) fn is_landing() -> bool {
+    LANDING.get()
+}
+
 /// The worker's marker is put back when this drops.
 pub(crate) struct Waiting {
     of: &'static Marker,
@@ -321,6 +337,36 @@ pub(crate) struct Watched<T> {
 pub(crate) struct Held<'a, T> {
     g: MutexGuard<'a, T>,
     by: &'a AtomicU64,
+    #[cfg(test)]
+    what: (At, At),
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Takes and releases of watched locks on this thread, while recording
+    /// ([`trace_begin`]): (lock, where, taken).
+    static TRACE: std::cell::RefCell<Option<Vec<(At, At, bool)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Starts recording this thread's takes and releases of watched locks (tests).
+#[cfg(test)]
+pub(crate) fn trace_begin() {
+    TRACE.with(|t| *t.borrow_mut() = Some(Vec::new()));
+}
+
+/// Stops recording: what was taken and let go, in order (tests).
+#[cfg(test)]
+pub(crate) fn trace_end() -> Vec<(At, At, bool)> {
+    TRACE.with(|t| t.borrow_mut().take().unwrap_or_default())
+}
+
+#[cfg(test)]
+fn traced(what: At, at: At, taken: bool) {
+    TRACE.with(|t| {
+        if let Some(v) = t.borrow_mut().as_mut() {
+            v.push((what, at, taken));
+        }
+    });
 }
 
 impl<T> std::ops::Deref for Held<'_, T> {
@@ -339,6 +385,8 @@ impl<T> std::ops::DerefMut for Held<'_, T> {
 impl<T> Drop for Held<'_, T> {
     fn drop(&mut self) {
         self.by.store(0, Relaxed);
+        #[cfg(test)]
+        traced(self.what.0, self.what.1, false);
     }
 }
 
@@ -370,7 +418,14 @@ impl<T> Watched<T> {
     fn taken<'a>(&'a self, g: MutexGuard<'a, T>, at: At) -> Held<'a, T> {
         self.since.store(now_ms(), Relaxed);
         self.by.store(u64::from(thread()) << 8 | at as u64, Relaxed);
-        Held { g, by: &self.by }
+        #[cfg(test)]
+        traced(self.what, at, true);
+        Held {
+            g,
+            by: &self.by,
+            #[cfg(test)]
+            what: (self.what, at),
+        }
     }
 
     /// Takes the lock at `at` (waits for it). A harvest thread's wait is
@@ -418,7 +473,8 @@ impl<T> Watched<T> {
 }
 
 /// A watched lock was waited for `ns` (2.8g): counted when the waiter is
-/// the harvest worker (by lock) or a helper (both locks together).
+/// the harvest worker (by lock) or a helper (both locks together); a wait
+/// for the card lock by the landing thread, or by any other thread (2.8h).
 fn waited(what: At, ns: u64) {
     use crate::budget::{Counter, add};
     match MINE.get() {
@@ -428,6 +484,7 @@ fn waited(what: At, ns: u64) {
             _ => {}
         },
         Some(_) => add(Counter::HelperLockWaitNs, ns),
+        None if what == At::Card => add(if LANDING.get() { Counter::LandCardWaitNs } else { Counter::TitleCardWaitNs }, ns),
         None => {}
     }
 }

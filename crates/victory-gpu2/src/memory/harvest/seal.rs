@@ -90,10 +90,12 @@ impl Spine {
     pub(crate) fn label(&self, ranges: &[(u64, u64)], os: &mut impl Os, listed: &dyn Fn(u64) -> bool) -> Vec<(u64, u64)> {
         let seq = self.seq.load(std::sync::atomic::Ordering::Relaxed) as u32;
         let mut keep = Vec::with_capacity(ranges.len());
-        // The card lock over up to `HOLD` tiles at a time, let go after any
-        // seal attempt (2.8g): landings and faults wait for one seal at
-        // most, as before, and the walk takes the lock some 64 times fewer.
-        const HOLD: u32 = 64;
+        // The card lock a tile at a time by default, as before 2.8g (2.8h:
+        // the 64-tile hold came with the paired presents). With the small
+        // fixes (`VICTORY_CARD_LOCK=1`) over up to 64 tiles, let go after
+        // any seal attempt: landings and faults wait for one seal at most,
+        // and the walk takes the lock some 64 times fewer.
+        let hold: u32 = if self.small_fixes() { 64 } else { 1 };
         let mut held: Option<(super::super::held::Held<'_, std::collections::HashMap<u64, CardTile>>, u32)> = None;
         for &(a, len) in ranges {
             let end = a.saturating_add(len);
@@ -113,7 +115,7 @@ impl Spine {
                         },
                         None => (false, false),
                     };
-                    if tried || *n >= HOLD {
+                    if tried || *n >= hold {
                         held = None;
                     }
                     sealed
@@ -481,6 +483,27 @@ mod tests {
         assert_eq!(card.mirror[0..4], [0; 4], "the title's reset reaches the mirror, {mode:?}");
         // Shared from now on: read back again.
         assert_eq!(s.label(&[(T, TILE)], &mut os, &|_| false), vec![(T, TILE)]);
+    }
+
+    /// 2.8h: the labels take the card lock once a tile by default (as
+    /// before 2.8g), and over up to 64 tiles with the small fixes on.
+    #[test]
+    fn the_labels_take_the_card_lock_once_a_tile_by_default() {
+        use super::super::super::held::{At, trace_begin, trace_end};
+        for small in [false, true] {
+            let s = Spine::new(64 * TILE);
+            s.set_card_lock(if small { card_lock::SMALL } else { 0 });
+            let mut os = FakeOs::default();
+            s.card_writes(T, 8 * TILE);
+            // Listed at the first walk (each a try: let go after it).
+            s.label(&[(T, 8 * TILE)], &mut os, &|_| true);
+            trace_begin();
+            assert_eq!(s.label(&[(T, 8 * TILE)], &mut os, &|_| true), vec![(T, 8 * TILE)]);
+            let t = trace_end();
+            let one = [(At::Card, At::Seal, true), (At::Card, At::Seal, false)];
+            let want: Vec<_> = one.iter().copied().cycle().take(if small { 2 } else { 16 }).collect();
+            assert_eq!(t, want, "small fixes {small}");
+        }
     }
 
     #[test]

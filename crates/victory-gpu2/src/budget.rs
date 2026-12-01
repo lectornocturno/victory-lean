@@ -54,7 +54,11 @@
 //! | `HarvestBesideNs` | info | the subscribers' wall on their helper beside step 4, with two or more harvest threads; what the batch pays of it is the join wait, in `HeapGateNs` (2.8g) |
 //! | `HarvestThreads` | total | `VICTORY_HARVEST_THREADS`: threads that work a harvest, the worker included (1: the worker alone, as before 2.8g) |
 //! | `HarvestCardWaitNs`, `HarvestPhysicalWaitNs`, `HelperLockWaitNs` | info | waits for the spine's card and physical locks: the harvest worker's, by lock; the helpers', both together (a lock found free is not timed) (2.8g) |
-//! | `LandCardHoldNs` | info | the landings' hold of the card lock, summed over their tiles (2.8g) |
+//! | `LandCardHoldNs` | info | the landings' hold of the card lock, its waits included (`land_card_wait_ms`): per landing item since 2.8h (a whole entry's range; a compare set's whole landing, its decode included) (2.8g) |
+//! | `LandNs`, `LandItems`, `LandBlocks`, `LandTakes` | info | the landing thread's wall in readback landings; the items landed (whole entries and compare sets), the compare blocks among them, and the card-lock takes they made (2.8h) |
+//! | `LandFaultNs` | info | write faults taken on the landing thread while it holds the card lock (its stores into guarded title memory) (2.8h) |
+//! | `LandCardWaitNs`, `TitleCardWaitNs` | info | waits for the card lock: the landing thread's; every thread that is neither a harvest thread nor the landing thread (fault handlers, fetches, translation, frees). A lock found free is not timed (2.8h) |
+//! | `CardLock` | total | the card lock's settings, as bits: 1 `VICTORY_CARD_LOCK=1` (small fixes), 2 `VICTORY_CARD_SHARDS`, 4 `VICTORY_SEALED_ONCE=1` (2.8h) |
 //! | `PresentWaitNs` | info | title threads blocked in `PresentX` until the present before is sent (the line holds one unsent present): a wait on us that `TitleWaitNs` does not see (2.8f) |
 //! | `EventLagNs` | info | title events handed to `SetEventOnCompletion`, from the asking to the set, summed: an upper bound of the title's waits on fence events, which happen in its own code and are not seen (2.8f) |
 //! | `ScatterFallbacks` | total | the scatter pass was asked for and could not be made: copies are used (2.8b) |
@@ -214,6 +218,19 @@ pub enum Counter {
     HarvestPhysicalWaitNs,
     HelperLockWaitNs,
     LandCardHoldNs,
+    /// The landing (2.8h): the landing thread's wall in readback landings,
+    /// the items (whole entries and compare sets), compare blocks and
+    /// card-lock takes among them, its faults under the card lock, its
+    /// waits for the card lock; and every other thread's waits for it.
+    LandNs,
+    LandItems,
+    LandBlocks,
+    LandTakes,
+    LandFaultNs,
+    LandCardWaitNs,
+    TitleCardWaitNs,
+    /// The card lock's settings, as bits (added once at the worker's start).
+    CardLock,
     /// Title threads blocked in `PresentX` (the line holds one unsent
     /// present): a wait on us, before the card, that `TitleWaitNs` cannot
     /// see (2.8f).
@@ -319,6 +336,14 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::HarvestPhysicalWaitNs, "harvest_physical_wait_ms", Kind::Info, Unit::Ns),
     (Counter::HelperLockWaitNs, "helper_lock_wait_ms", Kind::Info, Unit::Ns),
     (Counter::LandCardHoldNs, "land_card_hold_ms", Kind::Info, Unit::Ns),
+    (Counter::LandNs, "land_ms", Kind::Info, Unit::Ns),
+    (Counter::LandItems, "land_items", Kind::Info, Unit::N),
+    (Counter::LandBlocks, "land_blocks", Kind::Info, Unit::N),
+    (Counter::LandTakes, "land_takes", Kind::Info, Unit::N),
+    (Counter::LandFaultNs, "land_fault_ms", Kind::Info, Unit::Ns),
+    (Counter::LandCardWaitNs, "land_card_wait_ms", Kind::Info, Unit::Ns),
+    (Counter::TitleCardWaitNs, "title_card_wait_ms", Kind::Info, Unit::Ns),
+    (Counter::CardLock, "card_lock", Kind::Total, Unit::N),
     (Counter::PresentWaitNs, "present_wait_ms", Kind::Info, Unit::Ns),
     (Counter::EventLagNs, "event_lag_ms", Kind::Info, Unit::Ns),
     (Counter::HeapPreNs, "heap_pre_ms", Kind::Info, Unit::Ns),

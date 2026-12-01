@@ -272,6 +272,9 @@ pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
         }
     };
     let Some(e) = e else { return };
+    // (2.8h: the landing thread's wall here, and the items.)
+    let _t = crate::budget::timed(crate::budget::Counter::LandNs);
+    crate::budget::add(crate::budget::Counter::LandItems, 1);
     let (dst, len) = (e.rb.address, e.rb.len);
     if let Some(set) = e.set.clone() {
         // A harvest's compare: the blocks the card found, landed whole.

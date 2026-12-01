@@ -693,6 +693,7 @@ mod take_tests {
 fn worker() {
     held::worker_is_me();
     crate::budget::add(crate::budget::Counter::HarvestThreads, spine().threads() as u64);
+    crate::budget::add(crate::budget::Counter::CardLock, u64::from(spine().card_lock()));
     let mut pre = PreClock::new();
     #[cfg(windows)]
     let mut os = win::Win::new();

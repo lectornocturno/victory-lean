@@ -492,6 +492,36 @@ pub(crate) struct Spine {
     threads: std::sync::atomic::AtomicUsize,
     /// The helper threads ([`super::helpers`]).
     pub(crate) helpers: &'static super::helpers::Pool,
+    /// The card lock's settings ([`card_lock`]; 2.8h), bits of
+    /// [`card_lock::SMALL`] and its kin. 0: today's take points.
+    card_lock: std::sync::atomic::AtomicU8,
+}
+
+/// The card lock's settings (2.8h), all off by default: with none set the
+/// spine takes and lets go of its locks where it did before 2.8h.
+pub(crate) mod card_lock {
+    /// `VICTORY_CARD_LOCK=1`: the small fixes at one lock (title faults
+    /// look at a lock-free sealed bit first; the landing takes the card
+    /// lock once a tile instead of once a compare block; the labels hold
+    /// it over up to 64 tiles).
+    pub(crate) const SMALL: u8 = 1;
+    /// `VICTORY_CARD_SHARDS=N` (N > 1): the card lock in N shards.
+    pub(crate) const SHARDS: u8 = 2;
+    /// `VICTORY_SEALED_ONCE=1`: step 4's sealed check under one physical take.
+    pub(crate) const SEALED_ONCE: u8 = 4;
+
+    /// The settings from the environment.
+    pub(crate) fn from_env() -> u8 {
+        let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+        let mut bits = 0;
+        if on("VICTORY_CARD_LOCK") {
+            bits |= SMALL;
+        }
+        if on("VICTORY_SEALED_ONCE") {
+            bits |= SEALED_ONCE;
+        }
+        bits
+    }
 }
 
 /// What pre-rounds found since the last harvest ([`Spine::pre_watch`]): the
@@ -534,7 +564,24 @@ impl Spine {
             early: Mutex::new(Early::default()),
             threads: std::sync::atomic::AtomicUsize::new(super::helpers::threads_from_env()),
             helpers: Box::leak(Box::new(super::helpers::Pool::new())),
+            card_lock: std::sync::atomic::AtomicU8::new(card_lock::from_env()),
         }
+    }
+
+    /// The card lock's settings ([`card_lock`]), as bits.
+    pub(crate) fn card_lock(&self) -> u8 {
+        self.card_lock.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets the card lock's settings (tests; the core reads the environment).
+    #[cfg(test)]
+    pub(crate) fn set_card_lock(&self, bits: u8) {
+        self.card_lock.store(bits, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the small fixes are on (`VICTORY_CARD_LOCK=1`).
+    pub(crate) fn small_fixes(&self) -> bool {
+        self.card_lock() & card_lock::SMALL != 0
     }
 
     /// Threads that work a harvest, the worker included ([`Spine::threads`]).
@@ -730,12 +777,19 @@ impl Spine {
     /// `Err`: the buffer cannot be read (nothing landed).
     pub fn land_compared(&self, set: &compare::Set, out: &[u8], after: u64, mut store: impl FnMut(u64, &[u8], bool)) -> Result<Compared, String> {
         let mut landing = Landing::default();
+        // (One clock pair per set, not per block: 2.8h.)
+        let held = std::time::Instant::now();
+        let mut blocks = 0u64;
         let decoded = compare::decode(set, out, |address, bytes| {
-            let l = self.land_traced(Landed::Written, address, bytes, after, &mut store);
+            let l = self.land_untimed(Landed::Written, address, bytes, after, &mut store);
+            blocks += 1;
             landing.stored += l.stored;
             landing.no_sent += l.no_sent;
             landing.whole_undo += l.whole_undo;
-        })?;
+        });
+        crate::budget::add_since(crate::budget::Counter::LandCardHoldNs, held);
+        crate::budget::add(crate::budget::Counter::LandBlocks, blocks);
+        let decoded = decoded?;
         self.caps.lock().unwrap_or_else(|e| e.into_inner()).saw(decoded.count);
         Ok(Compared { decoded, landing })
     }
@@ -760,6 +814,13 @@ impl Spine {
     pub(crate) fn held_by_this_thread(&self) -> bool {
         let me = super::held::thread();
         self.lock_states().iter().any(|s| s.held.is_some_and(|(_, t, _)| t == me))
+    }
+
+    /// Whether this thread holds the card lock (2.8h: a fault of the
+    /// landing thread under it is counted).
+    pub(crate) fn card_held_by_this_thread(&self) -> bool {
+        let me = super::held::thread();
+        self.card.state().held.is_some_and(|(_, t, _)| t == me)
     }
 
     /// Whether the spine's other locks are taken right now, by name (a look
@@ -1063,15 +1124,34 @@ impl Spine {
     /// [`land_as`](Self::land_as); `store` is also told whether the chunk is
     /// stored whole (else: only what differed from "last sent").
     pub fn land_traced(&self, kind: Landed, at: u64, bytes: &[u8], after: u64, mut store: impl FnMut(u64, &[u8], bool)) -> Landing {
-        let mut out = Landing::default();
-        self.landed_after.fetch_max(after, std::sync::atomic::Ordering::AcqRel);
         // The card lock over the whole range. (2.8g run g2 took it a tile at a
         // time: under Wine every tile became a contended hand-off with the
         // harvest, the landing thread took twice its time, and the frame,
-        // which waits on landings, went from 53 to 80 ms. Its hold is on the
-        // budget line, `land_card_hold_ms`.)
-        let mut c = self.card.lock(At::Land);
+        // which waits on landings, went from 53 to 80 ms.) Its hold is on the
+        // budget line, `land_card_hold_ms`: timed here once per item (a
+        // whole entry), and per compare set in `land_compared` (2.8h: no
+        // longer two clock reads per compare block).
         let held = std::time::Instant::now();
+        let out = self.land_untimed(kind, at, bytes, after, &mut store);
+        crate::budget::add_since(crate::budget::Counter::LandCardHoldNs, held);
+        out
+    }
+
+    /// [`land_traced`](Self::land_traced) with no clock read: one take of
+    /// the card lock over the range.
+    fn land_untimed(&self, kind: Landed, at: u64, bytes: &[u8], after: u64, store: &mut impl FnMut(u64, &[u8], bool)) -> Landing {
+        self.landed_after.fetch_max(after, std::sync::atomic::Ordering::AcqRel);
+        let mut c = self.card.lock(At::Land);
+        crate::budget::add(crate::budget::Counter::LandTakes, 1);
+        let out = self.land_held(&mut c, kind, at, bytes, after, store);
+        drop(c);
+        out
+    }
+
+    /// The body of a landing over `[at, at + bytes.len())`, card lock held
+    /// (`c`): tile by tile, as [`land_as`](Self::land_as) says.
+    fn land_held(&self, c: &mut HashMap<u64, CardTile>, kind: Landed, at: u64, bytes: &[u8], after: u64, store: &mut impl FnMut(u64, &[u8], bool)) -> Landing {
+        let mut out = Landing::default();
         let end = at + bytes.len() as u64;
         let mut a = at;
         while a < end {
@@ -1152,8 +1232,6 @@ impl Spine {
             }
             a = to;
         }
-        drop(c);
-        crate::budget::add_since(crate::budget::Counter::LandCardHoldNs, held);
         out
     }
 
