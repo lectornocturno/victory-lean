@@ -190,6 +190,9 @@ RWTexture3D<float3> scattered : register(u0);
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
+    // (C6: no light kept yet, nothing to bound by: the gate is here, on the
+    // card, not at translation.)
+    if (cells[CELLS].a <= 0.0) return;
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
@@ -223,6 +226,8 @@ uint pack(float3 c) {
 void raise(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     if (at.x >= width || at.y >= height) return;
+    // (C6: no light kept yet: the program's light stays as it is.)
+    if (cells[CELLS].a <= 0.0) return;
     int2 p = int2(at.xy);
     float3 c = seen(p, size);
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
@@ -292,7 +297,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #[cfg(windows)]
 mod card {
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -429,11 +434,11 @@ mod card {
         unsafe { list.ResourceBarrier(&[barrier]) };
     }
 
-    /// Whether the light of a frame has been kept: the estimate has something
-    /// to begin with. (Set at translation, as the old core set it at recording:
-    /// a list that resolves is translated after one that keeps in the title's
-    /// order of recording, which the house follows.)
-    static KEPT: AtomicBool = AtomicBool::new(false);
+    // (The old core gated the resolve and air passes on a flag set when a
+    // radiance pass was recorded. Translation runs on several workers, so
+    // the gate is on the card here: `raise` and `clear_air` do nothing
+    // while the cells' slow mean has no light kept (its fourth word 0, as
+    // the buffer is made).)
 
     /// Stand-in passes recorded, by role (resolve, radiance, air), and title
     /// dispatches of a role it did not follow (other tables, another image, no
@@ -461,9 +466,6 @@ mod card {
             COUNTS[3].fetch_add(1, Ordering::Relaxed);
             return false;
         };
-        if role != Role::Radiance && !KEPT.load(Ordering::Relaxed) {
-            return false;
-        }
         let [strength, radius] = [1.0f32, 0.6];
         // The shader's constant level stays 0: the estimate is used.
         let floats = [LEVEL, 0.0, strength, radius, 0.1, 0.45];
@@ -496,7 +498,6 @@ mod card {
                 Role::Radiance => {
                     run(&pass.keep, 8, 9, 1);
                     run(&pass.mean, 1, 1, 1);
-                    KEPT.store(true, Ordering::Relaxed);
                 }
                 Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
                 Role::Resolve => {

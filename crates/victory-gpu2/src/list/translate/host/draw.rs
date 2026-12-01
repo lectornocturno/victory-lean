@@ -31,6 +31,8 @@ pub(super) fn hang_chain(p: &PipelineInfo) -> bool {
 /// The bytes between view slots of the host's view heaps.
 fn view_step(device: &ID3D12Device) -> u32 {
     static STEP: OnceLock<u32> = OnceLock::new();
+    // (The device the host heaps are made on.)
+    let device = crate::descriptor::device().unwrap_or(device);
     // SAFETY: a plain query.
     *STEP.get_or_init(|| unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) })
 }
@@ -213,12 +215,17 @@ impl Recorder {
             let handle = table + u64::from(offset) * 4;
             let desc = texture_desc(handle)?;
             let at = crate::descriptor::slot_of(crate::descriptor::GpuHandle(handle))?;
+            // (Only a heap the list set: a slot past the table's heap would
+            // name another.)
+            if !self.t.heaps.contains(&(at.heap as u64)) {
+                return None;
+            }
             let (heap, _) = crate::descriptor::host_heap(at.heap)?;
             // SAFETY: plain queries on a live heap and the device.
             let (start, count) = unsafe { (heap.GetGPUDescriptorHandleForHeapStart().ptr, heap.GetDesc().NumDescriptors) };
-            // (A title slot past the host's cap reads the null slot: no view
-            // of the image there.)
-            if at.index >= count {
+            // (A title slot past the host's cap reads the null slot, the
+            // heap's last: no view of the image there.)
+            if at.index >= count.saturating_sub(1) {
                 return None;
             }
             Some((desc, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: start + u64::from(at.index) * u64::from(view_step(&self.device)) }))
