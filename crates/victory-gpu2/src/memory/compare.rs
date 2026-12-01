@@ -852,7 +852,9 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             // `R` is reserved (C2): card memory goes under it a step at a
             // time as slots are handed out (`Slots::grow`); the first step
             // is bound below, before anything is sent.
-            let twin = {
+            // If the host refuses a reserved buffer or its first heap, `R` is
+            // committed whole as before C2 (said loudly).
+            let reserved = (|| -> R<(ID3D12Resource, ID3D12Heap)> {
                 let mut r: Option<ID3D12Resource> = None;
                 // SAFETY: a valid description; out pointer.
                 unsafe {
@@ -864,9 +866,19 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
                     )
                 }
                 .map_err(|e| format!("the reference buffer ({} MiB, reserved): {e}", (u64::from(slots) * TILE) >> 20))?;
-                r.ok_or("no reference buffer")?
+                let r = r.ok_or("no reference buffer")?;
+                let heap = make_heap(device, slots.min(GROW_SLOTS)).map_err(|e| format!("the reference's first {} MiB: {e}", (u64::from(slots.min(GROW_SLOTS)) * TILE) >> 20))?;
+                Ok((r, heap))
+            })();
+            let (twin, first_heap) = match reserved {
+                Ok((r, heap)) => (r, Some(heap)),
+                Err(e) => {
+                    tracing::error!(error = e, "mirror: the compare's reference cannot be reserved: it is COMMITTED WHOLE ({} MiB of card memory, as before C2)", (u64::from(slots) * TILE) >> 20);
+                    let r = card::committed_with(device, D3D12_HEAP_TYPE_DEFAULT, u64::from(slots) * TILE, uav, D3D12_RESOURCE_STATE_COMMON)
+                        .map_err(|e| format!("the reference buffer ({} MiB): {e}", (u64::from(slots) * TILE) >> 20))?;
+                    (r, None)
+                }
             };
-            let first_heap = make_heap(device, slots.min(GROW_SLOTS)).map_err(|e| format!("the reference's first {} MiB: {e}", (u64::from(slots.min(GROW_SLOTS)) * TILE) >> 20))?;
             let tables = card::committed_with(device, D3D12_HEAP_TYPE_DEFAULT, table_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON)
                 .map_err(|e| format!("the slot tables: {e}"))?;
             let found = card::committed_with(device, D3D12_HEAP_TYPE_DEFAULT, found_bytes, uav, D3D12_RESOURCE_STATE_COMMON)
@@ -934,7 +946,9 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
                 use windows::core::Interface;
                 let l: ID3D12CommandList = list.cast().map_err(err)?;
                 // `R`'s first step, ahead of every list that writes it.
-                map_tiles(card.queue(), &twin, &first_heap, 0, slots.min(GROW_SLOTS));
+                if let Some(heap) = &first_heap {
+                    map_tiles(card.queue(), &twin, heap, 0, slots.min(GROW_SLOTS));
+                }
                 // SAFETY: a closed list of this device; it and its allocator live in the pass.
                 unsafe { card.queue().ExecuteCommandLists(&[Some(l)]) };
             }
@@ -942,7 +956,11 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             scatter.with_reference(with_reference);
             let first = first_variant();
             let variant = std::sync::atomic::AtomicUsize::new(if pipelines[first].is_ok() { first } else { 0 });
-            let bound = std::sync::Mutex::new((vec![first_heap], slots.min(GROW_SLOTS)));
+            // Committed whole: every slot is bound from the start.
+            let bound = std::sync::Mutex::new(match first_heap {
+                Some(heap) => (vec![heap], slots.min(GROW_SLOTS)),
+                None => (Vec::new(), slots),
+            });
             Ok(Pass { mirror: card.mirror.clone(), twin, tables, found, init, _first: (alloc, list), pipelines, variant, slots, cap_max, windows, bound })
         }
 

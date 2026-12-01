@@ -120,6 +120,9 @@ mod host {
                 }
             }
         });
+        // Asked or not, not again for 250 ms (a system that does not answer
+        // is not asked at every texture made).
+        AT_MS.store(now_ms(), Relaxed);
         let adapter = adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         // SAFETY: a plain query into our structure.
@@ -133,7 +136,6 @@ mod host {
         }
         let before = BUDGET.swap(own.Budget, Relaxed);
         USED.store(own.CurrentUsage, Relaxed);
-        AT_MS.store(now_ms(), Relaxed);
         budget::set(Counter::CardBudgetBytes, own.Budget);
         budget::set(Counter::CardUsedBytes, own.CurrentUsage);
         if before == 0 {
