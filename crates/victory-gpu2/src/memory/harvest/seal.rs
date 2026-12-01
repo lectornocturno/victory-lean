@@ -216,7 +216,11 @@ impl Spine {
         let mut p = self.physical_at(At::Seal);
         if let Some(page) = p.page_at(tile as usize) {
             match p.seal(page, tile as usize, os, |a| self.watched(a as u64)) {
-                Ok(n) => add(N::SealedAliased, u64::from(n > 1)),
+                Ok(n) => {
+                    // (Under the physical lock: P's step-4 check reads it.)
+                    self.seals_created.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    add(N::SealedAliased, u64::from(n > 1))
+                }
                 Err(super::super::physical::NoSeal::Alias) => {
                     add(N::SealAlias, 1);
                     return undo();
@@ -704,9 +708,23 @@ mod tests {
         assert_eq!(s.label(&[(T + 16, 3 * TILE - 32)], &mut os, &|_| false), vec![(T + TILE, TILE)]);
     }
 
+    /// At harvest threads {1, 2, 4}, P (2.8k, one physical take a harvest)
+    /// off and on.
     #[test]
     fn a_page_sealed_for_one_tile_and_bound_at_another_address_is_not_read_there() {
+        for threads in [1, 2, 4] {
+            for p in [false, true] {
+                a_page_sealed_for_one_tile_and_bound_at_another_address_is_not_read_there_in(threads, p);
+            }
+        }
+    }
+
+    fn a_page_sealed_for_one_tile_and_bound_at_another_address_is_not_read_there_in(threads: usize, p: bool) {
         let (s, mut os, ring, mut mem) = setup_mode(Mode { scatter: true, compare: false });
+        s.set_threads(threads);
+        if p {
+            s.set_card_lock(s.card_lock() | card_lock::SEALED_ONCE);
+        }
         s.dir.add(T, 2 * TILE, RegionKind::Pool).unwrap();
         s.dir.bind_mark(0, 1);
         // One physical page shown at T (a mirror tile) and at T + TILE (not bound yet).
@@ -725,8 +743,49 @@ mod tests {
         s.card_writes(T + TILE, TILE);
         assert_eq!(s.sealed_behind_forced(), vec![T]);
         // A harvest before that fetch puts the tile back (a read would panic).
-        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
-        assert!(nothing(&p) && s.is_forced(T + TILE));
+        let h = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        assert!(nothing(&h) && s.is_forced(T + TILE), "threads {threads}, P {p}");
+    }
+
+    /// P (2.8k): step 4's sealed check takes the physical lock once a tile
+    /// with the setting off (as before), once a harvest with it on, and not
+    /// at all when no address shows a page sealed elsewhere.
+    #[test]
+    fn step_4_takes_the_physical_lock_once_a_tile_or_once_a_harvest() {
+        use super::super::super::held::{At, trace_begin, trace_end};
+        let takes = |p: bool, alias: bool| -> usize {
+            let (s, mut os, ring, mut mem) = setup_mode(Mode { scatter: true, compare: false });
+            s.set_threads(1);
+            if p {
+                s.set_card_lock(s.card_lock() | card_lock::SEALED_ONCE);
+            }
+            s.dir.add(T, TILE, RegionKind::Pool).unwrap();
+            s.dir.bind_mark(0, 1);
+            // Plain tiles beside it, write-watched.
+            s.dir.add(T + TILE, 4 * TILE, RegionKind::Watched).unwrap();
+            s.physical().view(T as usize, TILE as usize, 1, 0);
+            if alias {
+                s.physical().view((T + 7 * TILE) as usize, TILE as usize, 1, 0);
+            }
+            s.card_writes(T, TILE);
+            s.harvest(1, &mut os, &ring, &mut mem, || false);
+            s.landed(1);
+            assert!(s.label(&[(T, TILE)], &mut os, &|_| false).is_empty(), "sealed");
+            s.dir.bind_mark(1, 4);
+            s.harvest(2, &mut os, &ring, &mut mem, || false);
+            for k in 1..5 {
+                os.write(T + k * TILE + 8, &[k as u8]);
+            }
+            trace_begin();
+            let h = s.harvest(3, &mut os, &ring, &mut mem, || false);
+            let t = trace_end();
+            assert!(h.tiles >= 4, "the bound tiles are visited");
+            t.iter().filter(|e| **e == (At::Physical, At::HarvestTile, true)).count()
+        };
+        assert!(takes(false, true) >= 4, "off: one take a tile");
+        assert!(takes(false, false) >= 4, "off: one take a tile");
+        assert_eq!(takes(true, true), 1, "P: one take a harvest");
+        assert_eq!(takes(true, false), 0, "P: no address shows a page sealed elsewhere");
     }
 
     #[test]

@@ -31,8 +31,14 @@
 //!   A thread that takes a second shard fails the run (the always-on check's
 //!   debug assert).
 //!
+//! - **P** (2.8k): two more card-only tiles are view pages (the physical
+//!   map), each also shown at an alias address beyond them that a title
+//!   thread binds (or forces) mid-run, so step 4 meets an address showing a
+//!   page sealed for another tile, with P's one-take snapshot off and on. A
+//!   read of the alias while sealed trips the no-access read assert.
+//!
 //! Not covered (the fallback the plan allows for, said here): view memory
-//! (guards, the physical lock's write faults, aliases), DMA writes that do
+//! beyond P's aliases (guards, the physical lock's write faults), DMA writes that do
 //! not fault, frees and remaps of live tiles, and the readback list recorded
 //! on a helper (the readbacks here run on the worker, as with one thread).
 
@@ -50,14 +56,23 @@ const BASE: u64 = 0x100_0000;
 const SHARED: u64 = 6;
 const CARD_ONLY: u64 = 14;
 const TILES: u64 = 18;
+/// P (2.8k): tiles TILES..ALIASES are card-only view pages; ALIASES..ALL
+/// show the same pages again (alias k shows view tile k - 2), unbound at
+/// first.
+const ALIASES: u64 = TILES + 2;
+const ALL: u64 = ALIASES + 2;
 
 fn tile_kind(k: u64) -> u8 {
     if k < SHARED {
         0
     } else if k < CARD_ONLY {
         1
-    } else {
+    } else if k < TILES {
         2
+    } else if k < ALIASES {
+        1
+    } else {
+        3
     }
 }
 
@@ -111,11 +126,14 @@ struct Title {
 
 impl Title {
     fn new() -> Title {
-        Title { tiles: (0..TILES).map(|_| Mutex::new(TileMem { bytes: vec![0; TILE as usize], ..Default::default() })).collect() }
+        Title { tiles: (0..ALIASES).map(|_| Mutex::new(TileMem { bytes: vec![0; TILE as usize], ..Default::default() })).collect() }
     }
 
+    /// (An alias address is its view tile's memory.)
     fn tile(&self, at: u64) -> std::sync::MutexGuard<'_, TileMem> {
-        self.tiles[((at - BASE) / TILE) as usize].lock().unwrap_or_else(|e| e.into_inner())
+        let k = (at - BASE) / TILE;
+        let k = if k >= ALIASES { k - 2 } else { k };
+        self.tiles[k as usize].lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// A store that does not fault (the spine's own stores: a landing, a
@@ -241,8 +259,13 @@ impl Card {
             return;
         }
         for _ in 0..rng.next(12) {
-            // (Most on the shared tiles: they land; card-only ones are often sealed.)
-            let k = if rng.next(4) != 0 { rng.next(SHARED) } else { rng.next(CARD_ONLY) };
+            // (Most on the shared tiles: they land; card-only ones are often
+            // sealed; now and then a view tile, P.)
+            let k = match rng.next(16) {
+                0 => TILES + rng.next(2),
+                1..=3 => rng.next(CARD_ONLY),
+                _ => rng.next(SHARED),
+            };
             let off = if tile_kind(k) == 0 { rng.next(PARTS) * PAGE + rng.next(16) * 4 } else { rng.next(TILE / 64) * 64 };
             let a = BASE + k * TILE + off;
             if self.handed.contains(&a) {
@@ -367,9 +390,9 @@ impl World<'_> {
 
 /// One stress run. Returns nothing; panics on any check.
 #[allow(clippy::too_many_arguments)]
-fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, shards: usize, epochs: u64, seen: &Seen) {
+fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, p_once: bool, shards: usize, epochs: u64, seen: &Seen) {
     let s = Spine::new(64 * TILE);
-    s.set_card_lock(if small { card_lock::SMALL } else { 0 });
+    s.set_card_lock(if small { card_lock::SMALL } else { 0 } | if p_once { card_lock::SEALED_ONCE } else { 0 });
     // (`104`: 4 shards of groups of 4 tiles; any other N > 1: a shard a tile.)
     let (shards, shift) = match shards {
         104 => (4, 2),
@@ -385,6 +408,15 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, shards
     s.dir.add(BASE, TILES * TILE, RegionKind::Watched).unwrap();
     s.dir.bind_mark(0, TILES);
     s.card_writes(BASE, CARD_ONLY * TILE);
+    // P: the view tiles (bound, card-only) and their aliases (not bound).
+    let vbase = BASE + TILES * TILE;
+    s.dir.add(vbase, (ALL - TILES) * TILE, RegionKind::Pool).unwrap();
+    s.dir.bind_mark(s.dir.mirror_of(vbase).unwrap() / TILE, ALIASES - TILES);
+    for v in 0..ALIASES - TILES {
+        s.physical().view((vbase + v * TILE) as usize, TILE as usize, 7, v * TILE);
+        s.physical().view((BASE + (ALIASES + v) * TILE) as usize, TILE as usize, 7, v * TILE);
+    }
+    s.card_writes(vbase, (ALIASES - TILES) * TILE);
     let title = Title::new();
     let card = Mutex::new(Card { fake: FakeCard::new(), latest: HashMap::new(), handed: HashSet::new(), sent_through: 0, writes: true });
     let (one, moved) = (Mutex::new(()), AtomicU64::new(0));
@@ -465,9 +497,24 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, shards
                             wr.title_write(at, &now);
                         }
                         70..=71 => {
-                            // A touch of a card-only tile (sealed: a fetch).
-                            let k = SHARED + rng.next(CARD_ONLY - SHARED);
+                            // A touch of a card-only tile (sealed: a fetch),
+                            // now and then of a view tile or its alias (P).
+                            let k = match rng.next(8) {
+                                0 => TILES + rng.next(ALL - TILES),
+                                _ => SHARED + rng.next(CARD_ONLY - SHARED),
+                            };
                             let _ = wr.title_read(BASE + k * TILE + rng.next(TILE - 4), 4);
+                        }
+                        77 if rng.next(8) == 0 => {
+                            // P: the title binds an alias of a view page (the
+                            // bind hook forces it), or only forces it.
+                            let a = BASE + (ALIASES + rng.next(2)) * TILE;
+                            if rng.next(2) == 0 {
+                                wr.s.dir.bind_mark(wr.s.dir.mirror_of(a).unwrap() / TILE, 1);
+                                wr.s.force(a, TILE, Src::BindNew);
+                            } else {
+                                wr.s.force(a, TILE, Src::Force);
+                            }
                         }
                         72 => {
                             // A store into a card-only tile this thread owns
@@ -557,11 +604,16 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, shards
             let mut os = Os(wr.title);
             super::super::held::worker_is_me();
             for e in 2..epochs {
-                let keep = if seal { wr.s.label(&[(BASE, TILES * TILE)], &mut os, &|_| false) } else { vec![(BASE, TILES * TILE)] };
+                let keep = if seal { wr.s.label(&[(BASE, ALIASES * TILE)], &mut os, &|_| false) } else { vec![(BASE, ALIASES * TILE)] };
                 let backs: Vec<Back> = {
                     let mut c = wr.card();
                     keep.iter().map(|&(a, n)| c.fake.read_back(wr.s, e, a, n)).collect()
                 };
+                // (As the memory worker: a tile forced where a page sealed
+                // for another tile shows is fetched first.)
+                for t in wr.s.sealed_behind_forced() {
+                    let _ = wr.fetch(t);
+                }
                 let p = wr.s.harvest(e, &mut os, &ring, &mut mem, || false);
                 {
                     let mut c = wr.card();
@@ -600,13 +652,13 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, shards
     // The drain: no more card writes; every sealed tile fetched; quiet
     // harvests whose readbacks land at once.
     w.card().writes = false;
-    for t in s.sealed_in(BASE, TILES * TILE) {
+    for t in s.sealed_in(BASE, ALIASES * TILE) {
         assert!(w.fetch(t), "the drain's fetch of {t:#x}");
     }
     for e in epochs..epochs + 4 {
         let backs: Vec<Back> = {
             let mut c = w.card();
-            vec![c.fake.read_back(&s, e, BASE, TILES * TILE)]
+            vec![c.fake.read_back(&s, e, BASE, ALIASES * TILE)]
         };
         let p = s.harvest(e, &mut Os(&title), &ring, &mut mem, || false);
         w.card().sync(&s, &mem, &p, e);
@@ -626,8 +678,10 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, shards
             want.insert(a, b);
         }
     }
-    let tag = format!("seed {seed}, small {small}, threads {threads}, compare {compare}, seal {seal}, shards {shards} of {} tiles", 1u64 << shift);
-    for k in 0..TILES {
+    let tag = format!("seed {seed}, small {small}, threads {threads}, compare {compare}, seal {seal}, P {p_once}, shards {shards} of {} tiles", 1u64 << shift);
+    // (Aliases: their title bytes are their view tile's; their mirror tile,
+    // once bound, is not checked: landings store at the view address.)
+    for k in 0..ALIASES {
         let t = BASE + k * TILE;
         let mine = title.snapshot(k);
         let m = s.dir.mirror_of(t).unwrap() as usize;
@@ -670,7 +724,7 @@ fn land(w: &World<'_>, backs: &[Back], after: u64) {
     }
 }
 
-/// Seeded runs over the settings (off and on), harvest threads 1, 2 and 4,
+/// Seeded runs over the settings (off and on), P (with the labels), harvest threads 1, 2 and 4,
 /// the compare and the labels on and off, card shards 1, 4 and 64 a tile
 /// each, and 4 of groups of 4 tiles (`104`) (2.8i).
 #[test]
@@ -689,10 +743,10 @@ fn the_harvest_the_landing_and_the_title_at_once_end_exact() {
             for small in [false, true] {
                 for threads in [1, 2, 4] {
                     for compare in [false, true] {
-                        for seal in [false, true] {
+                        for (seal, p_once) in [(false, false), (true, false), (true, true)] {
                             n += 1;
                             let seed = 0x0123_4567_89AB_CDEF ^ (n * 0x9E37_79B9) ^ (round << 40);
-                            run(seed, small, threads, compare, seal, shards, 40, &seen);
+                            run(seed, small, threads, compare, seal, p_once, shards, 40, &seen);
                         }
                     }
                 }

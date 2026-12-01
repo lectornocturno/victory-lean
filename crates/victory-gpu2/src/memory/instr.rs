@@ -794,6 +794,9 @@ pub(crate) fn run_class(len: u64) -> usize {
 /// native tests read it; [`plan`] adds it to the line's counters).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PlanCounts {
+    /// Of `ring_full`: tiles put back because they show a page sealed for
+    /// another tile (2.8k: not ring room; the harvest is still whole).
+    pub sealed_put_back: u64,
     /// Card tiles diffed and the copies of their diffs: forced, view guard,
     /// write watch.
     pub diffed: [u64; 3],

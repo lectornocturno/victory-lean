@@ -503,6 +503,12 @@ pub(crate) struct Spine {
     /// The card lock's settings ([`card_lock`]; 2.8h), bits of
     /// [`card_lock::SMALL`] and its kin. 0: today's take points.
     card_lock: std::sync::atomic::AtomicU8,
+    /// `Physical::sealed_elsewhere`'s count (P, 2.8k), read without the
+    /// physical lock: 0, step 4 takes no physical lock at all.
+    aliased_n: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// View pages sealed so far (only rises; `SEALED` is a net count): P's
+    /// check that no seal is created during step 4.
+    pub(crate) seals_created: std::sync::atomic::AtomicU64,
 }
 
 /// The card lock's settings (2.8h). The small fixes are on by default (the
@@ -556,9 +562,13 @@ struct Early {
 
 impl Spine {
     pub fn new(capacity: u64) -> Spine {
+        let physical = Physical::default();
+        let aliased_n = physical.aliased_handle();
         Spine {
             dir: Directory::new(capacity),
-            physical: Watched::new(At::Physical, Physical::default()),
+            physical: Watched::new(At::Physical, physical),
+            aliased_n,
+            seals_created: std::sync::atomic::AtomicU64::new(0),
             forced: Mutex::new(BTreeMap::new()),
             card: Cards::new(cards::from_env()),
             tracked: Mutex::new(HashMap::new()),
@@ -1944,6 +1954,23 @@ impl Spine {
                 card_set.extend(tiles.keys().copied().filter(|&t| self.card.of(t) == i && card.contains_key(&t)));
             }
         }
+        // P (2.8k, `VICTORY_SEALED_ONCE=1`): the addresses showing a page
+        // sealed for another tile, as one snapshot under one physical take,
+        // after the scan let go of every shard and before any tile visit or
+        // lane. No seal is created during step 4 (only the labels seal,
+        // before step 1), and every later change of the physical map only
+        // removes seals, so the snapshot is a superset of what any tile
+        // visit would find (checked below by the seals-created count).
+        // None: the per-tile take, as before.
+        let seals_at_snapshot = self.seals_created.load(std::sync::atomic::Ordering::Acquire);
+        let aliased: Option<std::collections::HashSet<usize>> = (self.card_lock() & card_lock::SEALED_ONCE != 0).then(|| {
+            if SEALED.load(std::sync::atomic::Ordering::Relaxed) != 0 && self.aliased_n.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                self.physical_at(At::HarvestTile).sealed_elsewhere()
+            } else {
+                std::collections::HashSet::new()
+            }
+        });
+        let aliased = aliased.as_ref();
         let (order, plain): (Vec<(u64, u16)>, Vec<(u64, u16)>) =
             if lanes != 0 { tiles.iter().map(|(&t, &m)| (t, m)).partition(|(t, _)| card_set.contains(t)) } else { (tiles.iter().map(|(&t, &m)| (t, m)).collect(), Vec::new()) };
         // Reads and ring writes: through the shared handles once there are
@@ -1964,6 +1991,9 @@ impl Spine {
         };
         let mut scratch = vec![0u8; TILE as usize];
         let mut put_back: Vec<(u64, u16)> = Vec::new();
+        // (Of `put_back`: tiles showing a page sealed for another tile, not
+        // for want of ring room; 2.8k: such a harvest is still whole.)
+        let mut sealed_puts = 0u64;
         let scatter_on = self.scatter.load(std::sync::atomic::Ordering::Acquire);
         let compare_on = self.compares();
         let mut bufs = self.scatter_bufs.lock().unwrap_or_else(|e| e.into_inner());
@@ -2016,7 +2046,7 @@ impl Spine {
                     break;
                 }
                 for &(tile, mask) in &plain[i..(i + LANE_CHUNK).min(plain.len())] {
-                    self.plain_tile(tile, mask, checked.contains(&tile), reader, &mem, ring, &room_shared, &mut out);
+                    self.plain_tile(tile, mask, checked.contains(&tile), aliased, reader, &mem, ring, &room_shared, &mut out);
                 }
             }
             out.ns = started.elapsed().as_nanos() as u64;
@@ -2059,6 +2089,7 @@ impl Spine {
                     plan.tiles += o.tiles;
                     plan.touched.extend(o.touched);
                     put_back.extend(o.put_back);
+                    sealed_puts += o.sealed;
                     queue.extend(o.late);
                     plain_ns += o.ns;
                 }
@@ -2080,11 +2111,10 @@ impl Spine {
             // too or not): its bytes are not in title memory. Put back: the
             // next harvest's worker fetches that tile first
             // (`sealed_behind_forced`; counted `sealed_put_back`).
-            if SEALED.load(std::sync::atomic::Ordering::Relaxed) != 0
-                && self.physical_at(At::HarvestTile).sealed_tile_at(tile as usize).is_some_and(|a| a as u64 != tile)
-            {
+            if self.sealed_elsewhere(tile, aliased) {
                 instr::add(instr::N::SealedPutBack, 1);
                 put_back.push((tile, mask));
+                sealed_puts += 1;
                 continue;
             }
             let mut card = self.card.lock(tile, At::HarvestTile);
@@ -2358,12 +2388,19 @@ impl Spine {
         crate::budget::add(crate::budget::Counter::HarvestCardNs, card_ns);
         crate::budget::add(crate::budget::Counter::HarvestPlainNs, plain_ns);
         crate::budget::add(crate::budget::Counter::HarvestJoinNs, join_ns);
+        // P's check (always on): no view page was sealed while step 4 ran
+        // (the snapshot would miss its aliases).
+        if aliased.is_some() && self.seals_created.load(std::sync::atomic::Ordering::Acquire) != seals_at_snapshot {
+            tracing::error!("harvest: a page was sealed during step 4 (P's snapshot is not exact)");
+            debug_assert!(false, "a page was sealed during step 4");
+        }
         if !put_back.is_empty() {
             let mut f = self.forced.lock().unwrap_or_else(|e| e.into_inner());
             for &(t, _) in &put_back {
                 *f.entry(t).or_insert(0) |= Src::RingFull.bit();
             }
             plan.counts.ring_full = put_back.len() as u64;
+            plan.counts.sealed_put_back = sealed_puts;
             instr::by(By::Asked, Src::RingFull, put_back.len() as u64);
         }
         ring.lock().unwrap_or_else(|e| e.into_inner()).close(epoch);
@@ -2386,6 +2423,19 @@ impl Spine {
         plan
     }
 
+    /// Step 4's sealed check: whether `tile` shows a page sealed for another
+    /// tile. With P's snapshot (`aliased`), a lookup; without, one physical
+    /// take for this tile, as before.
+    fn sealed_elsewhere(&self, tile: u64, aliased: Option<&std::collections::HashSet<usize>>) -> bool {
+        match aliased {
+            Some(set) => set.contains(&(tile as usize)),
+            None => {
+                SEALED.load(std::sync::atomic::Ordering::Relaxed) != 0
+                    && self.physical_at(At::HarvestTile).sealed_tile_at(tile as usize).is_some_and(|a| a as u64 != tile)
+            }
+        }
+    }
+
     /// Step 4 for one plain tile on a lane (2.8g): as the worker's visit of
     /// a tile that is not a card tile (one ring piece for its dirty parts,
     /// whole or not at all). A tile that is a card tile now is handed back
@@ -2396,6 +2446,7 @@ impl Spine {
         tile: u64,
         mask: u16,
         checked: bool,
+        aliased: Option<&std::collections::HashSet<usize>>,
         reader: &dyn SharedRead,
         mem: &SharedRing,
         ring: &Mutex<Ring>,
@@ -2403,12 +2454,11 @@ impl Spine {
         out: &mut LaneOut,
     ) {
         let Some(mirror) = self.bound_mirror(tile) else { return };
-        if SEALED.load(std::sync::atomic::Ordering::Relaxed) != 0
-            && self.physical_at(At::HarvestTile).sealed_tile_at(tile as usize).is_some_and(|a| a as u64 != tile)
-        {
+        if self.sealed_elsewhere(tile, aliased) {
             out.tiles += 1;
             instr::add(instr::N::SealedPutBack, 1);
             out.put_back.push((tile, mask));
+            out.sealed += 1;
             return;
         }
         if self.card.lock(tile, At::HarvestTile).contains_key(&tile) {
@@ -2483,6 +2533,8 @@ struct LaneOut {
     tiles: u64,
     touched: Vec<u64>,
     put_back: Vec<(u64, u16)>,
+    /// Of `put_back`: sealed for another tile (not ring room).
+    sealed: u64,
     /// Tiles found to be card tiles: the worker's.
     late: Vec<(u64, u16)>,
     ns: u64,

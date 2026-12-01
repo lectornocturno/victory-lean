@@ -75,6 +75,14 @@ pub(crate) struct Physical {
     pub many: u64,
     /// Dirty marks on sealed pages dropped by the harvest.
     pub sealed_skipped: u64,
+    /// 2.8k P: every address that shows a page sealed for **another**
+    /// address (`sealed_tile_at(a) = Some(t)`, `t != a`), kept as `sealed`
+    /// and `shown` change, so step 4 takes one snapshot a harvest instead of
+    /// asking the per-tile test under one take a tile.
+    sealed_elsewhere: HashSet<usize>,
+    /// `sealed_elsewhere.len()`, written under the physical lock and read
+    /// without it (the step-4 gate: 0, no take at all).
+    aliased_n: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Physical {
@@ -89,6 +97,61 @@ impl Physical {
         self.shown.get(&page).map_or(&[], |v| v)
     }
 
+    /// Drops `page`'s addresses from `sealed_elsewhere` (before `sealed` or
+    /// `shown` change for it).
+    fn unmark(&mut self, page: Page) {
+        if self.sealed.contains_key(&page)
+            && let Some(v) = self.shown.get(&page)
+        {
+            for a in v {
+                self.sealed_elsewhere.remove(a);
+            }
+        }
+    }
+
+    /// Adds `page`'s addresses but its card tile to `sealed_elsewhere`, if
+    /// it is sealed (after `sealed` or `shown` changed for it).
+    fn mark(&mut self, page: Page) {
+        if let Some(&t) = self.sealed.get(&page)
+            && let Some(v) = self.shown.get(&page)
+        {
+            self.sealed_elsewhere.extend(v.iter().copied().filter(|&a| a != t));
+        }
+    }
+
+    /// Publishes the count and, in debug builds, checks the set against the
+    /// per-address test.
+    fn aliased_changed(&self) {
+        self.aliased_n.store(self.sealed_elsewhere.len(), std::sync::atomic::Ordering::Release);
+        #[cfg(debug_assertions)]
+        if self.sealed.len() <= 4096 {
+            let mut want = HashSet::new();
+            for (page, &t) in &self.sealed {
+                for &a in self.aliases(*page) {
+                    debug_assert_eq!(self.page_at(a), Some(*page), "shown and views agree at {a:#x}");
+                    if a != t {
+                        want.insert(a);
+                    }
+                }
+            }
+            debug_assert_eq!(want, self.sealed_elsewhere, "the aliased set equals the per-address test");
+            for &a in &self.sealed_elsewhere {
+                debug_assert!(self.sealed_tile_at(a).is_some_and(|t| t != a));
+            }
+        }
+    }
+
+    /// The addresses that show a page sealed for another address (P; a
+    /// clone: the caller lets the lock go at once).
+    pub fn sealed_elsewhere(&self) -> HashSet<usize> {
+        self.sealed_elsewhere.clone()
+    }
+
+    /// The count of [`Self::sealed_elsewhere`], readable without the lock.
+    pub fn aliased_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        self.aliased_n.clone()
+    }
+
     /// The runtime mapped `len` bytes of `section` from `offset` at `at`.
     /// The new addresses show the page with what it holds now: their tiles
     /// take it whole at the next harvest, and a guarded page is no longer
@@ -101,6 +164,7 @@ impl Physical {
         self.views.insert(at, (len, section, offset));
         for k in (0..len).step_by(TILE as usize) {
             let page = (section, offset + k as u64);
+            self.unmark(page);
             if self.sealed.remove(&page).is_some() {
                 // (`title_memory_view` fetches a sealed page before it is shown again.)
                 self.sealed_lost += 1;
@@ -111,6 +175,7 @@ impl Physical {
             self.guarded.remove(&page);
             self.dirty.insert(page);
         }
+        self.aliased_changed();
     }
 
     /// The runtime unmaps `[at, at + len)`: those addresses show nothing now
@@ -150,6 +215,7 @@ impl Physical {
                     continue;
                 }
                 let page = (section, offset + k as u64);
+                self.unmark(page);
                 if self.sealed.get(&page) == Some(&addr) {
                     // Its card tile's address goes (the unmapping hook
                     // fetched it first, unless that failed): the addresses
@@ -166,6 +232,7 @@ impl Physical {
                         self.dirty.remove(&page);
                     }
                 }
+                self.mark(page);
             }
             if base < at {
                 self.views.insert(base, (at - base, section, offset));
@@ -176,6 +243,7 @@ impl Physical {
         }
         let lost: Vec<usize> = lost_pages.iter().flat_map(|p| self.aliases(*p).to_vec()).collect();
         self.reopen.extend(lost);
+        self.aliased_changed();
     }
 
     /// A section is gone: nothing of it is shown any more.
@@ -346,6 +414,8 @@ impl Physical {
         }
         self.guarded.remove(&page);
         self.sealed.insert(page, tile);
+        self.mark(page);
+        self.aliased_changed();
         Ok(addrs.len())
     }
 
@@ -380,9 +450,11 @@ impl Physical {
     /// so the next harvest guards it again and sends whatever a title store
     /// made while it was open changed (the fetch's own bytes are "last sent").
     pub fn fetched(&mut self, page: Page) {
+        self.unmark(page);
         if self.sealed.remove(&page).is_some() {
             self.dirty.insert(page);
         }
+        self.aliased_changed();
     }
 
     /// The address of sealed page `(section, offset)`, if it is one.
@@ -572,6 +644,63 @@ mod tests {
         p.unmapping(0x100_0000, T);
         assert!(!p.open_lost(&mut os), "no other address to open");
         assert_eq!((p.sealed_lost, p.sealed_count()), (1, 0));
+    }
+
+    /// P (2.8k): the aliased set follows seals, views, unmappings and
+    /// fetches (each change also checks it against the per-address test in
+    /// debug builds).
+    #[test]
+    fn the_aliased_set_holds_the_addresses_of_pages_sealed_elsewhere() {
+        let (mut p, mut os) = (Physical::default(), Fake::default());
+        let n = p.aliased_handle();
+        let set = |p: &Physical| {
+            let mut v: Vec<usize> = p.sealed_elsewhere().into_iter().collect();
+            v.sort();
+            v
+        };
+        p.view(0x100_0000, T, 1, 0);
+        p.view(0x200_0000, T, 1, 0);
+        p.view(0x300_0000, 2 * T, 1, 0); // page (1, 0) and (1, T)
+        p.take_dirty(&mut os, |_| true);
+        assert!(set(&p).is_empty());
+        assert_eq!(p.seal((1, 0), 0x100_0000, &mut os, |a| a == 0x100_0000), Ok(3));
+        assert_eq!(set(&p), vec![0x200_0000, 0x300_0000]);
+        assert_eq!(n.load(std::sync::atomic::Ordering::Relaxed), 2);
+        // Another view over one alias: that address shows another page now.
+        p.view(0x200_0000, T, 5, 0);
+        assert_eq!(set(&p), vec![0x300_0000]);
+        // A new alias of a sealed page: the view drops the seal (counted lost).
+        p.view(0x400_0000, T, 1, 0);
+        assert!(set(&p).is_empty() && !p.is_sealed((1, 0)));
+        p.take_dirty(&mut os, |_| true);
+        assert_eq!(p.seal((1, 0), 0x100_0000, &mut os, |a| a == 0x100_0000), Ok(3));
+        assert_eq!(set(&p), vec![0x300_0000, 0x400_0000]);
+        // Unmapping an alias drops it alone.
+        p.unmapping(0x400_0000, T);
+        assert_eq!(set(&p), vec![0x300_0000]);
+        // Unmapping part of a view keeps the rest's addresses.
+        p.unmapping(0x300_0000 + T, T);
+        assert_eq!(set(&p), vec![0x300_0000]);
+        // The fetch unseals: nothing left.
+        assert_eq!(p.unseal_open((1, 0), &mut os), Some(0x100_0000));
+        assert_eq!(set(&p), vec![0x300_0000], "open but sealed until the fetch's end");
+        p.fetched((1, 0));
+        assert!(set(&p).is_empty());
+        assert_eq!(n.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // The card tile's address goes without a fetch: the seal and its aliases go.
+        p.take_dirty(&mut os, |_| true);
+        assert_eq!(p.seal((1, 0), 0x100_0000, &mut os, |a| a == 0x100_0000), Ok(2));
+        assert_eq!(set(&p), vec![0x300_0000]);
+        p.unmapping(0x100_0000, T);
+        assert!(set(&p).is_empty());
+        // A section gone.
+        p.view(0x500_0000, T, 9, 0);
+        p.view(0x600_0000, T, 9, 0);
+        p.take_dirty(&mut os, |_| true);
+        assert_eq!(p.seal((9, 0), 0x500_0000, &mut os, |a| a == 0x500_0000), Ok(2));
+        assert_eq!(set(&p), vec![0x600_0000]);
+        p.section_gone(9);
+        assert!(set(&p).is_empty());
     }
 
     #[test]

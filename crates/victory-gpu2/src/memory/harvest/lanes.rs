@@ -157,12 +157,12 @@ fn a_lane_hands_back_a_tile_that_became_a_card_tile() {
     let shared = SharedRing { ptr: mem.as_mut_ptr() as usize, len: mem.len() as u64 };
     let room = Mutex::new(|| false);
     let mut out = LaneOut::default();
-    s.plain_tile(BASE + TILE, 1, false, &os, &shared, &ring, &room, &mut out);
+    s.plain_tile(BASE + TILE, 1, false, None, &os, &shared, &ring, &room, &mut out);
     assert_eq!(out.late, vec![(BASE + TILE, 1)]);
     assert!(out.copies.is_empty() && out.bytes == 0 && out.tiles == 0 && out.touched.is_empty());
     assert_eq!(ring.lock().unwrap().used(), 0);
     // A plain tile: one piece for its dirty part.
-    s.plain_tile(BASE, 1, false, &os, &shared, &ring, &room, &mut out);
+    s.plain_tile(BASE, 1, false, None, &os, &shared, &ring, &room, &mut out);
     assert_eq!((out.copies.len(), out.bytes, out.tiles), (1, PAGE, 1));
 }
 
