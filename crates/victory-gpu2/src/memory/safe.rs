@@ -6,11 +6,17 @@
 //! the spine's handler (`win::install`) sends to the failing exit, after
 //! giving a guarded page its write access if that is what faulted.
 
+use super::harvest::Run;
+
 std::arch::global_asm!(
     ".globl victory_gpu2_safe_copy",
     ".globl victory_gpu2_safe_copy_at",
     ".globl victory_gpu2_safe_copy_after",
     ".globl victory_gpu2_safe_copy_failed",
+    ".globl victory_gpu2_safe_runs",
+    ".globl victory_gpu2_safe_runs_at",
+    ".globl victory_gpu2_safe_runs_after",
+    ".globl victory_gpu2_safe_runs_failed",
     // rcx destination, rdx source, r8 bytes; eax: whether all were copied.
     // A leaf that leaves the stack alone (the two registers it must give
     // back are kept in volatile ones), so a stack walk through it works.
@@ -32,13 +38,86 @@ std::arch::global_asm!(
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
+    // 2.8l: the runs of one block in one call. rcx destination base, rdx source base,
+    // r8 runs (8 bytes each: offset u32, length u32 >= 1, ascending), r9 how many. Run
+    // after run, `length` bytes from source base + offset to destination base + offset:
+    // by moves of the run's own size up to 16 bytes (the two ends of a run of 2 to 16
+    // bytes overlap: the same source bytes land twice), `rep movsb` above. Returns in rax
+    // the first run not done (the end when all were): a fault leaves it pointing at the
+    // run that met it, whose first bytes may have been stored; the runs before it are done.
+    // (rsi, rdi and rbx are given back; the stack is as it was at every exit.)
+    "victory_gpu2_safe_runs:",
+    "mov r10, rsi",
+    "mov r11, rdi",
+    "push rbx",
+    "mov rax, rcx",
+    "sub rdx, rax",
+    "lea r9, [r8 + r9*8]",
+    "victory_gpu2_safe_runs_at:",
+    "2:",
+    "cmp r8, r9",
+    "jae 9f",
+    "mov edi, dword ptr [r8]",
+    "mov ecx, dword ptr [r8 + 4]",
+    "add r8, 8",
+    "add rdi, rax",
+    "lea rsi, [rdi + rdx]",
+    "cmp ecx, 16",
+    "ja 8f",
+    "cmp ecx, 8",
+    "jae 7f",
+    "cmp ecx, 4",
+    "jae 6f",
+    "cmp ecx, 2",
+    "jae 5f",
+    "movzx ebx, byte ptr [rsi]",
+    "mov byte ptr [rdi], bl",
+    "jmp 2b",
+    "5:",
+    "movzx ebx, word ptr [rsi]",
+    "mov word ptr [rdi], bx",
+    "movzx ebx, word ptr [rsi + rcx - 2]",
+    "mov word ptr [rdi + rcx - 2], bx",
+    "jmp 2b",
+    "6:",
+    "mov ebx, dword ptr [rsi]",
+    "mov dword ptr [rdi], ebx",
+    "mov ebx, dword ptr [rsi + rcx - 4]",
+    "mov dword ptr [rdi + rcx - 4], ebx",
+    "jmp 2b",
+    "7:",
+    "mov rbx, qword ptr [rsi]",
+    "mov qword ptr [rdi], rbx",
+    "mov rbx, qword ptr [rsi + rcx - 8]",
+    "mov qword ptr [rdi + rcx - 8], rbx",
+    "jmp 2b",
+    "8:",
+    "rep movsb",
+    "jmp 2b",
+    "victory_gpu2_safe_runs_after:",
+    "9:",
+    "mov rax, r8",
+    "pop rbx",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    "victory_gpu2_safe_runs_failed:",
+    "lea rax, [r8 - 8]",
+    "pop rbx",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
 );
 
-unsafe extern "C" {
+unsafe extern "win64" {
     fn victory_gpu2_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn victory_gpu2_safe_copy_at();
     fn victory_gpu2_safe_copy_after();
     fn victory_gpu2_safe_copy_failed();
+    fn victory_gpu2_safe_runs(dst: usize, src: *const u8, runs: *const Run, n: usize) -> *const Run;
+    fn victory_gpu2_safe_runs_at();
+    fn victory_gpu2_safe_runs_after();
+    fn victory_gpu2_safe_runs_failed();
 }
 
 /// Copies `len` bytes; false if a page of either side was not there (then
@@ -59,7 +138,12 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
 /// [`copy`]'s.
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_gpu2_safe_copy_at as *const () as usize, victory_gpu2_safe_copy_after as *const () as usize);
-    (from..to).contains(&at).then_some(victory_gpu2_safe_copy_failed as *const () as usize)
+    if (from..to).contains(&at) {
+        return Some(victory_gpu2_safe_copy_failed as *const () as usize);
+    }
+    // (2.8l: the runs' routine has an exit of its own.)
+    let (from, to) = (victory_gpu2_safe_runs_at as *const () as usize, victory_gpu2_safe_runs_after as *const () as usize);
+    (from..to).contains(&at).then_some(victory_gpu2_safe_runs_failed as *const () as usize)
 }
 
 /// Reads title memory `[at, at + dst.len())`; 4 KiB pages that are not there
@@ -98,4 +182,164 @@ pub(crate) fn store(at: usize, bytes: &[u8]) -> bool {
         p = to;
     }
     all
+}
+
+/// 2.8l: stores the runs of `src` (ascending, lengths at least 1, inside `src`) at title
+/// address `dst + offset`, in one guarded call (a call a run today). Only the bytes of the runs are written
+/// (never the bytes between). A run that meets memory not there is stored page by page as [`store`] does
+/// (its first bytes may have been stored by the routine, with the same values), and the runs after it go on.
+/// Whether all were stored.
+pub(crate) fn store_runs(dst: usize, src: &[u8], runs: &[Run]) -> bool {
+    debug_assert!(runs.iter().all(|r| r.len >= 1 && r.off as usize + r.len as usize <= src.len()));
+    let mut all = true;
+    let mut i = 0;
+    while i < runs.len() {
+        // SAFETY: our bytes; the title side may fail, which leaves through the routine's failing exit.
+        let at = unsafe { victory_gpu2_safe_runs(dst, src.as_ptr(), runs[i..].as_ptr(), runs.len() - i) } as usize;
+        let done = (at - runs[i..].as_ptr() as usize) / size_of::<Run>();
+        if i + done >= runs.len() {
+            break;
+        }
+        let (o, l) = (runs[i + done].off as usize, runs[i + done].len as usize);
+        all &= store(dst + o, &src[o..o + l]);
+        i += done + 1;
+    }
+    all
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn n(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// Random ascending runs inside `size` bytes (lengths of every class: 1, 2-3, 4-7, 8-16, long; gaps of 0 now and then).
+    fn runs_in(r: &mut Rng, size: usize) -> Vec<Run> {
+        let mut out = Vec::new();
+        let mut at = r.n(40) as usize;
+        for _ in 0..r.n(60) {
+            let len = match r.n(6) {
+                0 => 1,
+                1 => 2 + r.n(2) as usize,
+                2 => 4 + r.n(4) as usize,
+                3 => 8 + r.n(9) as usize,
+                4 => 17 + r.n(60) as usize,
+                _ => 1 + r.n(700) as usize,
+            };
+            if at + len > size {
+                break;
+            }
+            out.push(Run { off: at as u32, len: len as u32 });
+            at += len + if r.n(5) == 0 { 0 } else { r.n(30) as usize };
+        }
+        out
+    }
+
+    #[test]
+    fn the_runs_routine_stores_exactly_the_runs() {
+        let mut r = Rng(11);
+        for case in 0..20_000 {
+            let size = 1 + r.n(5000) as usize;
+            let src: Vec<u8> = (0..size).map(|_| r.n(256) as u8).collect();
+            let mut dst: Vec<u8> = (0..size + 64).map(|_| r.n(256) as u8).collect();
+            let at = r.n(64) as usize; // dst + at: any alignment
+            let runs = runs_in(&mut r, size);
+            let mut want = dst.clone();
+            for run in &runs {
+                let (o, l) = (run.off as usize, run.len as usize);
+                want[at + o..at + o + l].copy_from_slice(&src[o..o + l]);
+            }
+            let ok = store_runs(dst[at..].as_mut_ptr() as usize, &src, &runs);
+            assert!(ok, "case {case}");
+            assert_eq!(dst, want, "case {case}: {runs:?}");
+        }
+    }
+
+    extern "C" fn on_segv(_sig: i32, _info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+        // SAFETY: the context the kernel passes to a SA_SIGINFO handler.
+        unsafe {
+            let uc = ctx as *mut libc::ucontext_t;
+            let rip = (*uc).uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
+            match failing_exit(rip) {
+                Some(exit) => (*uc).uc_mcontext.gregs[libc::REG_RIP as usize] = exit as i64,
+                None => libc::_exit(77),
+            }
+        }
+    }
+
+    /// Runs that meet an unmapped page: the runs before are stored, the faulting run is stored as far as
+    /// its page goes (as `store` does), the runs after go on, and the call says it failed.
+    #[test]
+    fn a_run_into_an_unmapped_page_fails_as_the_plain_store_does() {
+        const PAGE: usize = 4096;
+        // SAFETY: the handler only moves the instruction pointer when the fault is inside the routine.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_segv as usize;
+            sa.sa_flags = libc::SA_SIGINFO;
+            libc::sigemptyset(&mut sa.sa_mask);
+            assert_eq!(libc::sigaction(libc::SIGSEGV, &sa, std::ptr::null_mut()), 0);
+        }
+        let mut r = Rng(5);
+        for case in 0..400 {
+            // SAFETY: a private anonymous mapping of three pages, the middle one no-access.
+            let base = unsafe { libc::mmap(std::ptr::null_mut(), 3 * PAGE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) } as *mut u8;
+            assert!(base as isize != -1);
+            // SAFETY: inside the mapping.
+            unsafe { assert_eq!(libc::mprotect(base.add(PAGE).cast(), PAGE, libc::PROT_NONE), 0) };
+            let src: Vec<u8> = (0..3 * PAGE).map(|_| r.n(256) as u8).collect();
+            // Runs: some in page 0 (the last of them crossing into page 1 or ending at its end), some in page 1
+            // (all lost), some in page 2.
+            let mut runs: Vec<Run> = Vec::new();
+            let (mut at, tail) = (r.n(50) as usize, [1usize, 2, 3, 5, 9, 16, 17, 100, 300][r.n(9) as usize]);
+            while at + 40 < PAGE - 16 {
+                let len = 1 + r.n(30) as u32;
+                runs.push(Run { off: at as u32, len });
+                at += len as usize + r.n(40) as usize;
+            }
+            let cross = PAGE - r.n(tail as u64) as usize - 1; // the run starts before the page's end, `tail` bytes
+            runs.push(Run { off: cross as u32, len: (tail + 1).max(PAGE - cross + 1) as u32 });
+            let mut p1 = PAGE + r.n(100) as usize;
+            for _ in 0..r.n(3) {
+                runs.push(Run { off: p1 as u32, len: 1 + r.n(20) as u32 });
+                p1 += 40;
+            }
+            let mut p2 = 2 * PAGE + r.n(100) as usize;
+            for _ in 0..1 + r.n(4) {
+                let len = 1 + r.n(40) as u32;
+                runs.push(Run { off: p2 as u32, len });
+                p2 += len as usize + 3;
+            }
+            // The model: each run, page by page; what is in page 1 is not stored.
+            let mut want = vec![0u8; 3 * PAGE];
+            for run in &runs {
+                let (o, l) = (run.off as usize, run.len as usize);
+                for k in o..o + l {
+                    if k / PAGE != 1 {
+                        want[k] = src[k];
+                    }
+                }
+            }
+            let ok = store_runs(base as usize, &src, &runs);
+            // SAFETY: the pages 0 and 2 are readable.
+            let got: Vec<u8> = unsafe { [std::slice::from_raw_parts(base, PAGE), std::slice::from_raw_parts(base.add(2 * PAGE), PAGE)].concat() };
+            let want2: Vec<u8> = [&want[..PAGE], &want[2 * PAGE..]].concat();
+            assert!(!ok, "case {case}: the stores into the page that is not there fail");
+            assert_eq!(got, want2, "case {case}: {runs:?}");
+            // SAFETY: the mapping made above.
+            unsafe { libc::munmap(base.cast(), 3 * PAGE) };
+        }
+    }
 }

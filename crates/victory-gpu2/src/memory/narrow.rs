@@ -262,6 +262,11 @@ pub(crate) trait Stage {
 /// tiles sent whole from title memory at the next harvest; counted
 /// `compare_lost`), as for any range whose readback is lost.
 pub(crate) fn land_set(s: &Spine, set: &compare::Set, out: &[u8], after: u64, store: impl FnMut(u64, &[u8], bool)) -> SetLanded {
+    land_set_with(s, set, out, after, store)
+}
+
+/// [`land_set`] into any [`super::harvest::Store`].
+pub(crate) fn land_set_with(s: &Spine, set: &compare::Set, out: &[u8], after: u64, store: impl super::harvest::Store) -> SetLanded {
     let lost = |why: &str| {
         for &(a, len) in &set.ranges {
             // resend: the reference took these blocks' card results and the
@@ -271,7 +276,7 @@ pub(crate) fn land_set(s: &Spine, set: &compare::Set, out: &[u8], after: u64, st
         }
         tracing::error!(why, ranges = set.ranges.len(), bytes = set.ranges.iter().map(|r| r.1).sum::<u64>(), "readback: a compare's out buffer cannot be trusted; the card results it took are lost and its ranges go up whole from title memory");
     };
-    match s.land_compared(set, out, after, store) {
+    match s.land_compared_with(set, out, after, store) {
         Ok(c) if c.decoded.bad != 0 => {
             // (What it did name soundly has landed; the rest is not known.)
             lost("it names blocks outside its set");

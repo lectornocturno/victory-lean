@@ -76,7 +76,8 @@ mod physical;
 pub mod readback;
 pub mod scatter;
 pub mod trace;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, all(test, target_os = "linux", target_arch = "x86_64")))]
 mod safe;
 mod upload;
 #[cfg(windows)]
@@ -2574,6 +2575,15 @@ fn write_title(at: u64, bytes: &[u8]) {
     let _ = spine();
     if !safe::store(at as usize, bytes) {
         tracing::debug!(len = bytes.len(), "readback: title memory not there (or not writable), store dropped");
+    }
+}
+
+/// [`write_title`] for the runs `(offset, length)` of the block `bytes` at `at` (2.8l: one guarded call).
+#[cfg(windows)]
+fn write_title_runs(at: u64, bytes: &[u8], runs: &[harvest::Run]) {
+    let _ = spine();
+    if !safe::store_runs(at as usize, bytes, runs) {
+        tracing::debug!(runs = runs.len(), "readback: title memory not there (or not writable), a store dropped");
     }
 }
 

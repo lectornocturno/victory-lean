@@ -8,8 +8,7 @@
 //! updates; `land_fault_ms` already times the faults inside the stores).
 //! They land on the budget line as `land_prep_ms`, `land_diff_ms`,
 //! `land_store_ms`, with `land_span_bytes` (the lo..hi span bytes copied a
-//! frame) and `land_undo_runs` (undo runs replayed a frame), `land_store_runs` (calls of the
-//! title-memory store a frame) and `land_decode_ms` (a compare set's decode, sort
+//! frame) and `land_undo_runs` (undo runs replayed a frame), and `land_decode_ms` (a compare set's decode, sort
 //! and tile spans: the part of `land_compared` before its first take; the three
 //! parts above are strictly inside each take).
 //!
@@ -57,13 +56,12 @@ pub(crate) struct Clock {
     ns: [u64; 3],
     pub span: u64,
     pub runs: u64,
-    pub stores: u64,
 }
 
 impl Clock {
     #[inline]
     pub(crate) fn new() -> Clock {
-        Clock { at: on().then(Instant::now), ns: [0; 3], span: 0, runs: 0, stores: 0 }
+        Clock { at: on().then(Instant::now), ns: [0; 3], span: 0, runs: 0 }
     }
 
     #[inline]
@@ -89,7 +87,6 @@ impl Clock {
             budget::add(Counter::LandStoreNs, self.ns[STORE]);
             budget::add(Counter::LandSpanBytes, self.span);
             budget::add(Counter::LandUndoRuns, self.runs);
-            budget::add(Counter::LandStoreRuns, self.stores);
         }
     }
 }

@@ -62,6 +62,8 @@ use super::physical::{Physical, Protect};
 use super::{PAGE, PageRun, TILE, TileParts};
 
 mod seal;
+mod slim;
+pub(crate) use slim::{Run, Store};
 mod cards;
 pub(crate) mod landsplit;
 use cards::{CardMap, Cards};
@@ -847,7 +849,12 @@ impl Spine {
     /// took the whole block into `R`, so the whole block is offered here
     /// (`compare`'s first departure). The cap rule is told what was found.
     /// `Err`: the buffer cannot be read (nothing landed).
-    pub fn land_compared(&self, set: &compare::Set, out: &[u8], after: u64, mut store: impl FnMut(u64, &[u8], bool)) -> Result<Compared, String> {
+    pub fn land_compared(&self, set: &compare::Set, out: &[u8], after: u64, store: impl FnMut(u64, &[u8], bool)) -> Result<Compared, String> {
+        self.land_compared_with(set, out, after, store)
+    }
+
+    /// [`land_compared`](Self::land_compared) into any [`Store`] (the readback's batches the runs of a block).
+    pub fn land_compared_with(&self, set: &compare::Set, out: &[u8], after: u64, mut store: impl Store) -> Result<Compared, String> {
         let mut landing = Landing::default();
         // (One clock pair per set, not per block: 2.8h.)
         let held = std::time::Instant::now();
@@ -1249,7 +1256,7 @@ impl Spine {
     /// through the shards in lockstep. Exact: a landing is per tile (its
     /// "last sent", its undo log, its stores), and the tiles of one range do
     /// not overlap.
-    fn land_untimed(&self, kind: Landed, at: u64, bytes: &[u8], after: u64, store: &mut impl FnMut(u64, &[u8], bool)) -> Landing {
+    fn land_untimed(&self, kind: Landed, at: u64, bytes: &[u8], after: u64, store: &mut impl Store) -> Landing {
         self.landed_after.fetch_max(after, std::sync::atomic::Ordering::AcqRel);
         if self.card.n() == 1 {
             let mut c = self.card.shard(0, At::Land);
@@ -1291,7 +1298,20 @@ impl Spine {
     /// block by block, in decode order, as before. Two mirror tiles showing
     /// one view page land in the card's thread order today, so any order of
     /// tiles is valid.
-    fn land_blocks(&self, found: &mut [(u64, &[u8])], after: u64, store: &mut impl FnMut(u64, &[u8], bool)) -> Landing {
+    fn land_blocks(&self, found: &mut [(u64, &[u8])], after: u64, store: &mut impl Store) -> Landing {
+        // 2.8l o (`VICTORY_LAND_OPEN=1`): what a write fault would do for the tile, before the take.
+        #[cfg(windows)]
+        let mut opener = |tile: u64| self.open_tile(tile, &mut super::protect());
+        #[cfg(windows)]
+        let open: Option<&mut dyn FnMut(u64) -> bool> = if slim::open_on() { Some(&mut opener) } else { None };
+        #[cfg(not(windows))]
+        let open: Option<&mut dyn FnMut(u64) -> bool> = None;
+        self.land_blocks_with(found, after, store, open)
+    }
+
+    /// [`land_blocks`](Self::land_blocks), with the pre-open `open` (called for a tile with no shard held;
+    /// whether it opened anything).
+    fn land_blocks_with(&self, found: &mut [(u64, &[u8])], after: u64, store: &mut impl Store, mut open: Option<&mut dyn FnMut(u64) -> bool>) -> Landing {
         let mut out = Landing::default();
         self.landed_after.fetch_max(after, std::sync::atomic::Ordering::AcqRel);
         let sorting = landsplit::on().then(std::time::Instant::now);
@@ -1321,6 +1341,13 @@ impl Spine {
             let tile = found[i].0 / TILE * TILE;
             let blocks = &found[i..j];
             let twice = blocks.windows(2).any(|w| w[0].0 + w[0].1.len() as u64 > w[1].0);
+            let opened = match open.as_mut() {
+                Some(f) if self.dir.mirror_of(tile).is_some() => f(tile),
+                _ => false,
+            };
+            if opened {
+                crate::budget::add(crate::budget::Counter::LandOpen, 1);
+            }
             let mut c = self.card.lock(tile, At::Land);
             crate::budget::add(crate::budget::Counter::LandTakes, 1);
             let l = if twice {
@@ -1336,11 +1363,27 @@ impl Spine {
                 self.land_tile(&mut c, tile, blocks, after, store, &mut scratch)
             };
             drop(c);
+            if opened && l.stored == 0 {
+                crate::budget::add(crate::budget::Counter::LandOpenUnused, 1);
+            }
             out.stored += l.stored;
             out.no_sent += l.no_sent;
             out.whole_undo += l.whole_undo;
         }
         out
+    }
+
+    /// 2.8l o: what a write fault in the tile's page does ([`Physical::write_fault`]: every address that shows
+    /// it opened, the page dirty), done by [`Physical::written`] before the landing's store, with the physical
+    /// lock alone (no shard held: the order shard, physical is not touched). A sealed page is left alone (a
+    /// landing stores nothing there). Whether it was asked.
+    pub(crate) fn open_tile(&self, tile: u64, os: &mut impl Protect) -> bool {
+        let mut p = self.physical_at(At::Land);
+        if p.sealed_tile_at(tile as usize).is_some() {
+            return false;
+        }
+        p.written(tile as usize, TILE as usize, os);
+        true
     }
 
     /// The written blocks `blocks` of card tile `tile` (addresses rising,
@@ -1353,8 +1396,23 @@ impl Spine {
         tile: u64,
         blocks: &[(u64, &[u8])],
         after: u64,
-        store: &mut impl FnMut(u64, &[u8], bool),
+        store: &mut impl Store,
         scratch: &mut LandScratch,
+    ) -> Landing {
+        self.land_tile_mode(c, tile, blocks, after, store, scratch, slim::slim())
+    }
+
+    /// [`land_tile`](Self::land_tile), the slim path (2.8l, [`slim`]) or today's.
+    #[allow(clippy::too_many_arguments)]
+    fn land_tile_mode(
+        &self,
+        c: &mut HashMap<u64, CardTile>,
+        tile: u64,
+        blocks: &[(u64, &[u8])],
+        after: u64,
+        store: &mut impl Store,
+        scratch: &mut LandScratch,
+        slim: bool,
     ) -> Landing {
         let mut out = Landing::default();
         let total: u64 = blocks.iter().map(|b| b.1.len() as u64).sum();
@@ -1382,6 +1440,16 @@ impl Spine {
             out.whole_undo += total;
             return out;
         }
+        if slim {
+            let (runs, calls) = slim::land(tile, sent, 0, undo, blocks, store, &mut scratch.slim, &mut out);
+            clk.span = (blocks[blocks.len() - 1].0 - blocks[0].0) as u64 + blocks[blocks.len() - 1].1.len() as u64;
+            clk.lap(landsplit::STORE); // the slim take as a whole (retain, replay, diff, stores)
+            clk.finish();
+            crate::budget::add(crate::budget::Counter::LandStoreRuns, runs);
+            crate::budget::add(crate::budget::Counter::LandStoreCalls, calls);
+            return out;
+        }
+        let mut runs = 0u64;
         let lo = (blocks[0].0 - tile) as usize;
         let hi = (blocks[blocks.len() - 1].0 - tile) as usize + blocks[blocks.len() - 1].1.len();
         // "Last sent" over the span when the batch ran, and which bytes later harvests sent.
@@ -1419,24 +1487,24 @@ impl Spine {
                         continue;
                     }
                     let j = (i..y).find(|&k| later[k]).unwrap_or(y);
-                    store(a + i as u64, &now[i..j], false);
-                    if clk.on() {
-                        clk.stores += 1;
-                    }
+                    store.run(a + i as u64, &now[i..j], false);
                     sent[off + i..off + j].copy_from_slice(&now[i..j]);
                     out.stored += (j - i) as u64;
+                    runs += 1;
                     i = j;
                 }
             }
             clk.lap(landsplit::STORE);
         }
         clk.finish();
+        crate::budget::add(crate::budget::Counter::LandStoreRuns, runs);
+        crate::budget::add(crate::budget::Counter::LandStoreCalls, runs);
         out
     }
 
     /// The body of a landing over `[at, at + bytes.len())`, card lock held
     /// (`c`): tile by tile, as [`land_as`](Self::land_as) says.
-    fn land_held(&self, c: &mut CardMap, kind: Landed, at: u64, bytes: &[u8], after: u64, store: &mut impl FnMut(u64, &[u8], bool)) -> Landing {
+    fn land_held(&self, c: &mut CardMap, kind: Landed, at: u64, bytes: &[u8], after: u64, store: &mut impl Store) -> Landing {
         let mut out = Landing::default();
         let end = at + bytes.len() as u64;
         let mut a = at;
@@ -1453,7 +1521,13 @@ impl Spine {
     /// One tile's piece of a landing, `now` at `a` (within one tile), its
     /// shard held (`c`): what [`land_as`](Self::land_as) says of a tile.
     #[allow(clippy::too_many_arguments)]
-    fn land_piece(&self, c: &mut CardMap, kind: Landed, a: u64, now: &[u8], after: u64, store: &mut impl FnMut(u64, &[u8], bool), out: &mut Landing) {
+    fn land_piece(&self, c: &mut CardMap, kind: Landed, a: u64, now: &[u8], after: u64, store: &mut impl Store, out: &mut Landing) {
+        self.land_piece_mode(c, kind, a, now, after, store, out, slim::slim())
+    }
+
+    /// [`land_piece`](Self::land_piece), the slim path (2.8l, [`slim`]) or today's.
+    #[allow(clippy::too_many_arguments)]
+    fn land_piece_mode(&self, c: &mut CardMap, kind: Landed, a: u64, now: &[u8], after: u64, store: &mut impl Store, out: &mut Landing, slim: bool) {
         let tile = a / TILE * TILE;
         let (off, len) = ((a - tile) as usize, now.len());
         // (Under the lock, as before 2.8g: a free's `forget_sent` holds it
@@ -1483,12 +1557,27 @@ impl Spine {
                     match kind {
                         Landed::Written => out.whole_undo += len as u64,
                         Landed::CopyDest => {
-                            store(a, now, true);
+                            store.run(a, now, true);
+                crate::budget::add(crate::budget::Counter::LandStoreRuns, 1);
+                crate::budget::add(crate::budget::Counter::LandStoreCalls, 1);
                             out.stored += len as u64;
                         }
                     }
                     return;
                 }
+                if slim {
+                    thread_local! {
+                        static PIECE: std::cell::RefCell<LandScratch> = std::cell::RefCell::new(LandScratch::default());
+                    }
+                    let (runs, calls) = PIECE.with(|s| slim::land(tile, sent, off, undo, &[(a, now)], store, &mut s.borrow_mut().slim, out));
+                    clk.span = len as u64;
+                    clk.lap(landsplit::STORE); // the slim take as a whole
+                    clk.finish();
+                    crate::budget::add(crate::budget::Counter::LandStoreRuns, runs);
+                    crate::budget::add(crate::budget::Counter::LandStoreCalls, calls);
+                    return;
+                }
+                let mut runs = 0u64;
                 // "Last sent" when the batch ran, and which bytes later harvests sent.
                 let mut then = sent.to_vec();
                 let mut later = vec![false; len];
@@ -1518,22 +1607,24 @@ impl Spine {
                             continue;
                         }
                         let j = (i..y).find(|&k| later[k]).unwrap_or(y);
-                        store(a + i as u64, &now[i..j], false);
-                        if clk.on() {
-                            clk.stores += 1;
-                        }
+                        store.run(a + i as u64, &now[i..j], false);
                         sent[i..j].copy_from_slice(&now[i..j]);
                         out.stored += (j - i) as u64;
+                        runs += 1;
                         i = j;
                     }
                 }
                 clk.lap(landsplit::STORE);
                 clk.finish();
+                crate::budget::add(crate::budget::Counter::LandStoreRuns, runs);
+                crate::budget::add(crate::budget::Counter::LandStoreCalls, runs);
             }
             _ => match kind {
                 Landed::Written => out.no_sent += len as u64,
                 Landed::CopyDest => {
-                    store(a, now, true);
+                    store.run(a, now, true);
+                crate::budget::add(crate::budget::Counter::LandStoreRuns, 1);
+                crate::budget::add(crate::budget::Counter::LandStoreCalls, 1);
                     out.stored += len as u64;
                 }
             },
@@ -2798,6 +2889,8 @@ fn forget_tile(dir: &Directory, s: &mut CardTile, gone: bool) -> bool {
 struct LandScratch {
     then: Vec<u8>,
     later: Vec<bool>,
+    /// The slim path's (2.8l).
+    slim: slim::Packed,
 }
 
 /// A card-written tile: "last sent", and what harvests changed in it since

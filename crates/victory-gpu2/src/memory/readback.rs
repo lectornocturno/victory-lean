@@ -262,6 +262,28 @@ pub(crate) fn entry(index: ReadbackIndex) -> Option<Readback> {
 /// list in flight at once share it; the host queue runs them in order, but
 /// the first one's landing may read after the second one's copy (ledger:
 /// rule 4b, counted `shared-staging`).
+/// The compare landing's stores into title memory (`trace` notes them).
+struct TitleStore {
+    through: u64,
+}
+
+impl super::harvest::Store for TitleStore {
+    fn run(&mut self, at: u64, bytes: &[u8], whole: bool) {
+        // (Diagnostics: the last stores of landings, `trace`.)
+        super::trace::note(at, bytes.len() as u64, super::trace::Kind::Written, whole, self.through);
+        super::write_title(at, bytes);
+    }
+
+    fn runs(&mut self, base: u64, block: &[u8], runs: &[super::harvest::Run]) {
+        // One note for the runs' span (a fault's diagnosis looks for an address in a note's range).
+        if let (Some(first), Some(last)) = (runs.first(), runs.last()) {
+            let (a, b) = (u64::from(first.off), u64::from(last.off + last.len));
+            super::trace::note(base + a, b - a, super::trace::Kind::Written, false, self.through);
+        }
+        super::write_title_runs(base, block, runs);
+    }
+}
+
 pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
     let e = {
         let t = table();
@@ -279,10 +301,7 @@ pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
     if let Some(set) = e.set.clone() {
         // A harvest's compare: the blocks the card found, landed whole.
         let (Some(From::Staging(at)), Some(c)) = (e.from, super::card::card()) else { return };
-        let l = super::narrow::land_set(super::spine(), &set, c.staging(at, len), after.0, |a, b, whole| {
-            super::trace::note(a, b.len() as u64, super::trace::Kind::Written, whole, after.0);
-            super::write_title(a, b);
-        });
+        let l = super::narrow::land_set_with(super::spine(), &set, c.staging(at, len), after.0, TitleStore { through: after.0 });
         if l.no_sent + l.whole_undo != 0 {
             use super::instr::{N, add};
             add(N::RbWholeSkippedBytes, l.no_sent + l.whole_undo);

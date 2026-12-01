@@ -22,6 +22,9 @@ blake3.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [features]
 # Debugging switches (the bench surface reaches the player only in these builds).
 diagnostics = []
