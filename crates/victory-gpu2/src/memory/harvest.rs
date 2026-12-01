@@ -4327,6 +4327,11 @@ pub(crate) mod tests {
         let after = parts.map(total);
         landsplit::set(None);
         for (i, c) in parts.iter().enumerate() {
+            // (With `VICTORY_LAND_SLIM=1` the slim take is timed as a whole into the store part: prep, diff and
+            // the undo runs stay 0 there.)
+            if slim::slim() && matches!(c, C::LandPrepNs | C::LandDiffNs | C::LandUndoRuns) {
+                continue;
+            }
             assert!(after[i] > before[i], "on: {c:?} moved");
         }
     }

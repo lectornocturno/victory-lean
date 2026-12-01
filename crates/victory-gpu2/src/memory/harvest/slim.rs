@@ -34,7 +34,7 @@ pub(crate) trait Store {
     /// The runs of `block`, whose first byte is at title address `base` (ascending, not overlapping, never
     /// touching an equal byte: only these bytes may be written).
     fn runs(&mut self, base: u64, block: &[u8], runs: &[Run]) {
-        for r in runs {
+        for r in runs.iter().filter(|r| r.len > 0) {
             self.run(base + u64::from(r.off), &block[r.off as usize..(r.off + r.len) as usize], false);
         }
     }

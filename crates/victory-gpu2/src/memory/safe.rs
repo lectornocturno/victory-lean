@@ -39,17 +39,17 @@ std::arch::global_asm!(
     "mov rdi, r11",
     "ret",
     // 2.8l: the runs of one block in one call. rcx destination base, rdx source base,
-    // r8 runs (8 bytes each: offset u32, length u32 >= 1, ascending), r9 how many. Run
-    // after run, `length` bytes from source base + offset to destination base + offset:
-    // by moves of the run's own size up to 16 bytes (the two ends of a run of 2 to 16
+    // r8 runs (8 bytes each: offset u32, length u32, ascending; a run of length 0 is skipped),
+    // r9 how many. Run after run, `length` bytes from source base + offset to destination base +
+    // offset: by moves of the run's own size up to 16 bytes (the two ends of a run of 2 to 16
     // bytes overlap: the same source bytes land twice), `rep movsb` above. Returns in rax
     // the first run not done (the end when all were): a fault leaves it pointing at the
     // run that met it, whose first bytes may have been stored; the runs before it are done.
-    // (rsi, rdi and rbx are given back; the stack is as it was at every exit.)
+    // (rsi and rdi are given back, in r10 and r11; rsi is the small moves' temporary; no
+    // other register is kept and the stack is untouched: a leaf a stack walk goes through.)
     "victory_gpu2_safe_runs:",
     "mov r10, rsi",
     "mov r11, rdi",
-    "push rbx",
     "mov rax, rcx",
     "sub rdx, rax",
     "lea r9, [r8 + r9*8]",
@@ -61,7 +61,8 @@ std::arch::global_asm!(
     "mov ecx, dword ptr [r8 + 4]",
     "add r8, 8",
     "add rdi, rax",
-    "lea rsi, [rdi + rdx]",
+    "test ecx, ecx",
+    "jz 2b",
     "cmp ecx, 16",
     "ja 8f",
     "cmp ecx, 8",
@@ -70,40 +71,45 @@ std::arch::global_asm!(
     "jae 6f",
     "cmp ecx, 2",
     "jae 5f",
-    "movzx ebx, byte ptr [rsi]",
-    "mov byte ptr [rdi], bl",
+    "movzx esi, byte ptr [rdi + rdx]",
+    "mov byte ptr [rdi], sil",
     "jmp 2b",
     "5:",
-    "movzx ebx, word ptr [rsi]",
-    "mov word ptr [rdi], bx",
-    "movzx ebx, word ptr [rsi + rcx - 2]",
-    "mov word ptr [rdi + rcx - 2], bx",
+    "add rdi, rcx",
+    "movzx esi, word ptr [rdi + rdx - 2]",
+    "mov word ptr [rdi - 2], si",
+    "sub rdi, rcx",
+    "movzx esi, word ptr [rdi + rdx]",
+    "mov word ptr [rdi], si",
     "jmp 2b",
     "6:",
-    "mov ebx, dword ptr [rsi]",
-    "mov dword ptr [rdi], ebx",
-    "mov ebx, dword ptr [rsi + rcx - 4]",
-    "mov dword ptr [rdi + rcx - 4], ebx",
+    "add rdi, rcx",
+    "mov esi, dword ptr [rdi + rdx - 4]",
+    "mov dword ptr [rdi - 4], esi",
+    "sub rdi, rcx",
+    "mov esi, dword ptr [rdi + rdx]",
+    "mov dword ptr [rdi], esi",
     "jmp 2b",
     "7:",
-    "mov rbx, qword ptr [rsi]",
-    "mov qword ptr [rdi], rbx",
-    "mov rbx, qword ptr [rsi + rcx - 8]",
-    "mov qword ptr [rdi + rcx - 8], rbx",
+    "add rdi, rcx",
+    "mov rsi, qword ptr [rdi + rdx - 8]",
+    "mov qword ptr [rdi - 8], rsi",
+    "sub rdi, rcx",
+    "mov rsi, qword ptr [rdi + rdx]",
+    "mov qword ptr [rdi], rsi",
     "jmp 2b",
     "8:",
+    "lea rsi, [rdi + rdx]",
     "rep movsb",
     "jmp 2b",
     "victory_gpu2_safe_runs_after:",
     "9:",
     "mov rax, r8",
-    "pop rbx",
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
     "victory_gpu2_safe_runs_failed:",
     "lea rax, [r8 - 8]",
-    "pop rbx",
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
@@ -184,13 +190,13 @@ pub(crate) fn store(at: usize, bytes: &[u8]) -> bool {
     all
 }
 
-/// 2.8l: stores the runs of `src` (ascending, lengths at least 1, inside `src`) at title
+/// 2.8l: stores the runs of `src` (ascending, inside `src`; a run of length 0 stores nothing) at title
 /// address `dst + offset`, in one guarded call (a call a run today). Only the bytes of the runs are written
 /// (never the bytes between). A run that meets memory not there is stored page by page as [`store`] does
 /// (its first bytes may have been stored by the routine, with the same values), and the runs after it go on.
 /// Whether all were stored.
 pub(crate) fn store_runs(dst: usize, src: &[u8], runs: &[Run]) -> bool {
-    debug_assert!(runs.iter().all(|r| r.len >= 1 && r.off as usize + r.len as usize <= src.len()));
+    debug_assert!(runs.iter().all(|r| r.off as usize + r.len as usize <= src.len()));
     let mut all = true;
     let mut i = 0;
     while i < runs.len() {
@@ -201,7 +207,7 @@ pub(crate) fn store_runs(dst: usize, src: &[u8], runs: &[Run]) -> bool {
             break;
         }
         let (o, l) = (runs[i + done].off as usize, runs[i + done].len as usize);
-        all &= store(dst + o, &src[o..o + l]);
+        all &= l == 0 || store(dst + o, &src[o..o + l]);
         i += done + 1;
     }
     all
@@ -230,7 +236,8 @@ mod tests {
         let mut out = Vec::new();
         let mut at = r.n(40) as usize;
         for _ in 0..r.n(60) {
-            let len = match r.n(6) {
+            let len = match r.n(7) {
+                6 => 0, // a run of length 0 stores nothing
                 0 => 1,
                 1 => 2 + r.n(2) as usize,
                 2 => 4 + r.n(4) as usize,
@@ -238,7 +245,7 @@ mod tests {
                 4 => 17 + r.n(60) as usize,
                 _ => 1 + r.n(700) as usize,
             };
-            if at + len > size {
+            if at + len > size || (len == 0 && at >= size) {
                 break;
             }
             out.push(Run { off: at as u32, len: len as u32 });
