@@ -333,7 +333,7 @@ pub fn charge(costs: &[u32], before: u32) -> (Vec<bool>, u32, u32) {
 pub const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=1, b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1)"
 // Bit 0: the list's first pass, which zeroes the budget's words first.
-cbuffer Pass : register(b0) { uint flags; };
+cbuffer Constants : register(b0) { uint flags; };
 ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);
 ByteAddressBuffer src2 : register(t2);
@@ -1092,6 +1092,8 @@ mod tests {
         assert_eq!(model(DRAW, [3, 2, 7, 9, 0], w), ([3, 2, 7, 9, 0], 6, 0));
         assert_eq!(model(INDEXED, [u32::MAX, 5, 1, 2, 3], w).0, [0, 0, 1, 2, 3], "a slot of all ones runs empty");
         assert_eq!(model(DRAW, [1 << 22, 1000, 0, 0, 0], w).0[1], 16, "instances cut to 2^26 vertex instances");
+        assert_eq!(model(DRAW, [1 << 23, 1, 0, 0, 0], w).0[..2], [0, 0], "2^23 vertices an instance: no draw of the title's");
+        assert_eq!(model(DRAW, [(1 << 23) - 1, 1, 0, 0, 0], w).0[..2], [(1 << 23) - 1, 1], "one under it runs");
         assert_eq!(model(DISPATCH, [70_000, 1, 1, 0, 0], w).0[..3], [65_535, 1, 1]);
         assert_eq!(model(DISPATCH, [70_000, 1, 1, 0, 0], widest(true)).0[..3], [70_000, 1, 1]);
         assert_eq!(model(DISPATCH, [4096, 512, 1, 0, 0], w).0[..3], [0, 0, 0], "past 2^20 groups: empty");
