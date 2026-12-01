@@ -106,11 +106,12 @@ impl Spine {
     pub(crate) fn label(&self, ranges: &[(u64, u64)], os: &mut impl Os, listed: &dyn Fn(u64) -> bool) -> Vec<(u64, u64)> {
         let seq = self.seq.load(std::sync::atomic::Ordering::Relaxed) as u32;
         let mut keep = Vec::with_capacity(ranges.len());
-        // The card lock a tile at a time by default, as before 2.8g (2.8h:
-        // the 64-tile hold came with the paired presents). With the small
-        // fixes (`VICTORY_CARD_LOCK=1`) over up to 64 tiles, let go after
-        // any seal attempt: landings and faults wait for one seal at most,
-        // and the walk takes the lock some 64 times fewer.
+        // With the small fixes (`VICTORY_CARD_LOCK`, on by default) the
+        // card lock over up to 64 tiles, let go after any seal attempt:
+        // landings and faults wait for one seal at most, and the walk takes
+        // the lock some 64 times fewer. Without them a tile at a time, as
+        // before 2.8g. (2.8h: the paired presents came with 2.8g's timed lock
+        // path, not with this hold; run R2 holds over 64 with no pairing.)
         let hold: u32 = if self.small_fixes() { 64 } else { 1 };
         let mut held: Option<(super::super::held::Held<'_, std::collections::HashMap<u64, CardTile>>, u32)> = None;
         for &(a, len) in ranges {

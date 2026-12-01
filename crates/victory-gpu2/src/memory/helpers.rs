@@ -4,7 +4,7 @@
 //! marked done, so every helper's work is complete (and its stores seen,
 //! through the slot's lock) before `done`.
 //!
-//! **How many** (`VICTORY_HARVEST_THREADS`, default 1; `Spine::threads`):
+//! **How many** (`VICTORY_HARVEST_THREADS`, default 2 since 2.8h, 1 before; `Spine::threads`):
 //! - 1: no helper. The harvest runs on the worker alone, exactly as before.
 //! - 2: slot 0 runs the subscribers (texture uploads, then the descriptor
 //!   sync) beside step 4 and the sync list's recording.
@@ -291,9 +291,11 @@ fn helper(slot: &'static Slot) {
 }
 
 /// `VICTORY_HARVEST_THREADS`: threads that work a harvest, the worker
-/// included (1..=SLOTS; default 1, the harvest on the worker alone).
+/// included (1..=SLOTS). Default 2 (the PM, 2.8h, after run R2: the
+/// subscribers and the readback list beside the worker); 1: the harvest on
+/// the worker alone, as before 2.8g.
 pub(crate) fn threads_from_env() -> usize {
-    std::env::var("VICTORY_HARVEST_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, SLOTS)
+    std::env::var("VICTORY_HARVEST_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, SLOTS)
 }
 
 #[cfg(test)]

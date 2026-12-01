@@ -501,10 +501,11 @@ pub(crate) struct Spine {
     card_lock: std::sync::atomic::AtomicU8,
 }
 
-/// The card lock's settings (2.8h), all off by default: with none set the
-/// spine takes and lets go of its locks where it did before 2.8h.
+/// The card lock's settings (2.8h). The small fixes are on by default (the
+/// PM, after run R2); with none set (`VICTORY_CARD_LOCK=0`) the spine takes
+/// and lets go of its locks where it did before 2.8h.
 pub(crate) mod card_lock {
-    /// `VICTORY_CARD_LOCK=1`: the small fixes at one lock (title faults
+    /// `VICTORY_CARD_LOCK` (default on; `0`: off): the small fixes at one lock (title faults
     /// look at a lock-free sealed bit first; the landing takes the card
     /// lock once a tile instead of once a compare block; the labels hold
     /// it over up to 64 tiles).
@@ -518,7 +519,7 @@ pub(crate) mod card_lock {
     pub(crate) fn from_env() -> u8 {
         let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
         let mut bits = 0;
-        if on("VICTORY_CARD_LOCK") {
+        if !std::env::var("VICTORY_CARD_LOCK").is_ok_and(|v| v == "0") {
             bits |= SMALL;
         }
         if on("VICTORY_SEALED_ONCE") {
@@ -595,7 +596,7 @@ impl Spine {
         super::held::time_waits(bits != 0);
     }
 
-    /// Whether the small fixes are on (`VICTORY_CARD_LOCK=1`).
+    /// Whether the small fixes are on (`VICTORY_CARD_LOCK`, on by default).
     pub(crate) fn small_fixes(&self) -> bool {
         self.card_lock() & card_lock::SMALL != 0
     }

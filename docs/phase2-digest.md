@@ -1697,7 +1697,11 @@ aliases), DMA writes, frees and remaps of live tiles. It found the known window 
 title store made after the tile opened (ledger: labels), on the default path too; the test waits it out. Harness proofs
 spine / textures pass off and on; house fails only its card-time case, off and on alike (as on main).
 
-**Next (for the PM).** By the plan, card waits >= 3 ms means S: the card lock in shards (one shard a thread at most,
+**The PM's decision (2026-11-30).** Merged to main with the small fixes and 2 harvest threads as the default (R2's
+configuration, one run): `VICTORY_CARD_LOCK` is on unless `0`, `VICTORY_HARVEST_THREADS` is 2 unless set (1: the harvest on
+the worker alone). S follows in a new session on `parallel-harvest`.
+
+**Next.** By the plan, card waits >= 3 ms means S: the card lock in shards (one shard a thread at most,
 landings walking tiles descending, a take/release trace test at N = 1, stress cases at N in {1, 4, 64}). The worker's
 own work beside the waits is ~32 ms (watch 7.4, views 5.1, step 4 without waits ~5, labels 3.6, the rest), so S would
 put the frame near ~35-40 ms with the worker close to pacing again; below that needs fewer harvests a frame (26, ~0.55

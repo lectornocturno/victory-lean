@@ -81,7 +81,7 @@ pub(crate) struct Directory {
     /// `harvest::seal`). Advisory: set before the tile is made no-access,
     /// cleared once it is not sealed any more; a set bit is confirmed under
     /// the card lock. A title fault looks at it first and takes the card
-    /// lock only when it is set (`VICTORY_CARD_LOCK=1`).
+    /// lock only when it is set (`VICTORY_CARD_LOCK`, on by default).
     sealed: Box<[AtomicU64]>,
     /// The mirror's size in bytes.
     capacity: u64,
