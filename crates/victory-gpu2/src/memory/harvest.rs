@@ -1077,13 +1077,14 @@ impl Spine {
             let to = (tile + TILE).min(end);
             let now = &bytes[(a - at) as usize..(to - at) as usize];
             let (off, len) = ((a - tile) as usize, now.len());
-            if self.dir.mirror_of(tile).is_none() {
-                a = to;
-                continue;
-            }
             let mut c = self.card.lock(At::Land);
             let held = std::time::Instant::now();
             'tile: {
+            // (Under the lock, as before 2.8g: a free's `forget_sent` holds it
+            // while it takes the tile's "last sent", before the address can go.)
+            if self.dir.mirror_of(tile).is_none() {
+                break 'tile;
+            }
             match c.get(&tile) {
                 Some(ct) if ct.label == Label::Sealed => {
                     // The mirror holds it; the title has not touched it.
