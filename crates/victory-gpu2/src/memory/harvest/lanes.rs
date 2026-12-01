@@ -165,3 +165,19 @@ fn a_lane_hands_back_a_tile_that_became_a_card_tile() {
     s.plain_tile(BASE, 1, false, &os, &shared, &ring, &room, &mut out);
     assert_eq!((out.copies.len(), out.bytes, out.tiles), (1, PAGE, 1));
 }
+
+/// What `before_forced` forces (the readback list's resends, joined there
+/// with helpers) is taken by the same harvest's step 3: the tile goes up
+/// whole in this harvest, not the next.
+#[test]
+fn a_force_made_before_step_3_is_this_harvests() {
+    let (s, mut os, _, _) = setup_mode(Mode { scatter: false, compare: false });
+    s.dir.add(BASE, 2 * TILE, RegionKind::Watched).unwrap();
+    s.dir.bind_mark(0, 2);
+    os.write(BASE + TILE, &[3; TILE as usize]);
+    let ring = Mutex::new(Ring::new(8 * TILE));
+    let mut mem = vec![0u8; 8 * TILE as usize];
+    let p = s.harvest_beside(1, &mut os, &ring, &mut mem, || false, || s.force(BASE, TILE, super::super::instr::Src::NotOk), |_| {});
+    assert_eq!(p.whole_forced, 1, "the force before step 3 is taken now");
+    assert_eq!(p.bytes, 2 * TILE, "the forced tile whole and the written one");
+}

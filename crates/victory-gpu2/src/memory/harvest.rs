@@ -539,7 +539,7 @@ impl Spine {
 
     /// Sets the threads of the harvests to come (tests, the harness).
     pub fn set_threads(&self, n: usize) {
-        self.threads.store(n.clamp(1, super::helpers::SLOTS + 1), std::sync::atomic::Ordering::Relaxed);
+        self.threads.store(n.clamp(1, super::helpers::SLOTS), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Turns the scatter pass's records on or off for the harvests to come
@@ -1382,10 +1382,14 @@ impl Spine {
     /// full: it waits for landings and says whether to try again (false: the
     /// rest of the harvest is put back for the next one).
     pub fn harvest(&self, epoch: u64, os: &mut impl Os, ring: &Mutex<Ring>, memory: &mut impl RingMemory, room: impl FnMut() -> bool + Send) -> Plan {
-        self.harvest_beside(epoch, os, ring, memory, room, |_| {})
+        self.harvest_beside(epoch, os, ring, memory, room, || {}, |_| {})
     }
 
-    /// [`harvest`](Self::harvest), handing `beside` the harvest's dirty runs
+    /// [`harvest`](Self::harvest), calling `before_forced` after steps 1-2
+    /// (write watching, view guards) and before step 3 takes the forced
+    /// tiles: the caller joins work it ran beside steps 1-2 there (2.8g: the
+    /// readback list, whose resends this harvest's step 3 must see); and
+    /// handing `beside` the harvest's dirty runs
     /// and parts as soon as they are final (after step 3b, before step 4)
     /// when the harvest has helpers ([`threads`](Self::threads) 2 or more):
     /// the caller starts the subscribers there, beside step 4 (2.8g). They
@@ -1406,6 +1410,7 @@ impl Spine {
     /// - one ring: pieces under its lock, `room` behind one lock and sticky
     ///   (once it says full, full for this harvest), the scatter windows'
     ///   pieces placed and `close` called once, after every lane joined.
+    #[allow(clippy::too_many_arguments)]
     pub fn harvest_beside(
         &self,
         epoch: u64,
@@ -1413,6 +1418,7 @@ impl Spine {
         ring: &Mutex<Ring>,
         memory: &mut impl RingMemory,
         mut room: impl FnMut() -> bool + Send,
+        before_forced: impl FnOnce(),
         beside: impl FnOnce(Beside),
     ) -> Plan {
         let _reads = {
@@ -1521,6 +1527,7 @@ impl Spine {
                 from_views.insert(a as u64);
             }
         }
+        before_forced();
         // 3. Forced (read with a look at what is there: a forced tile may
         // hold pages never committed).
         let mut checked: BTreeSet<u64> = BTreeSet::new();

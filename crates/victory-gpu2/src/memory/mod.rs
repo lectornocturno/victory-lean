@@ -1514,7 +1514,13 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             // sent since the last harvest (see `narrow`).
             stage(4);
             let readback_started = std::time::Instant::now();
-            readbacks(c, epoch, out, taken);
+            // With helpers (2.8g): the labels here, the list beside steps 1-2.
+            let beside_ranges = if s.threads() >= 2 {
+                readback_ranges()
+            } else {
+                readbacks(c, epoch, out, taken);
+                None
+            };
             crate::budget::add_since(crate::budget::Counter::HarvestReadbackNs, readback_started);
             stage(2);
             let mut memory = c.ring_memory();
@@ -1525,6 +1531,7 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             for t in s.sealed_behind_forced() {
                 fetch(t, FetchWhy::Track);
             }
+            let mut readback_job = beside_ranges.map(|r| ReadbackJob::start(s, c, epoch, r));
             // With helpers (2.8g): the subscribers, beside step 4.
             let mut beside_job: Option<BesideJob> = None;
             let harvest_epoch = out.epoch;
@@ -1539,6 +1546,10 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                 let _waiting = held::waiting(held::At::RingRoom);
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 true
+            }, || {
+                if let Some(j) = readback_job.take() {
+                    j.join(out, taken);
+                }
             }, |b| beside_job = Some(BesideJob::start(s, harvest_epoch, b)));
             PLAN_COPIES.store(plan.copies.len() as u64, std::sync::atomic::Ordering::Relaxed);
             PLAN_BYTES.store(plan.bytes, std::sync::atomic::Ordering::Relaxed);
@@ -1708,9 +1719,24 @@ impl BesideJob {
 /// the next harvest: nothing is forced for it.
 #[cfg(windows)]
 fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
+    let Some(ranges) = readback_ranges() else { return };
+    let mut got = Vec::new();
+    let list = readback_record(c, epoch, &ranges, &mut got, taken);
+    out.readbacks.extend(got);
+    if let Some(list) = list {
+        instr::add(instr::N::RbLists, 1);
+        out.work.host.insert(0, list);
+    }
+}
+
+/// The readback step's first part, on the worker: the ranges handed over
+/// since the last harvest, and the labels (seals: they must come before
+/// step 1's write-watch resets). None: nothing to read back.
+#[cfg(windows)]
+fn readback_ranges() -> Option<Vec<(u64, u64)>> {
     let ranges = narrow::union(&narrow::take_handed());
     if ranges.is_empty() {
-        return;
+        return None;
     }
     instr::add(instr::N::RbRanges, ranges.len() as u64);
     let s = spine();
@@ -1731,12 +1757,24 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     } else {
         ranges
     };
-    if ranges.is_empty() {
-        return;
-    }
+    (!ranges.is_empty()).then_some(ranges)
+}
+
+/// The readback step's second part: the readback list of `ranges` (the
+/// labels' leftovers), its entries added to `out`; the list, if recorded.
+/// On the worker, or beside steps 1-2 on a helper ([`ReadbackJob`], 2.8g).
+#[cfg(windows)]
+fn readback_record(
+    c: &card::Card,
+    epoch: u64,
+    ranges: &[(u64, u64)],
+    out: &mut Vec<(ReadbackIndex, HarvestEpoch)>,
+    taken: &mut Taken,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList> {
+    let s = spine();
     let mut stage = CardStage { card: c, list: None };
-    let before = out.readbacks.len();
-    let narrow::Step { carried, lost } = narrow::read_back(s, epoch, &ranges, &mut stage, &mut out.readbacks, taken);
+    let before = out.len();
+    let narrow::Step { carried, lost } = narrow::read_back(s, epoch, ranges, &mut stage, out, taken);
     if !carried.is_empty() {
         static T: card::Rare = card::Rare::new();
         if let Some(n) = T.now() {
@@ -1754,7 +1792,7 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     // counted: the pieces of the three, joined where they touch, must cover
     // each range.
     let mut pieces: Vec<(u64, u64)> =
-        out.readbacks[before..].iter().flat_map(|&(i, _)| readback::ranges(i)).collect();
+        out[before..].iter().flat_map(|&(i, _)| readback::ranges(i)).collect();
     pieces.extend(carried.iter().chain(&lost).copied());
     pieces.sort_unstable();
     let mut joined: Vec<(u64, u64)> = Vec::with_capacity(pieces.len());
@@ -1769,10 +1807,101 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     // Back into the hand-over before this harvest's own diff runs: their
     // tiles stay in flight (`narrow::pending_tiles`).
     narrow::carry(carried);
-    if let Some(list) = stage.list {
-        debug_assert!(out.readbacks.len() > before);
-        instr::add(instr::N::RbLists, 1);
-        out.work.host.insert(0, list);
+    debug_assert!(stage.list.is_none() || out.len() > before);
+    stage.list
+}
+
+/// The readback list recorded on a helper beside steps 1-2 (2.8g, two or
+/// more harvest threads): posted once the labels are done (they seal, and
+/// stay on the worker before step 1), joined before step 3, so that
+/// whatever it forces (a range given up is resent) and puts back in the
+/// hand-over (carried ranges, in flight for step 4) is there for this
+/// harvest's steps 3-4, as when it ran first on the worker. Its list goes
+/// first in the harvest's card work. It shares nothing with steps 1-2 but
+/// locks: the card lock (the compare's split) and the in-flight set.
+///
+/// Dropped unjoined (the harvest unwinds), it waits for the helper and
+/// abandons what the helper took (`abandon`), as the worker does with its own.
+#[cfg(windows)]
+struct ReadbackJob {
+    ticket: Option<helpers::Ticket>,
+    done: std::sync::Arc<Mutex<Option<ReadbackDone>>>,
+}
+
+#[cfg(windows)]
+struct ReadbackDone {
+    readbacks: Vec<(ReadbackIndex, HarvestEpoch)>,
+    taken: Taken,
+    list: Option<SendList>,
+    panic: Option<Box<dyn std::any::Any + Send>>,
+}
+
+/// A recorded host list moved between threads.
+#[cfg(windows)]
+struct SendList(windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList);
+// SAFETY: D3D12 command lists may be used from any thread; one thread at a time here.
+#[cfg(windows)]
+unsafe impl Send for SendList {}
+
+#[cfg(windows)]
+impl ReadbackJob {
+    fn start(s: &'static Spine, c: &'static card::Card, epoch: u64, ranges: Vec<(u64, u64)>) -> ReadbackJob {
+        let done = std::sync::Arc::new(Mutex::new(None));
+        let mine = done.clone();
+        let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let started = std::time::Instant::now();
+            let (mut readbacks, mut taken) = (Vec::new(), Taken::default());
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| readback_record(c, epoch, &ranges, &mut readbacks, &mut taken)));
+            crate::budget::add_since(crate::budget::Counter::HarvestReadbackNs, started);
+            let (list, panic) = match r {
+                Ok(l) => (l.map(SendList), None),
+                Err(p) => (None, Some(p)),
+            };
+            *mine.lock().unwrap_or_else(|e| e.into_inner()) = Some(ReadbackDone { readbacks, taken, list, panic });
+        });
+        match s.helpers.post(helpers::READBACK_SLOT, "readback list", job) {
+            Ok(t) => ReadbackJob { ticket: Some(t), done },
+            Err(job) => {
+                job();
+                ReadbackJob { ticket: None, done }
+            }
+        }
+    }
+
+    fn wait(&mut self) -> Option<ReadbackDone> {
+        if let Some(t) = self.ticket.take() {
+            let waited = std::time::Instant::now();
+            // (The job catches its own panic: it comes back in `done`.)
+            let _ = t.join();
+            crate::budget::add_since(crate::budget::Counter::HarvestJoinNs, waited);
+        }
+        self.done.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Waits for the list and takes its entries into the harvest (the list
+    /// first in its card work); a panic of the step is raised again here,
+    /// after its entries are the harvest's (so the worker abandons them).
+    fn join(mut self, out: &mut Harvest, taken: &mut Taken) {
+        let Some(d) = self.wait() else { return };
+        out.readbacks.extend(d.readbacks);
+        taken.ranges.extend(d.taken.ranges);
+        taken.entries.extend(d.taken.entries);
+        if let Some(SendList(list)) = d.list {
+            instr::add(instr::N::RbLists, 1);
+            out.work.host.insert(0, list);
+        }
+        if let Some(p) = d.panic {
+            std::panic::resume_unwind(p);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ReadbackJob {
+    fn drop(&mut self) {
+        if let Some(d) = self.wait() {
+            abandon(&d.readbacks, &d.taken);
+        }
     }
 }
 

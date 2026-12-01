@@ -10,8 +10,11 @@
 //!   sync) beside step 4 and the sync list's recording.
 //! - N > 2: and N - 2 more slots take plain tiles of step 4 beside the worker
 //!   (`harvest::Spine::harvest`'s lanes).
+//! - 2 and up, also: the readback list is recorded on the last slot beside
+//!   steps 1-2 (the labels stay on the worker), joined before step 3.
 //!
-//! Slots are fixed (slot 0 the subscribers, 1.. the lanes), so the stall
+//! Slots are fixed (slot 0 the subscribers, 1.. the lanes, the last the
+//! readback list), so the stall
 //! watch can say which helper does what ([`Pool::shown`]). Each helper notes
 //! its own waits (`held::helper_is_me`). A job's panic is caught on the
 //! helper (which lives on) and raised again on the worker at the join.
@@ -25,8 +28,12 @@ use std::sync::{Condvar, Mutex, OnceLock};
 
 use super::held;
 
-/// The most helper slots there are (`VICTORY_HARVEST_THREADS` up to this + 1).
+/// The helper slots there are: slot 0 the subscribers, the last one the
+/// readback list, the ones between step 4's lanes (`VICTORY_HARVEST_THREADS`
+/// up to this: at most `SLOTS - 2` lanes).
 pub(crate) const SLOTS: usize = 8;
+/// The slot of the readback list beside steps 1-2.
+pub(crate) const READBACK_SLOT: usize = SLOTS - 1;
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
@@ -257,9 +264,9 @@ fn helper(slot: &'static Slot) {
 }
 
 /// `VICTORY_HARVEST_THREADS`: threads that work a harvest, the worker
-/// included (1..=SLOTS + 1; default 1, the harvest on the worker alone).
+/// included (1..=SLOTS; default 1, the harvest on the worker alone).
 pub(crate) fn threads_from_env() -> usize {
-    std::env::var("VICTORY_HARVEST_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, SLOTS + 1)
+    std::env::var("VICTORY_HARVEST_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, SLOTS)
 }
 
 #[cfg(test)]
