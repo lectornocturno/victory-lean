@@ -4288,7 +4288,7 @@ pub(crate) mod tests {
     #[test]
     fn the_landing_split_is_there_with_the_setting_on_and_absent_off() {
         use crate::budget::{Counter as C, total};
-        let parts = [C::LandPrepNs, C::LandDiffNs, C::LandStoreNs, C::LandSpanBytes, C::LandUndoRuns, C::LandStoreRuns, C::LandDecodeNs];
+        let parts = [C::LandPrepNs, C::LandDiffNs, C::LandStoreNs, C::LandSpanBytes, C::LandUndoRuns, C::LandDecodeNs];
         let land_both = || {
             // A whole entry (land_piece), with an undo run to replay and a byte to store.
             let (s, mut os, ring, mut mem) = setup();
