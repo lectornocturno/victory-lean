@@ -2801,3 +2801,54 @@ upload at submission). (2) Memory by address: a/b/c above. (3) Merge: the copies
 reviewed and on by default, but the row's exit (left-out 0) is not met (`unmirrored up`, by-address) and the water
 read back never fired at the house: both stay on `c5-copies` (with their ledger rows) until you say. (4) The water
 read back: a counter run, or leave it for the city.
+
+## 45. Session G1: knock-out on the old core (2026-12-01). The scene's black is indirect dispatches: the old core leaving them out goes black and stays black; no piece left out makes the white phase
+
+Wave C, the design gate, row G1. **Not merged (rule 5):** branch `g1-knockout` on opti, head `746b70f` (switches
+`b4abe8e`, review fixes `b4b10cd`, `VICTORY_KNOCKOUT_FROM` `746b70f`); builds `lean-g1b` (b4b10cd) and `lean-g1c`
+(746b70f), diag, old core. Run plan with each run's statement written before it, and the reads:
+`/mnt/M.2/gta6/victory-lean/g1/runs-plan.md`; picture pairs `g1/pic-*`. M unless marked.
+
+**The switches** (`crates/victory-gpu/src/knockout.rs`, diagnostics only; `VICTORY_KNOCKOUT=chain,indirect,address,
+upload,twins|all`, `VICTORY_KNOCKOUT_FROM=<frame>`; counted per frame on a `knockout:` line). Each leaves out what
+the new core leaves out, by the new core's own rule: the chain's twelve programs, direct and indirect (`HANG_CHAIN`);
+indirect dispatches, kinds 2 and 105 (indirect draws and mesh run, as `VICTORY_INDIRECT`'s default); draws and
+dispatches of programs with `SLOT_MEMORY` / `SLOT_FAULTS` (new core `bind`); every copy from a buffer's placed
+footprint into a texture (main leaves them all out; C5's branch, all of them at the house), the destination's
+bookkeeping kept; twins: kept with their bookkeeping and end states, every copy between the sides and every plane pass
+left out. One fresh review before the knock-out runs: chain, indirect, address sound; upload (first written as "no
+card copy at that place", the wrong set, and skipping the destination's bookkeeping) and twins (skipping the depth
+texture's end state at a list's close) fixed as above. With the switches off the fixes change nothing, so the
+baseline (built before them) stands.
+
+**Runs** (9, the PM lifted the cap; 120 s headless house, fresh `frozen-house1`, LEAN3, captures every 60 frames
+900-3000, compared with `picpair.py` against `g1-base`, anchor 1140 both):
+
+| Run | Left out (a frame, t >= 60 s) | Picture at the house |
+|---|---|---|
+| `141119-g1-base` | nothing | Lit afternoon, steady: luma 133-134 from 1140, a step to 91-101 near 2300 (as the old reference run) |
+| `141512-g1-all` | chain 27, indirect 473-624, address 0 (caught first by chain / indirect), upload 3, twins 16-20 | **Black at every capture 900-3000** (luma 0-2), HUD drawn (icons lose their colour); no white phase |
+| `141842-g1-chain` | chain 26-28 | Lit, steady (137-139); **the islands' trees and the plants by the rail are gone** |
+| `142055-g1-indirect` | indirect 482-566 | **Black, the same as all five** (luma 0-1 at every capture); no white phase |
+| `142353-g1-address` | address 13-15 | Lit, steady, ~10 darker (122-124): the glow on the blinds gone, the water a darker teal, foliage lit differently (I: the ray-traced light) |
+| `142307-g1-upload`, `143141-g1-upload2` | upload, from the start | **The title does not load:** crashed in its own code at 38 s (access violation) and at 7 s (an assert); no other run crashed (I: it needs the copies at load) |
+| `143325-g1-upload3` | upload 2.9-3.1, from frame 1000 | Nothing visible (PSNR 19-21 dB vs base, as run to run; luma 133-137) |
+| `142605-g1-twins` | twins 16-24 copies and passes | Nothing visible (PSNR 20-24 dB vs base; luma 133) |
+
+**What it says.**
+- **The scene's black is indirect dispatches** (M on the old core). Left out alone, they turn the scene black from the
+  first gameplay frame and it stays black; nothing else left out comes near. The old core's 14 by-address reads a frame
+  are indirect dispatches too (with them out, the by-address line is gone). The new core leaves them out because they
+  hang the card in a title program (C4, digest 41): the picture needs exactly the work the hang blocks.
+- **The white phase is not missing work** (M: no knock-out, alone or all together, made a white frame on the old core).
+  The new core's swing is black (explained above) plus a white phase of its own (I: a new-core fault, not named here).
+- Other pieces, each visible but not the swing: the chain draws the vegetation; memory by address gives the light its
+  colour (~10 luma); the copies from title memory are needed to load, not at the house; twins kept alike change nothing
+  at the house.
+- Not measured: anything past 120 s, the city. Indirect draws and mesh were never left out (they run on both cores).
+
+**For the PM and G2.** (1) Parity at the house needs indirect dispatches, so the hang (parked) is on the picture's
+path; the chain and memory by address are next by visible effect. (2) The white phase belongs to the new core: a
+picture session on the new core with indirect dispatches still out should find why it goes white instead of staying
+black. (3) The upload copies are needed at load: the new core loads without them, so it differs from the old core
+there (I).
