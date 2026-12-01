@@ -55,10 +55,21 @@ impl Drop for Chunks {
     }
 }
 
-/// `VICTORY_INDIRECT=0` leaves every indirect execution out (as before C4).
-fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_INDIRECT").map_or(true, |v| v != "0"))
+/// Which indirect executions run, by kind: `VICTORY_INDIRECT` unset or
+/// `1`: all; `0`: none (as before C4); else a list of `draw` (draws and
+/// indexed draws), `mesh`, `dispatch` (a diagnosis switch: the others are
+/// left out, counted `off`).
+fn on(kind: u32) -> bool {
+    static KINDS: OnceLock<[bool; 3]> = OnceLock::new();
+    let k = KINDS.get_or_init(|| match std::env::var("VICTORY_INDIRECT").as_deref() {
+        Err(_) | Ok("1") => [true; 3],
+        Ok(v) => ["draw", "mesh", "dispatch"].map(|n| v.split(',').any(|x| x.trim() == n)),
+    });
+    match kind {
+        DRAW | INDEXED => k[0],
+        MESH => k[1],
+        _ => k[2],
+    }
 }
 
 impl Recorder {
@@ -76,6 +87,7 @@ impl Recorder {
 
     /// `DispatchMeshX(x, flags, indirect, payload)`: with `indirect`, the
     /// group counts are the three words there (a mesh dispatch record).
+    /// shortcut: `x` and the payload are not read (ledger, C4).
     pub(super) fn dispatch_mesh_x(&mut self, w: &[u64]) {
         let word = |i: usize| w.get(i).copied().unwrap_or(0);
         if word(2) == 0 {
@@ -116,8 +128,8 @@ impl Recorder {
     /// Runs `max` records of `kind`, `stride` bytes apart, at title address
     /// `at` (`room` bytes of buffer from there), each bounded by a pass.
     fn indirect(&mut self, kind: u32, stride: u32, max: u32, at: u64, room: u64) {
-        if !on() {
-            return self.left_out(C::IndirectOff, "VICTORY_INDIRECT=0");
+        if !on(kind) {
+            return self.left_out(C::IndirectOff, "VICTORY_INDIRECT leaves this kind out");
         }
         let Some(w) = words(kind) else {
             return self.left_out(C::IndirectLayout, "an argument kind the clamp does not know");

@@ -22,13 +22,12 @@
 //!   at most the frame's budget and not at all for a pipeline given up on);
 //! - one that reads title memory by address (`SLOT_MEMORY`: the structure
 //!   builder, off) or a root view that is not mirrored;
-//! - `ExecuteIndirect` (session 2.9: indirect argument clamps);
 //! - indexed rectangle lists drawn without the pipeline's rectangle stage
 //!   (direct ones are expanded at translation: [`Recorder::rectangles`]),
 //!   rectangles whose vertices the card writes (refused loudly), and quads
 //!   (shortcut: 2.9);
 //! - copies between buffers and textures (shortcut: 2.9);
-//! - `ExecuteIndirect` and indirect mesh dispatches (shortcut: 2.9).
+//! - indirect executions the clamps cannot take (`host/indirect.rs`, C4).
 //!
 //! Layout (Wave C preparation): this file holds the recorder, its counters
 //! and the title's state, and routes each call ([`Sink::call`]) to the file

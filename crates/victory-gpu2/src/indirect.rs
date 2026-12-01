@@ -32,7 +32,7 @@
 //! timestamps) are made once; a batch takes one chunk of the arena (a free
 //! list), held by the translation until its last run has landed.
 //!
-//! shortcut (as the old core's): the bounds (below 2^23 vertices an
+//! shortcut: (as the old core's) the bounds (below 2^23 vertices an
 //! instance, 2^26 vertex instances, 65,535 groups a dimension, in x
 //! 65,535 on this card ([`widest`]), 2^20 groups a dispatch, mesh dispatches
 //! one-dimensional, the list budget) cut legitimate work beyond them.
