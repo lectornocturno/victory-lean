@@ -108,11 +108,15 @@ enum C {
     IndirectUnmirrored,
     /// Passes that found no free chunk (their executions in `IndirectNoClamp`).
     ArenaFull,
-    /// Clamp passes recorded, and jobs placed in them.
+    /// Clamp passes recorded, and executions placed in them.
     ClampPasses,
     ClampJobs,
+    /// Indirect executions placed in a pass and then not run, for the
+    /// reasons a direct one would not run (no pipeline, no heap, the hang
+    /// chain, ...: counted there too). Their records are still charged.
+    IndirectNotRun,
 }
-const COUNTERS: usize = C::ClampJobs as usize + 1;
+const COUNTERS: usize = C::IndirectNotRun as usize + 1;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 fn count(c: C, n: u64) {
@@ -148,7 +152,7 @@ fn line() {
         target: "translate",
         "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} \
          unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
-         | indirect ran {} (mesh-x asked {}) clamp passes {} jobs {} | indirect left out: off {} layout {} no-clamp {} (arena full {}) unmirrored {} | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} hang-chain dispatches {} | readbacks sent alone {} (harvests asked for carried ranges {}) | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
+         | indirect ran {} (mesh-x asked {}) clamp passes {} placed {} not run {} | indirect left out: off {} layout {} no-clamp {} (arena full {}) unmirrored {} | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} hang-chain dispatches {} | readbacks sent alone {} (harvests asked for carried ranges {}) | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
         d(C::Recordings),
         d(C::Pieces),
         d(C::Draws),
@@ -174,6 +178,7 @@ fn line() {
         d(C::IndirectMeshX),
         d(C::ClampPasses),
         d(C::ClampJobs),
+        d(C::IndirectNotRun),
         d(C::IndirectOff),
         d(C::IndirectLayout),
         d(C::IndirectNoClamp),

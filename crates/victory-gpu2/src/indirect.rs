@@ -42,6 +42,9 @@ use std::collections::HashMap;
 /// Jobs a pass bounds: one group of 64 threads (the pass zeroes the budget
 /// from its first thread, which only one group may do).
 pub const JOBS: u32 = 64;
+// The pass is one group of `numthreads(64)`, dispatched (1, 1, 1), reading at most 64 jobs
+// ([`SOURCE`]): more jobs would never be bounded, and its budget zeroing needs one group.
+const _: () = assert!(JOBS == 64);
 /// Bytes of a bounded record's place in the scratch buffer.
 pub const SLOT: u32 = 32;
 /// Bytes of a pass's table: the count, 12 bytes of nothing, 16 a job.
@@ -373,6 +376,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
+        if ((flags & 1u) != 0) {
+            // The list's first pass: a whole budget for this run of it
+            // (before this thread's charge below; one group only).
+            budget.Store4(0, uint4(0, 0, 0, 0));
+            budget.Store(16, 0);
+        }
     }
     if (active) {
         job = jobs.Load4(16 + id.x * 16);
@@ -425,11 +434,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = count > first ? min(64u, count - first) : 0u;
     if (gi == 0 && n > 0) {
-        if ((flags & 1u) != 0) {
-            // The list's first pass: a whole budget for this run of it.
-            budget.Store4(0, uint4(0, 0, 0, 0));
-            budget.Store(16, 0);
-        }
         uint before;
         budget.InterlockedOr(0, 0, before);
         [allow_uav_condition]

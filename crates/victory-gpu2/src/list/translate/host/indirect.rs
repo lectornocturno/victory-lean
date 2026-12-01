@@ -170,23 +170,24 @@ impl Recorder {
         // which replaced the compute root signature and pipeline).
         let p = match kind {
             DRAW | INDEXED => {
-                let Some((l, p)) = self.prepare(false, false, None) else { return };
+                let Some((l, p)) = self.prepare(false, false, None) else { return count(C::IndirectNotRun, 1) };
                 if !self.graphics(&l, &p, kind == INDEXED, false) {
-                    return;
+                    return count(C::IndirectNotRun, 1);
                 }
                 p
             }
             MESH => {
-                let Some((l, p)) = self.prepare(false, true, None) else { return };
+                let Some((l, p)) = self.prepare(false, true, None) else { return count(C::IndirectNotRun, 1) };
                 if !self.graphics(&l, &p, false, false) {
-                    return;
+                    return count(C::IndirectNotRun, 1);
                 }
                 p
             }
             _ => {
-                let Some((_, p)) = self.prepare(true, false, None) else { return };
+                let Some((_, p)) = self.prepare(true, false, None) else { return count(C::IndirectNotRun, 1) };
                 if super::draw::hang_chain(&p) {
                     count(C::HangChain, 1);
+                    count(C::IndirectNotRun, 1);
                     once!(pipeline = p.name, "translate: VICTORY_HANG_CHAIN_OFF: an indirect dispatch of the hanging compute chain is left out");
                     return;
                 }
