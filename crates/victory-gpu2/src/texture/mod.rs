@@ -348,7 +348,7 @@ mod host {
         }
 
         /// Mip levels of its host copy (the full chain resolved).
-        fn mips(&self) -> u32 {
+        pub(crate) fn mips(&self) -> u32 {
             // SAFETY: a live texture.
             u32::from(unsafe { self.texture.GetDesc() }.MipLevels).max(1)
         }

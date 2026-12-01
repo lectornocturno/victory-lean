@@ -188,8 +188,9 @@ impl Recorder {
             placed.offset = m;
             let (dl, sl) = (placed_location(mirror, &placed), subresource_location(&s.texture, sub));
             // SAFETY: an open list; the texture kept with the translation, the
-            // mirror alive for the process; the footprint inside the mirror
-            // (`record_texture_into` checked its span).
+            // mirror and the staging alive for the process; the bytes written
+            // inside the mirror (its span checked) or inside the staging piece
+            // the copy entry owns (`record_texture_into`).
             unsafe { l.CopyTextureRegion(&dl, x, y, z, &sl, boxed.then_some(&raw const b)) };
         });
         match recorded {
@@ -393,7 +394,9 @@ fn unrestricted_copies() -> bool {
 
 /// The size in texels of subresource `sub` of `t` (width, height, depth).
 fn sub_size(t: &HostTexture, sub: u32) -> (u32, u32, u32) {
-    let mips = u32::from(t.host.mip_levels).max(1);
+    // (The host texture's own count: the title's description may say 0,
+    // "the whole chain"; review of C5.)
+    let mips = t.mips();
     let mip = sub % mips;
     let at = |n: u64| u32::try_from((n >> mip).max(1)).unwrap_or(u32::MAX);
     let depth = if t.host.dimension == 4 { at(u64::from(t.host.depth_or_array_size)) } else { 1 };
