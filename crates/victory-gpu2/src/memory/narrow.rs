@@ -225,6 +225,12 @@ pub(crate) fn carry(ranges: Vec<(u64, u64)>) {
     }
 }
 
+/// Whether carried ranges lie in the hand-over now (C10: the line asks a
+/// harvest for them while a signal is held).
+pub(crate) fn carried_now() -> bool {
+    CARRIED.load(Ordering::Acquire)
+}
+
 /// Carried ranges lie in the hand-over ([`carry`]; until a harvest takes
 /// them).
 static CARRIED: AtomicBool = AtomicBool::new(false);
@@ -352,14 +358,18 @@ impl Results {
 
     /// Every ticket at or below this has its results in title memory.
     pub(crate) fn upto(&self) -> u64 {
-        self.open.keys().next().map_or(self.issued, |&t| t - 1)
+        self.open.keys().next().map_or(self.issued, |&t| t.saturating_sub(1))
     }
 }
 
 /// [`Results::upto`] of the hand-over, kept for readers with no lock.
 static UPTO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// [`Results::issued`] of the hand-over, for readers with no lock.
+static ISSUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn publish(h: &Hand) -> bool {
+    ISSUED.store(h.results.issued(), Ordering::Release);
     let upto = h.results.upto();
     UPTO.swap(upto, Ordering::AcqRel) != upto
 }
@@ -367,7 +377,7 @@ fn publish(h: &Hand) -> bool {
 /// Tickets issued so far (the line, when it puts a landing: the batches
 /// its signals must wait for).
 pub(crate) fn results_issued() -> u64 {
-    hand().results.issued()
+    ISSUED.load(Ordering::Acquire)
 }
 
 /// Every batch up to this ticket has its results in title memory.
@@ -378,6 +388,9 @@ pub(crate) fn results_upto() -> u64 {
 /// The landing thread, at `Landing::Harvested(epoch)` (after the batch's
 /// readback entries landed): takes up to `epoch` let go.
 pub(crate) fn results_landed(epoch: u64) {
+    if !crate::line::landing::results_first() {
+        return;
+    }
     let mut h = hand();
     h.results.landed(epoch);
     publish(&h);
@@ -387,6 +400,9 @@ pub(crate) fn results_landed(epoch: u64) {
 /// (nothing to land, or it died): its take lets go. Off the landing thread,
 /// so the landing is woken if that moved [`results_upto`].
 pub(crate) fn results_resolved(epoch: u64) {
+    if !crate::line::landing::results_first() {
+        return;
+    }
     let moved = {
         let mut h = hand();
         h.results.resolved(epoch);

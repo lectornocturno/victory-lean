@@ -814,11 +814,11 @@ fn worker() {
         // Harvests nobody took (the line asks without taking until 2.8)
         // are let go after a while.
         let stale: Vec<u64> = h.ready.range(..first.saturating_sub(4096)).map(|(&f, _)| f).collect();
+        let resolve = stale.clone();
         for f in stale {
             // Its readbacks never land: their ranges go up whole.
             if let Some((_, Some(x))) = h.ready.remove(&f) {
                 abandon(&x.readbacks, &Taken::default());
-                narrow::results_resolved(f);
                 spine().sync_unsent(f);
                 #[cfg(windows)]
                 if let Some(c) = card::card() {
@@ -828,6 +828,10 @@ fn worker() {
         }
         HARVESTS.1.notify_all();
         drop(h);
+        // (Out of the harvests' lock: the landing may be woken.)
+        for f in resolve {
+            narrow::results_resolved(f);
+        }
         if !entries {
             narrow::results_resolved(first);
         }

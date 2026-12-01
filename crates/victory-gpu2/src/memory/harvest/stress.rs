@@ -877,7 +877,7 @@ fn the_stress_finds_signals_told_before_results() {
     let seen = Seen::default();
     let mut failed = 0;
     let mut tried = 0;
-    for n in 0..24u64 {
+    for n in 0..64u64 {
         let seed = 0x0C10_0000_0000_0001 ^ (n * 0x9E37_79B9);
         tried += 1;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -885,7 +885,7 @@ fn the_stress_finds_signals_told_before_results() {
         }));
         if r.is_err() {
             failed += 1;
-            if failed >= 2 {
+            if failed >= 1 {
                 break;
             }
         }

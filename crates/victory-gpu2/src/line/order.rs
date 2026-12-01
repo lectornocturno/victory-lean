@@ -630,7 +630,18 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
                         if queues.contains(&q) {
                             s.flush(card, &mut lists, &mut landing, &mut keep, &mut queues, &mut written);
                         }
-                        let at = s.queues[q].last_card;
+                        let mut at = s.queues[q].last_card;
+                        // C10 (review): with results first a signal may be
+                        // held behind one of another queue at a higher host
+                        // value; put at its own queue's value, which may have
+                        // landed already, the line would forget it as pending
+                        // (`landed`) while it is still held. At the highest
+                        // value sent it is ordered after everything sent and
+                        // waits for nothing more (it waits for every ticket
+                        // issued in any case).
+                        if super::landing::results_first() {
+                            at = at.max(SENT.load(Relaxed));
+                        }
                         s.pending(std::slice::from_ref(&l), at);
                         super::landing::put(at, vec![l]);
                         s.sent += 1;
@@ -707,6 +718,18 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
         if !moved && s.queues.iter().all(|q| q.entries.is_empty()) && crate::memory::narrow::carried_wants_harvest() {
             CARRIED_ASKS.fetch_add(1, Relaxed);
             crate::memory::request_harvest_why(AskWhy::Carried);
+        } else if !moved && super::landing::results_first() && super::landing::held() > 0 && crate::memory::narrow::carried_now() {
+            // C10 (review): a held signal may wait for carried ranges with
+            // no landing to come (no entry out, a list not recorded, a
+            // harvest that died) and a title that waits on it submits
+            // nothing: a harvest is asked for them, at most every 20 ms.
+            static LAST: AtomicU64 = AtomicU64::new(0);
+            let now = super::now_ns();
+            if now.saturating_sub(LAST.load(Relaxed)) >= 20_000_000 {
+                LAST.store(now, Relaxed);
+                CARRIED_ASKS.fetch_add(1, Relaxed);
+                crate::memory::request_harvest_why(AskWhy::Carried);
+            }
         }
         LINE.moved.notify_all();
         (s, polling)

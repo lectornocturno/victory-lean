@@ -448,6 +448,11 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 static HELD_NEEDS: AtomicU64 = AtomicU64::new(0);
 static HELD_SINCE: AtomicU64 = AtomicU64::new(0);
 
+/// Signals held now (no lock).
+pub(crate) fn held() -> u64 {
+    HELD.load(Ordering::Relaxed)
+}
+
 /// The results the hold waits for moved off the landing thread
 /// (`narrow::results_resolved`): the landing looks again.
 pub(crate) fn results_moved() {
@@ -490,7 +495,10 @@ fn land(l: Landing, done: u64) {
         Landing::Readback(..) | Landing::ReadbackOnce(..) => {}
         Landing::Value { address, value, wide } => store(address, value, wide, done),
         Landing::Timestamp { address, system } => {
-            let value = if system { system_timestamp() } else { card_timestamp() };
+            // (C10 review: as of the card's finish, so a held timestamp does
+            // not carry the hold.)
+            let age = super::now_ns().saturating_sub(done);
+            let value = if system { system_timestamp(age) } else { card_timestamp().saturating_sub(age / (1_000_000_000 / super::TIMESTAMP_FREQUENCY)) };
             store(address, value, true, done);
         }
         Landing::FenceSet { fence, value } => super::fence::set(fence.0 as *const _, value, done),
@@ -524,16 +532,23 @@ fn card_timestamp() -> u64 {
     super::now_ns() / (1_000_000_000 / super::TIMESTAMP_FREQUENCY)
 }
 
-fn system_timestamp() -> u64 {
+/// The CPU's performance counter, `age` ns ago.
+fn system_timestamp(age: u64) -> u64 {
     #[cfg(windows)]
     {
-        let mut count = 0;
-        // SAFETY: a valid out pointer.
-        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count) };
-        count as u64
+        let (mut count, mut freq) = (0, 0);
+        // SAFETY: valid out pointers.
+        unsafe {
+            windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count);
+            windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut freq);
+        }
+        (count as u64).saturating_sub((u128::from(age) * freq as u128 / 1_000_000_000) as u64)
     }
     #[cfg(not(windows))]
-    0
+    {
+        let _ = age;
+        0
+    }
 }
 
 /// Waits until nothing is left to land (bench only); whether that happened
