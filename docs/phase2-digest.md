@@ -2028,3 +2028,31 @@ first-touch fetches 135 / 132 a run. No stall, second-shard, sealed-during-step-
   cheaper per-harvest OS work.
 
 **The PM's decision (2026-12-01):** merge 2.8l's slim landing and pre-open to main as the new default (section 32).
+
+## 34. Close of 2.8 (2026-12-01). Tuning at the house stops; Wave C starts with texture views measured
+
+Three read-only investigations (no builds, no runs) on whether to keep tuning at the house. M / I as elsewhere.
+
+- **The house cannot show the goal.** The title sets a 33.333 ms interval in these runs and `frame.rs` waits for each
+  tick before a present; today it does not bind (`pace_wait` median 0.01 ms; 1a new1: 23 % of frames under 33, no pile
+  at 33.3, mean 37.1) (M). "The title's own frame ~31 ms" is 2.8f's subtraction (54.9 - 23.2), stale: today's runs
+  give 25-27 by the same subtraction, and medians do not subtract (s3: present_wait 2.65, p50 34.2). Expected house
+  p50 with the worker gone: ~33.3 (I). Gate 0 put the title at <= 17.1 / 20.7 ms at the house (M).
+- **The measured configuration is light.** `VICTORY_TEXTURE_VIEWS` unset (null texture slots; on, in 2.6: harvest CPU
+  2x, textures 3.6 -> 7.5 GB, 30 -> 22 fps), no indirect draws, buffer/texture copies, rectangle lists, the 12-program
+  chain, twins, water readback, residency moves. Card busy ~33 % against the old core's ~92 %.
+- **City against house** (old core, 2.2, per frame): submissions 26 / 17, dirty 64K pages 825 / ~635, view blocks
+  ~493 / ~287, remapped pages 664 / 117, write-watch resets level. Old core in the city: card 44-46 ms.
+- **Reuse is not a hidden win.** s3 against s2/s2b: mean 35.0 / 37.1, two-frame p50 67.6 / 72.4, worker 30.6 / 36.5;
+  f4 against f1: 37.7 / 36.5, 73.2 / 71.4. Title threads' card waits 16-17.6 against 10; landing blocks 1.9-2.2x;
+  worker cost a harvest 1.37 -> 2.74 ms. Pairing (I): pieces of two frames bind to one late harvest and one pass sends
+  both presents (`line/order.rs` `pass`); title waits in PresentX alternate (0.66 / 0.32) (M). A time gate on the
+  present would even delivery, not add capacity: predicted p50 35-38.
+- **The worker, per frame** (M): write watch 8.6 ms (4,487 calls, 1.9 us), views 5.25 (~1,549 protects, 659 pages),
+  read 10.4 (card 6.0, plain 3.9, waits 1.7), readback 5.1 (labels 3.7), rest ~5.7; busy 36.4 at 27 harvests. The
+  count is the design's (asks at the queue front: 23.0 a frame; b2-order 11.4), not the title's.
+- **Levers left, none both measured and small:** step 1 through the helper's own scan (3-5 ms, I); views by the same
+  route (M-L, only if the bound extent is small); card tiles on lanes (<= 3, I); pipelining the harvest (redesign).
+
+**The PM's decision (2026-12-01):** 2.8 closed, tuning stops until speed check 2; Wave C starts with 2.9a (texture
+views measured at the house on today's main) before 2.9. Levers: PHASE2-PLAN "Carried into Wave C".
