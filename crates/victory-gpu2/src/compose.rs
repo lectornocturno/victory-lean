@@ -3,6 +3,10 @@
 //! The title presents so on Series S. Forked from the old core
 //! (`victory-gpu/src/compose.rs`) in session 2.3: the device and the target's
 //! view come from the caller instead of the old core's host.
+//!
+//! C6: a scene presented alone whose shape is not the swap chain's (another
+//! size or format family) is drawn here too, scaled, with no interface plane
+//! (a null view: it samples nothing, so the scene shows as it is).
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -121,7 +125,7 @@ impl Composer {
         device: &ID3D12Device,
         slot: usize,
         list: &ID3D12GraphicsCommandList,
-        planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
+        planes: [(Option<&ID3D12Resource>, DXGI_FORMAT); 2],
         rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
         (width, height): (u32, u32),
     ) -> windows::core::Result<()> {
@@ -160,8 +164,8 @@ impl Composer {
                         },
                     },
                 };
-                device
-                    .CreateShaderResourceView(Some(plane.0), Some(&desc), at);
+                // (No resource: a null view, which reads zero.)
+                device.CreateShaderResourceView(plane.0, Some(&desc), at);
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
