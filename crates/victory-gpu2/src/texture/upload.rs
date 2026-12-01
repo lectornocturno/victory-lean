@@ -175,7 +175,7 @@ impl DirtySubscriber for super::UploadTrigger {
                 tracing::error!(error = e, "texture uploads not recorded; their textures go up at the next harvest");
                 for t in &textures {
                     if let Some(l) = &t.layout {
-                        crate::memory::force_from(crate::memory::instr::Src::TextureLost, t.address, l.bytes_from(t.first.load(Relaxed)));
+                        crate::memory::force_from(crate::memory::instr::Src::TextureLost, t.address, l.bytes_from(t.first.load(Relaxed).max(t.base)));
                     }
                 }
             }
@@ -211,7 +211,8 @@ fn record(epoch: u64, runs: &[(u64, u64)], textures: &[Arc<HostTexture>]) -> Res
     let list = uploads(|u| -> Result<Option<ID3D12GraphicsCommandList>, String> {
         for t in textures {
             let Some(layout) = t.layout.as_ref() else { continue };
-            let first = t.first.load(Relaxed).min(layout.desc.mips.saturating_sub(1));
+            // (Not below the level its host copy begins at: C8.)
+            let first = t.first.load(Relaxed).max(t.base).min(layout.desc.mips.saturating_sub(1));
             let whole = !t.uploaded.load(Relaxed);
             let spans: Vec<desc::Span> = if whole { t.spans.clone() } else { desc::dirty_spans(&t.spans, t.address, runs) }
                 .into_iter()
@@ -314,11 +315,11 @@ fn record(epoch: u64, runs: &[(u64, u64)], textures: &[Arc<HostTexture>]) -> Res
     let mut ready = Vec::new();
     for t in &firsts {
         t.ever_uploaded.store(true, Relaxed);
-        ready.push(t.serial);
+        ready.push(u64::from(t.serial));
     }
     for t in &gave_up {
         let _ = t.give_up();
-        ready.push(t.serial);
+        ready.push(u64::from(t.serial));
     }
     if !ready.is_empty() {
         crate::descriptor::textures_ready(&ready);

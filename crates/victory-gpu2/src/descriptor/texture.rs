@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use super::record::View;
 use crate::resource::ResourceRef;
-use crate::texture::{Ask, HostTexture};
+use crate::texture::{Ask, HostTexture, Looked};
 
 /// What `make` hands back (held only until the slot has noted it).
 pub(crate) type Kept = Arc<HostTexture>;
@@ -26,7 +26,9 @@ pub(crate) type Kept = Arc<HostTexture>;
 /// Texture views not made, since the start: no host copy (refused, past
 /// the room, or unknown resource), unordered views of depth textures with no
 /// colour twin.
-pub(crate) static NOT_MADE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// (C8) 3: shader views of written textures nothing has named yet (they
+/// wait to be named).
+pub(crate) static NOT_MADE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// The title format a view names, as the host texture has it: the console's
 /// 16-bit depth stands in as 24-bit (`texture::desc::pc_format`), and a
@@ -53,8 +55,10 @@ pub(crate) enum Got {
     /// Made; the slot notes the texture.
     View(Kept),
     /// Not made: the filled texture with this serial has no first upload
-    /// recorded yet; the slot waits for it (`descriptor::textures_ready`).
-    Waiting(u32),
+    /// recorded yet, or (C8) the written texture with this wait id
+    /// (`texture::wait_id`) is not named yet; the slot waits for it
+    /// (`descriptor::textures_ready`).
+    Waiting(u64),
     /// Not made (no host copy, or a depth texture with no twin).
     No,
 }
@@ -93,19 +97,28 @@ pub(crate) fn resolve(view: &View) -> Got {
     // The first level shown: word 4 of a texture shader view (MostDetailedMip,
     // the union's first field whatever the dimension), word 2 of an unordered
     // one (MipSlice).
-    let t = match view {
+    let looked = match view {
         View::Placed(unordered, resource, desc) => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             let ask = if *unordered { Ask::PlacedUnordered } else { Ask::PlacedShader };
             crate::texture::at_by(address, resource, desc[if *unordered { 2 } else { 4 }], ask)
         }
-        View::Shader(r, desc) => crate::texture::of_resource_by(ResourceRef(*r), desc.map_or(0, |d| d[4]), Ask::ShaderView),
-        View::Unordered(r, _, desc) => crate::texture::of_resource_by(ResourceRef(*r), desc.map_or(0, |d| d[2]), Ask::UnorderedView),
+        View::Shader(r, desc) => crate::texture::look(ResourceRef(*r), desc.map_or(0, |d| d[4]), Ask::ShaderView),
+        View::Unordered(r, _, desc) => crate::texture::look(ResourceRef(*r), desc.map_or(0, |d| d[2]), Ask::UnorderedView),
         _ => return Got::No,
     };
-    let Some(t) = t else {
-        NOT_MADE[0].fetch_add(1, Relaxed);
-        return Got::No;
+    let t = match looked {
+        Looked::Ready(t) => t,
+        // A written texture nothing has named: the slot waits for its naming
+        // (C8; never cached).
+        Looked::Unnamed(id) => {
+            NOT_MADE[3].fetch_add(1, Relaxed);
+            return Got::Waiting(id);
+        }
+        Looked::No => {
+            NOT_MADE[0].fetch_add(1, Relaxed);
+            return Got::No;
+        }
     };
     // A filled texture whose first upload is not recorded yet: the slot stays
     // null until it is (`upload.rs` asks `retexture`), so no batch samples
@@ -115,7 +128,7 @@ pub(crate) fn resolve(view: &View) -> Got {
     // as long as its texture lives.)
     if t.filled && t.layout.is_some() && !t.ever_uploaded.load(Relaxed) {
         NOT_MADE[2].fetch_add(1, Relaxed);
-        return Got::Waiting(t.serial);
+        return Got::Waiting(u64::from(t.serial));
     }
     Got::View(t)
 }
@@ -152,6 +165,8 @@ pub(crate) fn write(device: &ID3D12Device, view: &View, t: &HostTexture, at: D3D
     } else {
         let desc = desc.map(|mut w| {
             w[0] = view_format(w[0], t);
+            // A copy made from a later level (C8): the levels shift.
+            crate::texture::desc::shift_levels(&mut w, t.base);
             if w[2] == 0 {
                 w[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             }

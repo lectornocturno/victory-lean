@@ -69,6 +69,9 @@ impl Recorder {
             (Some((d, dl)), Some((s, sl))) => self.copy_buffer(d, s, dl.min(sl)),
             (None, None) => {
                 let (Some(d), Some(s)) = (self.texture(dst, Ask::ListCopy), self.texture(src, Ask::ListCopy)) else { return };
+                if smaller(&d) || smaller(&s) {
+                    return;
+                }
                 if !usable(&d) || !usable(&s) {
                     count(C::NotUploaded, 1);
                     return;
@@ -101,6 +104,9 @@ impl Recorder {
             return;
         }
         let (Some(d), Some(s)) = (self.texture(dst, Ask::ListCopy), self.texture(src, Ask::ListCopy)) else { return };
+        if smaller(&d) || smaller(&s) {
+            return;
+        }
         if !usable(&d) || !usable(&s) {
             count(C::NotUploaded, 1);
             return;
@@ -138,6 +144,9 @@ impl Recorder {
         let _ = (COPY_DEST, COPY_SOURCE);
         let word = |i: usize| w.get(i).copied().unwrap_or(0);
         let (Some(d), Some(s)) = (self.texture(word(0), Ask::ListResolve), self.texture(word(2), Ask::ListResolve)) else { return };
+        if smaller(&d) || smaller(&s) {
+            return;
+        }
         if !sub_ok(&d, word(1) as u32) || !sub_ok(&s, word(3) as u32) || !usable(&d) || !usable(&s) {
             return;
         }

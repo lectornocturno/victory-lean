@@ -59,6 +59,9 @@ pub struct Sample {
     pub budget: u64,
     /// What the process uses of it.
     pub used: u64,
+    /// Our host textures' card bytes when the system answered (C8: what is
+    /// not textures is `used` less this).
+    pub textures: u64,
 }
 
 #[cfg(windows)]
@@ -94,6 +97,7 @@ mod host {
     /// The last sample (0: none yet) and when it was taken.
     static BUDGET: AtomicU64 = AtomicU64::new(0);
     static USED: AtomicU64 = AtomicU64::new(0);
+    static TEXTURES: AtomicU64 = AtomicU64::new(0);
     static AT_MS: AtomicU64 = AtomicU64::new(0);
 
     fn now_ms() -> u64 {
@@ -134,8 +138,10 @@ mod host {
         if own.Budget == 0 {
             return None;
         }
+        let textures = budget::total(Counter::TextureCardBytes);
         let before = BUDGET.swap(own.Budget, Relaxed);
         USED.store(own.CurrentUsage, Relaxed);
+        TEXTURES.store(textures, Relaxed);
         budget::set(Counter::CardBudgetBytes, own.Budget);
         budget::set(Counter::CardUsedBytes, own.CurrentUsage);
         if before == 0 {
@@ -143,7 +149,7 @@ mod host {
         } else if before.abs_diff(own.Budget) >= 256 << 20 {
             tracing::info!(target: "memory", from_mb = before >> 20, to_mb = own.Budget >> 20, used_mb = own.CurrentUsage >> 20, "card memory: the system changed its budget for this process");
         }
-        Some(Sample { budget: own.Budget, used: own.CurrentUsage })
+        Some(Sample { budget: own.Budget, used: own.CurrentUsage, textures })
     }
 
     /// The last answer, asked again when it is 250 ms old or more (by one
@@ -161,7 +167,7 @@ mod host {
 
     fn last() -> Option<Sample> {
         let budget = BUDGET.load(Relaxed);
-        (budget != 0).then(|| Sample { budget, used: USED.load(Relaxed) })
+        (budget != 0).then(|| Sample { budget, used: USED.load(Relaxed), textures: TEXTURES.load(Relaxed) })
     }
 }
 

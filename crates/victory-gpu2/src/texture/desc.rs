@@ -285,6 +285,92 @@ pub(crate) fn dirty_spans(spans: &[Span], base: u64, runs: &[(u64, u64)]) -> Vec
         .collect()
 }
 
+/// Whether a filled texture can be made from a later level than its views
+/// ask (C8, the old core's `reducible`): a 2D texture the title fills, one
+/// slice, more than one level, one sample, one plane, block-compressed, in
+/// a swizzle mode with addressing here. (The old core also asked that it be
+/// placed and not an alias; here every filled texture is uploaded from its
+/// title memory by address, and aliases are not made: castable views.)
+pub(crate) fn reducible(desc: &ResourceDesc) -> bool {
+    const TEXTURE_2D: u32 = 3;
+    if !fills(desc) || desc.dimension != TEXTURE_2D || desc.depth_or_array_size != 1 || desc.mip_levels <= 1 || desc.sample_count > 1 {
+        return false;
+    }
+    sizes::texture_layout(desc)
+        .filter(|t| t.planes.len() == 1)
+        .is_some_and(|t| t.planes[0].layout.desc.block > 1 && !t.planes[0].layout.desc.swizzle.xor())
+}
+
+/// The first level the host copy of a filled texture begins at for views
+/// that start at `first` (the old core's `base_level` and `read_from`):
+/// `first` itself, lowered to one whose sides are whole blocks, and 0 where
+/// the console keeps the larger levels between the smaller ones, for a
+/// texture that is not [`reducible`] in shape, or for `first` 0. The
+/// smallest levels share the tail block: a first level in the tail begins
+/// at the tail's first.
+pub(crate) fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
+    if first == 0 || !reducible(desc) {
+        return 0;
+    }
+    let Some(t) = sizes::texture_layout(desc) else { return 0 };
+    let layout = &t.planes[0].layout;
+    if layout.slices != 1 || layout.mips.is_empty() {
+        return 0;
+    }
+    let read_from = {
+        let f = first.min(layout.first_tail_mip).min(layout.mips.len() as u32 - 1);
+        if layout.bytes_from(f) < layout.size { f } else { 0 }
+    };
+    let block = u64::from(layout.desc.block.max(1));
+    let whole = |side: u64| side != 0 && side.is_multiple_of(block);
+    let mut base = read_from.min(u32::from(desc.mip_levels) - 1);
+    while base > 0 && !(whole(desc.width >> base) && whole(u64::from(desc.height) >> base)) {
+        base -= 1;
+    }
+    base
+}
+
+/// The description of a texture's levels from `base` on (its host copy
+/// made smaller).
+pub(crate) fn from_level(desc: &ResourceDesc, base: u32) -> ResourceDesc {
+    let mut d = *desc;
+    if base > 0 {
+        d.width = (d.width >> base).max(1);
+        d.height = (d.height >> base).max(1);
+        d.mip_levels -= base as u16;
+    }
+    d
+}
+
+/// A shader view's description words (the host's layout, 10 words) for a
+/// host copy whose level 0 is title level `base` (C8): the first level,
+/// the level count and the least-detail clamp shift down by `base`; a view
+/// that began above `base` begins at the copy's level 0 with as many fewer
+/// levels (at least one). Dimensions without levels are left.
+pub(crate) fn shift_levels(w: &mut [u32; 10], base: u32) {
+    if base == 0 {
+        return;
+    }
+    // (ViewDimension -> the clamp's word: 1D 6, 1D array 8, 2D 7, 2D array
+    // 9, 3D 6, cube 6, cube array 8; the first level is word 4 and the
+    // count word 5 in all of them.)
+    let clamp = match w[1] {
+        2 | 8 | 9 => 6,
+        3 | 10 => 8,
+        4 => 7,
+        5 => 9,
+        _ => return,
+    };
+    let first = w[4];
+    let below = base.saturating_sub(first);
+    w[4] = first.saturating_sub(base);
+    if w[5] != u32::MAX && below > 0 {
+        w[5] = w[5].saturating_sub(below).max(1);
+    }
+    let c = f32::from_bits(w[clamp]);
+    w[clamp] = (c - base as f32).max(0.0).to_bits();
+}
+
 /// The key a texture is known by: its title address and description, with
 /// the description's filler words left out (words 1 and 13 of the 56 bytes:
 /// the title leaves what its stack held there, and two views of one texture
@@ -432,5 +518,67 @@ mod tests {
         }
         assert_eq!(key_words(&a), key_words(&b));
         assert_eq!(from_words(&key_words(&a)).width, 64);
+    }
+    #[test]
+    fn base_levels_follow_the_old_core() {
+        // 1024x1024 BC1 (71), 11 levels: reducible.
+        let d = tex(1024, 1024, 1, 11, 71, 0);
+        assert!(reducible(&d));
+        assert_eq!(base_level(&d, 0), 0);
+        assert_eq!(base_level(&d, 2), 2);
+        // Levels in the tail begin at the tail's first, in whole blocks.
+        let b = base_level(&d, 10);
+        assert!(b > 0 && b < 10, "{b}");
+        assert!((1024u64 >> b).is_multiple_of(4));
+        // Sides not in whole blocks at the level asked: a larger level.
+        let odd = tex(1000, 1000, 1, 10, 71, 0);
+        let b = base_level(&odd, 3);
+        assert!(b <= 3 && (1000u64 >> b).is_multiple_of(4) && (1000u64 >> b) != 0, "{b}");
+        assert_eq!(base_level(&odd, 1), 1, "500 is whole blocks");
+        // Not reducible: not block-compressed, an array, one level, a target.
+        for n in [tex(1024, 1024, 1, 11, 28, 0), tex(1024, 1024, 2, 11, 71, 0), tex(1024, 1024, 1, 1, 71, 0), tex(1024, 1024, 1, 11, 71, RENDER_TARGET)] {
+            assert!(!reducible(&n), "{n:?}");
+            assert_eq!(base_level(&n, 3), 0);
+        }
+        // The description from a level on.
+        let h = from_level(&d, 2);
+        assert_eq!((h.width, h.height, h.mip_levels), (256, 256, 9));
+        assert_eq!(key_words(&from_level(&d, 0)), key_words(&d));
+    }
+    #[test]
+    fn views_shift_by_the_copys_first_level() {
+        // A 2D view of levels 3.. (all), clamp 3.5, on a copy from level 2.
+        let mut w = [0u32; 10];
+        w[1] = 4;
+        w[4] = 3;
+        w[5] = u32::MAX;
+        w[7] = 3.5f32.to_bits();
+        shift_levels(&mut w, 2);
+        assert_eq!((w[4], w[5], f32::from_bits(w[7])), (1, u32::MAX, 1.5));
+        // A view from level 0, 4 levels, on a copy from level 2: levels 0..2 of it.
+        let mut w = [0u32; 10];
+        w[1] = 4;
+        w[5] = 4;
+        shift_levels(&mut w, 2);
+        assert_eq!((w[4], w[5], f32::from_bits(w[7])), (0, 2, 0.0));
+        // One level below the copy: still one level.
+        let mut w = [0u32; 10];
+        w[1] = 5;
+        w[4] = 0;
+        w[5] = 1;
+        w[9] = 0;
+        shift_levels(&mut w, 3);
+        assert_eq!((w[4], w[5]), (0, 1));
+        // Base 0, and a dimension without levels: unchanged.
+        let mut w = [7u32; 10];
+        w[1] = 4;
+        let before = w;
+        shift_levels(&mut w, 0);
+        assert_eq!(w, before);
+        w[1] = 6; // 2D multisampled
+        shift_levels(&mut w, 2);
+        let mut expect = before;
+        expect[1] = 6;
+        assert_eq!(w, expect);
     }
 }

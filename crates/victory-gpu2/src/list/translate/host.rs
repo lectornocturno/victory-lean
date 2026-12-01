@@ -593,6 +593,21 @@ fn rest_of(t: &HostTexture) -> u32 {
 /// resource (its `state` then; a texture never uploaded, or given up on,
 /// still rests where it was made, and its first upload, recorded by a later
 /// harvest, would move it under the list).
+/// A filled copy made from a later level than the title's level 0 (C8): its
+/// subresources are not the title's, so a copy or resolve naming it is left
+/// out (counted, `smaller_left_out` on the texture line). Lists ask for
+/// textures from level 0, so this is one the room kept smaller.
+///
+/// shortcut: copies and resolves of a smaller copy are left out (ledger).
+fn smaller(t: &HostTexture) -> bool {
+    let s = t.base != 0;
+    if s {
+        crate::texture::SMALLER_LEFT_OUT.fetch_add(1, Relaxed);
+        once!("translate: a copy or resolve of a texture made smaller for room is left out (counted)");
+    }
+    s
+}
+
 fn usable(t: &HostTexture) -> bool {
     !t.filled || t.state.load(Relaxed) == crate::texture::desc::legal_for(t.host.flags, crate::texture::state::host::SHADER_RESOURCE)
 }

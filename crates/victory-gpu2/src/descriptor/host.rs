@@ -85,7 +85,8 @@ pub(crate) struct HostHeap {
     retried_at: AtomicU64,
     /// Slots null until a filled texture's first upload is recorded, by
     /// the texture's serial (taken by [`HostHeap::take_waiting`]).
-    upload_wait: Mutex<std::collections::HashMap<u32, Vec<u32>>>,
+    /// C8: and slots of written textures not named yet, by wait id.
+    upload_wait: Mutex<crate::texture::policy::Waits>,
     /// Descriptors by record key (`super::fast`).
     fast: Option<super::fast::Fast>,
     /// The typed null block ([`Nulls`]); none: nulls are made in place.
@@ -544,7 +545,7 @@ impl Maker<'_> {
             }
             Made::Waiting(serial) => {
                 host.unmirrored.remove(index);
-                host.upload_wait.lock().unwrap_or_else(|e| e.into_inner()).entry(serial).or_default().push(index);
+                host.upload_wait.lock().unwrap_or_else(|e| e.into_inner()).put(serial, index);
                 None
             }
             Made::Texture | Made::Null => {
@@ -574,12 +575,8 @@ impl HostHeap {
 
     /// The slots that waited for the first upload of the textures with these
     /// serials (now recorded, or given up): to be made again.
-    pub fn take_waiting(&self, ready: &[u32]) -> Vec<u32> {
-        let mut w = self.upload_wait.lock().unwrap_or_else(|e| e.into_inner());
-        if w.is_empty() {
-            return Vec::new();
-        }
-        ready.iter().filter_map(|s| w.remove(s)).flatten().collect()
+    pub fn take_waiting(&self, ready: &[u64]) -> Vec<u32> {
+        self.upload_wait.lock().unwrap_or_else(|e| e.into_inner()).take(ready)
     }
 
     /// Records the texture slot `index` shows (a weak reference and its
@@ -609,17 +606,27 @@ impl HostHeap {
     /// recorded: the title may see one frame of the null view (ledger; 2.9:
     /// lists name textures, upload before the batch).
     pub fn evict_textures(&self, device: &ID3D12Device, gone: &std::collections::HashSet<u32>) -> u64 {
+        self.unshow_textures(device, gone, false)
+    }
+
+    /// Writes null into the slots that show a filled copy replaced by a
+    /// larger one (C8) and has them made again at the next sync (`redo`):
+    /// their records now find the larger copy.
+    pub fn replace_textures(&self, device: &ID3D12Device, old: &std::collections::HashSet<u32>) -> u64 {
+        self.unshow_textures(device, old, true)
+    }
+
+    fn unshow_textures(&self, device: &ID3D12Device, gone: &std::collections::HashSet<u32>, again: bool) -> u64 {
         if self.sampler || gone.is_empty() {
             return 0;
         }
         // Slots waiting for the first upload of a texture that has gone: null
-        // already; made again when asked for.
+        // already; made again when asked for (replaced by a larger copy, C8:
+        // at the next sync).
         {
-            let mut w = self.upload_wait.lock().unwrap_or_else(|e| e.into_inner());
-            for s in gone {
-                for slot in w.remove(s).into_iter().flatten() {
-                    self.evicted.put(slot);
-                }
+            let slots = self.upload_wait.lock().unwrap_or_else(|e| e.into_inner()).take_serials(gone);
+            for slot in slots {
+                if again { self.redo.put(slot) } else { self.evicted.put(slot) }
             }
         }
         let mut candidates = Vec::new();
@@ -644,7 +651,11 @@ impl HostHeap {
             // A host write that is not one of the sync's typed nulls (the
             // strides word is the texture view's): unknown, under the lock.
             self.show(index, round::UNKNOWN);
-            self.evicted.put(index);
+            if again {
+                self.redo.put(index);
+            } else {
+                self.evicted.put(index);
+            }
             nulled += 1;
         }
         NULLED.fetch_add(nulled, Ordering::Relaxed);

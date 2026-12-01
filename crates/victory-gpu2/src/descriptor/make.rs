@@ -35,7 +35,7 @@ pub(crate) enum Made {
     Texture,
     /// Null: a filled texture whose first upload is not recorded (its
     /// serial); the slot is made when it is (`HostHeap::take_waiting`).
-    Waiting(u32),
+    Waiting(u64),
     /// Null: refused by the plan, or no view.
     Null,
 }

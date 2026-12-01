@@ -119,12 +119,61 @@ impl Ask {
     pub const NAMES: [&'static str; Self::COUNT] =
         ["sv", "uv", "placed_sv", "placed_uv", "barrier", "targets", "clear", "copy", "resolve", "present", "other"];
 
-    /// Whether it names the texture as the card's to write or show (a list,
-    /// a present, an unordered view), not only as something to read.
-    pub fn names(self) -> bool {
-        !matches!(self, Ask::ShaderView | Ask::PlacedShader | Ask::Other)
+    /// Whether it may make a written texture's host copy (C8, part b): a
+    /// list naming it, a present, an unordered view (the title's own
+    /// writes), the bench. Not a shader view: its slot waits as null until
+    /// the texture is named ([`Looked::Unnamed`]), as the old core's slots
+    /// waited (`victory-gpu` `descriptor.rs` `wait_for`, `make_waiting`).
+    /// Never a draw reading a table.
+    pub fn makes_written(self) -> bool {
+        !matches!(self, Ask::ShaderView | Ask::PlacedShader)
     }
 }
+
+/// What looking for a texture's host copy found.
+#[cfg(windows)]
+pub enum Looked {
+    /// There (made now if the asker may make it).
+    Ready(std::sync::Arc<HostTexture>),
+    /// A written texture nothing has named yet, asked by a shader view: not
+    /// made; the slot waits on this id ([`wait_id`]) and is made at the sync
+    /// after the texture is (`descriptor::textures_ready`).
+    Unnamed(u64),
+    /// No host copy (refused, past the room, unknown resource, a buffer).
+    No,
+}
+
+#[cfg(windows)]
+impl Looked {
+    pub fn ready(self) -> Option<std::sync::Arc<HostTexture>> {
+        match self {
+            Looked::Ready(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+/// The id slots of a not yet named written texture wait on: its key hashed,
+/// with the top bit set (upload waits use serials, below 2^32). Two keys
+/// that hash alike only make a slot look again early.
+pub(crate) fn wait_id(address: u64, words: &[u32; 14]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (address, words).hash(&mut h);
+    h.finish() | 1 << 63
+}
+
+/// C8 counts since the start: filled copies made smaller for room (and the
+/// bytes that saved), made larger again for a view of larger levels,
+/// refused at the top or as not reducible, copies of a smaller copy left
+/// out of lists, and slots that waited for a written texture to be named.
+pub static REDUCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static REDUCED_SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FROM_FIRST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static GROWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static REFUSED_TOP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static REFUSED_SHAPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SMALLER_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Written textures by who asked first (made), and their bytes, since the
 /// start (C8's measurement; the `texture` 10 s line).
@@ -182,9 +231,15 @@ mod host {
         used: AtomicU64,
         /// Its first upload is recorded (a filled texture).
         pub(crate) uploaded: AtomicBool,
-        /// A written texture something has named ([`super::Ask::names`]):
-        /// counted only (C8's measurement).
+        /// A written texture something that may make it has asked for
+        /// ([`super::Ask::makes_written`]): its waiting slots were told.
         named: AtomicBool,
+        /// Who asked for it, a bit per [`super::Ask`] (counted only).
+        asks: AtomicU32,
+        /// The title level its host copy's level 0 is (C8: a filled texture
+        /// made from the first level its views show, or smaller for room;
+        /// 0 otherwise). Views and uploads shift by it.
+        pub base: u32,
         /// A first upload was recorded (never reset): a view of a filled
         /// texture is made only after it, so a batch never samples a texture
         /// still in its copy state.
@@ -268,7 +323,7 @@ mod host {
         fn track_shown(&self) {
             let Some(layout) = self.layout.as_ref() else { return };
             let mut t = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
-            let first = self.first.load(Relaxed).min(layout.desc.mips.saturating_sub(1));
+            let first = self.first.load(Relaxed).max(self.base).min(layout.desc.mips.saturating_sub(1));
             let want = (self.address, layout.bytes_from(first));
             if t.as_ref().is_some_and(|(r, _)| *r == want) {
                 return;
@@ -283,7 +338,7 @@ mod host {
                     // Slots that waited for its first upload are made now
                     // (they would wait for an upload that never comes).
                     if self.give_up() {
-                        crate::descriptor::textures_ready(&[self.serial]);
+                        crate::descriptor::textures_ready(&[u64::from(self.serial)]);
                     }
                 }
             }
@@ -305,6 +360,7 @@ mod host {
             // make the same key has serial 0).
             if self.serial != 0 {
                 budget::sub(Counter::TextureCardBytes, self.bytes);
+                (if self.filled { &FILLED_BYTES } else { &WRITTEN_BYTES }).fetch_sub(self.bytes, Relaxed);
                 LIVE.fetch_sub(1, Relaxed);
             }
         }
@@ -312,6 +368,9 @@ mod host {
 
     /// Host textures alive.
     static LIVE: AtomicU64 = AtomicU64::new(0);
+    /// Card bytes of filled and of written host textures alive.
+    static FILLED_BYTES: AtomicU64 = AtomicU64::new(0);
+    static WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
     /// Filled textures refused for want of room; let go as idle.
     pub static REFUSED: AtomicU64 = AtomicU64::new(0);
     /// Textures let go (evicted by the policy, or written ones whose
@@ -395,6 +454,26 @@ mod host {
     fn fixed(var: &'static str, cell: &'static OnceLock<Option<u64>>) -> Option<u64> {
         *cell.get_or_init(|| std::env::var(var).ok().and_then(|v| v.parse::<u64>().ok()).map(|mb| mb << 20))
     }
+    static ROOM_FIXED: OnceLock<Option<u64>> = OnceLock::new();
+    static BUDGET_FIXED: OnceLock<Option<u64>> = OnceLock::new();
+
+    /// The card as the old core's rules count it (C8, [`super::policy::Card`]),
+    /// when the system answers and no fixed room or budget is set (then the
+    /// fixed lines of C2 rule, [`room`], [`budget`]). Our card memory that
+    /// is not host textures is taken at the system's last answer; the
+    /// textures as they are now.
+    fn card_now() -> Option<super::policy::Card> {
+        if fixed("VICTORY_TEXTURE_ROOM_MB", &ROOM_FIXED).is_some() || fixed("VICTORY_TEXTURE_BUDGET_MB", &BUDGET_FIXED).is_some() {
+            return None;
+        }
+        let s = crate::cardmem::sample()?;
+        Some(super::policy::Card {
+            budget: s.budget,
+            others: s.used.saturating_sub(s.textures),
+            written: WRITTEN_BYTES.load(Relaxed),
+            filled: FILLED_BYTES.load(Relaxed),
+        })
+    }
 
     /// (texture budget, room) from the system's budget for the process
     /// (`cardmem::texture_lines`: what our other card memory leaves, up to
@@ -420,8 +499,7 @@ mod host {
     /// `VICTORY_TEXTURE_ROOM_MB`. A written texture is made past it all the
     /// same.
     pub fn room() -> u64 {
-        static FIXED: OnceLock<Option<u64>> = OnceLock::new();
-        fixed("VICTORY_TEXTURE_ROOM_MB", &FIXED).unwrap_or_else(|| lines().1)
+        fixed("VICTORY_TEXTURE_ROOM_MB", &ROOM_FIXED).unwrap_or_else(|| lines().1)
     }
 
     /// Card bytes host textures should stay under, written ones included:
@@ -432,19 +510,19 @@ mod host {
     /// only the idle time lets go). Filled textures go, least recently used
     /// first, to keep under it (`policy`).
     pub fn budget() -> u64 {
-        static FIXED: OnceLock<Option<u64>> = OnceLock::new();
-        fixed("VICTORY_TEXTURE_BUDGET_MB", &FIXED).unwrap_or_else(|| lines().0)
+        fixed("VICTORY_TEXTURE_BUDGET_MB", &BUDGET_FIXED).unwrap_or_else(|| lines().0)
     }
 
     /// How long a filled texture may go unasked for before it is let go, in
     /// milliseconds, with room on the card (`VICTORY_TEXTURE_IDLE_S`, default
-    /// 120; near the budget the policy shortens it, as the old core did).
+    /// 600 as the old core's `KEPT_MS` (C8; 120 before); near the budget the
+    /// policy shortens it, as the old core did).
     /// A slot's view is asked again whenever the title re-creates it; a view
     /// the title never creates again is not asked again, so this is long.
     /// taken overnight, for the PM to confirm.
     pub fn idle_ms() -> u64 {
         static IDLE: OnceLock<u64> = OnceLock::new();
-        *IDLE.get_or_init(|| std::env::var("VICTORY_TEXTURE_IDLE_S").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(120) * 1000)
+        *IDLE.get_or_init(|| std::env::var("VICTORY_TEXTURE_IDLE_S").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(600) * 1000)
     }
 
     fn d3d(d: &ResourceDesc) -> D3D12_RESOURCE_DESC {
@@ -489,34 +567,68 @@ mod host {
 
     /// Makes the host copy for `key` (title address, description words), or
     /// gives the one there is. `state`/`clear`: the title's at creation.
-    fn make(address: u64, title: &ResourceDesc, title_state: u32, clear: Option<[u32; 5]>, ask: super::Ask) -> Option<Arc<HostTexture>> {
+    fn make(address: u64, title: &ResourceDesc, title_state: u32, clear: Option<[u32; 5]>, ask: super::Ask, first: u32) -> Option<Arc<HostTexture>> {
         let key: Key = (address, desc::key_words(title));
-        if let Some(t) = registry(|r| if r.refused.contains(&key) { Some(None) } else { r.by_key.get(&key).map(|t| Some(t.clone())) }) {
-            if let Some(t) = &t {
-                t.touch();
-            }
-            return t;
-        }
         let filled = desc::fills(title);
-        let host_desc = desc::host_desc(title, refused)?;
+        let mut replacing: Option<Arc<HostTexture>> = None;
+        if let Some(t) = registry(|r| if r.refused.contains(&key) { Some(None) } else { r.by_key.get(&key).map(|t| Some(t.clone())) }) {
+            let t = t?;
+            t.touch();
+            // A view of larger levels than a filled copy has: made again
+            // from the level it shows, when the room lets it be (else it
+            // shows what the copy has).
+            if !(filled && first < t.base) {
+                return Some(t);
+            }
+            match filled_base(title, first, true) {
+                Some(b) if b < t.base => replacing = Some(t),
+                _ => return Some(t),
+            }
+        }
+        let full_desc = desc::host_desc(title, refused)?;
         let device = device();
-        // Room: let idle ones go first; a filled texture past it is refused.
-        let wanted = {
-            let d = d3d(&host_desc);
+        let alloc = |d: &ResourceDesc| {
+            let d = d3d(d);
             // SAFETY: a plain query.
             unsafe { device.GetResourceAllocationInfo(0, &[d]) }.SizeInBytes
         };
-        let room = room();
-        if budget::total(Counter::TextureCardBytes) + wanted > room {
-            sweep(true);
-            if budget::total(Counter::TextureCardBytes) + wanted > room {
-                if filled {
-                    REFUSED.fetch_add(1, Relaxed);
-                    budget::add(Counter::TextureRefused, 1);
-                    once_warn("texture room used up: filled textures are refused (their views stay empty)");
+        // Room (C8: the old core's rules, `policy::admit`, when the system
+        // answers): a filled texture is made from the first level its views
+        // show, smaller as the room fills, refused only at the top; a
+        // written one is made all the same.
+        let base = if !filled {
+            if card_now().is_none() && budget::total(Counter::TextureCardBytes) + alloc(&full_desc) > room() {
+                sweep(true);
+                once_warn("texture room used up: textures the card writes are made all the same");
+            }
+            0
+        } else if card_now().is_some() {
+            match filled_base(title, first, false) {
+                Some(b) => b,
+                None => {
+                    refuse();
                     return None;
                 }
-                once_warn("texture room used up: textures the card writes are made all the same");
+            }
+        } else {
+            // The fixed lines (C2): past the room a filled texture is refused.
+            let wanted = alloc(&desc::from_level(&full_desc, desc::base_level(title, first)));
+            if budget::total(Counter::TextureCardBytes) + wanted > room() {
+                sweep(true);
+                if budget::total(Counter::TextureCardBytes) + wanted > room() {
+                    refuse();
+                    return None;
+                }
+            }
+            desc::base_level(title, first)
+        };
+        let host_desc = desc::from_level(&full_desc, base);
+        if filled {
+            if base > desc::base_level(title, first) {
+                super::REDUCED.fetch_add(1, Relaxed);
+                super::REDUCED_SAVED.fetch_add(alloc(&desc::from_level(&full_desc, desc::base_level(title, first))).saturating_sub(alloc(&host_desc)), Relaxed);
+            } else if base > 0 {
+                super::FROM_FIRST.fetch_add(1, Relaxed);
             }
         }
         let initial = if filled { state::COPY_DEST } else { desc::initial_state(host_desc.flags, title_state) };
@@ -540,7 +652,7 @@ mod host {
                 None
             }
         };
-        let (layout, spans, footprints) = if filled { filled_parts(&device, title, &host_desc) } else { (None, Vec::new(), Vec::new()) };
+        let (layout, spans, footprints) = if filled { filled_parts(&device, title, &host_desc, base) } else { (None, Vec::new(), Vec::new()) };
         let t = Arc::new(HostTexture {
             texture,
             serial: 0,
@@ -555,6 +667,8 @@ mod host {
             used: AtomicU64::new(now_ms()),
             uploaded: AtomicBool::new(false),
             named: AtomicBool::new(false),
+            asks: AtomicU32::new(0),
+            base,
             ever_uploaded: AtomicBool::new(false),
             first: AtomicU32::new(u32::MAX),
             tracked: Mutex::new(None),
@@ -564,9 +678,19 @@ mod host {
         });
         // Under the lock: another thread may have made the same key meanwhile
         // (then this one goes, and that one is given).
+        let mut replaced = None;
         let t = registry(|r| {
             if let Some(there) = r.by_key.get(&key) {
-                return there.clone();
+                // Made by another thread meanwhile, or replaced already: that
+                // one is given. The one being replaced goes.
+                let ours = replacing.as_ref().is_some_and(|old| Arc::ptr_eq(old, there));
+                if !ours {
+                    return there.clone();
+                }
+                let old = r.by_key.remove(&key).expect("there");
+                r.by_serial.remove(&old.serial);
+                r.filled.remove(&(old.address, old.serial));
+                replaced = Some(old);
             }
             if t.filled {
                 MADE.fetch_add(1, Relaxed);
@@ -589,10 +713,63 @@ mod host {
                 super::WRITTEN_BY_BYTES[ask as usize].fetch_add(t.bytes, Relaxed);
             }
             budget::add(Counter::TextureCardBytes, t.bytes);
+            (if t.filled { &FILLED_BYTES } else { &WRITTEN_BYTES }).fetch_add(t.bytes, Relaxed);
             LIVE.fetch_add(1, Relaxed);
             t
         });
+        if let Some(old) = replaced {
+            // Its slots are made again from the larger copy at the next sync
+            // (null until it is uploaded); held until the batches sent have
+            // landed (`flush_pending`).
+            super::GROWN.fetch_add(1, Relaxed);
+            GROWN_PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(old);
+            PENDING_ANY.store(true, Relaxed);
+        }
         Some(t)
+    }
+
+    fn refuse() {
+        REFUSED.fetch_add(1, Relaxed);
+        budget::add(Counter::TextureRefused, 1);
+        once_warn("texture room used up: filled textures are refused (their views stay empty)");
+    }
+
+    /// The level a filled texture `title` is made from now for a view that
+    /// starts at `first`, by the old core's room rules (`policy::admit`):
+    /// the first level shown with room, else a smaller copy (its largest
+    /// side under the cap), `None` when refused (at the top, or not
+    /// reducible). `growing`: asked to make a larger copy of one there is
+    /// (nothing is let go for it, and nothing is counted). With no answer
+    /// from the system, the first level shown.
+    fn filled_base(title: &ResourceDesc, first: u32, growing: bool) -> Option<u32> {
+        use super::policy::{Admit, admit, cut_for};
+        let asked = desc::base_level(title, first);
+        let Some(mut card) = card_now() else { return Some(asked) };
+        if !growing && admit(&card) != Admit::Whole {
+            // Let idle ones go first.
+            sweep(true);
+            card = card_now()?;
+        }
+        let refused = |top: bool| {
+            if !growing {
+                (if top { &super::REFUSED_TOP } else { &super::REFUSED_SHAPE }).fetch_add(1, Relaxed);
+            }
+            None
+        };
+        match admit(&card) {
+            Admit::Whole => Some(asked),
+            Admit::Refuse => refused(true),
+            Admit::Side(cap) => {
+                if !desc::reducible(title) {
+                    return refused(false);
+                }
+                let cut = cut_for(title.width.max(u64::from(title.height)), u32::from(title.mip_levels), cap);
+                match desc::base_level(title, first.max(cut)) {
+                    0 => refused(false),
+                    lower => Some(lower.max(asked)),
+                }
+            }
+        }
     }
 
     /// A filled texture's console layout (plane 0), spans and the host copy's
@@ -602,6 +779,7 @@ mod host {
         device: &ID3D12Device,
         title: &ResourceDesc,
         host: &ResourceDesc,
+        base: u32,
     ) -> (Option<victory_formats::texture::Layout>, Vec<Span>, Vec<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32)>) {
         let Some(t) = sizes::texture_layout(title) else {
             once_warn("a filled texture has no console layout here: it is not uploaded");
@@ -616,7 +794,15 @@ mod host {
             once_warn("a filled texture's console layout has no addressing here (XOR modes): it is not uploaded");
             return (None, Vec::new(), Vec::new());
         }
-        let spans: Vec<Span> = desc::spans(title).unwrap_or_default().into_iter().filter(|s| s.plane == 0).collect();
+        // From `base` on, by host subresource (a copy made from a later
+        // level is a 2D texture of one slice: its index is the level's less
+        // `base`).
+        let spans: Vec<Span> = desc::spans(title)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.plane == 0 && s.mip >= base)
+            .map(|s| Span { index: s.index - base, ..s })
+            .collect();
         let n = spans.len();
         let mut fps = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
         let mut rows = vec![0u32; n];
@@ -626,7 +812,7 @@ mod host {
         let mips = layout.desc.mips;
         // SAFETY: a description we made.
         let host_mips = u32::from(d.MipLevels);
-        if host_mips != 0 && host_mips != mips {
+        if host_mips != 0 && host_mips + base != mips {
             once_warn("a filled texture's host copy has other levels than its console layout: it is not uploaded");
             return (None, Vec::new(), Vec::new());
         }
@@ -646,14 +832,25 @@ mod host {
         if off("textures") {
             return None;
         }
-        make(address, title, state, clear, ask)
+        make(address, title, state, clear, ask, 0)
     }
 
-    /// Notes that `ask` named written texture `t` (counted only).
-    fn note_named(t: &HostTexture, ask: super::Ask) {
-        if !t.filled && ask.names() && !t.named.load(Relaxed) {
-            t.named.store(true, Relaxed);
+    /// Notes who asked for `t`; when a written texture is first asked for by
+    /// one that may make it, the slots that waited for it are told (after
+    /// it is there to be found: a slot that looks later finds it).
+    fn note_asked(t: &HostTexture, ask: super::Ask) {
+        let bit = 1u32 << ask as u32;
+        if t.asks.load(Relaxed) & bit == 0 {
+            t.asks.fetch_or(bit, Relaxed);
         }
+        if !t.filled && ask.makes_written() && !t.named.load(Relaxed) && !t.named.swap(true, Relaxed) {
+            crate::descriptor::textures_ready(&[super::wait_id(t.key.0, &t.key.1)]);
+        }
+    }
+
+    /// Whether title resource `r` is a texture the card writes.
+    pub(crate) fn is_written(r: ResourceRef) -> bool {
+        crate::resource::of(r).is_some_and(|res| res.written.is_some())
     }
 
     /// The host copy of the texture at title `address` described by `desc`
@@ -672,17 +869,26 @@ mod host {
     /// here, in state 0 (common) and without the title's clear value; its
     /// resource then shares it (ledger: `at`, written first use).
     pub fn at(address: u64, desc_words: &[u32; 14], first: u32) -> Option<Arc<HostTexture>> {
-        at_by(address, desc_words, first, super::Ask::Other)
+        at_by(address, desc_words, first, super::Ask::Other).ready()
     }
 
-    /// [`at`], asked by `ask` (counted).
-    pub fn at_by(address: u64, desc_words: &[u32; 14], first: u32, ask: super::Ask) -> Option<Arc<HostTexture>> {
+    /// [`at`], asked by `ask`: a shader view does not make a written
+    /// texture nothing has named ([`super::Looked::Unnamed`]).
+    pub fn at_by(address: u64, desc_words: &[u32; 14], first: u32, ask: super::Ask) -> super::Looked {
+        use super::Looked;
         let title = desc::from_words(desc_words);
         if title.dimension == sizes::BUFFER || address == 0 {
-            return None;
+            return Looked::No;
         }
-        let t = make(address, &title, 0, None, ask)?;
-        note_named(&t, ask);
+        if !desc::fills(&title) {
+            let words = desc::key_words(&title);
+            let known = || registry(|r| r.by_key.contains_key(&(address, words)));
+            if super::policy::written_ask(false, ask.makes_written() || known(), ask.makes_written()) == super::policy::WrittenAsk::Wait {
+                return Looked::Unnamed(super::wait_id(address, &words));
+            }
+        }
+        let Some(t) = make(address, &title, 0, None, ask, first) else { return Looked::No };
+        note_asked(&t, ask);
         if t.filled {
             let was = t.first.fetch_min(first, Relaxed);
             if first < was {
@@ -694,7 +900,7 @@ mod host {
             }
         }
         t.touch();
-        Some(t)
+        Looked::Ready(t)
     }
 
     /// The host copy of resource `r`'s texture, shown from level `first` on:
@@ -703,13 +909,31 @@ mod host {
     /// callers that asked before; nothing is tracked per draw for it); else
     /// [`at`].
     pub fn of_resource(r: ResourceRef, first: u32) -> Option<Arc<HostTexture>> {
-        of_resource_by(r, first, super::Ask::Other)
+        look(r, first, super::Ask::Other).ready()
     }
 
-    /// [`of_resource`], asked by `ask` (counted).
+    /// [`of_resource`], asked by `ask` (lists, presents).
     pub fn of_resource_by(r: ResourceRef, first: u32, ask: super::Ask) -> Option<Arc<HostTexture>> {
-        let res = crate::resource::of(r)?;
+        look(r, first, ask).ready()
+    }
+
+    /// The host copy of resource `r`'s texture as `ask` finds it: a written
+    /// texture is made at the first ask that may make it
+    /// ([`super::Ask::makes_written`]: C8, the old core's first use; a list
+    /// naming it, a present, an unordered view); a shader view of one not
+    /// made yet waits ([`super::Looked::Unnamed`]), unless a view placed in
+    /// its memory made it (then it is the resource's too).
+    pub fn look(r: ResourceRef, first: u32, ask: super::Ask) -> super::Looked {
+        use super::Looked;
+        let Some(res) = crate::resource::of(r) else { return Looked::No };
         if let Some((state, clear)) = res.written {
+            let (address, words) = (res.data() as u64, desc::key_words(&res.desc));
+            let made = res.host.get().is_some();
+            // (The registry is asked only when it decides.)
+            let known = !made && !ask.makes_written() && registry(|r| r.by_key.contains_key(&(address, words)));
+            if super::policy::written_ask(made, known, ask.makes_written()) == super::policy::WrittenAsk::Wait {
+                return Looked::Unnamed(super::wait_id(address, &words));
+            }
             let h = res.host.get_or_init(|| {
                 let made = for_card_written(res.data() as u64, &res.desc, state, clear, ask);
                 if made.is_some() {
@@ -717,13 +941,13 @@ mod host {
                 }
                 made
             });
-            let h = h.as_ref()?;
+            let Some(h) = h.as_ref() else { return Looked::No };
             h.touch();
-            note_named(h, ask);
-            return Some(h.clone());
+            note_asked(h, ask);
+            return Looked::Ready(h.clone());
         }
         if res.desc.dimension == sizes::BUFFER {
-            return None;
+            return Looked::No;
         }
         at_by(res.data() as u64, &desc::key_words(&res.desc), first, ask)
     }
@@ -763,6 +987,9 @@ mod host {
     static PENDING: Mutex<Vec<Arc<HostTexture>>> = Mutex::new(Vec::new());
     static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
+    /// Filled copies replaced by larger ones: their slots are made again.
+    static GROWN_PENDING: Mutex<Vec<Arc<HostTexture>>> = Mutex::new(Vec::new());
+
     /// Lets go of host textures only the registry holds: filled ones by the
     /// budget policy ([`super::policy`]: idle ones, least recently used first
     /// over the budget), written ones when their resource is gone and
@@ -785,8 +1012,11 @@ mod host {
 
     fn sweep_with(now: bool, idle: u64, limited: bool) {
         let t = now_ms();
-        // Asked outside the registry's lock (it may ask the system).
-        let line = budget();
+        // Asked outside the registry's lock (it may ask the system). C8: the
+        // old core's idle times by the card's share (`policy::keep`), never
+        // freeing filled textures below the filled floor.
+        let card = card_now();
+        let line = if card.is_some() { 0 } else { budget() };
         let gone: Vec<Arc<HostTexture>> = registry(|r| {
             if limited && t.saturating_sub(r.swept) < if now { 100 } else { 500 } {
                 return Vec::new();
@@ -815,7 +1045,15 @@ mod host {
                     ids.push(*k);
                 }
             }
-            let chosen: HashSet<u32> = super::policy::choose(&entries, used, t, line, idle).into_iter().map(|i| i as u32).collect();
+            let ids_chosen = match &card {
+                Some(c) => {
+                    let (floor, free) = super::policy::keep(c, idle);
+                    let free = free.map(|f| f.min(c.filled.saturating_sub(c.floor())));
+                    super::policy::choose_by(&entries, t, (floor, free))
+                }
+                None => super::policy::choose(&entries, used, t, line, idle),
+            };
+            let chosen: HashSet<u32> = ids_chosen.into_iter().map(|i| i as u32).collect();
             for (k, h) in &r.by_key {
                 if chosen.contains(&h.serial) && Arc::strong_count(h) == 1 {
                     ids.push(*k);
@@ -850,6 +1088,14 @@ mod host {
         if !PENDING_ANY.swap(false, Relaxed) {
             return;
         }
+        let grown = std::mem::take(&mut *GROWN_PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+        if !grown.is_empty() {
+            let serials: Vec<u32> = grown.iter().map(|h| h.serial).collect();
+            crate::descriptor::textures_replaced(&serials);
+            for h in grown {
+                crate::descriptor::retire_texture(h);
+            }
+        }
         let gone = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
         let serials: Vec<u32> = gone.iter().map(|h| h.serial).collect();
         crate::descriptor::textures_gone(&serials);
@@ -882,29 +1128,46 @@ mod host {
         let cur = [MADE.load(Relaxed), LET_GO.load(Relaxed), REMADE.load(Relaxed), REFUSED.load(Relaxed)];
         let d = |i: usize| cur[i] - before[i];
         let (alive, bytes, ..) = stats();
-        let (filled_mb, written_mb, unnamed, unnamed_mb) = registry(|r| {
-            let (mut f, mut w, mut un, mut unb) = (0u64, 0u64, 0u64, 0u64);
+        // Written alive by who asked: a list or present; only unordered
+        // views (no list or present); neither.
+        let (filled_mb, written_mb, unnamed, unnamed_mb, uv_only_mb, listed_mb) = registry(|r| {
+            let (mut f, mut w, mut un, mut unb, mut uv, mut li) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+            let lists: u32 = [super::Ask::ListBarrier, super::Ask::ListTargets, super::Ask::ListClear, super::Ask::ListCopy, super::Ask::ListResolve, super::Ask::Present]
+                .iter()
+                .map(|a| 1u32 << *a as u32)
+                .sum();
+            let uvs = 1u32 << super::Ask::UnorderedView as u32 | 1u32 << super::Ask::PlacedUnordered as u32;
             for h in r.by_key.values() {
                 if h.filled {
                     f += h.bytes
                 } else {
                     w += h.bytes;
-                    if !h.named.load(Relaxed) {
+                    let asks = h.asks.load(Relaxed);
+                    if asks & lists != 0 {
+                        li += h.bytes;
+                    } else if asks & uvs != 0 {
+                        uv += h.bytes;
+                    } else {
                         un += 1;
                         unb += h.bytes;
                     }
                 }
             }
-            (f >> 20, w >> 20, un, unb >> 20)
+            (f >> 20, w >> 20, un, unb >> 20, uv >> 20, li >> 20)
         });
         let by = |b: &[AtomicU64; super::Ask::COUNT], shift: u32| {
             super::Ask::NAMES.iter().zip(b).map(|(n, v)| format!("{n} {}", v.load(Relaxed) >> shift)).collect::<Vec<_>>().join(" ")
         };
+        let ld = |a: &AtomicU64| a.load(Relaxed);
         tracing::info!(
             target: "texture",
-            written_unnamed = unnamed, written_unnamed_mb = unnamed_mb,
-            "written textures (C8): first asked by (count) {} | (MB) {} | alive and never named by a list, present or unordered view: {} ({} MB)",
-            by(&super::WRITTEN_BY, 0), by(&super::WRITTEN_BY_BYTES, 20), unnamed, unnamed_mb
+            written_unnamed = unnamed, written_unnamed_mb = unnamed_mb, written_uv_only_mb = uv_only_mb, written_listed_mb = listed_mb,
+            reduced = ld(&super::REDUCED), reduced_saved_mb = ld(&super::REDUCED_SAVED) >> 20, from_first = ld(&super::FROM_FIRST),
+            grown = ld(&super::GROWN), refused_top = ld(&super::REFUSED_TOP), refused_shape = ld(&super::REFUSED_SHAPE),
+            smaller_left_out = ld(&super::SMALLER_LEFT_OUT),
+            "written textures (C8): first asked by (count) {} | (MB) {} | alive: named by a list or present {} MB, only by unordered views {} MB, by neither {} ({} MB) | filled (since the start): made smaller for room {} (saved {} MB), from their first shown level {}, grown {}, refused at the top {}, refused as not reducible {}; copies of a smaller copy left out of lists {}",
+            by(&super::WRITTEN_BY, 0), by(&super::WRITTEN_BY_BYTES, 20), listed_mb, uv_only_mb, unnamed, unnamed_mb,
+            ld(&super::REDUCED), ld(&super::REDUCED_SAVED) >> 20, ld(&super::FROM_FIRST), ld(&super::GROWN), ld(&super::REFUSED_TOP), ld(&super::REFUSED_SHAPE), ld(&super::SMALLER_LEFT_OUT)
         );
         tracing::info!(
             target: "texture",
@@ -1139,5 +1402,36 @@ mod host {
     pub fn card_texture_stats(resource: usize) -> Option<(u32, u32, u32, u64, u64)> {
         let t = of_resource(ResourceRef(resource), 0)?;
         Some((t.host.format, t.host.width as u32, t.host.height, t.bytes, u64::from(t.serial)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_shader_views_wait_for_a_written_texture() {
+        // A UAV-first texture is made at its unordered view; a list, a
+        // present, the bench make it; shader views (resource or placed) wait.
+        for a in [Ask::UnorderedView, Ask::PlacedUnordered, Ask::ListBarrier, Ask::ListTargets, Ask::ListClear, Ask::ListCopy, Ask::ListResolve, Ask::Present, Ask::Other] {
+            assert!(a.makes_written(), "{a:?}");
+        }
+        for a in [Ask::ShaderView, Ask::PlacedShader] {
+            assert!(!a.makes_written(), "{a:?}");
+        }
+        assert_eq!(Ask::NAMES.len(), Ask::COUNT);
+        assert_eq!(Ask::Other as usize + 1, Ask::COUNT);
+    }
+
+    #[test]
+    fn wait_ids_never_meet_serials_and_follow_the_key() {
+        let w = [7u32; 14];
+        let a = wait_id(0x1000, &w);
+        assert!(a >= 1 << 63 && a > u64::from(u32::MAX));
+        assert_eq!(a, wait_id(0x1000, &w));
+        assert_ne!(a, wait_id(0x2000, &w));
+        let mut v = w;
+        v[3] = 8;
+        assert_ne!(a, wait_id(0x1000, &v));
     }
 }

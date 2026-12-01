@@ -199,11 +199,31 @@ pub(crate) fn textures_gone(serials: &[u32]) {
     let _ = serials;
 }
 
-/// Filled textures whose first upload is recorded (or given up): slots
-/// waiting for them are made at the next sync.
+/// Filled textures whose first upload is recorded (or given up), by serial,
+/// and written textures named for the first time, by
+/// `texture::wait_id` (C8): slots waiting for them are made at the next
+/// sync.
 #[cfg(windows)]
-pub(crate) fn textures_ready(serials: &[u32]) {
-    sync::textures_ready(serials);
+pub(crate) fn textures_ready(ids: &[u64]) {
+    sync::textures_ready(ids);
+}
+
+/// Filled copies replaced by larger ones (C8: a view of larger levels than
+/// the copy began at): the slots that showed them are written null and made
+/// again at the next sync. Harvest worker.
+pub(crate) fn textures_replaced(serials: &[u32]) {
+    #[cfg(windows)]
+    {
+        let Some(device) = device() else { return };
+        let set: std::collections::HashSet<u32> = serials.iter().copied().collect();
+        for heap in heap::visible_heaps() {
+            if let Some(Some(host)) = heap.host.get() {
+                host.replace_textures(device, &set);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = serials;
 }
 
 /// Slots now null because their texture was let go and not asked for again.
@@ -477,7 +497,7 @@ fn line() {
         gate_ns: u64,
         pre: [u64; 6],
         pre_sync: [u64; 6],
-        not_made: [u64; 3],
+        not_made: [u64; 4],
     }
     static LAST: Mutex<Option<(std::time::Instant, [u64; 9], [u64; 10], [u64; 4], u64, More)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -535,7 +555,7 @@ fn line() {
          structured off stride {:.0} textures {:.0} samplers {:.0} refused {:.0} | typed off element {} | cache calls {:.0} copies {:.0} \
          uncached {:.0} clears {:.1} | unmirrored now {} | fast_hits {:.0} fast_puts {:.0} fast_null_hits {:.0} fast_texture_hits {:.0} \
          fast_null_puts {:.0} | texture_view_hits {:.0} texture_view_puts {:.0} texture_view_stale {:.0} texture_view_hit_ns {:.0} \
-         texture_not_made: no_host_copy {:.0} no_twin {:.0} waiting {:.0} (plan path, never cached) | none_key0 {:.0} none_stale {:.0} \
+         texture_not_made: no_host_copy {:.0} no_twin {:.0} waiting {:.0} unnamed {:.0} (plan path, never cached) | none_key0 {:.0} none_stale {:.0} \
          none_wrong_kind {:.0} null_already {:.0} | thread ms a frame: compare_ms {:.3} make_ms {:.3}; compare_ns_a_record {:.1}; ns a make: \
          hit_ns {:.0} null_hit_ns {:.0} none_ns {:.0} constants_ns {:.0} buffers_ns {:.0} textures_ns {:.0} samplers_ns {:.0} refused_ns {:.0} | \
          view_calls {:.0} api_slot_writes {:.0} | pool_wakes_a_sync {:.2} jobs_a_sync {:.2} | sync_wall_p50_us {:.1} sync_wall_p90_us {:.1} (last second, {} syncs) | \
@@ -577,6 +597,7 @@ fn line() {
         (more.not_made[0] - m0.not_made[0]) as f64 / frames,
         (more.not_made[1] - m0.not_made[1]) as f64 / frames,
         (more.not_made[2] - m0.not_made[2]) as f64 / frames,
+        (more.not_made[3] - m0.not_made[3]) as f64 / frames,
         (more.none[host::NONE_KEY0] - m0.none[host::NONE_KEY0]) as f64 / frames,
         (more.none[host::NONE_STALE] - m0.none[host::NONE_STALE]) as f64 / frames,
         (more.none[host::NONE_WRONG_KIND] - m0.none[host::NONE_WRONG_KIND]) as f64 / frames,

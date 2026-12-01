@@ -90,7 +90,7 @@ pub(crate) enum Resolved<T> {
     Ready(T, u32),
     /// A filled texture whose first upload is not recorded yet (its serial):
     /// the slot is null until it is. **Never cached.**
-    Waiting(u32),
+    Waiting(u64),
     /// No host copy (refused, past the room, unknown resource).
     No,
 }
@@ -101,7 +101,7 @@ pub(crate) enum TextureMade<T> {
     /// The view was written: the slot shows `T` and must keep it.
     Shown(T),
     /// Null, waiting for the first upload of the texture with this serial.
-    Waiting(u32),
+    Waiting(u64),
     /// Null: no host copy, or no view could be made of it.
     Null,
 }

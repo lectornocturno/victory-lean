@@ -156,15 +156,15 @@ static RETEXTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 /// Serials of filled textures whose first upload is recorded (or given up):
 /// the slots that waited for them are made at the next sync.
-static READY: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+static READY: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 static READY_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub(crate) fn textures_ready(serials: &[u32]) {
-    READY.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(serials);
+pub(crate) fn textures_ready(ids: &[u64]) {
+    READY.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(ids);
     READY_ANY.store(true, Ordering::Release);
 }
 
-fn take_ready() -> Vec<u32> {
+fn take_ready() -> Vec<u64> {
     if !READY_ANY.swap(false, Ordering::AcqRel) {
         return Vec::new();
     }
