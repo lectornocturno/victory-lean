@@ -1637,3 +1637,69 @@ and the undo replay for the range under the lock, diff and store outside it, re-
 where it changed): the landing's ~20 ms of hold is what step 4, the labels and the helpers wait on. (b) A step-4 pass
 that takes the physical lock once for all plain tiles' sealed checks (today once a tile). (c) Fewer harvests a frame (26;
 steps 1-2 cost ~0.55 ms each whatever they find). (a) is the large one; none is small.
+
+## 29. Session 2.8h: card lock (2026-11-30). The tail fixed on the default path; the small fixes give 21.9 fps / p50 44 ms; the worker paces again on card-lock waits
+
+Branch `parallel-harvest` on opti (not merged, the PM's call). Plan: `docs/2.8h-card-lock-plan.md`. Commits `2f50000`
+(step 0: labels one tile a hold again by default; the landing's hold timed per item; counters), `d395eb5`, `b2e7566`
+(A1 sealed bit, A2 landing per tile, both behind `VICTORY_CARD_LOCK=1`), `41cf475` (default lock path back to 2.8f's),
+`1f9ce0f` (stress test), `1a679c9` (review fixes). Settings: `VICTORY_CARD_LOCK=1` (A1 + A2 + the labels' 64-tile hold;
+lock waits timed), `VICTORY_LOCK_WAITS=0` (the settings without timed waits). Runs: release, headless house, 300 s,
+fresh `frozen-house1`, speed check 1's switches, `*-s28h-r1`, `-r1b`, `-r1c`, `-r2` under
+`/mnt/M.2/gta6/victory-linux/runs/`; numbers by `/mnt/M.2/gta6/victory-lean/s28h/pace.py` (medians t >= 120 s, plus
+pairing: lag-1 autocorrelation of frame times, shares under 25 / over 80 ms); per-second by `s28h/persec.py`; the
+reasoning before each run in `s28h/runs-plan.md`. M unless marked.
+
+| | control (2.8f) | g4 (2.8g, 1 thr) | R1 (step 0) | R1b (`1a09115`) | R1c (branch default) | g5 (2.8g, 2 thr) | R2 (2 thr + small fixes) |
+|---|---|---|---|---|---|---|---|
+| fps | 18.2 | 18.1 | 17.3 | 18.7 | 17.9 | 19.8 | **21.9** |
+| frame p50 / p90 (ms) | 52.7 / 69.9 | 52.7 / 93.5 | 54.2 / 90.9 | 51.5 / 66.9 | 54.2 / 68.4 | 47.8 / 84.2 | **44.0 / 59.0** |
+| lag-1 / under 25 ms / over 80 ms | -0.05 / 0.5 % / 4.5 % | -0.43 / 19.1 % / 18.1 % | -0.23 / 8.1 % / 15.0 % | -0.05 / 0.4 % / 3.3 % | +0.12 / 0.2 % / 2.2 % | -0.31 / 16.7 % / 12.2 % | -0.04 / 1.5 % / 1.3 % |
+| `harvest_busy_ms` / load | 54.9 / 0.99 | 51.5 / 0.94 | 54.5 / 0.97 | 52.4 / 0.99 | 55.1 / 0.99 | 47.0 / 0.92 | 44.7 / 0.99 |
+| `present_wait_ms` | 22.6 | 14.3 | 18.0 | 22.1 | 23.8 | 12.1 | 21.0 |
+| worker's waits: card / physical | | | 10.6 / 5.6 | | (untimed) | 8.1 / 6.1 | 12.5 / 4.4 |
+| `land_ms` / card-lock takes a frame | | | 35.5 / 9443 | | 28.0 / 7954 | | **14.3 / 108** |
+| title threads' card waits (summed) | | | 77.7 | | (untimed) | | 30.8 |
+
+All runs to time, Xid 0, no device loss, stuck_waits / fallbacks / invariants 0. Stored landing bytes a frame as before
+(R2 1.5 MB, g5 1.3); no written-entry bytes skipped (`no_sent`, `whole_undo` 0); sealed skips as g5's.
+
+**The tail (paired presents).** One late frame, then one early one: lag-1 autocorrelation -0.43 in g4, two-frame sums as
+the control's. R1 (labels back to one tile a hold, no per-block timer) halved it; R1b (`1a09115`, everything before
+`fc7a9da`) had none; so it was `fc7a9da`'s timed lock path (`Watched::lock` trying first, then timing every contended
+wait with an extra clock read under the lock). R1c (the branch's default with that path back to 2.8f's) has none: the
+merge bar for the default path is met. Second by second, the pairing tracked the landing's lock time (r ~0.3-0.4), not
+worker slack: at the same load R1 had 7.9 % short frames, the control 0.7 %. Since `1a679c9` a timed wait reads no
+clock under the lock beyond the one every take makes; R2 (timed) has no pairing.
+
+**A, the small fixes (`VICTORY_CARD_LOCK=1`).**
+- A1: a lock-free sealed bit per mirror tile (set before a seal protects, cleared when the label leaves sealed, under
+  the card lock); title faults and `sealed_in` take the card lock only to confirm a set bit. The fault decision moved
+  out of `win.rs` into `Spine::on_fault` (platform-free). Still taken on a miss: the physical lock (the alias look).
+- A2: a compare set's blocks land tile by tile, one take a tile (from ~8,000 to ~100 takes a frame), one undo replay over
+  the tile's blocks; a tile named twice for one block lands block by block.
+- Result (R2 vs g5): fps 21.9 vs 19.8, p50 44.0 vs 47.8, p90 59.0 vs 84.2; the landing 14.3 ms a frame (default 28.0).
+  But the worker's waits for the card lock grew (12.5 vs 8.1 ms) and it paces again (load 0.99, `present_wait_ms` 21):
+  with the landing faster, the frame comes round sooner and the worker's own ~45 ms is the limit again.
+- The title-side counter (30.8 ms, summed) includes our translation thread's card-lock takes (`card_written`,
+  `card_writes`), not only faults: what is left there is not faults.
+
+**Exactness.** Default path: the labels, the landing and `Watched::lock` take and let go where `7451a8d` did (a trace
+test for the labels; the rest by reading, confirmed by a fresh review). A2: a native test lands random tiles and blocks
+both ways and compares bytes, "last sent" and undo logs (fails with the replay skipped). Stress test
+(`memory/harvest/stress.rs`): a harvest worker, a landing thread two or more batches behind, one or two title threads
+on real threads; title memory behind a lock a tile; faults through `Spine::on_fault`; in-flight checks (no sync list moves
+a card-owned mirror byte off the card's value; landings store card-owned bytes only; card dwords handed over to the
+title keep the title's value) and an exact check after a drain; settings off/on x harvest threads 1/2/4 x compare x
+labels; random yields and short sleeps at every lock take and release. 1,200 runs pass; it fails with the landing's
+stores moved outside the card lock and with A2 skipping the undo replay. Not covered by it: view memory (guards,
+aliases), DMA writes, frees and remaps of live tiles. It found the known window where a fetch's store overwrites a
+title store made after the tile opened (ledger: labels), on the default path too; the test waits it out. Harness proofs
+spine / textures pass off and on; house fails only its card-time case, off and on alike (as on main).
+
+**Next (for the PM).** By the plan, card waits >= 3 ms means S: the card lock in shards (one shard a thread at most,
+landings walking tiles descending, a take/release trace test at N = 1, stress cases at N in {1, 4, 64}). The worker's
+own work beside the waits is ~32 ms (watch 7.4, views 5.1, step 4 without waits ~5, labels 3.6, the rest), so S would
+put the frame near ~35-40 ms with the worker close to pacing again; below that needs fewer harvests a frame (26, ~0.55
+ms of OS calls each). Also open: R4 (the final set at one thread) and P (one physical take for step 4's sealed checks;
+physical waits 4.4 ms).
