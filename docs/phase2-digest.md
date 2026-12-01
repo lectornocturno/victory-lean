@@ -1769,3 +1769,72 @@ All runs to time, Xid 0, no device loss, stuck_waits 0, no "second shard" line; 
 **The PM's decision (2026-11-30).** Merged to main with S on by default: `VICTORY_CARD_SHARDS` is 16 unless set (`1`:
 one lock, as before; R3's configuration, one run). Next levers as above; also offered: step 4 skipping a tile whose
 shard is held and coming back to it (a try-lock and a deferred visit; exact by the same per-tile argument).
+
+## 31. Session 2.8k: fewer harvests (reuse) and one physical take (P) (2026-11-30). Both exact and safe; neither helps the frame: the landing paces
+
+Branch `fewer-harvests` on opti (not merged, the PM's call). Design: `docs/2.8j-fewer-harvests-design.md` (2.8j,
+the census and the review). Commits `460fc48` (P), `3e3a988` (sequence numbers, reuse, the review's fixes). Runs:
+release, headless house, 300 s, fresh `frozen-house1`, speed check 1's switches, the merged default (2 harvest
+threads, 16 card shards): `*-s28k-r1` (P), `*-s28k-r2` (P + reuse, readback rule `send`) under
+`/mnt/M.2/gta6/victory-linux/runs/`; reasoning before each run and results in `s28k/runs-plan.md`; numbers by
+`s28k/pace.py` (medians t >= 120 s) and `s28k/census.py` (sums t >= 120 s). M unless marked.
+
+**What was built.**
+- **P** (`VICTORY_SEALED_ONCE=1`): `Physical` keeps the addresses showing a page sealed for another tile
+  incrementally (checked against the per-address test after every change in debug builds); step 4 clones it under
+  one physical take after the card scan (none when nothing is aliased), and the worker's and lanes' check is a
+  lookup. Always-on check: no view seal created during step 4. Off: one take a tile, as before (trace test).
+- **Sequence numbers** (always on, no behaviour change): harvests numbered under the HARVESTS lock (`seq_now`), the
+  recent ones kept with how they ended; `call_seq` inside the line lock; `done_seq` per translation; the fence's last
+  CPU signal value; a queue's CPU-met wait seq. The unfold counts the census's missing splits.
+- **Reuse** (`VICTORY_HARVEST_REUSE=1`, `VICTORY_REUSE_RB=send|idle`): as designed (section 3.2) with every section-5
+  answer, take to done with labels by `through`, the `send` / `idle` readback rules, the counters and the always-on
+  `reuse_uncovered` check. Settings off: every ask, take, label, gate and flush as before.
+- **Review** (fresh agent, the reuse code only, not given the verdict): 10 findings. One broke correctness and is
+  fixed: a piece whose gate was seen met at a later look and then fell (or seen met while another gate stood unmet)
+  could be met again by order and take its submission's older epoch (stale memory). Now a piece that ever saw a gate
+  met since its unfold, or whose gate fell, asks as before; so **B3-order does not reuse** (the design said it would;
+  0 asks a frame in the census). Also fixed: a harvest whose sync list failed, or whose texture uploads were put off,
+  or that was let go as stale, counts as incomplete; `recent` searched by binary search; the `idle` wait yields to a
+  due pre-round. Test gaps closed: the pass's take wiring, the incomplete flag's producer, the `send` rule, the
+  hand-over's bookkeeping. Stated, not closed: the line stress has no falling gates (native cases pin them); the
+  review-2 yield cannot fail (the queue's CPU seq is always in the need).
+
+**Exactness.** Native 335 pass at harvest threads 1/2 x card shards 1/16; Windows type check clean. 15 native line
+cases on a model worker (each puts a title write at the wrong moment). Line stress (new: title, CPU, model worker,
+in-order card, oracle from the title's write clock): 300 rounds, 2,400 runs, 63,508 pieces on reused harvests,
+pass. Harvest stress with P's aliases and a batch carrying two harvests: P 100 rounds (14,400 runs), with take to
+done 200 rounds (28,800 runs), pass. Mutations, each run once, each caught: P's snapshot missing an alias; reuse on a
+seen gate; with a gate seen at the unfold; the CPU record replaced by `set_by_card`; `Harvested(epoch)`; need without
+the translation; without the CPU wait; incomplete harvests covering; the whole check removed; covering by the newest
+begun; B2 reuse after a fall; after a gate seen.
+
+| | census C1 | R1 (P) | R2 (P + reuse) |
+|---|---|---|---|
+| fps / p50 / p90 (ms) | 23.3 / 41.0 / 54.4 | 22.8 / 42.6 / 56.1 | **17.7 / 59.4 / 107.5** |
+| lag-1 / two-frame p50 | +0.07 / - | -0.00 / 85.8 | **-0.66 / 113.3** |
+| harvests a frame | 26.6 | 26.6 | **12.3** |
+| worker busy / load | 41.1 / 0.99 | 43.0 / 0.99 | 45.6 / 0.82 |
+| physical waits (step-4 tile) | 5.63 (4.23) | 2.34 (**0.30**) | 0.80 |
+| worker card waits | 7.2 | 9.1 | **20.9** |
+| land_ms / land_blocks | 13.0 / 7,612 | 14.9 / 8,886 | **34.7 / 19,219** |
+| title threads' card waits | 23.1 | 26.5 | **64.4** |
+
+All runs to time, Xid 0, no device loss, stuck_waits 0, no stall / second-shard / safety lines; `reuse_uncovered` 0.
+Harness proofs (diag `lean-s28k-proof`, settings off and P + reuse on): spine and textures pass; house fails only
+its card-time case, off and on alike (median 94.8 / 94.6 ms, as 2.8i's ~94), no driver lines.
+
+**What it says.**
+- **P removes what it targets and gives nothing at the frame** (M): step-4 tile waits 4.23 -> 0.30 ms, no put-back;
+  the worker's freed ~3 ms reappear as card waits behind the landing and a longer landing. p50 inside noise.
+- **Reuse removes most harvests** (M): 27 -> 12 a frame (reuse_a 14.7, reuse_b2 10.7; refused: translation 5.0,
+  seen at the unfold 2.0, call 1.4, CPU wait 0, incomplete 0). The two requirements the census could not see cost
+  ~7 hits a frame, as the review expected.
+- **And makes the frame much worse** (M): p50 59 ms with a long/short alternation. The landing went from 15 to 35 ms
+  a frame under the card lock (compare blocks 2.2x, each readback list ~2.3x bigger, compared bytes +27 %, 7-8 % of
+  ranges read twice); the worker waits 21 ms behind it and the title's threads 64 ms.
+- **I:** with S, P and the helpers, what paces the frame is the landing's hold of its tiles (digest 30's lever "a").
+  Every lever that frees the worker or batches its work makes the worker meet the landing harder; fewer, larger
+  harvests make each landing larger. The 2.8j estimate assumed the landing's cost scales with ranges, not harvests.
+  Why the total of landing blocks doubled (not only per landing) is not measured.
+- R3 (`idle` readback) not run: its condition (harvests >= 20) did not hold, and it would make landings larger still.
