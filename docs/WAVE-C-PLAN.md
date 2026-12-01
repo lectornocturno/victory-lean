@@ -123,6 +123,32 @@ coverage work pauses** (C7, by-address, the hang; branch `c5-copies` stays unmer
 | **G1 Knock-out on the old core** | The old core draws the house right with all five pieces running. On a branch (diagnostics-only switches, never merged; the old core on `main` stays frozen) leave out, by switch: the compute chain, indirect dispatches, memory by address, texture copies from unmirrored memory, twins kept alike. Short headless house runs with captures, compared with `picpair.py` against a baseline of the same build. **First run: all five out.** If the scene does not swing, the swing is the new core's own fault and not missing work: stop and report. If it does: one piece out a run. At most 7 runs of ~120 s. | A table: piece, what its absence does to the picture (the swing, something else visible, nothing at the house). To the PM and to G2. **Done 2026-12-01 (digest 45), 9 runs, branch `g1-knockout` (opti, `746b70f`):** indirect dispatches left out turn the scene black and keep it black (as all five out); no piece left out makes the white phase (a new-core fault, I); the chain draws the vegetation; memory by address colours the light (~10 luma); the copies from title memory are needed to load (two crashes), not at the house; twins: nothing at the house |
 | **G2 The memory layer, rule by rule** (read-only: no code, no runs) | For each memory rule, the old core's way beside the new core's: what it is (R), why the old one is correct, what made it slow (the rule, or doing it serially and per draw), whether it can run on the new core's workers inside the mandate, and its cost (M / I). Rules: title-to-card sync (when, what, how often, how many threads); card-to-title results (what comes back, when against the "done" signal, how card writes are known: 29 MB a frame read back against the old core's 12); where memory lives and what is released (the mirror against in-place and capped card copies); memory by address; texture copies from unmirrored memory; twins; what each core feeds the hanging programs. **Default to argue against: the old core's rules on the new core's threads.** One independent reviewer argues against the recommendation before it goes to the PM. | `docs/WAVE-C-GATE.md`: the table; a recommendation (targeted fixes, or the card-to-title direction redone, or more) with what is measured and what is not; the rows that would follow, sized; the decisions that are the PM's, including any exception to the mandate asked for, with its cost. **Done 2026-12-01 (`docs/WAVE-C-GATE.md`, reviewed adversarially):** targeted fixes inside today's design, no exception to the forbidden list. The old rule holds for results before signals, memory by address and copies from unmirrored memory, and in part for placement (a PC side for memory the card never writes). It fails for sync (per-draw ranges) and twins (per-draw use). First steps: S0 measures the existing hold in release (the +25 ms was not like-for-like: 70.0 against 72.7 in the same window); P1 puts step 4's card tiles on lanes (13.6 ms of real CPU); M2 counts before placing. G1: missing indirect dispatches black the old core's scene, so parity waits on that parked hang. 4.5-6.5 sessions; to the PM |
 
+### After the gate (2026-12-01, the PM's go; `docs/WAVE-C-GATE.md`, digest 45)
+
+The gate's recommendation is taken: targeted fixes inside today's memory layer, no exception to the mandate, its
+rows S0, P1, M1-M5 as written there, with three amendments:
+
+1. **The pacing thread has a target and a tripwire.** Target at the house, `c5-rel1`'s configuration (busy 46.2 ms,
+   `present_wait` 19.3): worker busy <= 30 ms. After P1's measured result and the page-scan microbenchmark's
+   prediction, if the two together do not reach it, the next step is one design session on fewer or overlapping
+   harvests (to the PM), not another lever.
+2. **The white phase has an owner** (row W1): G1 showed no missing work makes a white frame; it is the new core's own.
+3. **The gate's sizes are estimates** (Wave C's own ran about double). Nothing here is a claim on the 33 ms goal: the
+   first like-for-like check still needs indirect dispatches.
+
+Corrections the gate made to this plan's earlier text: the hold's "55-60 ms a frame" was not like-for-like (matched
+window: `present_wait` 70.0 on / 72.7 off), and "29 MB read back against 12" compared a copy's size with bytes stored
+(found blocks are ~3.4 MB).
+
+**Start now, ∥:** S0 (with the split counter riding), P1, M3. **Then:** W1 when a session frees; M2 after S0's
+counter (the PM's choice of form); M1 only if S0 says the hold costs; M4 with M3's merge decision on `c5-copies`; the
+PM's indirect-dispatch decision after M3 (one run with M3's readers in, `VICTORY_INDIRECT=1`; the work-cap diagnostic
+session only if it still hangs).
+
+| # | Scope | Exit |
+|---|---|---|
+| **W1 The white phase** | With indirect dispatches out the old core's scene is steadily black; the new core's swings to blown-out white. Find what in the new core makes the white frames (from C6's and C5's picture runs and a diag capture first; candidates I: the ambient stand-in, castable views, the exposure fed by work left out). Runs: 2. | The cause named with its evidence; fixed if small and exact, else to the PM. The new core's scene steady (black, like the old core's with indirect dispatches out) until those run. |
+
 ### Stage 2: complete the frame (four to six sessions)
 
 Opens with a one-commit preparation by the C4 session, merged before the others start: the per-op arms of
