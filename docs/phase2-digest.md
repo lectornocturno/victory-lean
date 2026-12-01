@@ -2056,3 +2056,93 @@ Three read-only investigations (no builds, no runs) on whether to keep tuning at
 
 **The PM's decision (2026-12-01):** 2.8 closed, tuning stops until speed check 2; Wave C starts with 2.9a (texture
 views measured at the house on today's main) before 2.9. Levers: PHASE2-PLAN "Carried into Wave C".
+
+## 35. Session 2.9a: textures on, measured (2026-12-01). Views on: p50 59 ms, worse than the old core; stopped before 2.9, to the PM
+
+Speed check 1a's configuration on today's main (code f5b4a2a = 07804a0; run tree `s28l/run-main-new` 74e769e, release
+build `lean-main-f5b4a2a`, the same exe both ways), headless house 300 s, `--headless lean-house`, fresh
+`frozen-house1`, LEAN3, speed check 1's five switches. **Off** = `20261201-070831-main-f5b4a2a-sc1a` (made at the close
+of 2.8 on this build; reused, not rerun). **On** = `20261201-074027-s29a-on1` (+ `VICTORY_TEXTURE_VIEWS=1`). Picture:
+`20261201-074728-s29a-pic-on1` (diag build `lean-s29a-diag` of the same tree, frame capture on: not a speed run). The
+old core's 1a runs are the control (section 33, not rerun). Medians t >= 120 s by `sc1/sc1.py`, `s28k/pace.py`,
+`s28l/bmed.py` (output `/mnt/M.2/gta6/victory-lean/s29a/s29a.jsonl`); card busy from the digest (whole run). Two game
+runs of the three allowed; the third was not spent (below). M unless marked.
+
+| House, per frame | Off | **On** | Old core 1a (old1 / old2) |
+|---|---|---|---|
+| Frame p50 / p90 / p99 (ms) | 34.9 / 44.0 / 55.9 | **59.1 / 121.6 / 151.8** | 46.4 / 74.0 / 96.9; 43.0 / 68.9 / 93.5 |
+| Frames a second; two-frame p50; lag-1; long frames | 27.6; 70.5; +0.03; 0.2 % | **14.0; 141.6; -0.52 (alternates); 36.9 %** | 19.4 / 21.1 |
+| Landing blocks (k) / landing ms | 9.8 (light) / 12.3 | **23.6** (every 30 s window 22.8-24.5) / 26.1 | |
+| Harvest worker busy / load | 35.3 / 0.99 | 57.5 / 0.80 | |
+| of it: watch / views / read (card, plain) / join / readback | 8.3 / 5.1 / 10.5 (6.3, 3.9) / 1.2 / 4.9 | 9.7 / 10.2 / 21.5 (11.2, 9.8) / 6.7 / 4.8 | |
+| Helper lock waits; title threads' card waits | 1.5; 10.6 | 6.8; 15.3 | |
+| present_wait | 9.0 | 15.3 | 8.5 / 7.3 (title waited at presents) |
+| Heap sync (slots / ms) ; heap gate (ms) | 65.4k / 5.6 ; 1.2 | 81.4k / 12.7 ; 4.9 | |
+| Harvests | 26 | 26 | |
+| Submit thread worked | 1.27 | 3.64 | 43.2 / 41.5 |
+| Our card work `card_ms` (compare MB / ms) | 5.20 (277 / 2.97) | 6.17 (348 / 3.78) | |
+| Card busy (digest, whole run) | 33 % | **61 %** (65-81 % in the 30 s windows after 120 s) | 92 / 93 % |
+| Texture card memory (`texture_card_mb`) | 3.63 GB | **7.19 GB** (room 7 GiB reached from t 30 s: "filled textures are refused") | 5.1 GB at the house (written 1.9 + filled 3.2, `s29-cen1`); ~7.6 GB (study C) |
+| Card memory in use (MangoHud) | 10.07 GB | **11.98 of 12.28 GB, from t 30 s on** | 10.84 / 10.87 GB |
+| Texture uploads | 0 | 11.6 MB a frame | |
+| Process memory (RSS max) | 14.7 GB | 17.4 GB | 30.3 / 30.1 GB |
+
+Both runs ran to time, Xid 0, no device loss, no stall or card-stuck line; invariants 0 (per-draw objects, deferred
+steps, submit other, copy-back bytes, sync points, missing calls, stuck waits).
+
+**Where the cost comes from (M, from the texture and descriptor lines, last 10 s windows).**
+- **Every texture slot is made at every sight.** Texture views that are made are never put in the key cache
+  (`descriptor/fast.rs`, R). On: 9,499 texture slots made a frame (off: 2, and 8,998 texture-null cache hits), at
+  2.6 us each; the pool's make time 26 -> 73 ms of thread time a frame, compare 5.8 -> 14.3; sync 4.6 -> 14.1 ms of
+  wall a frame (176 -> 543 us a sync). Slots made by byte copies 64k -> 78k a frame.
+- **The textures thrash the budget.** 9,264 textures alive (off: 1,188), 6.6 GB at the end (filled 3.15 + written
+  3.45) against the 5,000 MB budget: in 10 s 1,556 made, 1,878 evicted, 1,240 made again; over the run 87k made, 79k
+  evicted, 38k re-made; 8,626 slots null from eviction at the end. So the picture also loses textures to eviction
+  (slots null until re-made), and ~11 MB a frame goes up again.
+- **The card is full.** The core's own card memory besides textures is ~6.4 GB (off: 10.07 - 3.63); with 7.2 GB of
+  textures that is past the 12 GB card, and MangoHud reads 11.98 GB from t 30 s on. Card busy doubles (33 -> 61 %,
+  up to 81 % late in the run). How much of that is real texture sampling and how much is memory pushed off the card
+  is not separated (I: both).
+- **The landing doubles.** 23.6k blocks a frame in every window, from the first scene second. That is above both
+  classes seen so far (light 7-10k, heavy 17-18k), so the views probably cause it (I, one run: more shader output
+  changes once textures are real). Even against the heaviest views-off run on record (2.8l d2, p50 40.5), on is +18 ms.
+- The worker still paces (busy 57 ms against a 59 ms frame), with the card now close behind it. Translation's submit
+  thread goes 1.3 -> 3.6 ms (still within 5).
+- Written textures: the new core holds 3.45 GB of them with views on or off, against the old core's 1.9 GB (2.5's
+  policy never evicts written ones).
+
+**The picture (M, by eye; grid `/mnt/M.2/gta6/victory-lean/s29a/pic-grid.png`, against the old core's `v2a-X1`).**
+With views on, everything 2D draws with the right textures: the intro art (the same art as the old core's frame 512),
+the loading-screen art, and in gameplay the HUD bars, icons and money font. With views off (2.8e's picture run) those
+frames are blank or grey. **The 3D world is black with views on too** (only a few highlights), so the textures of the
+3D scene cannot be judged yet. The cause is coverage, not textures: the translate line leaves out the scene's
+indirect draws (off run: 1.33 M indirect draws left out against 198k direct draws drawn; on: 870k against 139k), plus
+~44k "memory by address" and ~680 buffer-texture copies (2.9's scope, R/M).
+
+**What it says.**
+- **Texture views on cost ~24 ms a frame at the house** (p50 34.9 -> 59.1, +69 %), and the frame alternates. That is
+  worse than the old core (43-46): **the stop rule fires; 2.9 does not start before the PM decides.**
+- The third run was not spent: a second views-on speed run could not bring p50 under 43 (on is +18 ms even against a
+  heavy views-off run), and the picture run answered the one open question that could change the decision.
+- **The 1a frame is lighter than "the house" suggests.** It draws almost none of the 3D world: no textures and no
+  indirect draws, which are ~6 in 7 of the scene's draws. 2.9 adds them on top of today's views-on cost, and they
+  will name more textures. The new core's 35.7 against the old core's 43-46 compares a frame without the 3D world
+  against one with it.
+- **Named causes, each larger than a setting (not built here):**
+  1. Made texture views bypass the key cache: ~9.5k makes a frame, ~46 ms of pool time and ~9.5 ms of sync wall
+     a frame more (M). Fix shape: cache made texture views by record key with the texture's generation, so a slot
+     re-made from a record seen before is a descriptor copy (as buffer views are).
+  2. Texture room against the card: the 7 GiB room plus the core's ~6.4 GB other card memory is past 12 GB, and
+     the 5 GB budget is under the house's working set (~6.6-7.2 GB), so it thrashes (M). This is 2.11's residency
+     policy (lane C order, texture room sharing the card with the mirror), needed now rather than at the city.
+  3. Written textures held at 3.45 GB against the old core's 1.9 GB (M): 2.5's policy never evicts them.
+  4. The landing's 2.4x blocks with views on (M, cause I): the landing and the compare grow with real textures.
+- Settings that exist (`VICTORY_TEXTURE_BUDGET_MB`, `VICTORY_TEXTURE_ROOM_MB`) trade card fullness against churn; they
+  were not tried (a measurement session, stop rule fired).
+
+**For the PM.** The texture-view policy and default: (a) keep views off as the speed baseline and fix 1-3 first, in a
+session before 2.9 (my recommendation: views are needed for any picture, and indirect draws will multiply what they
+cost); (b) let 2.9 build coverage with views off and take textures after; (c) views on by default now (59 ms, card full).
+
+Ledger: the 2.5 exit row "texture card memory not yet compared with the old core's" is removed (compared above); the
+texture-view default row and the room row carry the numbers.
