@@ -68,7 +68,7 @@ impl Recorder {
         match (Self::buffer_address(dst), Self::buffer_address(src)) {
             (Some((d, dl)), Some((s, sl))) => self.copy_buffer(d, s, dl.min(sl)),
             (None, None) => {
-                let (Some(d), Some(s)) = (self.texture(dst), self.texture(src)) else { return };
+                let (Some(d), Some(s)) = (self.texture(dst, Ask::ListCopy), self.texture(src, Ask::ListCopy)) else { return };
                 if !usable(&d) || !usable(&s) {
                     count(C::NotUploaded, 1);
                     return;
@@ -100,7 +100,7 @@ impl Recorder {
             once!("translate: a copy between a buffer and a texture is left out (counted)");
             return;
         }
-        let (Some(d), Some(s)) = (self.texture(dst), self.texture(src)) else { return };
+        let (Some(d), Some(s)) = (self.texture(dst, Ask::ListCopy), self.texture(src, Ask::ListCopy)) else { return };
         if !usable(&d) || !usable(&s) {
             count(C::NotUploaded, 1);
             return;
@@ -137,7 +137,7 @@ impl Recorder {
         // RESOLVE_DEST 0x1000, RESOLVE_SOURCE 0x2000.)
         let _ = (COPY_DEST, COPY_SOURCE);
         let word = |i: usize| w.get(i).copied().unwrap_or(0);
-        let (Some(d), Some(s)) = (self.texture(word(0)), self.texture(word(2))) else { return };
+        let (Some(d), Some(s)) = (self.texture(word(0), Ask::ListResolve), self.texture(word(2), Ask::ListResolve)) else { return };
         if !sub_ok(&d, word(1) as u32) || !sub_ok(&s, word(3) as u32) || !usable(&d) || !usable(&s) {
             return;
         }

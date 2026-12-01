@@ -86,6 +86,51 @@ impl crate::memory::DirtySubscriber for UploadTrigger {
     }
 }
 
+/// Who asks for a texture's host copy (C8: who first asks for each written
+/// texture is counted, [`WRITTEN_BY`]). Only a counter's index today.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// A shader view of a resource object.
+    ShaderView = 0,
+    /// An unordered view of a resource object.
+    UnorderedView = 1,
+    /// A shader view placed in memory.
+    PlacedShader = 2,
+    /// An unordered view placed in memory.
+    PlacedUnordered = 3,
+    /// A list's barrier naming it.
+    ListBarrier = 4,
+    /// A list binding it as a target or depth.
+    ListTargets = 5,
+    /// A list clearing it.
+    ListClear = 6,
+    /// A list copying to or from it.
+    ListCopy = 7,
+    /// A list resolving to or from it.
+    ListResolve = 8,
+    /// A present.
+    Present = 9,
+    /// The bench, the harness, anything else.
+    Other = 10,
+}
+
+impl Ask {
+    pub const COUNT: usize = 11;
+    pub const NAMES: [&'static str; Self::COUNT] =
+        ["sv", "uv", "placed_sv", "placed_uv", "barrier", "targets", "clear", "copy", "resolve", "present", "other"];
+
+    /// Whether it names the texture as the card's to write or show (a list,
+    /// a present, an unordered view), not only as something to read.
+    pub fn names(self) -> bool {
+        !matches!(self, Ask::ShaderView | Ask::PlacedShader | Ask::Other)
+    }
+}
+
+/// Written textures by who asked first (made), and their bytes, since the
+/// start (C8's measurement; the `texture` 10 s line).
+pub static WRITTEN_BY: [std::sync::atomic::AtomicU64; Ask::COUNT] = [const { std::sync::atomic::AtomicU64::new(0) }; Ask::COUNT];
+pub static WRITTEN_BY_BYTES: [std::sync::atomic::AtomicU64; Ask::COUNT] = [const { std::sync::atomic::AtomicU64::new(0) }; Ask::COUNT];
+
 /// How long a written texture nothing holds (its resource is gone) may stay
 /// unasked before it is let go.
 pub const IDLE: std::time::Duration = std::time::Duration::from_secs(10);
@@ -137,6 +182,9 @@ mod host {
         used: AtomicU64,
         /// Its first upload is recorded (a filled texture).
         pub(crate) uploaded: AtomicBool,
+        /// A written texture something has named ([`super::Ask::names`]):
+        /// counted only (C8's measurement).
+        named: AtomicBool,
         /// A first upload was recorded (never reset): a view of a filled
         /// texture is made only after it, so a batch never samples a texture
         /// still in its copy state.
@@ -441,7 +489,7 @@ mod host {
 
     /// Makes the host copy for `key` (title address, description words), or
     /// gives the one there is. `state`/`clear`: the title's at creation.
-    fn make(address: u64, title: &ResourceDesc, title_state: u32, clear: Option<[u32; 5]>) -> Option<Arc<HostTexture>> {
+    fn make(address: u64, title: &ResourceDesc, title_state: u32, clear: Option<[u32; 5]>, ask: super::Ask) -> Option<Arc<HostTexture>> {
         let key: Key = (address, desc::key_words(title));
         if let Some(t) = registry(|r| if r.refused.contains(&key) { Some(None) } else { r.by_key.get(&key).map(|t| Some(t.clone())) }) {
             if let Some(t) = &t {
@@ -506,6 +554,7 @@ mod host {
             key,
             used: AtomicU64::new(now_ms()),
             uploaded: AtomicBool::new(false),
+            named: AtomicBool::new(false),
             ever_uploaded: AtomicBool::new(false),
             first: AtomicU32::new(u32::MAX),
             tracked: Mutex::new(None),
@@ -535,6 +584,10 @@ mod host {
                 r.longest = r.longest.max(t.layout.as_ref().map_or(0, |l| l.size));
             }
             r.by_key.insert(key, t.clone());
+            if !t.filled {
+                super::WRITTEN_BY[ask as usize].fetch_add(1, Relaxed);
+                super::WRITTEN_BY_BYTES[ask as usize].fetch_add(t.bytes, Relaxed);
+            }
             budget::add(Counter::TextureCardBytes, t.bytes);
             LIVE.fetch_add(1, Relaxed);
             t
@@ -589,11 +642,18 @@ mod host {
 
     /// The host copy of a texture the card writes, made at its first use
     /// ([`of_resource`]; C2, before it at the resource's creation).
-    pub(crate) fn for_card_written(address: u64, title: &ResourceDesc, state: u32, clear: Option<[u32; 5]>) -> Option<Arc<HostTexture>> {
+    pub(crate) fn for_card_written(address: u64, title: &ResourceDesc, state: u32, clear: Option<[u32; 5]>, ask: super::Ask) -> Option<Arc<HostTexture>> {
         if off("textures") {
             return None;
         }
-        make(address, title, state, clear)
+        make(address, title, state, clear, ask)
+    }
+
+    /// Notes that `ask` named written texture `t` (counted only).
+    fn note_named(t: &HostTexture, ask: super::Ask) {
+        if !t.filled && ask.names() && !t.named.load(Relaxed) {
+            t.named.store(true, Relaxed);
+        }
     }
 
     /// The host copy of the texture at title `address` described by `desc`
@@ -612,11 +672,17 @@ mod host {
     /// here, in state 0 (common) and without the title's clear value; its
     /// resource then shares it (ledger: `at`, written first use).
     pub fn at(address: u64, desc_words: &[u32; 14], first: u32) -> Option<Arc<HostTexture>> {
+        at_by(address, desc_words, first, super::Ask::Other)
+    }
+
+    /// [`at`], asked by `ask` (counted).
+    pub fn at_by(address: u64, desc_words: &[u32; 14], first: u32, ask: super::Ask) -> Option<Arc<HostTexture>> {
         let title = desc::from_words(desc_words);
         if title.dimension == sizes::BUFFER || address == 0 {
             return None;
         }
-        let t = make(address, &title, 0, None)?;
+        let t = make(address, &title, 0, None, ask)?;
+        note_named(&t, ask);
         if t.filled {
             let was = t.first.fetch_min(first, Relaxed);
             if first < was {
@@ -637,10 +703,15 @@ mod host {
     /// callers that asked before; nothing is tracked per draw for it); else
     /// [`at`].
     pub fn of_resource(r: ResourceRef, first: u32) -> Option<Arc<HostTexture>> {
+        of_resource_by(r, first, super::Ask::Other)
+    }
+
+    /// [`of_resource`], asked by `ask` (counted).
+    pub fn of_resource_by(r: ResourceRef, first: u32, ask: super::Ask) -> Option<Arc<HostTexture>> {
         let res = crate::resource::of(r)?;
         if let Some((state, clear)) = res.written {
             let h = res.host.get_or_init(|| {
-                let made = for_card_written(res.data() as u64, &res.desc, state, clear);
+                let made = for_card_written(res.data() as u64, &res.desc, state, clear, ask);
                 if made.is_some() {
                     WRITTEN_FIRST_USE.fetch_add(1, Relaxed);
                 }
@@ -648,12 +719,13 @@ mod host {
             });
             let h = h.as_ref()?;
             h.touch();
+            note_named(h, ask);
             return Some(h.clone());
         }
         if res.desc.dimension == sizes::BUFFER {
             return None;
         }
-        at(res.data() as u64, &desc::key_words(&res.desc), first)
+        at_by(res.data() as u64, &desc::key_words(&res.desc), first, ask)
     }
 
     /// Written textures made at their first use (C2), since the start.
@@ -810,13 +882,30 @@ mod host {
         let cur = [MADE.load(Relaxed), LET_GO.load(Relaxed), REMADE.load(Relaxed), REFUSED.load(Relaxed)];
         let d = |i: usize| cur[i] - before[i];
         let (alive, bytes, ..) = stats();
-        let (filled_mb, written_mb) = registry(|r| {
-            let (mut f, mut w) = (0u64, 0u64);
+        let (filled_mb, written_mb, unnamed, unnamed_mb) = registry(|r| {
+            let (mut f, mut w, mut un, mut unb) = (0u64, 0u64, 0u64, 0u64);
             for h in r.by_key.values() {
-                if h.filled { f += h.bytes } else { w += h.bytes }
+                if h.filled {
+                    f += h.bytes
+                } else {
+                    w += h.bytes;
+                    if !h.named.load(Relaxed) {
+                        un += 1;
+                        unb += h.bytes;
+                    }
+                }
             }
-            (f >> 20, w >> 20)
+            (f >> 20, w >> 20, un, unb >> 20)
         });
+        let by = |b: &[AtomicU64; super::Ask::COUNT], shift: u32| {
+            super::Ask::NAMES.iter().zip(b).map(|(n, v)| format!("{n} {}", v.load(Relaxed) >> shift)).collect::<Vec<_>>().join(" ")
+        };
+        tracing::info!(
+            target: "texture",
+            written_unnamed = unnamed, written_unnamed_mb = unnamed_mb,
+            "written textures (C8): first asked by (count) {} | (MB) {} | alive and never named by a list, present or unordered view: {} ({} MB)",
+            by(&super::WRITTEN_BY, 0), by(&super::WRITTEN_BY_BYTES, 20), unnamed, unnamed_mb
+        );
         tracing::info!(
             target: "texture",
             made = d(0), evicted = d(1), remade = d(2), refused = d(3),
@@ -841,7 +930,7 @@ mod host {
         if off("present") {
             return None;
         }
-        let t = of_resource(resource, 0)?;
+        let t = of_resource_by(resource, 0, super::Ask::Present)?;
         Some((t.texture.clone(), t.state.load(Relaxed)))
     }
 

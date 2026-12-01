@@ -57,7 +57,7 @@ use super::{Sink, checks, ranges::Ranges};
 use crate::line::{HostList, Landing};
 use crate::memory::{HarvestEpoch, ReadbackIndex};
 use crate::pipeline::PipelineInfo;
-use crate::texture::HostTexture;
+use crate::texture::{Ask, HostTexture};
 
 // ---------------------------------------------------------------- counters
 
@@ -442,8 +442,8 @@ impl Recorder {
 
     /// The host texture of title resource `resource`, kept with the
     /// translation.
-    fn texture(&mut self, resource: u64) -> Option<Arc<HostTexture>> {
-        let t = crate::texture::of_resource(crate::resource::ResourceRef(resource as usize), 0)?;
+    fn texture(&mut self, resource: u64, ask: crate::texture::Ask) -> Option<Arc<HostTexture>> {
+        let t = crate::texture::of_resource_by(crate::resource::ResourceRef(resource as usize), 0, ask)?;
         self.textures.entry(t.serial).or_insert_with(|| t.clone());
         Some(t)
     }

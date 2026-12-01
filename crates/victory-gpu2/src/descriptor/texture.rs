@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use super::record::View;
 use crate::resource::ResourceRef;
-use crate::texture::HostTexture;
+use crate::texture::{Ask, HostTexture};
 
 /// What `make` hands back (held only until the slot has noted it).
 pub(crate) type Kept = Arc<HostTexture>;
@@ -96,10 +96,11 @@ pub(crate) fn resolve(view: &View) -> Got {
     let t = match view {
         View::Placed(unordered, resource, desc) => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-            crate::texture::at(address, resource, desc[if *unordered { 2 } else { 4 }])
+            let ask = if *unordered { Ask::PlacedUnordered } else { Ask::PlacedShader };
+            crate::texture::at_by(address, resource, desc[if *unordered { 2 } else { 4 }], ask)
         }
-        View::Shader(r, desc) => crate::texture::of_resource(ResourceRef(*r), desc.map_or(0, |d| d[4])),
-        View::Unordered(r, _, desc) => crate::texture::of_resource(ResourceRef(*r), desc.map_or(0, |d| d[2])),
+        View::Shader(r, desc) => crate::texture::of_resource_by(ResourceRef(*r), desc.map_or(0, |d| d[4]), Ask::ShaderView),
+        View::Unordered(r, _, desc) => crate::texture::of_resource_by(ResourceRef(*r), desc.map_or(0, |d| d[2]), Ask::UnorderedView),
         _ => return Got::No,
     };
     let Some(t) = t else {

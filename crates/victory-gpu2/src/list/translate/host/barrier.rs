@@ -67,7 +67,7 @@ impl Recorder {
                         Some(crate::resource::ResourceKind::Texture) => {
                             // (Filled textures rest in shader resource for our
                             // lists; their copies move them themselves.)
-                            if let Some(t) = self.texture(resource)
+                            if let Some(t) = self.texture(resource, Ask::ListBarrier)
                                 && sub_ok(&t, sub)
                                 && !t.filled
                             {

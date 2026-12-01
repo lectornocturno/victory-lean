@@ -146,7 +146,7 @@ impl Recorder {
         // view (left out, the next target would move into it).
         let mut found: Vec<Option<(Arc<HostTexture>, [u32; 6])>> = Vec::new();
         for r in &records {
-            let t = (r.resource != 0).then(|| self.texture(r.resource)).flatten();
+            let t = (r.resource != 0).then(|| self.texture(r.resource, Ask::ListTargets)).flatten();
             found.push(t.map(|t| {
                 let d = target_desc(r, &t, false);
                 (t, d)
@@ -156,7 +156,7 @@ impl Recorder {
             found.pop();
         }
         let depth = depth.and_then(|r| {
-            let t = (r.resource != 0).then(|| self.texture(r.resource)).flatten()?;
+            let t = (r.resource != 0).then(|| self.texture(r.resource, Ask::ListTargets)).flatten()?;
             let d = target_desc(&r, &t, true);
             Some((t, d))
         });
@@ -221,7 +221,7 @@ impl Recorder {
             [f32::from_bits(a as u32), f32::from_bits((a >> 32) as u32), f32::from_bits(b as u32), f32::from_bits((b >> 32) as u32)]
         };
         let rects = rects(w.get(8..).unwrap_or(&[]), n);
-        let Some(t) = (record.resource != 0).then(|| self.texture(record.resource)).flatten() else { return };
+        let Some(t) = (record.resource != 0).then(|| self.texture(record.resource, Ask::ListClear)).flatten() else { return };
         if t.host.flags & ALLOW_TARGET == 0 {
             count(C::NotTarget, 1);
             return;
@@ -243,7 +243,7 @@ impl Recorder {
         let depth = f32::from_bits(w.get(2).copied().unwrap_or(0) as u32);
         let record = TargetRecord::parse(w.get(3..8).unwrap_or(&[]));
         let rects = rects(w.get(8..).unwrap_or(&[]), n);
-        let Some(t) = (record.resource != 0).then(|| self.texture(record.resource)).flatten() else { return };
+        let Some(t) = (record.resource != 0).then(|| self.texture(record.resource, Ask::ListClear)).flatten() else { return };
         if t.host.flags & ALLOW_DEPTH == 0 {
             count(C::NotTarget, 1);
             return;
