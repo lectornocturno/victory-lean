@@ -1427,7 +1427,10 @@ mod tests {
     fn wait_ids_never_meet_serials_and_follow_the_key() {
         let w = [7u32; 14];
         let a = wait_id(0x1000, &w);
-        assert!(a >= 1 << 63 && a > u64::from(u32::MAX));
+        // Every id has the top bit (a serial never does), whatever the key.
+        for at in 0..256u64 {
+            assert!(wait_id(at << 12, &w) >= 1 << 63, "{at}");
+        }
         assert_eq!(a, wait_id(0x1000, &w));
         assert_ne!(a, wait_id(0x2000, &w));
         let mut v = w;
