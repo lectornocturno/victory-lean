@@ -76,7 +76,8 @@ impl Recorder {
         // (For the clamp batch's end at this draw's commit.)
         self.ind.compute = compute;
         self.ind.stores = p.stages.iter().any(|s| s.translated().stores);
-        // Title memory by address (the structure builder): off.
+        // Title memory by address (the structure builder): off. shortcut: left
+        // out, counted (ledger: its stores have no write set, the PM's, digest 44).
         if p.stages.iter().any(|s| s.root_srvs.iter().any(|&(slot, _)| slot == SLOT_MEMORY) || s.root_uavs.iter().any(|&(slot, _)| slot == SLOT_FAULTS)) {
             count(C::Memory, 1);
             once!(pipeline = p.name, "translate: a shader that reads title memory by address is left out (the structure builder is off)");

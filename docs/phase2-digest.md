@@ -2710,3 +2710,94 @@ its own landing (a readback per batch, the cost 2.8 removed), the design gate. (
 title inputs do not change under it; the card's copy of them was not readable at the hang. Next cheapest look (I): read
 the probe's card copy before the hang (a snapshot at send) rather than after it. (3) The unordered-view textures: all
 created COMMON; wait or make stays your choice, with that fact.
+## 44. Session C5: copies, readbacks, memory by address (2026-12-01). The exposure read-backs run and the scene still swings: the exposure theory as stated is refuted; the water read back built; memory by address stopped at the PM's condition (its stores have no known write set)
+
+Wave C row C5. **Not merged (rule 5):** branch `c5-copies` on opti, head `aa5f968` (copies `7c44035`,
+`43e292e`, `3db9352`, `cd7e58c`, `11f037c`; water `c64e05d`, `24d3b87`; ledger rows of both `aa5f968`). Run trees `/mnt/M.2/gta6/victory-lean/c5/run{1,2,3}-tree`
+(+ the run-only core-new commit). Run plan with each run's statement written before it: `c5/runs-plan.md`. M unless marked.
+
+### Item 1: copies between a buffer's placed footprint and a texture
+- **Built.** `CopyTextureRegion` with one side a placed footprint runs on the card at list position (`host/copy.rs`,
+  `list/translate/footprint.rs`, `memory/card.rs` `record_texture_into` / `record_texture_from`), at the title's own
+  offset and pitch, nothing repacked:
+  - texture -> buffer, buffer mirrored: straight into the mirror, then the footprint's span goes as a card-route title
+    copy's destination (`onto_mirror`, shared with `copy_on_card`: told card-written, read back right after, landed
+    against "last sent", so row ends the copy does not write are not stored);
+  - texture -> buffer, buffer in **no mirror region** (all of them at the house: the title's CPU-side buffers): into
+    readback staging at a place meeting the host's footprint placement, landed whole as a title copy into unmirrored
+    memory is (the old core's semantics), only when the bytes the copy writes are one run (`Footprint::written`);
+  - buffer -> texture from the mirror. **From memory no region covers: left out, counted (`unmirrored up`)**: the old
+    core uploaded it from title memory at submission, a CPU step the mandate forbids there.
+  - Placement: D3D12's 512 / 256, or the element where the host copies with unrestricted pitch (`D3D12_OPTIONS13`:
+    true on this stack); power-of-two elements only (the mirror keeps addresses modulo 64 KiB); a one-row footprint
+    takes any pitch (the exposure's are one row each). Depth textures, element or block-shape mismatches, smaller
+    copies: left out, counted by reason on the translate line.
+- **Exactness.** Native 378 (footprint words, span, placement, written run, staging place); mutations 20/20 killed (one
+  survivor in round 1 gave a test); card proof `footprints` (new): 16/16 byte-exact both ways on a tile-bound reserved
+  buffer with sentinels, aligned and not, a box, a corner, across a 64 KiB tile, driver lines 0. Two fresh reviews:
+  nothing serious; taken: 12-byte elements and pitch on the element, block shape, the title's own format sizing the
+  span (3-byte console depth), the live mip count. Not taken (ledger): a staged copy whose entry cannot be made leaves
+  its copy in a freed staging piece (as `record_copy`).
+
+### The picture runs (one hypothesis: the exposure settles once its read-backs run)
+| Run | Result |
+|---|---|
+| `20261201-130839-c5-pic1` | **Did not test it**: every buffer-texture copy (730-785 / 10 s) found its buffer in no mirror region and was left out. Fix: the staging route above |
+| `20261201-132223-c5-pic2` | Read-backs made: `back` 324-350 / 10 s, all staged (~2 a frame: the 5x1 and 1x1 RGBA32F); left out 486-525 / 10 s, all `unmirrored up`. **The scene still swings**: black (luma 0-4, most captures) and blown-out white (224-254, clip 54-99 %) from the anchor on; picpair vs v2a-X1 mean difference 86-134 at every moment (`c5/pic-c5p2/`), as C6's run |
+
+**What it says.** The exposure does not settle with its CPU read-backs made, so the theory as C6 stated it is refuted
+(the read-backs were real and are now done exactly). Other legs of the exposure's feedback, each left-out work, named
+and not chased: the per-frame compute chain (`HANG_CHAIN_OFF`, parked), indirect dispatches (parked), memory by
+address (below), and the copies into textures from unmirrored memory (~25 a frame).
+
+### Item 2: the water read back
+- **Built** (`texback.rs`, forked; `host/water.rs`; `card.rs` `record_texture_back`; `readback.rs` `texture_entry`):
+  textures of the old core's four water kinds made with unordered access are noted where translation already looks
+  up a program's declared unordered entries for buffer writes (one record look-up, non-water resources skipped for
+  the rest of the recording); at a piece's end every subresource goes into readback staging in the piece's own list;
+  the landing tiles them into the texture's title memory in the console layout (`Layout::tile`, the uploads'
+  `detile` inverted), keeping bytes the subresources do not cover. Layout and footprints made once per host copy.
+  A target dies with its resource and when other memory comes over its range (made, freed, remapped).
+- At the house (run 1, counted at creation): 32 water-kind textures, 8.36 MB.
+- **Run `20261201-133403-c5-rel1` (release): it did not fire.** 32 water-kind textures made, 0 read backs noted
+  or left out all run, no water landing; ran to time, Xid 0, no crash. Their writes never reached the look-up (I,
+  not tested): the ocean's unordered views are views placed on memory without a resource object (common at the house:
+  C6 counted ~6k placed views), which the look-up does not match, or the programs that write them are among the
+  left-out work. Telling the two apart takes a counter and a run: the PM's call (no picture effect at the house).
+- Exactness: native (no Windows-free test reaches the landing: `tile` is the inverse of the uploads' proven `detile`);
+  one fresh review: nothing serious, four low findings taken (release and aliasing kill the target, entry before the
+  copies, non-water look-ups once a recording); not taken: a release racing the landing itself (as the old core).
+
+### Item 3: memory by address: stopped at the PM's condition
+- Run 1 counted the by-address users translation leaves out: **50.5-55.8k draws and dispatches per 10 s, of which
+  11.0-12.4k can store by address** (`stores_by_address`; ~60 a frame at ~19 fps).
+- The readers alone are of no use: the structures they walk are shipped packed and unpacked in place by the
+  structure builder's own stores (old core, `G/memory.rs` header), so without the stores the readers read packed data.
+- The stores go through pointers taken from memory at run time: no write set exists before the dispatch. Under the
+  readback rule (every card write is read back, digest 17) that is "everything the directory maps might have
+  changed". **Stopped and reported, not built.** The old core avoided it by keeping structure pages card-only (never
+  read back; only the builder's stores into small named title buffers came back): an old-core mechanism, the PM's.
+- Options for the PM (I): (a) the old core's rule: structure pages card-only, the builder's named small buffers read
+  back; (b) the programs log the pages they store to (as they log faults) and the next harvest reads those back, one
+  batch late like the narrow readback (a new mechanism, no find pass); (c) stay left out (the scene's ray-traced
+  structures stay unbuilt; the ambient stand-in covers the light).
+
+### Cost arriving (recorded, not judged)
+| | `c5-pic2` (diag, captures) | `c5-rel1` (release) |
+|---|---|---|
+| readback_mb a frame | 29.6 | 28.7 |
+| land_ms | 11.46 | 16.7 |
+| card_ms | 7.15 | 6.55 |
+| card_used_mb | 9,953 | 9,924 (MangoHud median 10.97 GB) |
+| frame p50 / p90 (ms) | - (captures) | 47.7 / 61.0 (20.2 fps) |
+
+For orientation only (other tree): C4's release run `c4-rel1`: readback 29.1, card_ms 6.74, frame 48.1 / 57.3. The
+read-backs add no measurable volume (under 100 bytes each). Invariants 0 in every run (per-draw objects, deferred
+steps, submit-thread work, copy-back, sync points).
+
+**For the PM.** (1) The exposure does not settle with its read-backs: the next candidates are parked work (chain,
+indirect dispatches, by-address) or the ~25 a frame copies into textures from unmirrored memory (the old core's CPU
+upload at submission). (2) Memory by address: a/b/c above. (3) Merge: the copies and the water read back are exact,
+reviewed and on by default, but the row's exit (left-out 0) is not met (`unmirrored up`, by-address) and the water
+read back never fired at the house: both stay on `c5-copies` (with their ledger rows) until you say. (4) The water
+read back: a counter run, or leave it for the city.

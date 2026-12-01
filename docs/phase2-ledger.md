@@ -15,6 +15,12 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 | `N/memory/mod.rs` `fill_device` | Page pool slots 74/75 are 2.3's stand-ins (`N/standin.rs` registers them); a pool becomes a mirror region at its first view | 2.11 |
 | `N/lib.rs` | `#![allow(dead_code)]` for the scaffold's parts nothing calls yet | 2.12 |
 
+## Memory by address (named by C5, digest 44; not yet a ledger row before)
+
+| Where | What stands in | Removed by |
+|---|---|---|
+| `N/list/translate/host/bind.rs` `prepare` (`SLOT_MEMORY`, `SLOT_FAULTS`) | Every draw and dispatch whose programs read title memory by address (the ray-tracing structure builder and the programs walking its structures) is left out, counted (`memory by address`: ~53k per 10 s at the house, 11-12k of them can store by address). C5 stopped here at the PM's condition: the stores go through run-time pointers, so they have no write set, and under the readback rule that is "everything might have changed" | the PM: (a) the old core's card-only structure pages, (b) programs logging the pages they store to, read back a harvest later, or (c) stays left out |
+
 ## Settings of session C10 (results before signals)
 
 | Where | What stands in | Removed by |
