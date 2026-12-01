@@ -492,12 +492,18 @@ fn fetch_range(at: u64, len: u64, why: FetchWhy) {
     #[cfg(windows)]
     {
         let s = spine();
-        let tiles = s.sealed_in(at, len);
-        if !tiles.is_empty() && s.held_by_this_thread() {
-            // (Cannot fetch here; the access that follows is refused and counted.)
-            instr::add(instr::N::SealedOurs, tiles.len() as u64);
+        // Checked before any lock is taken (2.8i: a thread that holds a card
+        // shard or the physical lock takes no other; before, `sealed_in`
+        // took the card lock first). Cannot fetch here; the access that
+        // follows is refused and counted (by the sealed bits, no lock).
+        if s.held_by_this_thread() {
+            let n = s.sealed_bits_in(at, len);
+            if n != 0 {
+                instr::add(instr::N::SealedOurs, n);
+            }
             return;
         }
+        let tiles = s.sealed_in(at, len);
         for t in tiles {
             fetch(t, why);
         }
@@ -694,6 +700,7 @@ fn worker() {
     held::worker_is_me();
     crate::budget::add(crate::budget::Counter::HarvestThreads, spine().threads() as u64);
     crate::budget::add(crate::budget::Counter::CardLock, u64::from(spine().card_lock()));
+    crate::budget::add(crate::budget::Counter::CardShards, spine().card_shards() as u64);
     let mut pre = PreClock::new();
     #[cfg(windows)]
     let mut os = win::Win::new();
@@ -1324,7 +1331,7 @@ fn stall_watch() {
     let mut parts = Vec::new();
     let mut busy: Vec<(&'static str, bool)> = vec![("harvests", stale != 0), ("hand-over", narrow::busy())];
     if let Some(s) = SPINE.get() {
-        parts.extend(s.lock_states().iter().map(|l| l.shown()));
+        parts.extend(s.locks_shown());
         busy.extend(s.busy_locks());
         busy.push(("regions", s.dir.cursor_now().is_none()));
     }
@@ -2760,11 +2767,21 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     {
         let s = spine();
         let (a0, a1) = (at as u64, at as u64 + len as u64);
+        // Checked before any lock is taken (2.8i): such a thread fetches
+        // nothing; its sealed tiles' DMA bytes are lost (counted by the
+        // sealed bits, no lock).
+        let held = s.held_by_this_thread();
+        if held {
+            let n = s.sealed_bits_in(a0, a1 - a0);
+            if n != 0 {
+                instr::add(instr::N::SealedDmaLost, n);
+            }
+        }
         let mut b = a0 / TILE * TILE;
-        while b < a1 {
+        while b < a1 && !held {
             let keep = ((a0.max(b) - b) as usize, (a1.min(b + TILE) - b) as usize);
             for t in s.sealed_in(b, TILE) {
-                if s.held_by_this_thread() || !fetch_keeping(t, FetchWhy::Kernel, Some(keep)) {
+                if !fetch_keeping(t, FetchWhy::Kernel, Some(keep)) {
                     // The tile stays sealed: the next fetch stores the card's
                     // bytes over the DMA's (counted).
                     instr::add(instr::N::SealedDmaLost, 1);

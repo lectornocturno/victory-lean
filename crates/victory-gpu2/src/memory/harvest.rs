@@ -62,6 +62,8 @@ use super::physical::{Physical, Protect};
 use super::{PAGE, PageRun, TILE, TileParts};
 
 mod seal;
+mod cards;
+use cards::{CardMap, Cards};
 #[cfg_attr(not(windows), allow(unused_imports))]
 pub(crate) use seal::OnFault;
 #[cfg(test)]
@@ -440,8 +442,10 @@ pub(crate) struct Spine {
     /// [`Src`]; instruments only).
     forced: Mutex<BTreeMap<u64, u32>>,
     /// Title tiles the card writes → the bytes last sent to the mirror
-    /// (none yet: taken at the next harvest) and its undo log.
-    card: Watched<HashMap<u64, CardTile>>,
+    /// (none yet: taken at the next harvest) and its undo log. In shards
+    /// (2.8i, [`cards`]; one unless `VICTORY_CARD_SHARDS`), each tile's
+    /// shard its lock: "the card lock" is the tile's shard.
+    card: Cards,
     /// Every landing to come belongs to a batch sent after this harvest
     /// epoch (landings come in send order): undo entries up to it are let go.
     landed_after: std::sync::atomic::AtomicU64,
@@ -510,7 +514,8 @@ pub(crate) mod card_lock {
     /// lock once a tile instead of once a compare block; the labels hold
     /// it over up to 64 tiles).
     pub(crate) const SMALL: u8 = 1;
-    /// `VICTORY_CARD_SHARDS=N` (N > 1): the card lock in N shards.
+    /// `VICTORY_CARD_SHARDS=N` (N > 1): the card lock in N shards (2.8i,
+    /// [`super::cards`]).
     pub(crate) const SHARDS: u8 = 2;
     /// `VICTORY_SEALED_ONCE=1`: step 4's sealed check under one physical take.
     pub(crate) const SEALED_ONCE: u8 = 4;
@@ -524,6 +529,9 @@ pub(crate) mod card_lock {
         }
         if on("VICTORY_SEALED_ONCE") {
             bits |= SEALED_ONCE;
+        }
+        if super::cards::from_env() > 1 {
+            bits |= SHARDS;
         }
         bits
     }
@@ -552,7 +560,7 @@ impl Spine {
             dir: Directory::new(capacity),
             physical: Watched::new(At::Physical, Physical::default()),
             forced: Mutex::new(BTreeMap::new()),
-            card: Watched::new(At::Card, HashMap::new()),
+            card: Cards::new(cards::from_env()),
             tracked: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(super::narrow::InFlight::default()),
             join_gaps: std::env::var("VICTORY_SYNC_JOIN").is_ok_and(|v| v == "1"),
@@ -599,6 +607,20 @@ impl Spine {
     /// Whether the small fixes are on (`VICTORY_CARD_LOCK`, on by default).
     pub(crate) fn small_fixes(&self) -> bool {
         self.card_lock() & card_lock::SMALL != 0
+    }
+
+    /// The card lock's shards (`VICTORY_CARD_SHARDS`, 2.8i; 1: one lock).
+    pub(crate) fn card_shards(&self) -> usize {
+        self.card.n()
+    }
+
+    /// Puts the card tiles in `n` shards of `1 << shift` tiles a group
+    /// (tests; nothing may use the spine meanwhile), with the bit.
+    #[cfg(test)]
+    pub(crate) fn set_card_shards(&self, n: usize, shift: u32) {
+        self.card.reshard(n, shift);
+        let bits = self.card_lock() & !card_lock::SHARDS | if n > 1 { card_lock::SHARDS } else { 0 };
+        self.set_card_lock(bits);
     }
 
     /// Threads that work a harvest, the worker included ([`Spine::threads`]).
@@ -721,19 +743,22 @@ impl Spine {
     ///   order: "last sent" is dropped, and the tile goes up whole.
     pub fn sync_unsent(&self, epoch: u64) {
         let mut again = Vec::new();
-        let mut c = self.card.lock(At::PutBack);
-        let visited: Vec<u64> = c.iter().filter(|(_, ct)| ct.place.filled_in(epoch) || ct.undo.iter().any(|u| u.epoch == epoch)).map(|(&t, _)| t).collect();
-        for &tile in &visited {
-            undo_epoch(&mut c, tile, epoch);
-            let Some(ct) = c.get_mut(&tile) else { continue };
-            if ct.place.filled_in(epoch) || ct.undo.iter().any(|u| u.epoch == epoch) {
-                ct.sent = None;
-                ct.undo.clear();
-                ct.place.forget();
+        // (Shard by shard: what it does is per tile.)
+        for i in 0..self.card.n() {
+            let mut c = self.card.shard(i, At::PutBack);
+            let visited: Vec<u64> = c.iter().filter(|(_, ct)| ct.place.filled_in(epoch) || ct.undo.iter().any(|u| u.epoch == epoch)).map(|(&t, _)| t).collect();
+            for &tile in &visited {
+                undo_epoch(&mut c, tile, epoch);
+                let Some(ct) = c.get_mut(&tile) else { continue };
+                if ct.place.filled_in(epoch) || ct.undo.iter().any(|u| u.epoch == epoch) {
+                    ct.sent = None;
+                    ct.undo.clear();
+                    ct.place.forget();
+                }
+                again.push(tile);
             }
-            again.push(tile);
+            drop(c);
         }
-        drop(c);
         for tile in again {
             self.force(tile, TILE, Src::Abandon);
         }
@@ -763,12 +788,14 @@ impl Spine {
                 _ => list.push((a, n)),
             }
         };
-        let c = self.card.lock(At::CompareSplit);
+        // (A walk over the range's shards; at one shard, one take.)
+        let mut c = self.card.cursor(At::CompareSplit);
         let mut a = at;
         while a < end {
             let tile = a / TILE * TILE;
             let to = (tile + TILE).min(end);
             let ready = c
+                .tile(tile)
                 .get(&tile)
                 .filter(|ct| ct.sent.is_some())
                 .and_then(|ct| ct.place.ready(epoch))
@@ -836,18 +863,24 @@ impl Spine {
         [self.card.state(), self.physical.state()]
     }
 
-    /// Whether this thread holds the card lock or the physical lock (the
-    /// fault handler: such a thread must not take them again).
-    pub(crate) fn held_by_this_thread(&self) -> bool {
-        let me = super::held::thread();
-        self.lock_states().iter().any(|s| s.held.is_some_and(|(_, t, _)| t == me))
+    /// The card lock (its longest-held shard, named when there are several)
+    /// and the physical lock in words (the stall line; no lock taken).
+    pub(crate) fn locks_shown(&self) -> [String; 2] {
+        [self.card.shown(), self.physical.state().shown()]
     }
 
-    /// Whether this thread holds the card lock (2.8h: a fault of the
+    /// Whether this thread holds a card shard or the physical lock (the
+    /// fault handler, fetches: such a thread must not take them again).
+    /// (2.8i: the shards by this thread's own count, no lock looked at.)
+    pub(crate) fn held_by_this_thread(&self) -> bool {
+        let me = super::held::thread();
+        self.card.held_by_me() || self.physical.state().held.is_some_and(|(_, t, _)| t == me)
+    }
+
+    /// Whether this thread holds a card shard (2.8h: a fault of the
     /// landing thread under it is counted).
     pub(crate) fn card_held_by_this_thread(&self) -> bool {
-        let me = super::held::thread();
-        self.card.state().held.is_some_and(|(_, t, _)| t == me)
+        self.card.held_by_me()
     }
 
     /// Whether the spine's other locks are taken right now, by name (a look
@@ -869,7 +902,7 @@ impl Spine {
     /// watch: a holder that does not come back).
     #[cfg(test)]
     pub(crate) fn with_card_and_physical_held<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _card = self.card.lock(At::Test);
+        let _card = self.card.shard(0, At::Test);
         let _physical = self.physical.lock(At::Test);
         f()
     }
@@ -877,7 +910,7 @@ impl Spine {
     /// Card tiles, if the card lock is free now (the watch's gauge: it never
     /// waits for a lock a stalled harvest or landing holds).
     pub fn card_tiles_now(&self) -> Option<usize> {
-        self.card.try_lock(At::Gauges).map(|c| c.len())
+        self.card.len_now(At::Gauges)
     }
 
     /// Whether the card lock or the physical lock has been held by one
@@ -1002,9 +1035,9 @@ impl Spine {
         if len == 0 {
             return;
         }
-        let mut c = self.card.lock(At::Declare);
+        let mut c = self.card.cursor(At::Declare);
         for tile in at / TILE..at.saturating_add(len).div_ceil(TILE) {
-            c.entry(tile * TILE).or_default();
+            c.tile(tile * TILE).entry(tile * TILE).or_default();
         }
     }
 
@@ -1023,7 +1056,7 @@ impl Spine {
     /// The "last sent" of card tile `tile`, if it keeps one (tests).
     #[cfg(test)]
     pub fn last_sent(&self, tile: u64) -> Option<Vec<u8>> {
-        self.card.lock(At::Test).get(&tile).and_then(|t| t.sent.as_ref().map(|s| s.to_vec()))
+        self.card.lock(tile, At::Test).get(&tile).and_then(|t| t.sent.as_ref().map(|s| s.to_vec()))
     }
 
     /// A write over `[at, at + len)` is in flight (`true`: from a live
@@ -1042,21 +1075,25 @@ impl Spine {
         if len == 0 {
             return false;
         }
-        let c = self.card.lock(At::Declare);
-        if c.is_empty() {
-            return false;
+        let (first, last) = (at / TILE, at.saturating_add(len).div_ceil(TILE));
+        // (Shard by shard over the shards the range meets; at one shard,
+        // one take, as before.)
+        for i in self.card.shards_of(first, last) {
+            let c = self.card.shard(i, At::Declare);
+            if c.is_empty() {
+                continue;
+            }
+            if self.card.tiles_in(i, first, last).any(|tile| c.contains_key(&(tile * TILE))) {
+                return true;
+            }
         }
-        (at / TILE..at.saturating_add(len).div_ceil(TILE)).any(|tile| c.contains_key(&(tile * TILE)))
+        false
     }
 
     /// Title memory `[at, at + len)` shows something else, or nothing: the
     /// "last sent" of its tiles goes (taken again at the next harvest, after
     /// the tile goes up whole).
     pub fn forget_sent(&self, at: u64, len: u64, why: Src) {
-        let mut c = self.card.lock(At::Forget);
-        if c.is_empty() {
-            return;
-        }
         let (first, last) = (at / TILE, at.saturating_add(len).div_ceil(TILE));
         // The memory is gone or shows other pages (the callers that matter
         // fetched a sealed tile first); any other reason leaves a sealed
@@ -1065,16 +1102,24 @@ impl Spine {
         let gone = matches!(why, Src::Freed | Src::Remapped | Src::Unmapping);
         // (Counted: tiles that had a "last sent" to drop.)
         let mut dropped = 0u64;
-        if last - first > c.len() as u64 {
-            for (t, s) in c.iter_mut() {
-                if (first..last).contains(&(t / TILE)) {
-                    dropped += u64::from(forget_tile(&self.dir, s, gone));
-                }
+        // Shard by shard over the shards the range meets (at one shard, one
+        // take, as before): the shard's tiles or the range's, the fewer.
+        for i in self.card.shards_of(first, last) {
+            let mut c = self.card.shard(i, At::Forget);
+            if c.is_empty() {
+                continue;
             }
-        } else {
-            for tile in first..last {
-                if let Some(s) = c.get_mut(&(tile * TILE)) {
-                    dropped += u64::from(forget_tile(&self.dir, s, gone));
+            if self.card.count_in(i, first, last) > c.len() as u64 {
+                for (t, s) in c.iter_mut() {
+                    if (first..last).contains(&(t / TILE)) {
+                        dropped += u64::from(forget_tile(&self.dir, s, gone));
+                    }
+                }
+            } else {
+                for tile in self.card.tiles_in(i, first, last) {
+                    if let Some(s) = c.get_mut(&(tile * TILE)) {
+                        dropped += u64::from(forget_tile(&self.dir, s, gone));
+                    }
                 }
             }
         }
@@ -1165,13 +1210,38 @@ impl Spine {
     }
 
     /// [`land_traced`](Self::land_traced) with no clock read: one take of
-    /// the card lock over the range.
+    /// the card lock over the range. With shards (2.8i) the range's tiles
+    /// are walked **descending**, one shard held at a time (let go when the
+    /// walk leaves it): step 4 walks ascending, so the two do not move
+    /// through the shards in lockstep. Exact: a landing is per tile (its
+    /// "last sent", its undo log, its stores), and the tiles of one range do
+    /// not overlap.
     fn land_untimed(&self, kind: Landed, at: u64, bytes: &[u8], after: u64, store: &mut impl FnMut(u64, &[u8], bool)) -> Landing {
         self.landed_after.fetch_max(after, std::sync::atomic::Ordering::AcqRel);
-        let mut c = self.card.lock(At::Land);
-        crate::budget::add(crate::budget::Counter::LandTakes, 1);
-        let out = self.land_held(&mut c, kind, at, bytes, after, store);
-        drop(c);
+        if self.card.n() == 1 {
+            let mut c = self.card.shard(0, At::Land);
+            crate::budget::add(crate::budget::Counter::LandTakes, 1);
+            let out = self.land_held(&mut c, kind, at, bytes, after, store);
+            drop(c);
+            return out;
+        }
+        let mut out = Landing::default();
+        let end = at + bytes.len() as u64;
+        if end == at {
+            return out;
+        }
+        let mut cur = self.card.cursor(At::Land);
+        let mut tile = (end - 1) / TILE * TILE;
+        loop {
+            let (a, to) = (tile.max(at), (tile + TILE).min(end));
+            let now = &bytes[(a - at) as usize..(to - at) as usize];
+            self.land_piece(cur.tile(tile), kind, a, now, after, store, &mut out);
+            if tile <= at {
+                break;
+            }
+            tile -= TILE;
+        }
+        crate::budget::add(crate::budget::Counter::LandTakes, cur.takes);
         out
     }
 
@@ -1193,6 +1263,10 @@ impl Spine {
         self.landed_after.fetch_max(after, std::sync::atomic::Ordering::AcqRel);
         found.sort_by_key(|&(a, _)| a);
         let mut scratch = LandScratch::default();
+        // The tiles' spans of `found`; with shards (2.8i) landed descending
+        // (step 4 walks ascending: no lockstep through the shards), still
+        // one take a tile.
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut i = 0;
         while i < found.len() {
             let tile = found[i].0 / TILE * TILE;
@@ -1200,9 +1274,17 @@ impl Spine {
             while j < found.len() && found[j].0 / TILE * TILE == tile {
                 j += 1;
             }
+            spans.push((i, j));
+            i = j;
+        }
+        if self.card.n() > 1 {
+            spans.reverse();
+        }
+        for (i, j) in spans {
+            let tile = found[i].0 / TILE * TILE;
             let blocks = &found[i..j];
             let twice = blocks.windows(2).any(|w| w[0].0 + w[0].1.len() as u64 > w[1].0);
-            let mut c = self.card.lock(At::Land);
+            let mut c = self.card.lock(tile, At::Land);
             crate::budget::add(crate::budget::Counter::LandTakes, 1);
             let l = if twice {
                 let mut l = Landing::default();
@@ -1220,7 +1302,6 @@ impl Spine {
             out.stored += l.stored;
             out.no_sent += l.no_sent;
             out.whole_undo += l.whole_undo;
-            i = j;
         }
         out
     }
@@ -1305,7 +1386,7 @@ impl Spine {
 
     /// The body of a landing over `[at, at + bytes.len())`, card lock held
     /// (`c`): tile by tile, as [`land_as`](Self::land_as) says.
-    fn land_held(&self, c: &mut HashMap<u64, CardTile>, kind: Landed, at: u64, bytes: &[u8], after: u64, store: &mut impl FnMut(u64, &[u8], bool)) -> Landing {
+    fn land_held(&self, c: &mut CardMap, kind: Landed, at: u64, bytes: &[u8], after: u64, store: &mut impl FnMut(u64, &[u8], bool)) -> Landing {
         let mut out = Landing::default();
         let end = at + bytes.len() as u64;
         let mut a = at;
@@ -1313,81 +1394,87 @@ impl Spine {
             let tile = a / TILE * TILE;
             let to = (tile + TILE).min(end);
             let now = &bytes[(a - at) as usize..(to - at) as usize];
-            let (off, len) = ((a - tile) as usize, now.len());
-            'tile: {
-            // (Under the lock, as before 2.8g: a free's `forget_sent` holds it
-            // while it takes the tile's "last sent", before the address can go.)
-            if self.dir.mirror_of(tile).is_none() {
-                break 'tile;
-            }
-            match c.get(&tile) {
-                Some(ct) if ct.label == Label::Sealed => {
-                    // The mirror holds it; the title has not touched it.
-                    instr::add(instr::N::LandSkipSealedBytes, len as u64);
-                    break 'tile;
-                }
-                Some(ct) if after < ct.fetched => {
-                    // A fetch after this readback's harvest was sent brought it.
-                    instr::add(instr::N::LandSkipFetchedBytes, len as u64);
-                    break 'tile;
-                }
-                _ => {}
-            }
-            match c.get_mut(&tile) {
-                Some(CardTile { sent: Some(sent), undo, .. }) => {
-                    undo.retain(|u| u.epoch > after);
-                    let sent = &mut sent[off..off + len];
-                    if undo.iter().any(|u| u.whole) {
-                        match kind {
-                            Landed::Written => out.whole_undo += len as u64,
-                            Landed::CopyDest => {
-                                store(a, now, true);
-                                out.stored += len as u64;
-                            }
-                        }
-                        break 'tile;
-                    }
-                    // "Last sent" when the batch ran, and which bytes later harvests sent.
-                    let mut then = sent.to_vec();
-                    let mut later = vec![false; len];
-                    for u in undo.iter().rev() {
-                        // (A visit's runs do not overlap: their order within it does not matter.)
-                        for (f, old) in u.runs() {
-                            let t = f + old.len();
-                            let (f2, t2) = (f.max(off), t.min(off + len));
-                            if f2 < t2 {
-                                then[f2 - off..t2 - off].copy_from_slice(&old[f2 - f..t2 - f]);
-                                later[f2 - off..t2 - off].fill(true);
-                            }
-                        }
-                    }
-                    for (x, y) in differing(now, &then) {
-                        let mut i = x;
-                        while i < y {
-                            if later[i] {
-                                i += 1;
-                                continue;
-                            }
-                            let j = (i..y).find(|&k| later[k]).unwrap_or(y);
-                            store(a + i as u64, &now[i..j], false);
-                            sent[i..j].copy_from_slice(&now[i..j]);
-                            out.stored += (j - i) as u64;
-                            i = j;
-                        }
-                    }
-                }
-                _ => match kind {
-                    Landed::Written => out.no_sent += len as u64,
-                    Landed::CopyDest => {
-                        store(a, now, true);
-                        out.stored += len as u64;
-                    }
-                },
-            }
-            }
+            self.land_piece(c, kind, a, now, after, store, &mut out);
             a = to;
         }
         out
+    }
+
+    /// One tile's piece of a landing, `now` at `a` (within one tile), its
+    /// shard held (`c`): what [`land_as`](Self::land_as) says of a tile.
+    #[allow(clippy::too_many_arguments)]
+    fn land_piece(&self, c: &mut CardMap, kind: Landed, a: u64, now: &[u8], after: u64, store: &mut impl FnMut(u64, &[u8], bool), out: &mut Landing) {
+        let tile = a / TILE * TILE;
+        let (off, len) = ((a - tile) as usize, now.len());
+        // (Under the lock, as before 2.8g: a free's `forget_sent` holds it
+        // while it takes the tile's "last sent", before the address can go.)
+        if self.dir.mirror_of(tile).is_none() {
+            return;
+        }
+        match c.get(&tile) {
+            Some(ct) if ct.label == Label::Sealed => {
+                // The mirror holds it; the title has not touched it.
+                instr::add(instr::N::LandSkipSealedBytes, len as u64);
+                return;
+            }
+            Some(ct) if after < ct.fetched => {
+                // A fetch after this readback's harvest was sent brought it.
+                instr::add(instr::N::LandSkipFetchedBytes, len as u64);
+                return;
+            }
+            _ => {}
+        }
+        match c.get_mut(&tile) {
+            Some(CardTile { sent: Some(sent), undo, .. }) => {
+                undo.retain(|u| u.epoch > after);
+                let sent = &mut sent[off..off + len];
+                if undo.iter().any(|u| u.whole) {
+                    match kind {
+                        Landed::Written => out.whole_undo += len as u64,
+                        Landed::CopyDest => {
+                            store(a, now, true);
+                            out.stored += len as u64;
+                        }
+                    }
+                    return;
+                }
+                // "Last sent" when the batch ran, and which bytes later harvests sent.
+                let mut then = sent.to_vec();
+                let mut later = vec![false; len];
+                for u in undo.iter().rev() {
+                    // (A visit's runs do not overlap: their order within it does not matter.)
+                    for (f, old) in u.runs() {
+                        let t = f + old.len();
+                        let (f2, t2) = (f.max(off), t.min(off + len));
+                        if f2 < t2 {
+                            then[f2 - off..t2 - off].copy_from_slice(&old[f2 - f..t2 - f]);
+                            later[f2 - off..t2 - off].fill(true);
+                        }
+                    }
+                }
+                for (x, y) in differing(now, &then) {
+                    let mut i = x;
+                    while i < y {
+                        if later[i] {
+                            i += 1;
+                            continue;
+                        }
+                        let j = (i..y).find(|&k| later[k]).unwrap_or(y);
+                        store(a + i as u64, &now[i..j], false);
+                        sent[i..j].copy_from_slice(&now[i..j]);
+                        out.stored += (j - i) as u64;
+                        i = j;
+                    }
+                }
+            }
+            _ => match kind {
+                Landed::Written => out.no_sent += len as u64,
+                Landed::CopyDest => {
+                    store(a, now, true);
+                    out.stored += len as u64;
+                }
+            },
+        }
     }
 
     /// [`land_as`](Self::land_as) for a written entry: the bytes stored.
@@ -1406,27 +1493,26 @@ impl Spine {
     /// from their undo logs, so the next harvest sends exactly those bytes
     /// again (no whole send over card results that have not landed yet).
     pub fn put_back(&self, plan: &Plan) {
-        let mut c = self.card.lock(At::PutBack);
-        for &t in &plan.touched {
-            undo_epoch(&mut c, t, plan.epoch);
-        }
-        drop(c);
+        // (One take a shard: at one shard, one take.)
+        self.card.each(&plan.touched, At::PutBack, |c, t| undo_epoch(c, t, plan.epoch));
         for &t in &plan.touched {
             self.force(t, TILE, Src::PutBack);
         }
     }
 
     pub fn card_tiles(&self) -> usize {
-        self.card.lock(At::Gauges).len()
+        self.card.len(At::Gauges)
     }
 
     /// Card-written tiles per 1 GiB mirror window (instruments; tiles of
     /// memory the directory no longer knows are left out). Nothing when the
     /// card lock is taken right now (the watch never waits for a lock).
     pub fn card_windows(&self) -> Vec<(u64, u64)> {
-        let Some(c) = self.card.try_lock(At::Gauges) else { return Vec::new() };
-        let tiles: Vec<u64> = c.keys().copied().collect();
-        drop(c);
+        let mut tiles: Vec<u64> = Vec::new();
+        for i in 0..self.card.n() {
+            let Some(c) = self.card.try_shard(i, At::Gauges) else { return Vec::new() };
+            tiles.extend(c.keys().copied());
+        }
         instr::windows(tiles.into_iter().filter_map(|t| self.dir.mirror_of(t)))
     }
 
@@ -1462,8 +1548,10 @@ impl Spine {
     fn both_at(&self, only_now: bool) -> Option<BothGauges> {
         let now = self.seq.load(std::sync::atomic::Ordering::Relaxed) as u32;
         let mut g = BothGauges::default();
-        let tiles: std::collections::HashSet<u64> = {
-            let c = if only_now { self.card.try_lock(At::Gauges)? } else { self.card.lock(At::Gauges) };
+        let mut tiles: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        // (Shard by shard.)
+        for s in 0..self.card.n() {
+            let c = if only_now { self.card.try_shard(s, At::Gauges)? } else { self.card.shard(s, At::Gauges) };
             for ct in c.values() {
                 for k in 0..PARTS as usize {
                     let (d, ch) = (ct.both.dirty[k], ct.both.changed[k]);
@@ -1472,8 +1560,8 @@ impl Spine {
                     }
                 }
             }
-            c.keys().copied().collect()
-        };
+            tiles.extend(c.keys().copied());
+        }
         // (The card lock is let go first: a harvest takes the two in turn, never together.)
         let p = if only_now { self.physical.try_lock(At::Gauges)? } else { self.physical_at(At::Gauges) };
         for &t in &tiles {
@@ -1493,7 +1581,7 @@ impl Spine {
         // Card tiles the ranges touch, with the ranges' bytes on each.
         let mut on: Vec<(u64, u64)> = Vec::new();
         {
-            let c = self.card.lock(At::Gauges);
+            let mut c = self.card.cursor(At::Gauges);
             for &(at, len) in ranges {
                 n.decl += len;
                 let end = at.saturating_add(len);
@@ -1501,7 +1589,7 @@ impl Spine {
                 while a < end {
                     let tile = a / TILE * TILE;
                     let to = (tile + TILE).min(end);
-                    if let Some(ct) = c.get(&tile) {
+                    if let Some(ct) = c.tile(tile).get(&tile) {
                         on.push((tile, to - a));
                         let mut x = a;
                         while x < to {
@@ -1845,15 +1933,16 @@ impl Spine {
         // With lanes: the card tiles of this harvest (the worker's), as of
         // the scan; every other tile is a plain one (the lanes').
         let mut card_set: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        {
-            let card = self.card.lock(At::HarvestScan);
+        // (Shard by shard: at one shard, one take, as before.)
+        for i in 0..self.card.n() {
+            let card = self.card.shard(i, At::HarvestScan);
             for (&t, ct) in card.iter() {
                 if ct.sent.is_none() {
                     tiles.entry(t).or_insert(0);
                 }
             }
             if lanes != 0 {
-                card_set.extend(tiles.keys().copied().filter(|t| card.contains_key(t)));
+                card_set.extend(tiles.keys().copied().filter(|&t| self.card.of(t) == i && card.contains_key(&t)));
             }
         }
         let (order, plain): (Vec<(u64, u16)>, Vec<(u64, u16)>) =
@@ -1999,7 +2088,7 @@ impl Spine {
                 put_back.push((tile, mask));
                 continue;
             }
-            let mut card = self.card.lock(At::HarvestTile);
+            let mut card = self.card.lock(tile, At::HarvestTile);
             if !card.contains_key(&tile) {
                 drop(card);
                 if !self.copy_parts(tile, mirror, mask, checked.contains(&tile), &mut rd, memory, &mut plan, &mut alloc, &mut room) {
@@ -2252,12 +2341,11 @@ impl Spine {
                     });
                     plan.refs.retain(|c| !mirrors.contains(&c.mirror));
                     plan.bytes -= lost + win.bytes;
-                    let mut card = self.card.lock(At::HarvestWindow);
+                    let titles: Vec<u64> = win.tiles.iter().map(|&(t, _)| t).collect();
+                    self.card.each(&titles, At::HarvestWindow, |c, t| undo_epoch(c, t, epoch));
                     for &(t, _) in &win.tiles {
-                        undo_epoch(&mut card, t, epoch);
                         put_back.push((t, WHOLE));
                     }
-                    drop(card);
                     let titles: std::collections::HashSet<u64> = win.tiles.iter().map(|&(t, _)| t).collect();
                     plan.touched.retain(|t| !titles.contains(t));
                 }
@@ -2324,7 +2412,7 @@ impl Spine {
             out.put_back.push((tile, mask));
             return;
         }
-        if self.card.lock(At::HarvestTile).contains_key(&tile) {
+        if self.card.lock(tile, At::HarvestTile).contains_key(&tile) {
             out.late.push((tile, mask));
             return;
         }
@@ -3040,6 +3128,7 @@ pub(crate) mod tests {
     fn the_card_lock_is_taken_where_it_was_before_shards() {
         for small in [false, true] {
             let s = Spine::new(64 * TILE);
+            s.set_card_shards(1, cards::GROUP_SHIFT);
             let t = card_trace(&s, small);
             let pair = |at: At| vec![(At::Card, at, true), (At::Card, at, false)];
             let pairs = |at: At, n: usize| pair(at).into_iter().cycle().take(2 * n).collect::<Vec<_>>();
@@ -3062,6 +3151,49 @@ pub(crate) mod tests {
             assert_eq!(get("card_tiles"), pair(At::Gauges));
             assert_eq!(get("readback_counts"), pair(At::Gauges));
         }
+    }
+
+    /// S (2.8i) at N in {4, 64}, groups of 16 tiles and of one: the same
+    /// paths never hold two shards at once; whole-map and range work take
+    /// each shard it needs once; a whole entry walks its tiles descending
+    /// (its takes go down the shards).
+    #[test]
+    fn with_shards_no_path_holds_two_and_landings_walk_down() {
+        for (n, shift) in [(4, 0), (4, cards::GROUP_SHIFT), (64, 0), (64, cards::GROUP_SHIFT)] {
+            for small in [false, true] {
+                let s = Spine::new(64 * TILE);
+                s.set_card_shards(n, shift);
+                let t = card_trace(&s, small);
+                for (name, tr) in &t {
+                    let mut held = 0i32;
+                    for x in tr {
+                        held += if x.2 { 1 } else { -1 };
+                        assert!((0..=1).contains(&held), "{name}: two shards held at once, N {n} shift {shift}: {tr:?}");
+                    }
+                    assert_eq!(held, 0, "{name}: a shard left held");
+                }
+                let get = |name: &str| t.iter().find(|x| x.0 == name).unwrap().1.len() / 2;
+                // 24 card tiles from tile 256 (groups of one: a shard
+                // change at every tile; of 16: groups 16 and 17).
+                assert_eq!(get("card_tiles"), n, "N {n}");
+                assert_eq!(get("card_writes"), if shift == 0 { 24 } else { 2 });
+                assert_eq!(get("harvest"), n + 28, "the scan shard by shard, a tile at a time");
+                assert_eq!(get("put_back"), 2, "two tiles in two shards");
+            }
+        }
+        // The whole entry's takes, as tiles: descending.
+        let s = Spine::new(64 * TILE);
+        s.set_card_shards(64, 0);
+        let base = 0x100_0000u64;
+        s.dir.add(base, 8 * TILE, RegionKind::Watched).unwrap();
+        s.card_writes(base, 8 * TILE);
+        let mut seen = Vec::new();
+        s.land_as(Landed::CopyDest, base + 100, &vec![1u8; (6 * TILE) as usize], 0, |a, _| seen.push(a / TILE));
+        let mut down = seen.clone();
+        down.sort_unstable_by(|a, b| b.cmp(a));
+        down.dedup();
+        assert_eq!(seen, down, "tiles landed descending");
+        assert_eq!(seen.len(), 7);
     }
 
     /// 2.8h A2: a compare set landed tile by tile (one take a tile, one
@@ -3111,8 +3243,8 @@ pub(crate) mod tests {
                 let s = Spine::new(64 * TILE);
                 s.set_card_lock(if small { card_lock::SMALL } else { 0 });
                 s.dir.add(base, (tiles - 1) * TILE, RegionKind::Watched).unwrap();
-                let mut c = s.card.lock(At::Test);
                 for (k, kind, sent, undo) in &states {
+                    let mut c = s.card.lock(base + k * TILE, At::Test);
                     let ct = c.entry(base + k * TILE).or_default();
                     if *kind != 0 {
                         ct.sent = Some(sent.clone().into_boxed_slice());
@@ -3135,7 +3267,6 @@ pub(crate) mod tests {
                         });
                     }
                 }
-                drop(c);
                 s
             };
             // Random blocks, in a random order, some named twice; bytes near "last sent".
@@ -3178,9 +3309,9 @@ pub(crate) mod tests {
             });
             assert_eq!(mem_one, mem_two, "round {round}: the stores");
             assert_eq!((l1.stored, l1.no_sent, l1.whole_undo), (l2.stored, l2.no_sent, l2.whole_undo), "round {round}");
-            let (c1, c2) = (one.card.lock(At::Test), two.card.lock(At::Test));
             for k in 0..tiles {
                 let t = base + k * TILE;
+                let (c1, c2) = (one.card.lock(t, At::Test), two.card.lock(t, At::Test));
                 let (a, b) = (&c1[&t], &c2[&t]);
                 assert_eq!(a.sent, b.sent, "round {round}, tile {k}: last sent");
                 let undo = |x: &CardTile| x.undo.iter().map(|u| (u.epoch, u.whole, u.old.clone())).collect::<Vec<_>>();
@@ -4352,6 +4483,8 @@ pub(crate) mod tests {
         let mut got = Vec::new();
         let n = s.land_as(Landed::CopyDest, 0x100_0000 + TILE - 8, &[1; 16], 0, |a, b| got.push((a, b.len())));
         assert_eq!(n, Landing { stored: 16, no_sent: 0, whole_undo: 0 });
+        // (With shards the tiles go descending, 2.8i: the split is what counts.)
+        got.sort_unstable();
         assert_eq!(got, vec![(0x100_0000 + TILE - 8, 8), (0x100_0000 + TILE, 8)], "split at the tile");
     }
 

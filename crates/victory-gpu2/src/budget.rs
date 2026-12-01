@@ -58,6 +58,8 @@
 //! | `LandNs`, `LandItems`, `LandBlocks`, `LandTakes` | info | the landing thread's wall in readback landings; the items landed (whole entries and compare sets), the compare blocks among them, and the card-lock takes they made (2.8h) |
 //! | `LandFaultNs` | info | write faults taken on the landing thread while it holds the card lock (its stores into guarded title memory) (2.8h) |
 //! | `LandCardWaitNs`, `TitleCardWaitNs` | info | waits for the card lock: the landing thread's; every thread that is neither a harvest thread nor the landing thread (fault handlers, fetches, translation, frees). A lock found free is not timed; only with a card-lock setting on (2.8h) |
+//! | `HarvestCardWaitLandNs`, `HarvestCardWaitDeclareNs`, `HarvestCardWaitFetchNs` | info | of `HarvestCardWaitNs`: the waits whose holder, as the wait began, had taken the card lock (its shard) at a landing, at a declaration (translation's `card_writes` / `card_written`), at a fetch or a fault's look; the rest is other holders (2.8i) |
+//! | `CardShards` | total | the card lock's shards, `VICTORY_CARD_SHARDS` (1: one lock, as before 2.8i) (2.8i) |
 //! | `CardLock` | total | the card lock's settings, as bits: 1 the small fixes (`VICTORY_CARD_LOCK`, on by default since 2.8h; `0`: off), 2 `VICTORY_CARD_SHARDS`, 4 `VICTORY_SEALED_ONCE=1` (2.8h) |
 //! | `PresentWaitNs` | info | title threads blocked in `PresentX` until the present before is sent (the line holds one unsent present): a wait on us that `TitleWaitNs` does not see (2.8f) |
 //! | `EventLagNs` | info | title events handed to `SetEventOnCompletion`, from the asking to the set, summed: an upper bound of the title's waits on fence events, which happen in its own code and are not seen (2.8f) |
@@ -215,6 +217,11 @@ pub enum Counter {
     /// lock and for the physical lock, the helpers' for both; and the
     /// landing thread's hold of the card lock (its tiles' landings).
     HarvestCardWaitNs,
+    /// Of `HarvestCardWaitNs`, by where the holder took the card lock as the
+    /// wait began (2.8i): a landing, a declaration, a fetch or a fault.
+    HarvestCardWaitLandNs,
+    HarvestCardWaitDeclareNs,
+    HarvestCardWaitFetchNs,
     HarvestPhysicalWaitNs,
     HelperLockWaitNs,
     LandCardHoldNs,
@@ -231,6 +238,9 @@ pub enum Counter {
     TitleCardWaitNs,
     /// The card lock's settings, as bits (added once at the worker's start).
     CardLock,
+    /// The card lock's shards (`VICTORY_CARD_SHARDS`; added once at the
+    /// worker's start) (2.8i).
+    CardShards,
     /// Title threads blocked in `PresentX` (the line holds one unsent
     /// present): a wait on us, before the card, that `TitleWaitNs` cannot
     /// see (2.8f).
@@ -333,6 +343,9 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::HarvestBesideNs, "harvest_beside_ms", Kind::Info, Unit::Ns),
     (Counter::HarvestThreads, "harvest_threads", Kind::Total, Unit::N),
     (Counter::HarvestCardWaitNs, "harvest_card_wait_ms", Kind::Info, Unit::Ns),
+    (Counter::HarvestCardWaitLandNs, "harvest_card_wait_land_ms", Kind::Info, Unit::Ns),
+    (Counter::HarvestCardWaitDeclareNs, "harvest_card_wait_declare_ms", Kind::Info, Unit::Ns),
+    (Counter::HarvestCardWaitFetchNs, "harvest_card_wait_fetch_ms", Kind::Info, Unit::Ns),
     (Counter::HarvestPhysicalWaitNs, "harvest_physical_wait_ms", Kind::Info, Unit::Ns),
     (Counter::HelperLockWaitNs, "helper_lock_wait_ms", Kind::Info, Unit::Ns),
     (Counter::LandCardHoldNs, "land_card_hold_ms", Kind::Info, Unit::Ns),
@@ -344,6 +357,7 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::LandCardWaitNs, "land_card_wait_ms", Kind::Info, Unit::Ns),
     (Counter::TitleCardWaitNs, "title_card_wait_ms", Kind::Info, Unit::Ns),
     (Counter::CardLock, "card_lock", Kind::Total, Unit::N),
+    (Counter::CardShards, "card_shards", Kind::Total, Unit::N),
     (Counter::PresentWaitNs, "present_wait_ms", Kind::Info, Unit::Ns),
     (Counter::EventLagNs, "event_lag_ms", Kind::Info, Unit::Ns),
     (Counter::HeapPreNs, "heap_pre_ms", Kind::Info, Unit::Ns),

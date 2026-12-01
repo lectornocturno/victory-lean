@@ -498,6 +498,9 @@ impl<T> Watched<T> {
             Err(std::sync::TryLockError::Poisoned(e)) => return self.taken(e.into_inner(), at),
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
+        // (2.8i) Where the holder took it, as the wait begins: the worker's
+        // card waits are split by it. A look before the wait, not under the lock.
+        let holder = At::of(self.by.load(Relaxed) & 0xff);
         let started = crate::line::now_ns();
         self.waiting.fetch_add(1, Relaxed);
         let mark = waiting_at(self.what, at);
@@ -505,7 +508,7 @@ impl<T> Watched<T> {
         drop(mark);
         self.waiting.fetch_sub(1, Relaxed);
         let (held, now) = self.taken_at(g, at);
-        waited(self.what, now.saturating_sub(started));
+        waited(self.what, holder, now.saturating_sub(started));
         held
     }
 
@@ -547,11 +550,22 @@ pub(crate) fn time_waits(on: bool) {
 /// A watched lock was waited for `ns` (2.8g): counted when the waiter is
 /// the harvest worker (by lock) or a helper (both locks together); a wait
 /// for the card lock by the landing thread, or by any other thread (2.8h).
-fn waited(what: At, ns: u64) {
+/// The worker's card waits also by where the holder took the lock as the
+/// wait began (`holder`, 2.8i): a landing, a declaration (translation), a
+/// fetch or fault; the rest is the total less these.
+fn waited(what: At, holder: At, ns: u64) {
     use crate::budget::{Counter, add};
     match MINE.get() {
         Some(m) if std::ptr::eq(m, &WORKER) => match what {
-            At::Card => add(Counter::HarvestCardWaitNs, ns),
+            At::Card => {
+                add(Counter::HarvestCardWaitNs, ns);
+                match holder {
+                    At::Land => add(Counter::HarvestCardWaitLandNs, ns),
+                    At::Declare => add(Counter::HarvestCardWaitDeclareNs, ns),
+                    At::Fetch => add(Counter::HarvestCardWaitFetchNs, ns),
+                    _ => {}
+                }
+            }
             At::Physical => add(Counter::HarvestPhysicalWaitNs, ns),
             _ => {}
         },

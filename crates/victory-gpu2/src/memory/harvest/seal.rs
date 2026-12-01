@@ -112,8 +112,11 @@ impl Spine {
         // the lock some 64 times fewer. Without them a tile at a time, as
         // before 2.8g. (2.8h: the paired presents came with 2.8g's timed lock
         // path, not with this hold; run R2 holds over 64 with no pairing.)
+        // (2.8i) A cursor over the shards: it lets go when the walk leaves a
+        // shard, after a seal attempt and after `hold` tiles, and lives
+        // across ranges; at one shard its takes are the ones before S.
         let hold: u32 = if self.small_fixes() { 64 } else { 1 };
-        let mut held: Option<(super::super::held::Held<'_, std::collections::HashMap<u64, CardTile>>, u32)> = None;
+        let mut held = self.card.cursor(At::Seal);
         for &(a, len) in ranges {
             let end = a.saturating_add(len);
             let mut at = a;
@@ -122,8 +125,7 @@ impl Spine {
                 let tile = at / TILE * TILE;
                 let to = (tile + TILE).min(end);
                 let sealed = {
-                    let (c, n) = held.get_or_insert_with(|| (self.card.lock(At::Seal), 0));
-                    *n += 1;
+                    let (c, n) = held.visit(tile);
                     let (sealed, tried) = match c.get_mut(&tile) {
                         Some(ct) => match ct.label {
                             Label::Sealed => (true, false),
@@ -132,8 +134,8 @@ impl Spine {
                         },
                         None => (false, false),
                     };
-                    if tried || *n >= hold {
-                        held = None;
+                    if tried || n >= hold {
+                        held.release();
                     }
                     sealed
                 };
@@ -255,6 +257,16 @@ impl Spine {
         self.dir.mirror_of(tile).is_some_and(|m| self.dir.is_sealed(m / TILE))
     }
 
+    /// Tiles of `[at, at + len)` whose sealed bit is set (2.8i; no lock):
+    /// what a caller that holds a spine lock, and so takes none, counts as
+    /// refused. A set bit may be stale.
+    pub(crate) fn sealed_bits_in(&self, at: u64, len: u64) -> u64 {
+        if len == 0 || SEALED.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        (at / TILE..at.saturating_add(len).div_ceil(TILE)).filter(|&t| self.sealed_bit(t * TILE)).count() as u64
+    }
+
     /// The sealed card tile a title fault at `at` belongs to
     /// ([`sealed_tile_for`](Self::sealed_tile_for)), for the fault handler.
     /// With the small fixes on (2.8h) the card lock is taken only to confirm
@@ -307,7 +319,7 @@ impl Spine {
     /// mirror offset (the fault handler, a fetch).
     pub(crate) fn sealed_at(&self, at: u64) -> Option<u64> {
         let tile = at / TILE * TILE;
-        let c = self.card.lock(At::Fetch);
+        let c = self.card.lock(tile, At::Fetch);
         let sealed = c.get(&tile).is_some_and(|ct| ct.label == Label::Sealed);
         // (2.8h: a sealed tile's bit is set wherever its address is mirrored;
         // looked at under the lock, which every change of either holds.)
@@ -323,7 +335,7 @@ impl Spine {
     /// reference (if it has a live one): what a fetch copies. None: not
     /// sealed (any more), or not mirrored.
     pub(crate) fn sealed_place(&self, tile: u64) -> Option<(u64, Option<u32>)> {
-        let c = self.card.lock(At::Fetch);
+        let c = self.card.lock(tile, At::Fetch);
         let ct = c.get(&tile).filter(|ct| ct.label == Label::Sealed)?;
         let slot = if self.compares() { ct.place.live() } else { None };
         drop(c);
@@ -350,8 +362,9 @@ impl Spine {
         let look: Vec<u64> = if self.small_fixes() { tiles.iter().copied().filter(|&t| self.sealed_bit(t)).collect() } else { tiles.clone() };
         let mut out: Vec<u64> = Vec::new();
         if !look.is_empty() {
-            let c = self.card.lock(At::Fetch);
-            out = look.into_iter().filter(|t| c.get(t).is_some_and(|ct| ct.label == Label::Sealed)).collect();
+            // (A walk over their shards; at one shard, one take.)
+            let mut c = self.card.cursor(At::Fetch);
+            out = look.into_iter().filter(|&t| c.tile(t).get(&t).is_some_and(|ct| ct.label == Label::Sealed)).collect();
             drop(c);
         }
         // An address that only shows a page sealed for another tile (no
@@ -417,7 +430,7 @@ impl Spine {
         mut store: impl FnMut(u64, &[u8]),
     ) -> Fetched {
         assert_eq!(bytes.len() as u64, TILE);
-        let mut c = self.card.lock(At::Fetch);
+        let mut c = self.card.lock(tile, At::Fetch);
         let Some(ct) = c.get_mut(&tile) else { return Fetched::default() };
         if ct.label != Label::Sealed {
             return Fetched::default();
@@ -632,6 +645,8 @@ mod tests {
         for small in [false, true] {
             let s = Spine::new(64 * TILE);
             s.set_card_lock(if small { card_lock::SMALL } else { 0 });
+            // (At one shard: the takes before S.)
+            s.set_card_shards(1, 4);
             let mut os = FakeOs::default();
             s.card_writes(T, 8 * TILE);
             // Listed at the first walk (each a try: let go after it).
