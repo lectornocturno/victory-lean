@@ -4,7 +4,7 @@
 //! Why do frames alternate long and short with `VICTORY_HARVEST_REUSE=1`? At
 //! each present (`line::order::present`, on the title thread, where
 //! `present_wait_ms` is measured) the cumulative counters of the harvests,
-//! the asks, reuse and its refusals, the worker's load and card waits, the
+//! the asks (and, on a branch with reuse, reuse and its refusals), the worker's load and card waits, the
 //! landing and the title's card waits are read (relaxed loads, no lock) and
 //! the **difference to the last present** goes into a fixed ring, allocated
 //! once. Nothing is formatted there. Once a second the thread that prints
@@ -45,17 +45,11 @@ enum Src {
     I(N),
 }
 
-/// The fixed fields: name, source, and whether it is nanoseconds (shown as µs).
-const FIXED: [(&str, Src, bool); 24] = [
+/// The fixed fields: name, source, and whether it is nanoseconds (shown as µs). (On main: no reuse,
+/// so none of its counters; the opti branch `close-28` traces them too.)
+const FIXED: [(&str, Src, bool); 15] = [
     ("harvests", Src::B(Counter::Harvests), false),
     ("asks", Src::I(N::Asks), false),
-    ("reuse_a", Src::I(N::ReuseA), false),
-    ("reuse_b2", Src::I(N::ReuseB2), false),
-    ("refused_call", Src::I(N::RefusedCall), false),
-    ("refused_translation", Src::I(N::RefusedTranslation), false),
-    ("refused_cpu_wait", Src::I(N::RefusedCpuWait), false),
-    ("refused_seen_at_unfold", Src::I(N::RefusedSeenAtUnfold), false),
-    ("refused_incomplete", Src::I(N::RefusedIncomplete), false),
     ("harvest_busy_us", Src::B(Counter::HarvestBusyNs), true),
     ("harvest_card_wait_us", Src::B(Counter::HarvestCardWaitNs), true),
     ("harvest_card_wait_land_us", Src::B(Counter::HarvestCardWaitLandNs), true),
@@ -66,8 +60,6 @@ const FIXED: [(&str, Src, bool); 24] = [
     ("land_blocks", Src::B(Counter::LandBlocks), false),
     ("land_takes", Src::B(Counter::LandTakes), false),
     ("title_card_wait_us", Src::B(Counter::TitleCardWaitNs), true),
-    ("rb_age_us", Src::I(N::RbAgeUs), false),
-    ("rb_age_sets", Src::I(N::RbAgeSets), false),
     ("harvest_card_wait_declare_us", Src::B(Counter::HarvestCardWaitDeclareNs), true),
     ("harvest_card_wait_fetch_us", Src::B(Counter::HarvestCardWaitFetchNs), true),
     ("event_lag_us", Src::B(Counter::EventLagNs), true),
