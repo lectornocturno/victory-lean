@@ -15,6 +15,12 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 | `N/memory/mod.rs` `fill_device` | Page pool slots 74/75 are 2.3's stand-ins (`N/standin.rs` registers them); a pool becomes a mirror region at its first view | 2.11 |
 | `N/lib.rs` | `#![allow(dead_code)]` for the scaffold's parts nothing calls yet | 2.12 |
 
+## Settings of session C10 (results before signals)
+
+| Where | What stands in | Removed by |
+|---|---|---|
+| `N/line/landing.rs` `results_first`, `Hold`; `N/memory/narrow.rs` `Results` | `VICTORY_RESULTS_FIRST=1` (off by default) holds a batch's fence sets, values and timestamps until the card results of every batch handed over before them have landed in title memory. Off, the old path tells the title "done" one readback early, and a title store in that window is lost (digest 43: native test, all 8 cases). Not on by default: the runs left both hangs and a large wait (digest 43) | the PM: on by default (exactness) once its cost is decided; or the readback brought into the batch's own landing (a design change) |
+
 ## Shortcuts of session C4 (indirect draws)
 
 | Where | What stands in | Removed by |
@@ -28,7 +34,7 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 
 | Where | What stands in | Removed by |
 |---|---|---|
-| `N/list/translate/host/draw.rs` `HANG_CHAIN`, `hang_chain_off` | `VICTORY_HANG_CHAIN_OFF=1` (off by default) leaves out every dispatch of the twelve programs of the title's per-frame compute chain that hangs the card with translation on (digest section 23; run s28c-d5). The chain's work is not done at all; counted as `hang-chain dispatches` on the translate line. Set on in every 2.8d translation-on run | C3 (digest 36) ruled out both leads and card-side ordering in its three runs, and did not fix it: the switch stays in every run line, a named gap at the parity check. Next, for the PM: the chain's inputs as data (digest 36, "what is left"). C9 (digest 39, 2 runs) ruled out the 64 KiB root-UAV cap (none at the house) and translation-time view addresses (none taken); its chain probe (`VICTORY_CHAIN_PROBE=1`, diag) never saw a hang; the switch stays |
+| `N/list/translate/host/draw.rs` `HANG_CHAIN`, `hang_chain_off` | `VICTORY_HANG_CHAIN_OFF=1` (off by default) leaves out every dispatch of the twelve programs of the title's per-frame compute chain that hangs the card with translation on (digest section 23; run s28c-d5). The chain's work is not done at all; counted as `hang-chain dispatches` on the translate line. Set on in every 2.8d translation-on run | C3 (digest 36) ruled out both leads and card-side ordering in its three runs, and did not fix it: the switch stays in every run line, a named gap at the parity check. Next, for the PM: the chain's inputs as data (digest 36, "what is left"). C9 (digest 39, 2 runs) ruled out the 64 KiB root-UAV cap (none at the house) and translation-time view addresses (none taken); its chain probe (`VICTORY_CHAIN_PROBE=1`, diag) never saw a hang; the switch stays. C10 (digest 43): the chain hangs with results before signals on (the memory-layer defect fixed); the switch stays |
 | `N/memory/harvest/seal.rs`, `N/memory/mod.rs` `fetch` (`VICTORY_SEAL=1`, off by default) | Card tile labels. A sealed (card-only) tile's first touch by the title waits for the card (a fetch, once a tile, counted `first_touch_fetches` / `fetch_wait_ms`; the PM asked for this wait). A title store in the microseconds between the fetch opening the tile and its own store is overwritten (a store after it is harvested). A kernel read of a sealed buffer (a syscall such as `WriteFile` from it) fails instead of faulting: no hook, as `WriteFile` is not wrapped. View pages shown at two or more addresses are never sealed (card results reach the other mirror tiles through title memory) | the session that settles the readback form (aliases: PM) |
 
 ## Shortcuts of session 2.8b (instruments, readback carry, review 1)

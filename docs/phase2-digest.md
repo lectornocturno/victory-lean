@@ -2641,3 +2641,72 @@ card_ms median 8.47 (run 1), 8.28 (run 2; C4's release run 6.74, diag builds her
 **For the PM.** (1) The black scene is the auto-exposure swinging: C5's exposure readbacks are next, and C5's first run
 should be a picture run. (2) Castable views are on (122 textures, probe-gated): the sky and probe light now reach the
 lighting. (3) Re-translation never triggered at the house: keep it (cheap, counted) or drop it.
+## 43. Session C10: results before signals (2026-12-01). The defect is real and fixed behind a setting; both hangs remain with it fixed; the fix makes the title wait ~55-60 ms a frame; to the PM
+
+Wave C row C10. Branch commits `1d918d8` (fix, test, counter, texture split) and `46251cc` (review fixes). Run tree
+`/mnt/M.2/gta6/victory-lean/c10/run-tree` (+ the run-only "app default core-new" commit; never merged). Runs: diag build
+`lean-c10-diag`, `--headless lean-house`, fresh `frozen-house1`, LEAN3 with C8's switches (`VICTORY_COMPARE`,
+`NO_WATCHDOG`, `ROOT_VIEW_MB`, `SEAL`, `SHADER_LOOP_LIMIT=256`, `TRANSLATE`, `TEXTURE_VIEWS`), 600 s asked. M unless marked.
+
+**The defect (R, then M natively).** A batch's fence sets, values and timestamps landed with the batch, but its card
+results reach title memory with the readback of the *next* harvest (`narrow`). Told "done" in that window, the title
+loses a store two ways: a store of the old value equals "last sent", is not sent up, and the late landing stores the
+card's value back; any other store is overwritten by the late landing.
+- **Native test first** (`harvest.rs` `c10_a_title_store_after_its_batch_is_told_done_ends_as_the_titles`): the title
+  stores the old value before the next scan, or another value after it and before the readback lands, in the four
+  spine modes. **On today's order the title's store was lost in all 8 cases** (title memory and mirror end as the card's
+  older value). With the fix: kept in all 8. The test runs the real `Hold` and `Results`, and asserts the old path still
+  loses all 8.
+- **In the game (M, run 3, fix off):** the new counter fired, 20 times, 1,150 bytes in 79 s (one second had 1,089): title
+  stores no harvest had read, overwritten by an older card result. So it happens at the house, but it is small.
+
+**Built.**
+- `VICTORY_RESULTS_FIRST=1` (off by default; ledger). `narrow::Results`: a ticket per batch that wrote, held once per
+  handed set, moved to the harvest that takes it, held again at the lowest open ticket by a carry (no room, a compare
+  overflow), let go at `Landing::Harvested` for takes up to its epoch, or at once when a harvest made no readback entry.
+  `line::landing::Hold`: signals wait (in order) until the tickets issued when they were put have landed; the landed
+  value stays below the first held one, so the line still meets them by order. With it on, a harvest is asked behind
+  every batch that wrote, and for carried ranges while a signal is held.
+- **The counter** `land_clobber_bytes` (`VICTORY_CLOBBER_COUNT=1`): bytes a landing stores where title memory differs
+  from what the harvests had read ("last sent" at the landing's `through`), via `Store::over` in all three landing
+  paths. Also in the card-stuck report, with the hold's state.
+- **The probe** (C9's) on in the chain-on run.
+- **The texture split**, on the texture line: written textures held by unordered-view slots alone, by the state the title
+  created them in.
+- Exactness: 368 native tests. 15/15 mutations killed; the tracker's own test found a real bug first (several sets of one
+  batch shared one hold). The harvest stress gained hand-overs on a signal: 1,200 exact with the hold, and the old path
+  fails it. One fresh review: nothing blocking; two should-fix holes fixed before the runs (a queue's signal put at an
+  already-landed value lost "met by order" while held; carried ranges with no landing to come were never asked for
+  while a signal waited), plus five low items. Not covered natively: the line's own wiring (`flush` → `put_keeping`,
+  the worker's resolve, the landing's wake-ups); there is no line stress on `main` (it lives on the reuse branches).
+
+**Runs.**
+
+| Run | Stated before | Result |
+|---|---|---|
+| `20261201-121613-c10-chain1` | Chain on, fix on, probe and counter on. Wrong if it hangs in the chain | **Hung** ~305 s (frame 3,813), both stuck batches chain programs only, Xid 109 then 31. Counter 0 bytes all run. The probe: 18 chain dispatches; their title inputs mostly unchanged from translation (6 views differ: title-written inputs and landed results); the card's copy could not be read (the copy queue did not finish in 5 s) |
+| `20261201-122807-c10-ind1` | Indirect dispatches on (`VICTORY_INDIRECT=1`), chain off, fix on, marks on. Wrong if it hangs in the title program | **Hung** ~53 s: an indirect dispatch of `fc5e66f8f873d3bb` started and not finished (the one before it, `9146291b38ea9ce1`, finished, as in C4). Counter 20 small events (1-2 bytes, one area) with the fix on: title stores racing a batch still on the card |
+| `20261201-123106-c10-off1` (spare) | Chain on, fix **off**, counter on: does the defect fire at the house, and the cost pair | Counter **1,150 bytes** (above). The run ended at 83 s in a title access violation (no card stuck, Xid 0), so no window past 120 s |
+
+**What it says.**
+- **The defect is real and the fix is exact, but it is not what hangs the card.** Both hangs came back with it on: the
+  chain at ~305 s (within the 196-263 s seen before for comparable builds, I), indirect dispatches at ~53 s (C4: ~58 s).
+  The counter shows the title barely writes into card results in flight at the house (0 with the fix, ~1 KB a minute
+  without it).
+- **The cost is large (cost arriving, not judged, not tuned).** With the fix: ~130 signals held a frame, ~1,050 ms of
+  hold summed a frame (~8 ms each), `present_wait_ms` median 55-61 against 34 with it off (different windows: off1 ended
+  at 79 s), `title_wait_ms` 0 in both (the title waits in `PresentX`, not on fences). Frame p50 97 ms with the fix (diag,
+  chain on, t 120-305 s); no like-for-like frame without it (off1 crashed early). One readback later is about one batch
+  later: each signal waits for a harvest and a batch to pass.
+- **Texture count for the PM (C8's unordered-view question):** written textures held by unordered-view slots alone,
+  by the state the title created them in: **writable 0, common 853 (1,619 MB), read only 0** (chain1); 932 (1,840 MB) all
+  common in ind1. No barrier ever names them (one would count them as "named by a list"). So the title writes them only
+  from the COMMON state (implicit promotion), never after a transition: making them wait would leave real unordered
+  writes with no host texture (I).
+
+**For the PM.** (1) The fix stays on the branch behind its setting: exact, but ~55-60 ms a frame of waiting at the house
+is too much to turn on by default unchanged; options: on as is (correctness first), or bring a batch's written ranges into
+its own landing (a readback per batch, the cost 2.8 removed), the design gate. (2) Both hangs, with the probe: the chain's
+title inputs do not change under it; the card's copy of them was not readable at the hang. Next cheapest look (I): read
+the probe's card copy before the hang (a snapshot at send) rather than after it. (3) The unordered-view textures: all
+created COMMON; wait or make stays your choice, with that fact.
