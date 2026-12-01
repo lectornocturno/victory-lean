@@ -28,6 +28,26 @@ pub(super) fn hang_chain(p: &PipelineInfo) -> bool {
     hang_chain_off() && HANG_CHAIN.iter().any(|h| p.name.contains(h))
 }
 
+/// The bytes between view slots of the host's view heaps.
+fn view_step(device: &ID3D12Device) -> u32 {
+    static STEP: OnceLock<u32> = OnceLock::new();
+    // SAFETY: a plain query.
+    *STEP.get_or_init(|| unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) })
+}
+
+/// The title's description of the texture the view in slot `handle` shows
+/// (of its resource object, or the one a placed view carries); `None` for
+/// anything else.
+fn texture_desc(handle: u64) -> Option<crate::resource::sizes::ResourceDesc> {
+    use crate::descriptor::View;
+    let d = match crate::descriptor::view(handle)? {
+        View::Shader(r, _) | View::Unordered(r, _, _) => crate::resource::of(crate::resource::ResourceRef(r))?.desc,
+        View::Placed(_, resource, _) => crate::texture::desc::from_words(&resource),
+        _ => return None,
+    };
+    (d.dimension != crate::resource::sizes::BUFFER).then_some(d)
+}
+
 impl Recorder {
     pub(super) fn draw(&mut self, indexed: bool, w: &[u64]) {
         let word = |i: usize| w.get(i).copied().unwrap_or(0);
@@ -160,6 +180,74 @@ impl Recorder {
         crate::list::marks::after(&l, mark);
         self.commit();
         count(C::Dispatches, 1);
+        // The ambient stand-in after the programs it follows (C6): its
+        // passes set their own root signature and pipeline, so the title's
+        // are set again at the next draw or dispatch.
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && self.ambient(&l, &p, role)
+        {
+            self.set.signatures[1] = 0;
+            self.set.pso = 0;
+        }
+    }
+
+    /// The ambient stand-in after a dispatch of `p`, a program of `role`
+    /// (C6; the old core's `draw.rs` `ambient`). Its views are host views of
+    /// the title's own slots (the host heap keeps the title's slot order),
+    /// so nothing is made: the two slots are looked up and their textures'
+    /// descriptions checked, once per such dispatch at translation (three
+    /// programs, a few dispatches a frame). Whether it recorded anything.
+    pub(super) fn ambient(&self, l: &ID3D12GraphicsCommandList, p: &PipelineInfo, role: crate::ambient::Role) -> bool {
+        use crate::ambient::{AIR, COUNTS, DEPTH, LIGHT, RADIANCE, Role, Views, image_ok};
+        use victory_shader::ResourceType;
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
+            t.used.iter().find(|u| {
+                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let Root::Table(table) = self.t.root(true, slot) else {
+                return None;
+            };
+            let handle = table + u64::from(offset) * 4;
+            let desc = texture_desc(handle)?;
+            let at = crate::descriptor::slot_of(crate::descriptor::GpuHandle(handle))?;
+            let (heap, _) = crate::descriptor::host_heap(at.heap)?;
+            // SAFETY: plain queries on a live heap and the device.
+            let (start, count) = unsafe { (heap.GetGPUDescriptorHandleForHeapStart().ptr, heap.GetDesc().NumDescriptors) };
+            // (A title slot past the host's cap reads the null slot: no view
+            // of the image there.)
+            if at.index >= count {
+                return None;
+            }
+            Some((desc, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: start + u64::from(at.index) * u64::from(view_step(&self.device)) }))
+        };
+        let at = match role {
+            Role::Resolve => LIGHT,
+            Role::Radiance => RADIANCE,
+            Role::Air => AIR,
+        };
+        let image = entry(ResourceType::Uav, at);
+        let depth = match role {
+            Role::Resolve => entry(ResourceType::Srv, DEPTH),
+            Role::Radiance | Role::Air => image,
+        };
+        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+            COUNTS[3].fetch_add(1, Relaxed);
+            once!(?role, "ambient stand-in: not for this dispatch: other tables (counted)");
+            return false;
+        };
+        if !image_ok(role, &of, &seen) {
+            COUNTS[3].fetch_add(1, Relaxed);
+            once!(?role, format = of.format, "ambient stand-in: not for this dispatch: another image (counted)");
+            return false;
+        }
+        crate::ambient::after(
+            l,
+            role,
+            &Views { image, depth, size: [of.width as u32, of.height], slices: u32::from(of.depth_or_array_size) },
+        )
     }
 
     /// Chain probe (C9, diagnostics): this dispatch's root constants and

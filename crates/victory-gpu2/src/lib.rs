@@ -33,6 +33,7 @@
 // yet; dead code is let through until 2.12 (ledger).
 #![allow(dead_code)]
 
+pub(crate) mod ambient;
 pub mod bench;
 pub mod budget;
 pub mod cardmem;

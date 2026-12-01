@@ -30,7 +30,8 @@
 //! - The host device is the new core's (`crate::host`, or the card side's in
 //!   the harness: [`device`]); no singleton of the old core, no `draw::State`.
 //! - [`tables::TablePlan`] (the old `draw::TablePlan`) moved here.
-//! - shortcut: the ambient stand-in's shader roles are not classified (2.10).
+//! - The ambient stand-in's shader roles are classified when a container is
+//!   first seen (`Shader::ambient`, C6), as the old core did at creation.
 //! - [`from_native`]: a test-only constructor from hand-built console
 //!   programs (the harness).
 //!
@@ -103,6 +104,10 @@ pub struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// The part a compute program plays for the ambient stand-in
+    /// (`crate::ambient`), by its name in the container: found once, when
+    /// the container is first seen (C6).
+    pub(crate) ambient: Option<crate::ambient::Role>,
     container: Vec<u8>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
@@ -154,6 +159,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
@@ -817,6 +823,7 @@ pub fn from_native(
         shaders.push(Arc::new(Shader {
             stage,
             hash: hash.to_hex()[..16].to_owned(),
+            ambient: None,
             container: Vec::new(),
             translated: OnceLock::from(Some(t)),
         }));
