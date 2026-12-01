@@ -2389,3 +2389,90 @@ memory-touching.
 **Consequence for Wave C.** The chain stays off (`VICTORY_HANG_CHAIN_OFF=1` in the run line) and stays the named gap at
 the parity check. No wider fault in the memory layer was found. None was cleared either: the probe never saw the card's
 copy of the chain's inputs at a hang.
+
+## 40. Session C8: textures the old core's way (2026-12-01). Built (b) and (c); the house is at 92 % of the card budget, not <= 90; refusals down 9x but not ~0; filled textures churn at the floor; one cause larger than a setting, to the PM
+
+Code 43069cd (counter) + 984efbc, 02b7466, a087114 (review), d4efdaa (proof); run trees `/mnt/M.2/gta6/victory-lean/c8/run1-tree`
+(aebbafb) and `run2-tree` (50ea7e6), each + run-only core-new. Builds `lean-c8-main1`, `lean-c8-new1` (release),
+`lean-c8-diag`. Three game runs of three, each 300 s headless house, fresh `frozen-house1`, LEAN3, c2-on1's switches
++ `VICTORY_TEXTURE_VIEWS=1`; plans written before each (`c8/runs-plan.md`). All ran to time, Xid 0, no loss or stall;
+invariants 0. M unless marked.
+
+### Run 1, the owed C1 + C2 run (`20261201-101809-c8-main1`, main + the asker counter)
+- **The uncacheable texture makes are not room refusals.** Plan-path texture makes 4,171 a frame (t >= 120 median):
+  `no_host_copy` 4,118, waiting 3, no_twin 0 (puts 51, hits 5,728; sync 10.7 ms). Room refusals were ~50 a frame, and
+  no host creation failed. The lookup finds no resource object: I, the title's null views (resource 0), steady across
+  C1, C8 run 1 and run 2 (~4.0-4.1k) whatever the room. Those slots are rightly null; they are only never cached (ledger).
+- **Written textures by first asker:** shader views 1,009 (3,054 MB), unordered views 176 (386), targets / clears 3
+  (109). Alive and never named by a list, present or unordered view: 79 (685 MB). So (b) as the row has it could save
+  at most ~0.69 GB (3.45 -> ~2.77 GB), not reach the old core's 1.9.
+- Card 10,514 / 11,035 MB (95.3 %); textures 4.9 GB (filled 1.26); 518k refusals a run; 8.3k re-makes.
+
+### What was built (R)
+- **(b) Written textures made when named** (`texture::Ask::makes_written`, `look`, `at_by`): a list op (barrier,
+  targets, clear, copy, resolve), a present, an unordered view or the bench makes the host copy; a shader view (resource
+  or placed) of one not made gets `Looked::Unnamed(wait_id)`: the slot is written null and waits in the heap's
+  `policy::Waits` (beside upload waits, by serial); the first maker's ask signals `textures_ready(wait_id)` after the
+  texture can be found, and the next sync makes the slot (the sync takes its ready list once at its start; the review
+  checked there is no lost wakeup). A shader view takes a written texture a placed view made, never makes one. Nothing
+  is asked per draw. Barriers no longer ask for filled textures (they neither make nor grow them).
+- **(c) Filled textures by the old core's room rules** (`policy::admit`, `keep`, `desc::base_level`, `reducible`):
+  made from the first level their views show (the old core's `base_level`: whole blocks, tail); whole under a 2 GiB floor
+  or under 90 % of the system's budget with 1.5 GiB kept for written textures counted as used; past that smaller
+  (largest side 1,024 / 512 / 256 under 95 / 98 % / above), refused only at 99 % of the budget really in use; textures
+  that cannot be smaller (not 2D one-slice block-compressed with levels) are refused past 90 %. Smaller copies carry
+  `HostTexture::base`: views shift their levels (`desc::shift_levels`), uploads and spans use host indexes, list copies
+  and resolves of them are left out (counted). A view of larger levels grows the copy (replaced under its key; old slots
+  nulled into `redo`, retired after landing) when the room admits it. Idle times the old core's (600 s / 5 s / 1.5 s by
+  88 / 95 %, down to 85 %, near the budget never below the floor). `cardmem::Sample` carries the textures at the
+  system's answer, so "others" is not skewed by textures made since.
+- **(d) measured, not built** (run 3).
+- Exactness: native 351 pass (new: the policy tiers and edges, the cut, base levels, the view shift, `written_ask`,
+  `Waits`, wait ids, the asker table with a UAV-first texture); mutations 20 of 20 caught (`c8/mut/run.py`); Windows
+  type check clean; harness: views, constants, copies, mirror PASS, textures PASS with views off and on (its target
+  case was stale since C2 and now checks C8's rule), heaps fails its speed cases as before (#7). One fresh review before
+  the first run of new code: no lost wakeup, no deadlock; taken: a growth admitted once and a failed one keeps the copy
+  (its key was being refused), a shader view could still make a written texture through a race with the sweep (now it
+  only takes one there is), smaller copies refused by `sub_ok`, the card sample read whole. Not taken: the floor under
+  88 % (the old core's floor is for making only), pruning waits for never-named textures (ledger).
+
+### Runs 2 and 3 (`20261201-105819-c8-new1`; `20261201-110840-c8-ring1` = run 2's build + `VICTORY_RING=upload`)
+Medians t >= 120 s (`sc1/sc1.py`), last values where marked.
+
+| House, views on | Run 1 (main) | **Run 2 (C8)** | Run 3 (C8, ring in PC memory) | Old core 1a |
+|---|---|---|---|---|
+| Card used / system budget (DXGI, MB) | 10,514 / 11,035 at end (95.3 %) | **9,943 median, 10,159 at end (92.2 %)** | 9,993 median, 9,979 at end (90.6 %) | budget 10.3-10.5 GB |
+| MangoHud card memory, median / max (GB) | 11.70 / 11.99 | **10.99 / 11.21** | - / 11.07 | 10.84-10.87 |
+| Written textures (MB) | 3,452 | **2,768** (listed 1,118, only unordered views 1,649, neither 0) | 2,785 | 1.9 GB |
+| Filled textures (MB, end) | 1,255 | **2,048** (= the floor from t ~200) | 2,244 | 3.2 GB |
+| Filled refused, a run; a 10 s window late | 518k; 13.9k | **60.6k; 0.2-2.1k** (top 0, not reducible 59.4k) | 60.2k; 1.8k | |
+| Re-makes, a run; a 10 s window late | 8.3k; 0 | 59.9k; ~1.0k | 67.0k; 2.2k | |
+| Smaller for room (saved MB); from first shown level; grown | - | 10.2k (1,338); 107.7k; 14.9k | | |
+| Slots null from eviction (end) | 7.8k | 9.5k | 9.2k | |
+| Descriptor: plan-path texture makes; no_host_copy; unnamed waits; sync ms | 4,171; 4,118; -; 10.7 | 4,100; 3,981; 11; 10.4 | | |
+| card_ms; page_copy_ms | 5.78; 1.18 | 5.85; 1.21 | **6.97; 2.28** | |
+| Frame p50 / p90 (recorded, not judged) | 46.3 / 59.5 | 47.3 / 59.4 | 48.6 / 61.6 | 43-46 |
+
+### What it says
+- **Written textures 3.45 -> 2.77 GB**, as run 1 predicted; shader views now make none. **1.65 GB of them are held by
+  unordered-view slots alone** (never named by a list or present). The old core's unordered-view slots waited too; with
+  them waiting the written side would be ~1.1 GB (I, from the split), under the old core's 1.9. The row has unordered
+  slots make (a texture written only through tables, with no barrier naming it, would otherwise never be made): the
+  choice is the PM's (below).
+- **The card: 95.3 -> 92.2 %, not <= 90 %.** Our card memory besides textures is ~4.9-5.4 GB (mirror ~3.3, compare 0.58,
+  ring 0.26, rest); with written 2.77 and the 2 GiB filled floor that is ~92 %. The old core's rules then do what they
+  say: filled textures stay at the floor and the rest is made smaller (10k copies, 1.3 GB saved) or refused when it
+  cannot be (59k, ~200 a second late). **Refusals 9x fewer, not ~0; re-makes not ~0**: textures are made whole under the
+  floor and let go back to it (~100 re-makes a second): churn at the floor against a ~3.1 GB filled working set.
+- **(d) The ring in PC memory is cheap but buys no margin by itself:** +1.1 ms of our card work a frame (card_ms 5.85 ->
+  6.97) and page_copy_ms 1.21 -> 2.28, far under my estimate from 2.8b's copy rate (~25 ms, I, wrong). Card use did not
+  fall: the texture policy gave the 256 MiB to filled textures (2,048 -> 2,244 MB) as its rules say. Not made default
+  (the ledger's ring row is the PM's).
+- The ~4k `no_host_copy` a frame is not texture memory (above); the sync wall (10.4 ms) is unchanged by C8.
+- Picture: not looked at (Wave C rule 1: frame recorded). Expected effect (I): fewer null slots for want of room, smaller
+  mips on ~10k textures, a frame of null on growth and eviction re-makes (9.5k slots null from eviction at the end).
+
+**For the PM.** (1) Unordered-view slots: wait as the old core's did (written ~1.1 GB, I; risk: a texture written only
+through a table never made) or make as now (2.77 GB). (2) The card stays near 92 % until our other card memory gives
+way: the mirror (~3.3 GB, the design gate) is what is left once written textures are settled. (3) The ring in PC memory:
++1.1 ms card work for 256 MiB; worth taking only together with a cap on what textures may take of what it frees.
