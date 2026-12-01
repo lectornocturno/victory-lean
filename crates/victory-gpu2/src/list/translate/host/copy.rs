@@ -236,9 +236,9 @@ impl Recorder {
         match recorded {
             Ok(()) => count(C::BtUp, 1),
             Err(e) => {
-                // (From memory no mirror region covers: the old core uploaded
-                // it from title memory at submission, a CPU step the mandate
-                // forbids there.)
+                // shortcut: from memory no mirror region covers it is left
+                // out (ledger): the old core uploaded it from title memory at
+                // submission, a CPU step the mandate forbids there.
                 left_out(C::BtUnmirroredUp);
                 once!(%e, "translate: a copy from a buffer into a texture could not be recorded (counted)");
             }
@@ -323,7 +323,8 @@ impl Recorder {
 }
 
 /// C5: counts a buffer-texture copy left out, by reason and in all (the
-/// translate line's `buffer-texture copies`).
+/// translate line's `buffer-texture copies`). shortcut: each reason is a
+/// left-out kind (ledger).
 fn left_out(reason: C) {
     count(C::BufferTextureCopies, 1);
     count(reason, 1);
