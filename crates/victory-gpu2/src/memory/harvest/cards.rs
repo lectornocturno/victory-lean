@@ -1,4 +1,6 @@
-//! The card lock in shards (session 2.8i, S; `VICTORY_CARD_SHARDS=N`).
+//! The card lock in shards (session 2.8i, S; `VICTORY_CARD_SHARDS=N`, 16
+//! by default since the PM's decision after run R3; `1`: one lock, as
+//! before S).
 //! Platform-free; tested natively.
 //!
 //! The card tiles ([`CardTile`]: "last sent", the undo log, the label, the
@@ -35,10 +37,17 @@ pub(super) const MAX: usize = 64;
 /// shard together.
 pub(super) const GROUP_SHIFT: u32 = 4;
 
-/// `VICTORY_CARD_SHARDS` (unset, 0, 1 or not a number: 1, the card lock as
-/// before S; at most [`MAX`]).
+/// Shards when `VICTORY_CARD_SHARDS` is unset (the PM, after run R3: S on).
+pub(super) const DEFAULT: usize = 16;
+
+/// `VICTORY_CARD_SHARDS`: [`DEFAULT`] when unset or not a number; `0` or
+/// `1`: one lock, as before S; at most [`MAX`].
 pub(super) fn from_env() -> usize {
-    std::env::var("VICTORY_CARD_SHARDS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, MAX)
+    shards_of_setting(std::env::var("VICTORY_CARD_SHARDS").ok().as_deref())
+}
+
+fn shards_of_setting(v: Option<&str>) -> usize {
+    v.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(DEFAULT).clamp(1, MAX)
 }
 
 /// The group shift: [`GROUP_SHIFT`]; in test builds
@@ -384,6 +393,14 @@ impl Cursor<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sixteen_shards_unless_the_setting_says_otherwise() {
+        assert_eq!(shards_of_setting(None), 16);
+        assert_eq!(shards_of_setting(Some("x")), 16);
+        assert_eq!((shards_of_setting(Some("0")), shards_of_setting(Some("1"))), (1, 1));
+        assert_eq!((shards_of_setting(Some("4")), shards_of_setting(Some("200"))), (4, MAX));
+    }
 
     #[test]
     fn tiles_go_to_shards_by_groups_of_sixteen_and_a_range_names_each_shard_once() {

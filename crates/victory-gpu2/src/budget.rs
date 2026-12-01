@@ -59,7 +59,7 @@
 //! | `LandFaultNs` | info | write faults taken on the landing thread while it holds the card lock (its stores into guarded title memory) (2.8h) |
 //! | `LandCardWaitNs`, `TitleCardWaitNs` | info | waits for the card lock: the landing thread's; every thread that is neither a harvest thread nor the landing thread (fault handlers, fetches, translation, frees). A lock found free is not timed; only with a card-lock setting on (2.8h) |
 //! | `HarvestCardWaitLandNs`, `HarvestCardWaitDeclareNs`, `HarvestCardWaitFetchNs` | info | of `HarvestCardWaitNs`: the waits whose holder, as the wait began, had taken the card lock (its shard) at a landing, at a declaration (translation's `card_writes` / `card_written`), at a fetch or a fault's look; the rest is other holders (2.8i) |
-//! | `CardShards` | total | the card lock's shards, `VICTORY_CARD_SHARDS` (1: one lock, as before 2.8i) (2.8i) |
+//! | `CardShards` | total | the card lock's shards, `VICTORY_CARD_SHARDS` (16 by default since 2.8i; 1: one lock, as before) (2.8i) |
 //! | `CardLock` | total | the card lock's settings, as bits: 1 the small fixes (`VICTORY_CARD_LOCK`, on by default since 2.8h; `0`: off), 2 `VICTORY_CARD_SHARDS`, 4 `VICTORY_SEALED_ONCE=1` (2.8h) |
 //! | `PresentWaitNs` | info | title threads blocked in `PresentX` until the present before is sent (the line holds one unsent present): a wait on us that `TitleWaitNs` does not see (2.8f) |
 //! | `EventLagNs` | info | title events handed to `SetEventOnCompletion`, from the asking to the set, summed: an upper bound of the title's waits on fence events, which happen in its own code and are not seen (2.8f) |

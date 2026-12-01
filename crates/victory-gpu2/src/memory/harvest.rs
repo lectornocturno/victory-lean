@@ -515,7 +515,7 @@ pub(crate) mod card_lock {
     /// it over up to 64 tiles).
     pub(crate) const SMALL: u8 = 1;
     /// `VICTORY_CARD_SHARDS=N` (N > 1): the card lock in N shards (2.8i,
-    /// [`super::cards`]).
+    /// [`super::cards`]; 16 by default, `1`: one lock).
     pub(crate) const SHARDS: u8 = 2;
     /// `VICTORY_SEALED_ONCE=1`: step 4's sealed check under one physical take.
     pub(crate) const SEALED_ONCE: u8 = 4;

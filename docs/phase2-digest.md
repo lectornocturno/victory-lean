@@ -1765,3 +1765,7 @@ All runs to time, Xid 0, no device loss, stuck_waits 0, no "second shard" line; 
   the undo span under it, diff outside, re-check and store under it only where something changed (digest 28 (a)); this
   is the same-tile overlap S cannot reach. (b) P (one physical take for step 4's sealed checks): physical waits 5.6 ms.
   (c) Fewer harvests a frame (26). None is small.
+
+**The PM's decision (2026-11-30).** Merged to main with S on by default: `VICTORY_CARD_SHARDS` is 16 unless set (`1`:
+one lock, as before; R3's configuration, one run). Next levers as above; also offered: step 4 skipping a tile whose
+shard is held and coming back to it (a try-lock and a deferred visit; exact by the same per-tile argument).
