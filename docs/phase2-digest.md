@@ -1860,3 +1860,171 @@ in `compare_split`, native suite 337 pass. `*-s28k-t0` (ticks + P) and `*-s28k-t
 (`VICTORY_SEALED_ONCE` on unless `0`); reuse stays on opti `fewer-harvests`, not merged. Opti
 `ticks-memory-direction` moves to the throwaway merge (ticks + this branch, reuse included, all off by default) and is
 kept up to date as the alternate.
+
+## 32. Session 2.8l: close out 2.8, the house frame (2026-12-01, overnight, unattended). The slim landing: p50 ~36 ms (7 runs) against main's 39-43, the worker no longer waits behind the landing; it still paces on its own work
+
+Branch `close-28` on opti (from `ticks-memory-direction` 097a52c = main d97f00d + reuse + ticks; NOTHING merged to
+main). Journal: `/mnt/M.2/gta6/victory-lean/s28l/JOURNAL.md` (every hypothesis, expectation, result, decision);
+handover `s28l/HANDOVER.md`. Runs: release, headless house, 300 s, fresh `frozen-house1`, LEAN3, run-only 61d58ec,
+speed check 1's switches + `VICTORY_HANG_CHAIN_OFF=1`; numbers by `s28k/pace.py` (medians t >= 120 s), `s28l/bmed.py`
+(budget-line medians), `s28k/census.py`, `s28l/ftrace.py` (per-frame trace). M unless marked.
+
+**What the counters showed first (D-B0, `VICTORY_LAND_SPLIT=1`).** The landing's 15.9 ms a frame under the tile's
+lock was: diff 6.5 ms (a byte loop over ~9k blocks), store 8.4 ms (271k store calls a frame, ~29 a 256-byte block:
+the changed bytes are very fragmented; of it 3.2 ms page faults on guarded view pages), prep 0.24 ms (the span copy
+the lever-"a" design suspected is not the cost), decode 0.3 ms outside. So moving work outside the lock (lever "a")
+had almost nothing to move once the diff is fast: not built.
+
+**What was built (all behind settings; reviews by fresh Opus agents, each read-only, not given the verdict).**
+- **Slim landing** (`VICTORY_LAND_SLIM`, on by default on close-28 since its last commit): only the blocks' slices of
+  "last sent" copied, `later` as a bitmask, the undo replay clipped to the blocks, diff and store selection a word at
+  a time (`memory/harvest/slim.rs`); each block's runs stored by ONE guarded call (`victory_gpu2_safe_runs`, asm in
+  `memory/safe.rs`, its own fault range and failing exit). Byte-identical to the old landing (2 x 3000 random cases
+  compare stores, order, last sent, undo, counters; mutations: ignore `later`, replay oldest first, high-bit-only
+  bytes, merge across a gap: each caught; the asm by 20,000 random patterns and a SIGSEGV-into-PROT_NONE test).
+  Review: no differing input found; `push rbx` broke the routine's stack-walk invariant -> fixed (rsi as temporary),
+  zero-length runs made no-ops.
+- **Pre-open** (`VICTORY_LAND_OPEN`, on by default on close-28): before a tile's take, with no shard held,
+  `Physical::written` opens the tile's guarded aliases and marks the page dirty (the fault's own work, no fault), so
+  the store does not fault under the shard. Sealed pages skipped. Review: exact; perf-only risks (one physical take a
+  landed tile; ~10-15 % of opens store nothing).
+- **Step-4 defer** (`VICTORY_STEP4_DEFER=1`, off): step 4 try-locks a tile; if the peeked holder is a landing, the
+  tile is visited later in the same harvest (try, then block), before the plan closes. Deferring on any holder broke
+  the lanes test (compare slots are first-come); narrowed to landings only. Counters split the worker's card waits by
+  where it waited (step 4 / labels / other). Review: exact; not a default (no gain; join-gaps doubt if both on).
+- **Take by epoch** (`VICTORY_REUSE_TAKE=epoch`, off): under reuse a batch takes like a non-reusing one, not every
+  finished harvest (take-to-done). Review: exact (take-to-done was for liveness/labels, not exactness).
+- **Diagnostics** (off): `VICTORY_FRAME_TRACE=1` (a per-present ring of counter deltas, flushed once a second as
+  `frame trace:` lines; `s28l/ftrace.py`), `VICTORY_LAND_SPLIT=1` (the landing's prep/diff/store/decode).
+- **Ticks in the harvest stress** (`harvest/stress.rs`: ticks mode, 72 runs a round; mutations caught).
+- Not merged, on their own opti branches: `s28l-hot` (hot view pages), `s28l-views` (one protect a run of adjacent
+  pages), `s28l-watch` (skip a failing write watch); `s28l-g` = both of the last two.
+
+**Exactness gates on close-28 (74abd41 + the defaults commit).** Native 349 pass at defaults, SLIM+OPEN at shards
+1/16 and threads 1/2, with defer, with reuse + epoch, with the diagnostics; Windows check clean; harvest stress 100
+rounds x shards 1/4/64/104 (7,200 runs each, ticks and defer cases included) pass; line stress 50-200 rounds pass;
+harness proofs (diag) spine and textures pass off and on; house fails only its card-time case (95.0 / 94.7 ms),
+heaps only its descriptor-sync speed case (3.66 / 3.71 ms): known, identical off and on; no driver lines.
+
+Light runs (the landing ~7-10k blocks a frame); "best" = compare + SLIM + OPEN (s2, s2b on the slim branch; f1 on
+close-28 74abd41 with explicit settings; g0 on close-28 + the off levers; d1, d3 on close-28 add7b32 by default; w0 on close-28 + the off watch merge):
+
+| | main1 | main2 | main4 | s2 | s2b | f1 | g0 | d1 | d3 | w0 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| fps | 24.5 | 22.7 | 23.6 | 26.9 | 27.0 | 27.4 | 26.5 | 26.4 | 26.4 | 27.0 |
+| p50 | 38.8 | 42.9 | 41.5 | 35.9 | 35.9 | 35.3 | 36.3 | 36.6 | 36.6 | 35.8 |
+| p90 | 51.4 | 55.9 | 53.9 | 45.3 | 44.5 | 44.1 | 45.3 | 45.3 | 45.5 | 44.7 |
+| p99 | 64.9 | 73.4 | 75.5 | 57.9 | 55.7 | 55.9 | 59.4 | 56.4 | 56.6 | 55.4 |
+| two-frame p50 | 80.1 | 86.6 | 83.6 | 72.5 | 72.4 | 71.4 | 73.4 | 73.8 | 73.8 | 72.3 |
+| lag-1 | +0.01 | -0.06 | -0.11 | +0.07 | +0.10 | +0.03 | +0.08 | +0.18 | +0.03 | -0.04 |
+| land blocks (k) | 7.1 | 9.5 | 9.3 | 9.5 | 10.5 | 9.2 | - | 10.0 | 8.6 | 8.2 |
+| landing ms / faults in it | 12.2 / 2.95 | 14.8 / 3.41 | 14.4 / 3.17 | 12.7 / 0.07 | 13.0 / 0.09 | 12.6 / 0.06 | 10.5 / - | 13.1 / 0.07 | 11.8 / 0.06 | 11.7 / - |
+| worker busy (load ~0.99) | 39.9 | 42.7 | 41.0 | 36.5 | 36.6 | 35.5 | 36.6 | 37.9 | 36.7 | 36.6 |
+| worker waits behind a landing | 7.3 | 9.3 | 8.8 | 1.05 | 1.28 | 0.99 | 0.78 | 1.04 | 1.0 | 0.91 |
+| title threads' card waits | 22.2 | 28.0 | 26.5 | 10.5 | 10.7 | 10.0 | 8.4 | 10.2 | 9.5 | 9.2 |
+| present_wait | 14.6 | 18.1 | 17.0 | 9.3 | 9.9 | 8.3 | 9.5 | 9.9 | 9.9 | 8.8 |
+| our card work | 5.2 | 5.5 | 5.4 | 5.3 | 5.3 | 5.2 | 5.1 | 5.3 | 5.3 | 5.2 |
+
+Heavy runs (~17-18k blocks: the compare finds twice the changed blocks in some runs; not explained): main3 p50/p90/p99
+61.6/93.8/126.8, two-frame 120.6, lag-1 -0.36, landing 29.6 ms, worker 22 ms behind it; d2 (defaults) 40.5/49.2/61.7,
+two-frame 81.6, lag-1 +0.11, landing 17.6 ms, worker 2.9 ms behind it. Old core sc1-old1/2: p50 46.0/44.8, p90 74/78,
+p99 98/125.
+
+**What it says.**
+- **The slim landing removes the landing as the pacer** (M): per-block landing cost halves (SLIM), the faults leave
+  the shard (OPEN: 3.3 -> 0.07 ms), the worker's waits behind a landing fall from 7-9 to ~1 ms, the title's threads'
+  card waits from 22-28 to ~10 ms, present_wait from 15-18 to 8-10. Frame p50 35.3-36.6 (7 runs) against main's
+  38.8-42.9 (3 runs) tonight; p90 44-45.5 against 51-56; p99 56-59 against 65-75; two frames 71-74 against 80-87; no
+  alternation. On a heavy run (2x the changed blocks) the old landing collapses into alternation (main3 p50 61.6) and
+  the slim one does not (d2 40.5).
+- **The worker still paces on its own serial work** (M, load 0.99, busy ~36 ms at 27 harvests: watch ~8.5, read ~10,
+  views ~5.3, readback ~5, label ~3.6). Four harvest threads: no change (lanes wait on locks, 8.3 ms). The title's
+  own frame is ~31 ms; present_wait ~9 ms is the worker's excess.
+- **Reuse does not close the gap: its alternation is in present delivery** (M): with the slim landing, reuse still
+  alternates (s3 lag-1 -0.76, take-by-epoch f4 -0.61) though the landing no longer amplifies it. The per-frame trace
+  shows the title's PresentX cadence is even (present-to-present lag-1 +0.19) while MangoHud's host presents
+  alternate (-0.61): our line hands presents to the host in pairs. A fix would pace presents on the line (work on the
+  submit thread: the PM's call). `VICTORY_REUSE_RB=idle` stalled frames at 42 s and the title crashed at 77 s in its
+  only run (s4; not reproduced).
+- **One write watch a region (`s28l-wmerge`): much worse** (w1 p50 85): calls 4,100 -> 117 a frame but step 1 went
+  8.8 -> 57 ms: Wine's scan of the spanned gaps costs, not the call count.
+- **Hot view pages: worse** (s6, p50 38.8): ~425 title faults a frame on guarded view pages, but only ~15 pages fault
+  at every harvest; keeping them open cost whole reads and saved no faults.
+- **Ticks on the final branch** (f5, + SLIM + OPEN): p50 39.1, card work 3.1 (vs 5.2), landing 2.3x the blocks,
+  lag-1 -0.16. A fresh review found three ways ticks can miss a write (root UAV bias, card-route copies, the PLACES
+  cache across remaps): ticks numbers count for speed only.
+- **Two runs stalled and then the title aborted** (both with experimental settings; none of 20+ runs of the default
+  or best configurations): s4 (`VICTORY_REUSE_RB=idle`) a CPU-side stall with the card idle and nothing in flight;
+  g1b (`VICTORY_PROTECT_BATCH=1`) a card hang ("card stuck": a compute batch never completed, then device lost). Both
+  began at the end of the seal/first-touch fetch burst ~40-55 s in; the title's own null write ~30 s later ends the
+  run. No counter ties either to its setting; no holder line is printed for a CPU stall (a watchdog line would be
+  the next step).
+
+**Defaults on `close-28` since `add7b32`:** `VICTORY_LAND_SLIM` and `VICTORY_LAND_OPEN` on unless `0` (a test pins
+it); `=0` both gives the old landing exactly. Everything else built tonight is off.
+
+**Next (for the PM).** The worker's serial work at 27 harvests (write watch ~166 calls a harvest, guarded views
+~1,550 protect calls a frame, ~425 title faults a frame on view pages); fewer harvests only once presents reach the
+host evenly (pacing presents on the line: the PM's call).
+
+**The PM's decision (2026-12-01, after speed check 1a, section 33).** The slim landing and the pre-open go to main, on
+by default (`VICTORY_LAND_SLIM` / `VICTORY_LAND_OPEN` on unless `0`), with the diagnostics (`VICTORY_FRAME_TRACE`,
+`VICTORY_LAND_SPLIT`, off): cherry-picked from `close-28` (`ced1128`, `1c7b2c8`, `413c82b`, `add7b32`). Everything else
+built in 2.8l stays on its opti branch, off: step-4 defer and reuse take-by-epoch and the ticks stress mode on
+`close-28`; `s28l-hot`, `s28l-views`, `s28l-watch`, `s28l-wmerge`.
+
+## 33. Speed check 1a (2026-12-01, after 2.8l). The new core beats the old core at the house: p50 35.7 vs 43-46, p99 53-56 vs 94-97
+
+Speed check 1 (section 26) rerun unchanged on the new core of 2.8l, to gate the merge to main. Builds: `lean-sc1r-new`
+(release, `close-28` abf4149 = code add7b32 + run-only 61d58ec: the slim landing and the pre-open on by default, P on
+by default) and the original `lean-sc1-old` binary (the old core, frozen: the same control). Four headless house
+runs, 300 s, `--headless lean-house`, fresh `frozen-house1`, config LEAN3, alternated: `20261201-062645-sc1r-new1`,
+`-063157-sc1r-old1`, `-063707-sc1r-new2`, `-064219-sc1r-old2`. New core with speed check 1's five switches only
+(`VICTORY_TRANSLATE=1 VICTORY_ROOT_VIEW_MB=1 VICTORY_COMPARE=1 VICTORY_HANG_CHAIN_OFF=1 VICTORY_SEAL=1`); no new
+setting given. All four ran to time, Xid 0, no device loss; the card held only the desktop. Medians over t >= 120 s by
+`/mnt/M.2/gta6/victory-lean/sc1/sc1.py` (output `sc1/sc1r.jsonl`; the original runs recomputed with the same script:
+`sc1/sc1r-orig-recomputed.jsonl`); card busy and RSS from the digest (whole run). All (M) unless marked.
+
+| House, per frame | SC1 new 1 | SC1 new 2 | **1a new 1** | **1a new 2** | SC1 old 1 | SC1 old 2 | 1a old 1 | 1a old 2 | Budget (V2 s.4) |
+|---|---|---|---|---|---|---|---|---|---|
+| Frame p50 / p90 / p99 (ms) | 53.4 / 69.1 / 103 | 51.7 / 67.1 / 99.9 | **35.7 / 44.6 / 56.3** | **35.6 / 44.0 / 52.8** | 46.0 / 74.1 / 98.5 | 44.8 / 78.2 / 125 | 46.4 / 74.0 / 96.9 | 43.0 / 68.9 / 93.5 | < 33 in a city drive |
+| Frames a second | 18.1 | 18.6 | **27.0** | **27.2** | 19.4 | 19.1 | 19.4 | 21.1 | |
+| Card busy (digest, whole run) | 30 % | 30 % | 33 % | 34 % | 93 % | 92 % | 92 % | 93 % | |
+| Submit thread worked (ms) | 1.24 | 1.27 | 1.26 | 1.29 | 43.6 | 42.0 | 43.2 | 41.5 | <= 5: **met** |
+| Title waited on us (ms) | 0.00 | 0.00 | 0.00 | 0.00 | 8.7 at presents | 8.0 | 8.5 | 7.3 | <= 3: met |
+| Our card work `card_ms` | 6.85 | 6.80 | **5.25** | **5.24** | passes 5.5, copy-back 13.8 CPU | 5.5 / 14.4 | 5.3 / 14.0 | 6.1 / 13.9 | <= 3: **not met, 1.75x** |
+| of it: compare (MB / ms) | 275 / 4.28 | 276 / 4.35 | 278 / 3.01 | 278 / 2.96 | | | | | |
+| of it: readback (MB / ms) | 28.4 / 1.22 | 28.0 / 1.22 | 28.8 / 1.25 | 28.8 / 1.24 | copied back 12.0 MB | 11.9 | 12.1 | 12.2 | |
+| of it: page copies (MB / ms) | 60.9 / 1.31 | 54.5 / 1.18 | 53.0 / 0.97 | 55.1 / 0.99 | sent up 28.3 MB (38.0 / 8.9 ms) | 27.9 (37.1 / 8.8) | 28.4 (38.5 / 9.5) | 27.3 (35.8 / 8.1) | |
+| Heap sync (slots / ms) | 66.8k / 7.1 | 68.1k / 7.3 | 66.6k / 5.67 | 66.2k / 5.89 | | | | | |
+| Heap gate (ms) | 7.12 | 7.35 | 1.35 | 1.31 | | | | | |
+| Harvests / sync copies | 26 / 1016 | 26 / 944 | 27 / 921 | 27 / 955 | | | | | |
+| Harvest worker (ms) | 36.6 | 34.8 | 30.5 | 30.6 | | | | | |
+| Texture card memory | 3.62 GB | 3.63 GB | 3.63 GB | 3.63 GB | ~7.6 GB (study C) | | | | <= old: **met** |
+| Card memory in use (MangoHud) | 10.24 GB | 10.25 GB | 10.31 GB | 10.06 GB | 10.82 GB | 10.85 GB | 10.84 GB | 10.87 GB | |
+| Process memory (RSS max) | 15.0 GB | 14.9 GB | 14.8 GB | 14.8 GB | 30.8 GB | 30.5 GB | 30.3 GB | 30.1 GB | |
+
+New core, 1a only (`s28k/pace.py`, `s28l/bmed.py`): lag-1 +0.005 / +0.046 (no alternation), two-frame p50 72.1 / 72.0,
+short / long frames 0.7 / 0.3 % and 0.3 / 0.3 %; worker load 0.99, its waits behind a landing 1.06 / 1.02 ms;
+present_wait 9.3 / 10.3 ms; title threads' card waits 10.6 / 10.7 ms; landing 12.2 / 11.7 ms on 9.5k / 9.1k blocks
+(both "light" runs: the landing's block count is ~bimodal run to run, digest 32), faults in it 0.06 / 0.07 ms;
+`land_open` 85 / 83 (the new defaults active). Invariants at the end of both new runs: per-draw objects, deferred
+steps, submit other, copy-back bytes, sync points, missing calls, stuck waits, scatter / compare fallbacks all 0;
+first-touch fetches 135 / 132 a run. No stall, second-shard, sealed-during-step-4, card-stuck or store-dropped line.
+
+**What it says.**
+- **The frame: the new core is now faster than the old core at the house** (M): p50 35.7 vs 43.0-46.4 (-20 %), p90
+  44 vs 69-74, p99 53-56 vs 94-97, 27 fps vs 19-21, with even frame times. At speed check 1 it was 15 % slower (p50
+  52 vs 45). The old core's control reproduced its speed check 1 numbers, so the change is the new core's.
+- Where it came from (I, from sessions 2.8f-2.8l): the harvest worker no longer waits on the card lock (S, P, and
+  2.8l's slim landing + pre-open: ~1 ms behind a landing, was ~7-12), helper threads, and the heap gate (7.1 -> 1.3
+  ms). About 5 ms of the 17 ms is 2.8l's (main the same night: p50 38.8-42.9).
+- **Limits:** submit thread and title-waited met as before; texture memory met; **our card work 5.25 ms against 3:
+  still over** (the compare is 3.0 of it; the alias decision of section 25 still open). Process memory half the old
+  core's.
+- **Still paced on the PC side** (M): the card is busy ~33 %; the harvest worker paces at load 0.99 (~30.5 ms of
+  harvest a frame) and the title waits ~9-10 ms a frame in PresentX for it; the title's own frame is ~31 ms. Below
+  that needs fewer harvests (reuse, which alternates frames until presents reach the host evenly: digest 32) or
+  cheaper per-harvest OS work.
+
+**The PM's decision (2026-12-01):** merge 2.8l's slim landing and pre-open to main as the new default (section 32).
