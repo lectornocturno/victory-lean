@@ -1838,3 +1838,25 @@ its card-time case, off and on alike (median 94.8 / 94.6 ms, as 2.8i's ~94), no 
   harvests make each landing larger. The 2.8j estimate assumed the landing's cost scales with ranges, not harvests.
   Why the total of landing blocks doubled (not only per landing) is not measured.
 - R3 (`idle` readback) not run: its condition (harvests >= 20) did not hold, and it would make landings larger still.
+
+**After the session: ticks under P and reuse (the PM's question; 2 more runs, `s28k/runs-plan.md`).** A throwaway
+merge of this branch with opti `ticks-memory-direction` (shaders mark the blocks they write; no compare), one conflict
+in `compare_split`, native suite 337 pass. `*-s28k-t0` (ticks + P) and `*-s28k-t1` (ticks + P + reuse), both clean:
+
+| | R1 compare + P | T0 ticks + P | T1 ticks + P + reuse |
+|---|---|---|---|
+| fps / p50 / two-frame p50 | 22.8 / 42.6 / 85.8 | 20.7 / 46.7 / 94.1 | 21.6 / 50.6 / 90.7 |
+| lag-1 / short frames | -0.00 / 1 % | -0.16 / 3 % | -0.53 / 27 % |
+| harvests / landing ms (blocks) | 27 / 14.9 (8.9k) | 27 / 18.2 (23.5k) | 11.5 / 18.5 (23.1k) |
+| worker busy / load / present_wait | 43.0 / 0.99 / 17.1 | 47.2 / 0.99 / 20.2 | 40.3 / 0.89 / 11.8 |
+| our card work / descriptor sync | 5.5 / 5.4 | 3.2 / 6.7 | 2.5 / 7.5 |
+
+- Under ticks, reuse does not grow the landing (18.2 -> 18.5 ms at 27 -> 11.5 harvests; M): R2's doubling is the
+  compare's. Reuse then gives throughput (worker -7 ms, load 0.89, present_wait -8 ms) but alternates frames
+  (short 3 -> 27 %): its own pacing, not the landing's (T0 does not alternate).
+- Ticks alone on this base is slower than R1 (landing +3 ms on 2.6x the blocks, worker +4, descriptor sync +1.3).
+
+**The PM's decision (2026-12-01).** R1's configuration goes to main as the new baseline: P on by default
+(`VICTORY_SEALED_ONCE` on unless `0`); reuse stays on opti `fewer-harvests`, not merged. Opti
+`ticks-memory-direction` moves to the throwaway merge (ticks + this branch, reuse included, all off by default) and is
+kept up to date as the alternate.

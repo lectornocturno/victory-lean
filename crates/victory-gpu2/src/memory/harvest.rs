@@ -523,23 +523,40 @@ pub(crate) mod card_lock {
     /// `VICTORY_CARD_SHARDS=N` (N > 1): the card lock in N shards (2.8i,
     /// [`super::cards`]; 16 by default, `1`: one lock).
     pub(crate) const SHARDS: u8 = 2;
-    /// `VICTORY_SEALED_ONCE=1`: step 4's sealed check under one physical take.
+    /// `VICTORY_SEALED_ONCE` (default on since 2.8k, the PM's decision after
+    /// run R1; `0`: off, one physical take a tile as before): step 4's sealed
+    /// check under one physical take a harvest (P).
     pub(crate) const SEALED_ONCE: u8 = 4;
 
     /// The settings from the environment.
     pub(crate) fn from_env() -> u8 {
-        let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+        let var = |k: &str| std::env::var(k).ok();
+        bits_of(var("VICTORY_CARD_LOCK").as_deref(), var("VICTORY_SEALED_ONCE").as_deref(), super::cards::from_env())
+    }
+
+    /// The settings from the variables' values and the card shards.
+    pub(crate) fn bits_of(card_lock: Option<&str>, sealed_once: Option<&str>, shards: usize) -> u8 {
+        let off = |v: Option<&str>| v.is_some_and(|v| v.trim() == "0");
         let mut bits = 0;
-        if !std::env::var("VICTORY_CARD_LOCK").is_ok_and(|v| v == "0") {
+        if !off(card_lock) {
             bits |= SMALL;
         }
-        if on("VICTORY_SEALED_ONCE") {
+        if !off(sealed_once) {
             bits |= SEALED_ONCE;
         }
-        if super::cards::from_env() > 1 {
+        if shards > 1 {
             bits |= SHARDS;
         }
         bits
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn p_is_on_unless_the_setting_says_0() {
+        assert_eq!(bits_of(None, None, 16), SMALL | SEALED_ONCE | SHARDS);
+        assert_eq!(bits_of(None, Some("1"), 1), SMALL | SEALED_ONCE);
+        assert_eq!(bits_of(None, Some("0"), 16), SMALL | SHARDS, "0: one take a tile, as before");
+        assert_eq!(bits_of(Some("0"), Some("0"), 1), 0, "everything off: the take points before 2.8h");
     }
 }
 
@@ -1954,7 +1971,7 @@ impl Spine {
                 card_set.extend(tiles.keys().copied().filter(|&t| self.card.of(t) == i && card.contains_key(&t)));
             }
         }
-        // P (2.8k, `VICTORY_SEALED_ONCE=1`): the addresses showing a page
+        // P (2.8k, `VICTORY_SEALED_ONCE`, on unless 0): the addresses showing a page
         // sealed for another tile, as one snapshot under one physical take,
         // after the scan let go of every shard and before any tile visit or
         // lane. No seal is created during step 4 (only the labels seal,

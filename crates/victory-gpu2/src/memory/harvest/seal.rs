@@ -722,9 +722,7 @@ mod tests {
     fn a_page_sealed_for_one_tile_and_bound_at_another_address_is_not_read_there_in(threads: usize, p: bool) {
         let (s, mut os, ring, mut mem) = setup_mode(Mode { scatter: true, compare: false });
         s.set_threads(threads);
-        if p {
-            s.set_card_lock(s.card_lock() | card_lock::SEALED_ONCE);
-        }
+        s.set_card_lock(if p { s.card_lock() | card_lock::SEALED_ONCE } else { s.card_lock() & !card_lock::SEALED_ONCE });
         s.dir.add(T, 2 * TILE, RegionKind::Pool).unwrap();
         s.dir.bind_mark(0, 1);
         // One physical page shown at T (a mirror tile) and at T + TILE (not bound yet).
@@ -756,9 +754,7 @@ mod tests {
         let takes = |p: bool, alias: bool| -> usize {
             let (s, mut os, ring, mut mem) = setup_mode(Mode { scatter: true, compare: false });
             s.set_threads(1);
-            if p {
-                s.set_card_lock(s.card_lock() | card_lock::SEALED_ONCE);
-            }
+            s.set_card_lock(if p { s.card_lock() | card_lock::SEALED_ONCE } else { s.card_lock() & !card_lock::SEALED_ONCE });
             s.dir.add(T, TILE, RegionKind::Pool).unwrap();
             s.dir.bind_mark(0, 1);
             // Plain tiles beside it, write-watched.
