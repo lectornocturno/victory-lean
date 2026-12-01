@@ -668,10 +668,15 @@ fn land(w: &World<'_>, backs: &[Back], after: u64) {
 fn the_harvest_the_landing_and_the_title_at_once_end_exact() {
     STRESS_YIELDS.fetch_add(1, Relaxed);
     let rounds: u64 = std::env::var("VICTORY_STRESS_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    // (`VICTORY_STRESS_SHARDS=4,64`: only those, for a mutation check of the shards' paths.)
+    let list: Vec<usize> = std::env::var("VICTORY_STRESS_SHARDS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![1, 4, 64]);
     let mut n = 0u64;
     let seen = Seen::default();
     for round in 0..rounds {
-        for shards in [1, 4, 64] {
+        for &shards in &list {
             for small in [false, true] {
                 for threads in [1, 2, 4] {
                     for compare in [false, true] {
