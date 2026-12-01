@@ -77,6 +77,12 @@ pub(crate) struct Directory {
     /// One bit per mirror tile: tracked (its dirtiness is wanted by a
     /// subscriber, the texture uploads, though no card memory holds it).
     tracked: Box<[AtomicU64]>,
+    /// One bit per mirror tile: the title tile it mirrors is sealed (2.8h,
+    /// `harvest::seal`). Advisory: set before the tile is made no-access,
+    /// cleared once it is not sealed any more; a set bit is confirmed under
+    /// the card lock. A title fault looks at it first and takes the card
+    /// lock only when it is set (`VICTORY_CARD_LOCK=1`).
+    sealed: Box<[AtomicU64]>,
     /// The mirror's size in bytes.
     capacity: u64,
     /// Moves whenever an address that [`Directory::locate`] refused may now
@@ -125,6 +131,7 @@ impl Directory {
             regions: (0..MAX_REGIONS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
             bound: (0..tiles.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             tracked: (0..tiles.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            sealed: (0..tiles.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             capacity,
             locatable: AtomicU64::new(0),
             change: Mutex::new(Changes::default()),
@@ -364,6 +371,24 @@ impl Directory {
     /// asks, `Spine::track`).
     pub fn set_tracked(&self, mirror_tile: u64, on: bool) {
         if let Some(w) = self.tracked.get((mirror_tile / 64) as usize) {
+            let bit = 1 << (mirror_tile % 64);
+            if on {
+                w.fetch_or(bit, Ordering::AcqRel);
+            } else {
+                w.fetch_and(!bit, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Whether mirror tile `mirror_tile`'s sealed bit is set ([`Directory::set_sealed`]).
+    pub fn is_sealed(&self, mirror_tile: u64) -> bool {
+        self.sealed.get((mirror_tile / 64) as usize).is_some_and(|w| w.load(Ordering::Acquire) & 1 << (mirror_tile % 64) != 0)
+    }
+
+    /// Sets or clears mirror tile `mirror_tile`'s sealed bit (card lock held:
+    /// set before the tile is protected, cleared after it stops being sealed).
+    pub fn set_sealed(&self, mirror_tile: u64, on: bool) {
+        if let Some(w) = self.sealed.get((mirror_tile / 64) as usize) {
             let bit = 1 << (mirror_tile % 64);
             if on {
                 w.fetch_or(bit, Ordering::AcqRel);

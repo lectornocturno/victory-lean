@@ -73,6 +73,22 @@ pub(crate) enum PrivateSeal {
     Failed,
 }
 
+/// What the write-fault handler does about sealed tiles ([`Spine::on_fault`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnFault {
+    /// Not a sealed tile's fault (or this thread holds a spine lock): the
+    /// guard path follows.
+    NotSealed,
+    /// A sealed tile was fetched: the access goes again.
+    Fetched,
+    /// The fetch failed: the fault goes on to whoever handles it.
+    Pass,
+    /// A sealed tile met by an access of ours: refused (counted).
+    RefusedOurs,
+    /// Opened since this thread faulted: the access goes again.
+    Again,
+}
+
 /// What a fetch did ([`Spine::fetch_apply`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Fetched {
@@ -180,9 +196,17 @@ impl Spine {
             return false;
         }
         // Counted before the tile is protected (the fault handler looks at
-        // this first), taken back if it is not sealed.
+        // this first), taken back if it is not sealed. Its sealed bit too
+        // (2.8h: set before the protection, as the count).
         SEALED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let bit = self.dir.mirror_of(tile).map(|m| m / TILE);
+        if let Some(m) = bit {
+            self.dir.set_sealed(m, true);
+        }
         let undo = || {
+            if let Some(m) = bit {
+                self.dir.set_sealed(m, false);
+            }
             SEALED.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             false
         };
@@ -218,8 +242,64 @@ impl Spine {
             }
         }
         ct.label = Label::Sealed;
+        ct.sealed_bit = bit;
         add(N::Sealed, 1);
         true
+    }
+
+    /// Whether title tile `tile`'s sealed bit is set (2.8h; no lock). A set
+    /// bit may be stale (confirm under the card lock); a tile whose label is
+    /// sealed always has it set at its mirror place.
+    fn sealed_bit(&self, tile: u64) -> bool {
+        self.dir.mirror_of(tile).is_some_and(|m| self.dir.is_sealed(m / TILE))
+    }
+
+    /// The sealed card tile a title fault at `at` belongs to
+    /// ([`sealed_tile_for`](Self::sealed_tile_for)), for the fault handler.
+    /// With the small fixes on (2.8h) the card lock is taken only to confirm
+    /// a set sealed bit: a plain guard fault takes no card lock. The bit is
+    /// set before a tile is protected and cleared only after its label
+    /// leaves sealed, both under the card lock, so a fault on a sealed tile
+    /// always finds it set.
+    pub(crate) fn fault_sealed_tile(&self, at: u64) -> Option<u64> {
+        if SEALED.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return None;
+        }
+        if !self.small_fixes() {
+            return self.sealed_tile_for(at);
+        }
+        let tile = at / TILE * TILE;
+        if self.sealed_bit(tile) && self.sealed_at(tile).is_some() {
+            return Some(tile);
+        }
+        let t = self.physical_at(At::Fetch).sealed_tile_at(at as usize)? as u64;
+        (self.sealed_bit(t) && self.sealed_at(t).is_some()).then_some(t)
+    }
+
+    /// What the write-fault handler does about sealed tiles (2.8h: the
+    /// decision out of `win.rs`, platform-free, so the stress test runs it).
+    /// `ours`: the faulting access is a read or store of ours (refused, not
+    /// fetched); `fetch` fetches a tile (whether it is not sealed any more);
+    /// `accessible`: whether the access would go through now.
+    pub(crate) fn on_fault(&self, at: u64, ours: bool, fetch: impl FnOnce(u64) -> bool, accessible: impl FnOnce() -> bool) -> OnFault {
+        // (A thread of ours holding the card or the physical lock cannot
+        // ask: it falls through to what it did before.)
+        if self.held_by_this_thread() {
+            return OnFault::NotSealed;
+        }
+        if let Some(tile) = self.fault_sealed_tile(at) {
+            if ours {
+                instr::add(instr::N::SealedOurs, 1);
+                return OnFault::RefusedOurs;
+            }
+            return if fetch(tile) { OnFault::Fetched } else { OnFault::Pass };
+        }
+        // Sealed and opened again while this thread faulted (a seal that
+        // found a store, a fetch by another thread): go again.
+        if !ours && accessible() {
+            return OnFault::Again;
+        }
+        OnFault::NotSealed
     }
 
     /// Whether title address `at` is on a sealed card tile, and the tile's
@@ -228,6 +308,9 @@ impl Spine {
         let tile = at / TILE * TILE;
         let c = self.card.lock(At::Fetch);
         let sealed = c.get(&tile).is_some_and(|ct| ct.label == Label::Sealed);
+        // (2.8h: a sealed tile's bit is set wherever its address is mirrored;
+        // looked at under the lock, which every change of either holds.)
+        debug_assert!(!sealed || self.dir.mirror_of(tile).is_none_or(|m| self.dir.is_sealed(m / TILE)), "sealed tile {tile:#x} without its sealed bit");
         drop(c);
         if !sealed {
             return None;
@@ -262,9 +345,14 @@ impl Spine {
             return Vec::new();
         }
         let tiles: Vec<u64> = (at / TILE..at.saturating_add(len).div_ceil(TILE)).map(|t| t * TILE).collect();
-        let c = self.card.lock(At::Fetch);
-        let mut out: Vec<u64> = tiles.iter().copied().filter(|t| c.get(t).is_some_and(|ct| ct.label == Label::Sealed)).collect();
-        drop(c);
+        // (2.8h, small fixes: the card lock only to confirm set sealed bits.)
+        let look: Vec<u64> = if self.small_fixes() { tiles.iter().copied().filter(|&t| self.sealed_bit(t)).collect() } else { tiles.clone() };
+        let mut out: Vec<u64> = Vec::new();
+        if !look.is_empty() {
+            let c = self.card.lock(At::Fetch);
+            out = look.into_iter().filter(|t| c.get(t).is_some_and(|ct| ct.label == Label::Sealed)).collect();
+            drop(c);
+        }
         // An address that only shows a page sealed for another tile (no
         // mirror tile of its own, or not one yet): that card tile (2.8d
         // review: binds, tracks, kernel writes and our reads through it).
@@ -385,6 +473,9 @@ impl Spine {
         }
         ct.label = Label::Shared;
         ct.fetched = v;
+        if let Some(m) = ct.sealed_bit.take() {
+            self.dir.set_sealed(m, false);
+        }
         SEALED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         drop(p);
         drop(c);
@@ -398,9 +489,12 @@ impl Spine {
     /// The tile's memory is gone or shows other pages (a free, a remap):
     /// a sealed tile's label goes with its "last sent" (nothing to fetch:
     /// the caller fetched first where the bytes still matter).
-    pub(crate) fn unseal_gone(ct: &mut CardTile) {
+    pub(crate) fn unseal_gone(dir: &Directory, ct: &mut CardTile) {
         if ct.label == Label::Sealed {
             SEALED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(m) = ct.sealed_bit.take() {
+            dir.set_sealed(m, false);
         }
         ct.label = Label::New;
         ct.fetched = 0;
@@ -439,6 +533,50 @@ mod tests {
         // Batches sent after harvest 1 landed: its undo entries go.
         s.landed(1);
         (s, os, ring, mem, card)
+    }
+
+    /// 2.8h A1: a title fault looks at the sealed bit first with the small
+    /// fixes on: a plain fault takes no card lock; a fault on a sealed tile
+    /// finds it (bit set before the protection) and fetches it; a fetch
+    /// clears the bit. By default the handler's takes are as before.
+    #[test]
+    fn a_title_fault_takes_the_card_lock_only_for_a_set_sealed_bit() {
+        use super::super::super::held::{At, trace_begin, trace_end};
+        for small in [false, true] {
+            let (s, mut os, _ring, _mem, card) = sealed_card_tile(Mode { scatter: true, compare: false });
+            s.set_card_lock(if small { card_lock::SMALL } else { 0 });
+            let m = s.dir.mirror_of(T).unwrap() / TILE;
+            assert!(!s.dir.is_sealed(m));
+            assert!(s.label(&[(T, TILE)], &mut os, &|_| false).is_empty());
+            assert!(s.sealed_at(T).is_some() && s.dir.is_sealed(m), "the bit goes with the seal");
+            // A plain fault (no sealed tile there; SEALED is not 0: ours is).
+            trace_begin();
+            let r = s.on_fault(T + 4 * TILE, false, |_| panic!("not sealed"), || false);
+            let takes = trace_end().iter().filter(|x| x.0 == At::Card && x.2).count();
+            assert_eq!(r, OnFault::NotSealed);
+            assert_eq!(takes, if small { 0 } else { 1 }, "small fixes {small}");
+            // Opened by another thread meanwhile: go again.
+            assert_eq!(s.on_fault(T + 4 * TILE, false, |_| panic!("not sealed"), || true), OnFault::Again);
+            // An access of ours to the sealed tile is refused; a title one fetches it.
+            assert_eq!(s.on_fault(T + 8, true, |_| panic!("ours"), || false), OnFault::RefusedOurs);
+            let mut asked = None;
+            assert_eq!(s.on_fault(T + 8, false, |t| {
+                asked = Some(t);
+                true
+            }, || false), OnFault::Fetched);
+            assert_eq!(asked, Some(T));
+            // A thread holding a spine lock falls through (no fetch, no lock).
+            s.with_card_and_physical_held(|| assert_eq!(s.on_fault(T + 8, false, |_| panic!("held"), || true), OnFault::NotSealed));
+            assert!(fetch(&s, &card, &mut os, 1).done);
+            assert!(!s.dir.is_sealed(m) && s.sealed_at(T).is_none(), "a fetch clears the bit");
+            assert_eq!(s.fault_sealed_tile(T), None);
+            // Another sealed tile, freed: the bit goes with the label.
+            let (s, mut os, _ring, _mem, _card) = sealed_card_tile(Mode { scatter: true, compare: false });
+            s.set_card_lock(if small { card_lock::SMALL } else { 0 });
+            assert!(s.label(&[(T, TILE)], &mut os, &|_| false).is_empty() && s.dir.is_sealed(m));
+            s.forget_sent(T, TILE, Src::Freed);
+            assert!(!s.dir.is_sealed(m) && s.sealed_at(T).is_none());
+        }
     }
 
     #[test]

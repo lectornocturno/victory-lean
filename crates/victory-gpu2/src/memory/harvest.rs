@@ -62,6 +62,8 @@ use super::physical::{Physical, Protect};
 use super::{PAGE, PageRun, TILE, TileParts};
 
 mod seal;
+#[cfg_attr(not(windows), allow(unused_imports))]
+pub(crate) use seal::OnFault;
 #[cfg(test)]
 mod bench;
 #[cfg(test)]
@@ -1041,13 +1043,13 @@ impl Spine {
         if last - first > c.len() as u64 {
             for (t, s) in c.iter_mut() {
                 if (first..last).contains(&(t / TILE)) {
-                    dropped += u64::from(forget_tile(s, gone));
+                    dropped += u64::from(forget_tile(&self.dir, s, gone));
                 }
             }
         } else {
             for tile in first..last {
                 if let Some(s) = c.get_mut(&(tile * TILE)) {
-                    dropped += u64::from(forget_tile(s, gone));
+                    dropped += u64::from(forget_tile(&self.dir, s, gone));
                 }
             }
         }
@@ -2431,12 +2433,12 @@ pub(crate) fn join(runs: &[(usize, usize)], mask: u16) -> Vec<(usize, usize)> {
 }
 
 /// [`Spine::forget_sent`] of one tile; whether it had a "last sent" that went.
-fn forget_tile(s: &mut CardTile, gone: bool) -> bool {
+fn forget_tile(dir: &Directory, s: &mut CardTile, gone: bool) -> bool {
     if s.label == Label::Sealed && !gone {
         return false;
     }
     if gone {
-        Spine::unseal_gone(s);
+        Spine::unseal_gone(dir, s);
     }
     let had = s.sent.is_some();
     s.sent = None;
@@ -2463,6 +2465,10 @@ struct CardTile {
     fetched: u64,
     /// The harvest of its last seal attempt (0: none; [`seal`]).
     tried: u32,
+    /// The mirror tile whose sealed bit its seal set ([`Directory::set_sealed`];
+    /// 2.8h): cleared there when it stops being sealed, whatever the mirror
+    /// place of its address is by then.
+    sealed_bit: Option<u64>,
 }
 
 /// Per 4 KiB part of a card tile, the harvest (the spine's count of them,

@@ -318,26 +318,18 @@ pub(crate) fn install() {
             && let Some(spine) = super::spine_if_made()
         {
             let at = r.ExceptionInformation[1];
-            // (A thread of ours holding the card or the physical lock cannot
-            // ask: it falls through to what it did before.)
-            if !spine.held_by_this_thread() {
-                if super::harvest::SEALED.load(std::sync::atomic::Ordering::Acquire) != 0
-                    && let Some(tile) = spine.sealed_tile_for(at as u64)
-                {
-                    if let Some(exit) = ours {
-                        super::instr::add(super::instr::N::SealedOurs, 1);
-                        return fail(exit);
-                    }
-                    if super::fetch(tile, super::FetchWhy::Fault) {
-                        return EXCEPTION_CONTINUE_EXECUTION;
-                    }
-                    return pass();
-                }
-                // Sealed and opened again while this thread faulted (a seal
-                // that found a store, a fetch by another thread): go again.
-                if ours.is_none() && accessible(at, r.ExceptionInformation[0] == 1) {
-                    return EXCEPTION_CONTINUE_EXECUTION;
-                }
+            // (The decision is the spine's, platform-free: `Spine::on_fault`.)
+            use super::harvest::OnFault;
+            match spine.on_fault(
+                at as u64,
+                ours.is_some(),
+                |tile| super::fetch(tile, super::FetchWhy::Fault),
+                || accessible(at, r.ExceptionInformation[0] == 1),
+            ) {
+                OnFault::NotSealed => {}
+                OnFault::Fetched | OnFault::Again => return EXCEPTION_CONTINUE_EXECUTION,
+                OnFault::Pass => return pass(),
+                OnFault::RefusedOurs => return fail(ours.expect("refused: ours")),
             }
         }
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
