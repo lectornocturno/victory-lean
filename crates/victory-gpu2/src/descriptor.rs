@@ -477,6 +477,7 @@ fn line() {
         gate_ns: u64,
         pre: [u64; 6],
         pre_sync: [u64; 6],
+        not_made: [u64; 3],
     }
     static LAST: Mutex<Option<(std::time::Instant, [u64; 9], [u64; 10], [u64; 4], u64, More)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -501,6 +502,7 @@ fn line() {
         gate_ns: GATE_NS.load(Relaxed),
         pre: crate::memory::pre_counts(),
         pre_sync: sync::PRE.each_ref().map(|c| c.load(Relaxed)),
+        not_made: texture::NOT_MADE.each_ref().map(|c| c.load(Relaxed)),
     };
     let frame = crate::frame::current();
     let Some((_, d0, k0, c0, f0, m0)) = last.replace((now, done, kinds, cache, frame, more)) else {
@@ -532,7 +534,8 @@ fn line() {
          sync {:.3} ms a frame, {:.1} us a sync | made: none {:.0} constants {:.0} constants off 256 {:.0} buffers {:.0} raw off 16 {:.0} \
          structured off stride {:.0} textures {:.0} samplers {:.0} refused {:.0} | typed off element {} | cache calls {:.0} copies {:.0} \
          uncached {:.0} clears {:.1} | unmirrored now {} | fast_hits {:.0} fast_puts {:.0} fast_null_hits {:.0} fast_texture_hits {:.0} \
-         fast_null_puts {:.0} | texture_view_hits {:.0} texture_view_puts {:.0} texture_view_stale {:.0} texture_view_hit_ns {:.0} | none_key0 {:.0} none_stale {:.0} \
+         fast_null_puts {:.0} | texture_view_hits {:.0} texture_view_puts {:.0} texture_view_stale {:.0} texture_view_hit_ns {:.0} \
+         texture_not_made: no_host_copy {:.0} no_twin {:.0} waiting {:.0} (plan path, never cached) | none_key0 {:.0} none_stale {:.0} \
          none_wrong_kind {:.0} null_already {:.0} | thread ms a frame: compare_ms {:.3} make_ms {:.3}; compare_ns_a_record {:.1}; ns a make: \
          hit_ns {:.0} null_hit_ns {:.0} none_ns {:.0} constants_ns {:.0} buffers_ns {:.0} textures_ns {:.0} samplers_ns {:.0} refused_ns {:.0} | \
          view_calls {:.0} api_slot_writes {:.0} | pool_wakes_a_sync {:.2} jobs_a_sync {:.2} | sync_wall_p50_us {:.1} sync_wall_p90_us {:.1} (last second, {} syncs) | \
@@ -571,6 +574,9 @@ fn line() {
         (more.fast[fast::TEXTURE_VIEW_PUTS] - m0.fast[fast::TEXTURE_VIEW_PUTS]) as f64 / frames,
         (more.fast[fast::TEXTURE_VIEW_STALE] - m0.fast[fast::TEXTURE_VIEW_STALE]) as f64 / frames,
         per_make(&[host::TEXTURE_HIT], (more.fast[fast::TEXTURE_VIEW_HITS] - m0.fast[fast::TEXTURE_VIEW_HITS]) as f64),
+        (more.not_made[0] - m0.not_made[0]) as f64 / frames,
+        (more.not_made[1] - m0.not_made[1]) as f64 / frames,
+        (more.not_made[2] - m0.not_made[2]) as f64 / frames,
         (more.none[host::NONE_KEY0] - m0.none[host::NONE_KEY0]) as f64 / frames,
         (more.none[host::NONE_STALE] - m0.none[host::NONE_STALE]) as f64 / frames,
         (more.none[host::NONE_WRONG_KIND] - m0.none[host::NONE_WRONG_KIND]) as f64 / frames,
