@@ -117,6 +117,13 @@ extern "system" fn release(this: This) -> u32 {
     left
 }
 
+/// Whether the fence was last moved by our landing (the card's work behind
+/// a signal, or a bottom-of-pipe store), not by the CPU's `Signal` (the 2.8j
+/// census: what released a submission behind a wait).
+pub(crate) fn set_by_card(this: This) -> bool {
+    fence(this).card_done.load(Ordering::Relaxed) != 0
+}
+
 /// The fence's value now.
 pub(crate) fn completed(this: This) -> u64 {
     fence(this).prefix.value.load(Ordering::Acquire)

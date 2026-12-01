@@ -320,10 +320,23 @@ struct Harvests {
     /// The highest epoch taken: every harvest up to it has been handed to
     /// the line ([`sent_through`]).
     taken: u64,
+    /// (2.8j census) The reasons ([`instr::AskWhy`] bits) of the asks since
+    /// the worker last began a harvest.
+    mask: u32,
 }
 
 static HARVESTS: (Mutex<Harvests>, Condvar) =
-    (Mutex::new(Harvests { asked: 0, done: 0, ready: BTreeMap::new(), started: false, taken: 0 }), Condvar::new());
+    (Mutex::new(Harvests { asked: 0, done: 0, ready: BTreeMap::new(), started: false, taken: 0, mask: 0 }), Condvar::new());
+
+/// (2.8j census) Harvests begun so far: the worker adds one where it takes
+/// the asks a harvest serves (under the harvests' lock). The line reads it
+/// at a title call and again when it asks: more means a harvest began since.
+static BEGINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Harvests begun so far ([`BEGINS`]; the 2.8j census).
+pub(crate) fn begins() -> u64 {
+    BEGINS.load(std::sync::atomic::Ordering::Acquire)
+}
 
 fn harvests() -> std::sync::MutexGuard<'static, Harvests> {
     HARVESTS.0.lock().unwrap_or_else(|e| e.into_inner())
@@ -346,8 +359,16 @@ pub(crate) fn waiting_on_pool(join: bool) -> Option<held::Waiting> {
 /// Asks for the harvest of everything dirty up to now (the line, once a
 /// batch's fence and value gates are met). Returns at once; a worker does it.
 pub fn request_harvest() -> HarvestEpoch {
+    request_harvest_why(instr::AskWhy::Other)
+}
+
+/// [`request_harvest`], saying why (the line's paths; the 2.8j census:
+/// counted, nothing else changes).
+pub(crate) fn request_harvest_why(why: instr::AskWhy) -> HarvestEpoch {
     instr::add(instr::N::Asks, 1);
+    instr::asked(why);
     let mut h = harvests();
+    h.mask |= why.bit();
     h.asked += 1;
     let epoch = h.asked;
     // (What a pre-round looks at between its jobs, without the lock.)
@@ -711,11 +732,14 @@ fn worker() {
     #[cfg(not(windows))]
     let mut os = NoOs;
     loop {
-        let upto = {
+        let (upto, mask) = {
             let mut h = harvests();
             loop {
                 if h.asked != h.done {
-                    break h.asked;
+                    // (2.8j census) The reasons of the asks this harvest
+                    // serves; one more harvest begun.
+                    BEGINS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    break (h.asked, std::mem::take(&mut h.mask));
                 }
                 // Idle: an untimed wait when pre-rounds are off or nobody
                 // wants one, else a timed one until the next is due. The
@@ -746,6 +770,7 @@ fn worker() {
         // every batch waits on this one thread (`harvest_busy_ms`, 2.8f).
         let busy = std::time::Instant::now();
         let first = harvests().done + 1;
+        instr::harvest_mask(mask, (upto + 1).saturating_sub(first));
         let mut out = Harvest { epoch: HarvestEpoch(first), ..Harvest::default() };
         let mut taken = Taken::default();
         let harvest = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| harvest_now(first, &mut out, &mut taken))) {
@@ -1840,7 +1865,10 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
 fn readback_ranges(beside: bool) -> Option<Vec<(u64, u64)>> {
     let handed = if beside { narrow::take_handed_beside() } else { narrow::take_handed() };
     let ranges = narrow::union(&handed);
+    // (2.8j census) The union's bytes, and those the last one had too.
+    instr::readback_union(&ranges, false);
     if ranges.is_empty() {
+        instr::readback_union(&[], true);
         if beside {
             narrow::step_done();
         }
@@ -1865,6 +1893,8 @@ fn readback_ranges(beside: bool) -> Option<Vec<(u64, u64)>> {
     } else {
         ranges
     };
+    // (2.8j census) What is read back or compared, and its repeat.
+    instr::readback_union(&ranges, true);
     if ranges.is_empty() {
         if beside {
             narrow::step_done();

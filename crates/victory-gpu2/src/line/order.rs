@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use super::{FenceRef, Gate, Landing, PresentJob, TitleQueue};
 use crate::budget::{self, Counter};
 use crate::list::Recorded;
+use crate::memory::instr::AskWhy;
 
 /// Where the line sends: the host queue, its fence and the swap chain
 /// (`crate::host` on Windows; [`Immediate`] in tests and native builds).
@@ -120,6 +121,13 @@ struct Entry {
     /// When it was first found blocked, and whether that was reported.
     blocked: Option<Instant>,
     told: bool,
+    /// (2.8j census, counters only) Harvests begun when the title made the
+    /// call that put it ([`crate::memory::begins`]); whether it stood at a
+    /// gate other than its harvest; whether a gate fell after its harvest
+    /// was asked.
+    call_begins: u64,
+    held_at_gate: bool,
+    fell: bool,
 }
 
 impl Entry {
@@ -134,6 +142,9 @@ impl Entry {
             pre_met: Vec::new(),
             blocked: None,
             told: false,
+            call_begins: 0,
+            held_at_gate: false,
+            fell: false,
         }
     }
 }
@@ -143,6 +154,13 @@ struct QueueLine {
     entries: VecDeque<Entry>,
     /// The host fence value of this queue's last work sent (0: none).
     last_card: u64,
+    /// (2.8j census) What last let the queue go on: a fence wait that went
+    /// (2 set by our landing, 3 by the CPU, 4 met by order) or a piece that
+    /// had stood (5 at its harvest only, 6 at a gate), with the entries put
+    /// by then ([`State::next_seq`]); and the last wait met by the CPU's
+    /// `Signal`: the entries put and the harvests begun when it went.
+    released: Option<(usize, u64)>,
+    cpu_wait: Option<(u64, u64)>,
 }
 
 /// A value something sent will store when it lands, and the host value it
@@ -163,6 +181,12 @@ struct State {
     presents: usize,
     pending_fences: BTreeMap<usize, Pending>,
     pending_values: BTreeMap<u64, Pending>,
+    /// (2.8j census) The last value our landing stored at each address
+    /// ([`Landing::Value`]s that landed; a short map, emptied when long).
+    landed_values: BTreeMap<u64, u64>,
+    /// (Tests) The reasons of the asks this state made, in order.
+    #[cfg(test)]
+    asked: Vec<AskWhy>,
 }
 
 struct Line {
@@ -185,6 +209,9 @@ impl State {
             presents: 0,
             pending_fences: BTreeMap::new(),
             pending_values: BTreeMap::new(),
+            landed_values: BTreeMap::new(),
+            #[cfg(test)]
+            asked: Vec::new(),
         }
     }
 }
@@ -207,7 +234,9 @@ fn put(queue: TitleQueue, gates: Vec<Gate>, what: What) {
     if matches!(what, What::Present(_)) {
         s.presents += 1;
     }
-    s.queues[q].entries.push_back(Entry::new(seq, gates, what));
+    let mut e = Entry::new(seq, gates, what);
+    e.call_begins = crate::memory::begins();
+    s.queues[q].entries.push_back(e);
     drop(s);
     LINE.work.notify_one();
 }
@@ -485,7 +514,49 @@ impl State {
     /// Forgets pending stores that have landed (memory holds them now).
     fn landed(&mut self, landed: u64) {
         self.pending_fences.retain(|_, p| p.card > landed);
-        self.pending_values.retain(|_, p| p.card > landed);
+        // (2.8j census) What landed, kept by address.
+        let mut kept = std::mem::take(&mut self.landed_values);
+        self.pending_values.retain(|&a, p| {
+            if p.card > landed {
+                return true;
+            }
+            kept.insert(a, p.value);
+            false
+        });
+        if kept.len() > 4096 {
+            kept.clear();
+        }
+        self.landed_values = kept;
+    }
+
+    /// (2.8j census) What memory holds at `e`'s gates seen met since its
+    /// unfold (not before it): 0 what a store of ours not yet landed would
+    /// store too, 1 the last value our landing stored there, 2 other (the
+    /// worst of them).
+    fn seen_class(&self, e: &Entry) -> usize {
+        let mut worst = 0;
+        for g in &e.gates {
+            if !matches!(g, Gate::Fence { .. } | Gate::Value { .. }) || e.pre_met.contains(g) || self.met_how(g) != Met::Seen {
+                continue;
+            }
+            let c = match *g {
+                Gate::Value { address, comparison, reference, wide } => {
+                    let low = if wide { u64::MAX } else { 0xffff_ffff };
+                    if self.pending_values.get(&address).is_some_and(|p| super::compares(p.value, comparison, reference, wide)) {
+                        0
+                    } else if read_value(address, wide)
+                        .is_some_and(|v| self.landed_values.get(&address).is_some_and(|&l| (l ^ v) & low == 0))
+                    {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                _ => 2,
+            };
+            worst = worst.max(c);
+        }
+        worst
     }
 
 }
@@ -633,7 +704,7 @@ fn pass(mut s: MutexGuard<'static, State>, card: &'static dyn Card) -> (MutexGua
         // the line is otherwise idle.
         if !moved && s.queues.iter().all(|q| q.entries.is_empty()) && crate::memory::narrow::carried_wants_harvest() {
             CARRIED_ASKS.fetch_add(1, Relaxed);
-            crate::memory::request_harvest();
+            crate::memory::request_harvest_why(AskWhy::Carried);
         }
         LINE.moved.notify_all();
         (s, polling)
@@ -699,7 +770,7 @@ impl State {
         if wrote && self.queues.iter().all(|q| q.entries.is_empty()) {
             // (Only when nothing waits in any queue: a waiting submission asks
             // a harvest of its own, which reads these ranges back.)
-            crate::memory::request_harvest();
+            crate::memory::request_harvest_why(AskWhy::Flush);
         }
         // The readback protocol's checks: what this batch names.
         let entries: Vec<u16> = landing
@@ -743,7 +814,7 @@ impl State {
                     let gate = e.gates.first().copied();
                     return blocked(e, gate.as_ref());
                 }
-                let Some(Entry { seq, what: What::Submit(lists), .. }) = self.queues[q].entries.pop_front() else {
+                let Some(Entry { seq, what: What::Submit(lists), blocked, call_begins, .. }) = self.queues[q].entries.pop_front() else {
                     unreachable!()
                 };
                 // One harvest for the submission, asked for now (after the
@@ -772,7 +843,20 @@ impl State {
                     }
                 }
                 if !pieces.is_empty() {
-                    let asked = crate::memory::request_harvest();
+                    // (2.8j census) What released it last, and whether a
+                    // harvest began since the title's call (and since a
+                    // wait ahead met by the CPU went, if one did).
+                    let line = &self.queues[q];
+                    let note = line.released.filter(|r| r.1 > seq).map(|r| r.0);
+                    let class = if blocked.is_some() && note != Some(3) { 1 } else { note.unwrap_or(0) };
+                    let need = match line.cpu_wait {
+                        Some((after, begun)) if after > seq => begun.max(call_begins),
+                        _ => call_begins,
+                    };
+                    let why = AskWhy::unfold(class, crate::memory::begins() > need);
+                    #[cfg(test)]
+                    self.asked.push(why);
+                    let asked = crate::memory::request_harvest_why(why);
                     for e in &mut pieces {
                         e.submission_harvest = Some(asked);
                     }
@@ -785,7 +869,7 @@ impl State {
             }
         }
         // Gates in rank order, the harvest last.
-        let (first_unmet, seen) = {
+        let (first_unmet, seen, why) = {
             let e = self.queues[q].entries.front().expect("looked at");
             let mut gates = e.gates.clone();
             gates.sort_by_key(Gate::rank);
@@ -801,8 +885,23 @@ impl State {
                     Met::Order => {}
                 }
             }
-            (unmet, seen)
+            // (2.8j census) Why the piece asks below, if it does.
+            let asks = unmet.is_none() && !e.harvest_asked && matches!(e.what, What::Piece { .. }) && (e.submission_harvest.is_none() || seen);
+            let why = asks.then(|| {
+                const B1: [AskWhy; 3] = [AskWhy::B1Pending, AskWhy::B1Landed, AskWhy::B1Other];
+                const B2: [AskWhy; 3] = [AskWhy::B2SeenPending, AskWhy::B2SeenLanded, AskWhy::B2SeenOther];
+                match (e.fell, e.submission_harvest.is_none(), seen) {
+                    (true, _, true) => AskWhy::B3Seen,
+                    (true, _, false) => AskWhy::B3Order,
+                    (false, true, false) => AskWhy::B2Order,
+                    (false, true, true) => B2[self.seen_class(e)],
+                    (false, false, _) => B1[self.seen_class(e)],
+                }
+            });
+            (unmet, seen, why)
         };
+        #[cfg(test)]
+        self.asked.extend(why);
         let e = self.queues[q].entries.front_mut().expect("looked at");
         if let Some(gate) = first_unmet {
             if !matches!(gate, Gate::Harvest(_)) {
@@ -811,7 +910,9 @@ impl State {
                 // it is met again, so both are forgotten.
                 e.pre_met.clear();
                 e.submission_harvest = None;
+                e.held_at_gate = true;
                 if e.harvest_asked {
+                    e.fell = true;
                     e.harvest_asked = false;
                     e.harvest = None;
                     e.gates.retain(|g| !matches!(g, Gate::Harvest(_)));
@@ -827,7 +928,7 @@ impl State {
             // brings it (the harvest is the last gate).
             let epoch = match e.submission_harvest {
                 Some(asked) if !seen => asked,
-                _ => crate::memory::request_harvest(),
+                _ => crate::memory::request_harvest_why(why.unwrap_or(AskWhy::Other)),
             };
             e.harvest = Some(epoch);
             e.gates.push(Gate::Harvest(epoch));
@@ -836,6 +937,30 @@ impl State {
             }
         }
         let e = self.queues[q].entries.pop_front().expect("looked at");
+        // (2.8j census) What lets the queue go on: a fence wait (by who met
+        // it), or a piece that stood (at its harvest only, or at a gate).
+        let note = match e.what {
+            What::Wait => e.gates.iter().find_map(|g| match *g {
+                Gate::Fence { fence, value } => Some(if super::fence::completed(fence.0 as *const _) < value {
+                    4
+                } else if super::fence::set_by_card(fence.0 as *const _) {
+                    2
+                } else {
+                    3
+                }),
+                _ => None,
+            }),
+            What::Piece { .. } if e.blocked.is_some() => Some(if e.held_at_gate { 6 } else { 5 }),
+            _ => None,
+        };
+        if let Some(class) = note {
+            let after = self.next_seq;
+            let line = &mut self.queues[q];
+            line.released = Some((class, after));
+            if class == 3 {
+                line.cpu_wait = Some((after, crate::memory::begins()));
+            }
+        }
         match e.what {
             What::Piece { host, landing, keep, written } => Step::Piece { host, landing, keep, harvest: e.harvest, written },
             What::Signal(l) => Step::Signal(l),
@@ -903,6 +1028,111 @@ mod tests {
         while !what() {
             assert!(Instant::now() < deadline, "timed out");
             std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// (2.8j census) A local line: `put` without the submit thread.
+    fn put_local(s: &mut State, q: usize, gates: Vec<Gate>, what: What) {
+        if s.queues.len() <= q {
+            s.queues.resize_with(q + 1, QueueLine::default);
+        }
+        let seq = s.next_seq;
+        s.next_seq += 1;
+        let mut e = Entry::new(seq, gates, what);
+        e.call_begins = crate::memory::begins();
+        s.queues[q].entries.push_back(e);
+    }
+
+    /// Steps queue `q` until it unfolds, sends a piece, drops a wait or
+    /// stands at a gate other than its harvest; a piece's landing is noted
+    /// as `pass` does. What it came to.
+    fn step_local(s: &mut State, q: usize) -> &'static str {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "timed out");
+            match s.step(q) {
+                Step::Unfolded => return "unfolded",
+                Step::Dropped { .. } => return "dropped",
+                Step::Piece { landing, .. } => {
+                    s.pending(&landing, u64::MAX);
+                    return "piece";
+                }
+                Step::Blocked { .. } => {
+                    let e = s.queues[q].entries.front().expect("an entry");
+                    if e.gates.iter().any(|g| !matches!(g, Gate::Harvest(_)) && !s.met(g)) {
+                        return "blocked";
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                _ => return "other",
+            }
+        }
+    }
+
+    fn submission(pieces: Vec<Piece>) -> What {
+        What::Submit(vec![translated(pieces)])
+    }
+
+    /// The census names the ask paths: a consumer submitted before its
+    /// producer and released by order is `b2_order`; a value gate the CPU
+    /// met after the unfold is `b1_other`, or `b1_landed` when memory holds
+    /// the last value our landing stored there.
+    #[test]
+    fn the_census_names_the_piece_paths() {
+        let value = Box::new(AtomicU64::new(0));
+        let address = (&raw const *value) as u64;
+        let gate = |r: u64| Gate::Value { address, comparison: 3, reference: r, wide: false };
+        let mut s = State::new();
+        // A consumer (queue 1) before its producer (queue 0).
+        put_local(&mut s, 1, Vec::new(), submission(vec![Piece { gates: vec![gate(9)], ..Piece::default() }]));
+        let store = Landing::Value { address, value: 9, wide: false };
+        put_local(&mut s, 0, Vec::new(), submission(vec![Piece { landing: vec![store], ..Piece::default() }]));
+        assert_eq!(step_local(&mut s, 1), "unfolded");
+        assert_eq!(step_local(&mut s, 1), "blocked");
+        assert_eq!(step_local(&mut s, 0), "unfolded");
+        assert_eq!(step_local(&mut s, 0), "piece");
+        assert_eq!(step_local(&mut s, 1), "piece", "met by order");
+        assert!(matches!(s.asked[..], [AskWhy::ANothing | AskWhy::ANothingBegun, AskWhy::ANothing | AskWhy::ANothingBegun, AskWhy::B2Order]), "{:?}", s.asked);
+        // Two pieces; the second's gate is unmet at the unfold and met by the
+        // CPU before it is looked at.
+        s.asked.clear();
+        put_local(&mut s, 2, Vec::new(), submission(vec![Piece::default(), Piece { gates: vec![gate(3)], ..Piece::default() }]));
+        assert_eq!(step_local(&mut s, 2), "unfolded");
+        assert_eq!(step_local(&mut s, 2), "piece");
+        value.store(3, Relaxed);
+        assert_eq!(step_local(&mut s, 2), "piece");
+        assert_eq!(s.asked[1..], [AskWhy::B1Other], "{:?}", s.asked);
+        // The same, with 4 stored by our landing (landed, so memory holds it).
+        s.asked.clear();
+        put_local(&mut s, 2, Vec::new(), submission(vec![Piece::default(), Piece { gates: vec![gate(4)], ..Piece::default() }]));
+        assert_eq!(step_local(&mut s, 2), "unfolded");
+        assert_eq!(step_local(&mut s, 2), "piece");
+        s.pending(&[Landing::Value { address, value: 4, wide: false }], 7);
+        value.store(4, Relaxed);
+        s.landed(7);
+        assert_eq!(step_local(&mut s, 2), "piece");
+        assert_eq!(s.asked[1..], [AskWhy::B1Landed], "{:?}", s.asked);
+    }
+
+    /// The census names what released a submission behind a fence wait:
+    /// the CPU's `Signal`, our landing, or order (its signal sent).
+    #[test]
+    fn the_census_names_what_released_a_submission() {
+        for (how, want) in [(0, AskWhy::AFenceCpu), (1, AskWhy::AFenceCard), (2, AskWhy::AFenceOrder)] {
+            let (f, r) = fence();
+            let mut s = State::new();
+            put_local(&mut s, 0, vec![Gate::Fence { fence: r, value: 1 }], What::Wait);
+            put_local(&mut s, 0, Vec::new(), submission(vec![Piece::default()]));
+            assert_eq!(step_local(&mut s, 0), "blocked");
+            match how {
+                0 => super::super::fence::set(f, 1, 0),
+                1 => super::super::fence::set(f, 1, 12345),
+                _ => s.pending(&[Landing::FenceSet { fence: r, value: 1 }], u64::MAX),
+            }
+            assert_eq!(step_local(&mut s, 0), "dropped");
+            assert_eq!(step_local(&mut s, 0), "unfolded");
+            // (A harvest of another test may have begun meanwhile: either flag.)
+            assert!(s.asked.len() == 1 && (s.asked[0] == want || s.asked[0] as usize == want as usize + 1), "{how}: {:?}", s.asked);
         }
     }
 

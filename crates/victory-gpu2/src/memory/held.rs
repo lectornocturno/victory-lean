@@ -508,7 +508,7 @@ impl<T> Watched<T> {
         drop(mark);
         self.waiting.fetch_sub(1, Relaxed);
         let (held, now) = self.taken_at(g, at);
-        waited(self.what, holder, now.saturating_sub(started));
+        waited(self.what, holder, at, now.saturating_sub(started));
         held
     }
 
@@ -558,8 +558,11 @@ pub(crate) fn time_waits(on: bool) {
 /// for the card lock by the landing thread, or by any other thread (2.8h).
 /// The worker's card waits also by where the holder took the lock as the
 /// wait began (`holder`, 2.8i): a landing, a declaration (translation), a
-/// fetch or fault; the rest is the total less these.
-fn waited(what: At, holder: At, ns: u64) {
+/// fetch or fault; the rest is the total less these. The worker's physical
+/// waits also by where it takes the lock (`at`, 2.8j census): step 4's
+/// sealed check (`HarvestTile`), step 2's views (`HarvestViews`); the rest is
+/// the total less these.
+fn waited(what: At, holder: At, at: At, ns: u64) {
     use crate::budget::{Counter, add};
     match MINE.get() {
         Some(m) if std::ptr::eq(m, &WORKER) => match what {
@@ -572,7 +575,14 @@ fn waited(what: At, holder: At, ns: u64) {
                     _ => {}
                 }
             }
-            At::Physical => add(Counter::HarvestPhysicalWaitNs, ns),
+            At::Physical => {
+                add(Counter::HarvestPhysicalWaitNs, ns);
+                match at {
+                    At::HarvestTile => add(Counter::HarvestPhysicalWaitTileNs, ns),
+                    At::HarvestViews => add(Counter::HarvestPhysicalWaitViewsNs, ns),
+                    _ => {}
+                }
+            }
             _ => {}
         },
         Some(_) => add(Counter::HelperLockWaitNs, ns),

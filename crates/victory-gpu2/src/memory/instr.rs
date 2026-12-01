@@ -352,8 +352,20 @@ pub(crate) enum N {
     /// DMA writes into a sealed tile whose fetch failed or could not be
     /// asked (the card's bytes will be stored over them at the next fetch).
     SealedDmaLost,
+    /// The 2.8j census, per harvest: bytes of the handed readback union
+    /// (before the labels) and of it the bytes the previous harvest's union
+    /// covered too; the same after the labels (what is read back or
+    /// compared). Harvests by the asks they served: 1, 2, 3, 4 or more.
+    RbUnionBytes,
+    RbUnionRepeatBytes,
+    RbKeptBytes,
+    RbKeptRepeatBytes,
+    Served1,
+    Served2,
+    Served3,
+    Served4,
 }
-const COUNT: usize = N::SealedDmaLost as usize + 1;
+const COUNT: usize = N::Served4 as usize + 1;
 
 const NAMES: [&str; COUNT] = [
     "asks",
@@ -450,7 +462,194 @@ const NAMES: [&str; COUNT] = [
     "sealed_overwritten",
     "sealed_put_back",
     "sealed_dma_lost",
+    "rb_union_bytes",
+    "rb_union_repeat_bytes",
+    "rb_kept_bytes",
+    "rb_kept_repeat_bytes",
+    "served_1",
+    "served_2",
+    "served_3",
+    "served_4plus",
 ];
+
+// ---- 2.8j census: why the line asks a harvest ----
+
+/// Why the line asked for a harvest (`memory::request_harvest_why`; the
+/// 2.8j census, counters only). The paths of `line/order.rs`:
+/// - **A**, a submission unfolds (one ask each), by what released it last:
+///   nothing (unfolded at its first look), its own translation, a fence
+///   wait ahead met as the title sees it, set by our landing (`card`) or by
+///   the CPU's `Signal` (`cpu`), a fence wait met by order only (its signal
+///   sent, not landed), a piece ahead that stood at its harvest gate only,
+///   or at a value gate. Each `_begun` when a harvest had already begun
+///   since the title's call (for `cpu`: since that wait went), so a begun
+///   harvest covers it.
+/// - **B1**, a piece never blocked whose value gate is seen met after the
+///   unfold; **B2**, a piece blocked on a gate at some time (its submission's
+///   harvest was dropped), met at last by order only (`b2_order`) or seen;
+///   **B3**, a piece whose gate fell after its ask. A seen gate by what
+///   memory holds: what a store of ours not yet landed would store too
+///   (`pending`), the last value our landing stored there (`landed`), other.
+/// - **C**, `flush`: the batch wrote and every queue is empty; **D**,
+///   carried ranges; `other`: callers outside the line (the harness).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum AskWhy {
+    ANothing,
+    ANothingBegun,
+    ATranslate,
+    ATranslateBegun,
+    AFenceCard,
+    AFenceCardBegun,
+    AFenceCpu,
+    AFenceCpuBegun,
+    AFenceOrder,
+    AFenceOrderBegun,
+    APieceHarvest,
+    APieceHarvestBegun,
+    APieceValue,
+    APieceValueBegun,
+    B1Pending,
+    B1Landed,
+    B1Other,
+    B2Order,
+    B2SeenPending,
+    B2SeenLanded,
+    B2SeenOther,
+    B3Order,
+    B3Seen,
+    Flush,
+    Carried,
+    Other,
+}
+
+pub(crate) const WHYS: usize = AskWhy::Other as usize + 1;
+
+const WHY_NAMES: [&str; WHYS] = [
+    "a_nothing",
+    "a_nothing_begun",
+    "a_translate",
+    "a_translate_begun",
+    "a_fence_card",
+    "a_fence_card_begun",
+    "a_fence_cpu",
+    "a_fence_cpu_begun",
+    "a_fence_order",
+    "a_fence_order_begun",
+    "a_piece_harvest",
+    "a_piece_harvest_begun",
+    "a_piece_value",
+    "a_piece_value_begun",
+    "b1_pending",
+    "b1_landed",
+    "b1_other",
+    "b2_order",
+    "b2_seen_pending",
+    "b2_seen_landed",
+    "b2_seen_other",
+    "b3_order",
+    "b3_seen",
+    "c_flush",
+    "d_carried",
+    "other",
+];
+
+impl AskWhy {
+    /// Its bit in a harvest's mask.
+    pub(crate) const fn bit(self) -> u32 {
+        1 << self as usize
+    }
+
+    /// An A reason: `class` 0 nothing, 1 translation, 2 fence (card), 3 fence
+    /// (CPU), 4 fence (order), 5 piece at its harvest, 6 piece at a value.
+    pub(crate) const fn unfold(class: usize, begun: bool) -> AskWhy {
+        const A: [AskWhy; 14] = [
+            AskWhy::ANothing,
+            AskWhy::ANothingBegun,
+            AskWhy::ATranslate,
+            AskWhy::ATranslateBegun,
+            AskWhy::AFenceCard,
+            AskWhy::AFenceCardBegun,
+            AskWhy::AFenceCpu,
+            AskWhy::AFenceCpuBegun,
+            AskWhy::AFenceOrder,
+            AskWhy::AFenceOrderBegun,
+            AskWhy::APieceHarvest,
+            AskWhy::APieceHarvestBegun,
+            AskWhy::APieceValue,
+            AskWhy::APieceValueBegun,
+        ];
+        A[(class % 7) * 2 + begun as usize]
+    }
+}
+
+static WHY: [AtomicU64; WHYS] = [const { AtomicU64::new(0) }; WHYS];
+
+/// One ask, for `why` (one relaxed add).
+#[inline]
+pub(crate) fn asked(why: AskWhy) {
+    WHY[why as usize].fetch_add(1, Relaxed);
+}
+
+/// Harvests by the mask of the reasons of the asks they served, since the
+/// last line (once a harvest, on the worker; a short list).
+static MASKS: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// A harvest began that serves `served` asks whose reasons are `mask`.
+pub(crate) fn harvest_mask(mask: u32, served: u64) {
+    add(
+        match served {
+            0 | 1 => N::Served1,
+            2 => N::Served2,
+            3 => N::Served3,
+            _ => N::Served4,
+        },
+        1,
+    );
+    count_mask(&mut MASKS.lock().unwrap_or_else(|e| e.into_inner()), mask);
+}
+
+fn count_mask(m: &mut Vec<(u32, u64)>, mask: u32) {
+    match m.iter_mut().find(|(k, _)| *k == mask) {
+        Some((_, n)) => *n += 1,
+        None => m.push((mask, 1)),
+    }
+}
+
+/// Bytes of `a` that `b` covers too (both by address, overlapping ranges
+/// merged: `narrow::union`'s shape). O(len a + len b).
+pub(crate) fn overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> u64 {
+    let (mut i, mut j, mut n) = (0, 0, 0u64);
+    while i < a.len() && j < b.len() {
+        let (a0, a1) = (a[i].0, a[i].0.saturating_add(a[i].1));
+        let (b0, b1) = (b[j].0, b[j].0.saturating_add(b[j].1));
+        let (lo, hi) = (a0.max(b0), a1.min(b1));
+        if lo < hi {
+            n += hi - lo;
+        }
+        if a1 <= b1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    n
+}
+
+/// A harvest's readback ranges (`kept`: after the labels, else the handed
+/// union before them): their bytes, and those the previous harvest's ranges
+/// of the same kind covered too.
+pub(crate) fn readback_union(ranges: &[(u64, u64)], kept: bool) {
+    static PREV: [std::sync::Mutex<Vec<(u64, u64)>>; 2] = [const { std::sync::Mutex::new(Vec::new()) }; 2];
+    let mut prev = PREV[kept as usize].lock().unwrap_or_else(|e| e.into_inner());
+    let bytes: u64 = ranges.iter().map(|r| r.1).sum();
+    let repeat = overlap(ranges, &prev);
+    let (b, r) = if kept { (N::RbKeptBytes, N::RbKeptRepeatBytes) } else { (N::RbUnionBytes, N::RbUnionRepeatBytes) };
+    add(b, bytes);
+    add(r, repeat);
+    prev.clear();
+    prev.extend_from_slice(ranges);
+}
 
 /// Adds what a harvest's readback ranges cover to the line's counters.
 pub(crate) fn readback(c: &super::harvest::ReadbackCounts) {
@@ -677,16 +876,24 @@ pub(crate) fn plan(c: &PlanCounts, copies: usize) {
     }
 }
 
-type Snapshot = ([u64; COUNT], [[u64; SOURCES]; GROUPS]);
+type Snapshot = ([u64; COUNT], [[u64; SOURCES]; GROUPS], [u64; WHYS]);
+
+const ZERO: Snapshot = ([0; COUNT], [[0; SOURCES]; GROUPS], [0; WHYS]);
 
 fn snapshot() -> Snapshot {
-    (std::array::from_fn(|i| TOTALS[i].load(Relaxed)), std::array::from_fn(|g| std::array::from_fn(|k| BY[g][k].load(Relaxed))))
+    (
+        std::array::from_fn(|i| TOTALS[i].load(Relaxed)),
+        std::array::from_fn(|g| std::array::from_fn(|k| BY[g][k].load(Relaxed))),
+        std::array::from_fn(|i| WHY[i].load(Relaxed)),
+    )
 }
 
 /// The line for one interval; None when nothing was counted in it.
-fn shown(now: &Snapshot, before: &Snapshot, new_frames: u64, gauges: &Gauges, windows: Option<&[(u64, u64)]>) -> Option<String> {
+/// `masks`: harvests begun in it by the mask of their asks' reasons
+/// ([`harvest_mask`]).
+fn shown(now: &Snapshot, before: &Snapshot, new_frames: u64, gauges: &Gauges, windows: Option<&[(u64, u64)]>, masks: &[(u32, u64)]) -> Option<String> {
     use std::fmt::Write as _;
-    let moved = (0..COUNT).any(|i| now.0[i] != before.0[i]) || (0..GROUPS).any(|g| now.1[g] != before.1[g]);
+    let moved = (0..COUNT).any(|i| now.0[i] != before.0[i]) || (0..GROUPS).any(|g| now.1[g] != before.1[g]) || now.2 != before.2 || !masks.is_empty();
     if !moved {
         return None;
     }
@@ -698,6 +905,20 @@ fn shown(now: &Snapshot, before: &Snapshot, new_frames: u64, gauges: &Gauges, wi
         let _ = write!(s, " | {}", GROUP_NAMES[g]);
         for k in 0..SOURCES {
             let _ = write!(s, " {} {}", SRC_NAMES[k], now.1[g][k].saturating_sub(before.1[g][k]));
+        }
+    }
+    // (2.8j census) Asks by why, every name; harvests by their asks' mask
+    // (hex bits of `AskWhy`), the masks seen only.
+    s.push_str(" | asks_why:");
+    for k in 0..WHYS {
+        let _ = write!(s, " {} {}", WHY_NAMES[k], now.2[k].saturating_sub(before.2[k]));
+    }
+    if !masks.is_empty() {
+        s.push_str(" | harvest_masks:");
+        let mut m = masks.to_vec();
+        m.sort_unstable();
+        for (mask, n) in m {
+            let _ = write!(s, " {mask:x}:{n}");
         }
     }
     let _ = write!(s, " | rb_max_entry_bytes {} rb_max_entry_stored_bytes {}", gauges.max_entry, gauges.max_entry_stored);
@@ -747,13 +968,14 @@ pub(crate) fn line(gauges: impl FnOnce() -> Gauges, card_windows: impl FnOnce() 
     let now = snapshot();
     let frames = crate::frame::current();
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let (before, frames_before, ticks) = last.take().unwrap_or((([0; COUNT], [[0; SOURCES]; GROUPS]), frames, 0));
-    let moved = now != before;
+    let (before, frames_before, ticks) = last.take().unwrap_or((ZERO, frames, 0));
+    let masks = std::mem::take(&mut *MASKS.lock().unwrap_or_else(|e| e.into_inner()));
+    let moved = now != before || !masks.is_empty();
     // (The gauges walk the card tiles: only for a line that will be shown.)
     let mut g = if moved { gauges() } else { Gauges::default() };
     (g.max_entry, g.max_entry_stored) = (MAX_ENTRY.swap(0, Relaxed), MAX_ENTRY_STORED.swap(0, Relaxed));
     let w = (ticks % 5 == 4 && on()).then(card_windows);
-    if let Some(l) = shown(&now, &before, frames.saturating_sub(frames_before), &g, w.as_deref()) {
+    if let Some(l) = shown(&now, &before, frames.saturating_sub(frames_before), &g, w.as_deref(), &masks) {
         tracing::info!(target: "memory", "{l}");
     }
     *last = Some((now, frames, ticks + 1));
@@ -836,24 +1058,24 @@ mod tests {
 
     #[test]
     fn the_line_shows_every_counter_and_is_silent_when_nothing_moved() {
-        let zero: Snapshot = ([0; COUNT], [[0; SOURCES]; GROUPS]);
-        assert!(shown(&zero, &zero, 3, &Gauges::default(), None).is_none());
+        let zero: Snapshot = ZERO;
+        assert!(shown(&zero, &zero, 3, &Gauges::default(), None, &[]).is_none());
         let mut now = zero;
         now.0[N::Asks as usize] = 7;
         now.1[By::Taken as usize][Src::BindAgain as usize] = 200;
         let mut g = Gauges { cursor: 5 << 30, card_tiles: 12, ..Gauges::default() };
         // Without the switch: no "both" gauges on the line (not zeros).
-        let l = shown(&now, &zero, 30, &g, None).unwrap();
+        let l = shown(&now, &zero, 30, &g, None, &[]).unwrap();
         assert!(!l.contains("both_dirty_ever_mb") && !l.contains("card_windows"), "{l}");
         assert!(l.contains(" rb_carried 0 rb_carried_bytes 0 "), "{l}");
         g.max_entry = 4096;
         g.max_entry_stored = 12;
-        let l = shown(&now, &zero, 30, &g, None).unwrap();
+        let l = shown(&now, &zero, 30, &g, None, &[]).unwrap();
         assert!(l.ends_with("| rb_max_entry_bytes 4096 rb_max_entry_stored_bytes 12"), "{l}");
         let mut both = super::super::harvest::BothGauges { sets: [8_000_000, 4_000_000, 2_000_000, 1_000_000], ..Default::default() };
         (both.view_tiles, both.view_alias_tiles, both.view_alias_card_tiles) = (9, 5, 2);
         g.both = Some(both);
-        let l = shown(&now, &zero, 30, &g, Some(&[(0, 3), (4, 9)])).unwrap();
+        let l = shown(&now, &zero, 30, &g, Some(&[(0, 3), (4, 9)]), &[]).unwrap();
         for name in NAMES {
             assert!(l.contains(&format!(" {name} ")), "{name} missing from {l}");
         }
@@ -866,6 +1088,67 @@ mod tests {
         );
         assert_eq!(NAMES[N::RbViewAliasBytes as usize], "rb_view_alias_bytes");
         assert_eq!(NAMES[N::RbDeclBytes as usize], "rb_decl_bytes");
+    }
+
+    /// 2.8j census: every reason is on the line under its name, after the
+    /// per-source groups; the harvest masks only when a harvest began; a
+    /// line with only an ask or only a mask is shown.
+    #[test]
+    fn the_census_groups_are_on_the_line() {
+        assert_eq!(WHY_NAMES[AskWhy::Other as usize], "other");
+        assert_eq!(WHY_NAMES[AskWhy::B2Order as usize], "b2_order");
+        assert_eq!(WHY_NAMES[AskWhy::APieceValueBegun as usize], "a_piece_value_begun");
+        assert!(WHYS <= 32, "a reason is one bit of a u32");
+        for c in 0..7 {
+            for b in [false, true] {
+                let w = AskWhy::unfold(c, b);
+                assert!(WHY_NAMES[w as usize].starts_with("a_") && WHY_NAMES[w as usize].ends_with("_begun") == b, "{w:?}");
+            }
+        }
+        assert_eq!(AskWhy::unfold(3, true), AskWhy::AFenceCpuBegun);
+        let mut now = ZERO;
+        now.2[AskWhy::B2Order as usize] = 5;
+        now.2[AskWhy::Flush as usize] = 2;
+        let l = shown(&now, &ZERO, 30, &Gauges::default(), None, &[]).unwrap();
+        for name in WHY_NAMES {
+            assert!(l.contains(&format!(" {name} ")), "{name} missing from {l}");
+        }
+        assert!(l.contains("| asks_why: a_nothing 0 ") && l.contains(" b2_order 5 ") && l.contains(" c_flush 2 "), "{l}");
+        assert!(!l.contains("harvest_masks"), "{l}");
+        assert!(l.ends_with("| rb_max_entry_bytes 0 rb_max_entry_stored_bytes 0"), "{l}");
+        let masks = [(AskWhy::B2Order.bit() | AskWhy::Flush.bit(), 3), (AskWhy::ANothing.bit(), 7)];
+        let l = shown(&ZERO, &ZERO, 30, &Gauges::default(), None, &masks).unwrap();
+        assert!(l.contains(" | harvest_masks: 1:7 820000:3 | rb_max_entry_bytes"), "{l}");
+        assert!(l.contains(" served_1 0 served_2 0 served_3 0 served_4plus 0 "), "{l}");
+    }
+
+    /// The readback union's repeat: bytes of a harvest's ranges the last
+    /// one's covered too, two sorted lists walked once.
+    #[test]
+    fn overlap_counts_the_bytes_both_cover() {
+        assert_eq!(overlap(&[], &[(0, 10)]), 0);
+        assert_eq!(overlap(&[(0, 10)], &[(0, 10)]), 10);
+        assert_eq!(overlap(&[(0, 10), (20, 10)], &[(5, 20)]), 5 + 5);
+        assert_eq!(overlap(&[(5, 20)], &[(0, 10), (20, 10)]), 5 + 5);
+        assert_eq!(overlap(&[(0, 4), (8, 4), (16, 4)], &[(2, 16)]), 2 + 4 + 2);
+        assert_eq!(overlap(&[(0, 4)], &[(4, 4)]), 0, "touching is no overlap");
+        assert_eq!(overlap(&[(u64::MAX - 4, 4)], &[(u64::MAX - 2, 2)]), 2);
+    }
+
+    /// Harvests are counted by mask and by the asks they served.
+    #[test]
+    fn harvest_masks_are_counted_and_taken_by_the_line() {
+        let served = [total(N::Served1), total(N::Served2), total(N::Served3), total(N::Served4)];
+        harvest_mask(1 << 30, 1);
+        harvest_mask(1 << 30, 2);
+        harvest_mask(1 << 30, 9);
+        // (The line may take the shared list at any time: only counts here.)
+        assert!(total(N::Served1) > served[0] && total(N::Served2) > served[1] && total(N::Served4) > served[3]);
+        let mut m = Vec::new();
+        for k in [4, 1, 4, 4] {
+            count_mask(&mut m, k);
+        }
+        assert_eq!(m, vec![(4, 3), (1, 1)]);
     }
 
     #[test]
