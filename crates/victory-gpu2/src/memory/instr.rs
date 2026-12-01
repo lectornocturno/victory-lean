@@ -723,6 +723,15 @@ pub(crate) fn total(counter: N) -> u64 {
     TOTALS[counter as usize].load(Relaxed)
 }
 
+/// (2.8l frame trace) Asks so far for the reason `i` (an `AskWhy` as usize), and its name.
+pub(crate) fn why_total(i: usize) -> u64 {
+    WHY[i].load(Relaxed)
+}
+
+pub(crate) fn why_name(i: usize) -> &'static str {
+    WHY_NAMES[i]
+}
+
 /// Adds `n` to `counter` (one relaxed add).
 #[inline]
 pub(crate) fn add(counter: N, n: u64) {

@@ -278,6 +278,8 @@ pub(crate) fn present(queue: TitleQueue, job: PresentJob) {
     drop(s);
     // A wait on us before the card, which `title_wait_ms` cannot see (2.8f).
     budget::add_since(Counter::PresentWaitNs, since);
+    // (2.8l, `VICTORY_FRAME_TRACE=1`; one cached test when off.) The present's row of the frame trace.
+    crate::ftrace::record(since.elapsed());
 }
 
 /// The highest host value signalled so far (sends and presents).

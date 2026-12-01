@@ -56,6 +56,7 @@
 //! | `HarvestCardWaitNs`, `HarvestPhysicalWaitNs`, `HelperLockWaitNs` | info | waits for the spine's card and physical locks: the harvest worker's, by lock; the helpers', both together (a lock found free is not timed) (2.8g). Since 2.8h only with a card-lock setting on (`CardLock` not 0) and `VICTORY_LOCK_WAITS` not 0: the default takes locks as before 2.8g, untimed |
 //! | `LandCardHoldNs` | info | the landings' hold of the card lock, its waits included (`land_card_wait_ms`): per landing item since 2.8h (a whole entry's range; a compare set's whole landing, its decode included) (2.8g) |
 //! | `LandNs`, `LandItems`, `LandBlocks`, `LandTakes` | info | the landing thread's wall in readback landings; the items landed (whole entries and compare sets), the compare blocks among them, and the card-lock takes they made (2.8h) |
+//! | `LandPrepNs`, `LandDiffNs`, `LandStoreNs`, `LandSpanBytes`, `LandUndoRuns`, `LandStoreRuns`, `LandDecodeNs` | info | with `VICTORY_LAND_SPLIT=1` (else 0): the landing's per-tile work under the card lock in three parts (the span copy, `undo.retain` and the undo replay; `differing`; the title-memory stores and the `sent` updates), the span bytes copied and the undo runs replayed (2.8l; the clock reads lengthen the hold slightly) |
 //! | `LandFaultNs` | info | write faults taken on the landing thread while it holds the card lock (its stores into guarded title memory) (2.8h) |
 //! | `LandCardWaitNs`, `TitleCardWaitNs` | info | waits for the card lock: the landing thread's; every thread that is neither a harvest thread nor the landing thread (fault handlers, fetches, translation, frees). A lock found free is not timed; only with a card-lock setting on (2.8h) |
 //! | `HarvestCardWaitLandNs`, `HarvestCardWaitDeclareNs`, `HarvestCardWaitFetchNs` | info | of `HarvestCardWaitNs`: the waits whose holder, as the wait began, had taken the card lock (its shard) at a landing, at a declaration (translation's `card_writes` / `card_written`), at a fetch or a fault's look; the rest is other holders (2.8i) |
@@ -239,6 +240,16 @@ pub enum Counter {
     LandBlocks,
     LandTakes,
     LandFaultNs,
+    /// (2.8l, `VICTORY_LAND_SPLIT=1`) The landing's per-tile work under the card
+    /// lock, cut in three (prep, diff, store), the span bytes it copied and the
+    /// undo runs it replayed. 0 with the setting off.
+    LandPrepNs,
+    LandDiffNs,
+    LandStoreNs,
+    LandSpanBytes,
+    LandUndoRuns,
+    LandStoreRuns,
+    LandDecodeNs,
     LandCardWaitNs,
     TitleCardWaitNs,
     /// The card lock's settings, as bits (added once at the worker's start).
@@ -361,6 +372,13 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::LandBlocks, "land_blocks", Kind::Info, Unit::N),
     (Counter::LandTakes, "land_takes", Kind::Info, Unit::N),
     (Counter::LandFaultNs, "land_fault_ms", Kind::Info, Unit::Ns),
+    (Counter::LandPrepNs, "land_prep_ms", Kind::Info, Unit::Ns),
+    (Counter::LandDiffNs, "land_diff_ms", Kind::Info, Unit::Ns),
+    (Counter::LandStoreNs, "land_store_ms", Kind::Info, Unit::Ns),
+    (Counter::LandSpanBytes, "land_span_bytes", Kind::Info, Unit::Bytes),
+    (Counter::LandUndoRuns, "land_undo_runs", Kind::Info, Unit::N),
+    (Counter::LandStoreRuns, "land_store_runs", Kind::Info, Unit::N),
+    (Counter::LandDecodeNs, "land_decode_ms", Kind::Info, Unit::Ns),
     (Counter::LandCardWaitNs, "land_card_wait_ms", Kind::Info, Unit::Ns),
     (Counter::TitleCardWaitNs, "title_card_wait_ms", Kind::Info, Unit::Ns),
     (Counter::CardLock, "card_lock", Kind::Total, Unit::N),
@@ -506,6 +524,7 @@ pub(crate) fn start() {
         let spawned = std::thread::Builder::new().name("victory-budget".into()).spawn(move || {
             let mut before = snapshot();
             let mut frames_before = crate::frame::current();
+            crate::ftrace::init();
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 crate::line::watch();
@@ -526,6 +545,8 @@ pub(crate) fn start() {
                     )
                 );
                 tracing::info!(target: "budget", "{}", crate::gauges::line(frames));
+                // (2.8l, `VICTORY_FRAME_TRACE=1`) One line a present since the last second.
+                crate::ftrace::flush(|l| tracing::info!(target: "budget", "{l}"));
                 (before, frames_before) = (now, frames);
             }
         });

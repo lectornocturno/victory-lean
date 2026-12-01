@@ -50,6 +50,7 @@ pub mod device;
 pub mod dxgi;
 pub mod families;
 pub mod frame;
+pub(crate) mod ftrace;
 pub mod gauges;
 #[cfg(windows)]
 mod host;

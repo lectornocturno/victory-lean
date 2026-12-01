@@ -63,6 +63,7 @@ use super::{PAGE, PageRun, TILE, TileParts};
 
 mod seal;
 mod cards;
+pub(crate) mod landsplit;
 use cards::{CardMap, Cards};
 #[cfg_attr(not(windows), allow(unused_imports))]
 pub(crate) use seal::OnFault;
@@ -855,7 +856,13 @@ impl Spine {
             // 2.8h A2: the blocks grouped by tile, each tile landed under one
             // take of the card lock.
             let mut found: Vec<(u64, &[u8])> = Vec::new();
+            // (2.8l, `VICTORY_LAND_SPLIT=1`) The decode, before any take: `land_decode_ms`
+            // (its sort and tile spans are added in `land_blocks`).
+            let t = landsplit::on().then(std::time::Instant::now);
             let d = compare::decode(set, out, |address, bytes| found.push((address, bytes)));
+            if let Some(t) = t {
+                crate::budget::add_since(crate::budget::Counter::LandDecodeNs, t);
+            }
             blocks = found.len() as u64;
             landing = self.land_blocks(&mut found, after, &mut store);
             d
@@ -1287,6 +1294,7 @@ impl Spine {
     fn land_blocks(&self, found: &mut [(u64, &[u8])], after: u64, store: &mut impl FnMut(u64, &[u8], bool)) -> Landing {
         let mut out = Landing::default();
         self.landed_after.fetch_max(after, std::sync::atomic::Ordering::AcqRel);
+        let sorting = landsplit::on().then(std::time::Instant::now);
         found.sort_by_key(|&(a, _)| a);
         let mut scratch = LandScratch::default();
         // The tiles' spans of `found`; with shards (2.8i) landed descending
@@ -1305,6 +1313,9 @@ impl Spine {
         }
         if self.card.n() > 1 {
             spans.reverse();
+        }
+        if let Some(t) = sorting {
+            crate::budget::add_since(crate::budget::Counter::LandDecodeNs, t);
         }
         for (i, j) in spans {
             let tile = found[i].0 / TILE * TILE;
@@ -1365,6 +1376,7 @@ impl Spine {
             out.no_sent += total;
             return out;
         };
+        let mut clk = landsplit::Clock::new();
         undo.retain(|u| u.epoch > after);
         if undo.iter().any(|u| u.whole) {
             out.whole_undo += total;
@@ -1380,6 +1392,9 @@ impl Spine {
         later.resize(hi - lo, false);
         for u in undo.iter().rev() {
             for (f, old) in u.runs() {
+                if clk.on() {
+                    clk.runs += 1;
+                }
                 let t = f + old.len();
                 let (f2, t2) = (f.max(lo), t.min(hi));
                 if f2 < t2 {
@@ -1388,11 +1403,15 @@ impl Spine {
                 }
             }
         }
+        clk.span = (hi - lo) as u64;
+        clk.lap(landsplit::PREP);
         for &(a, now) in blocks {
             let off = (a - tile) as usize;
             let (x0, len) = (off - lo, now.len());
             let (then, later) = (&then[x0..x0 + len], &later[x0..x0 + len]);
-            for (x, y) in differing(now, then) {
+            let found = differing(now, then);
+            clk.lap(landsplit::DIFF);
+            for (x, y) in found {
                 let mut i = x;
                 while i < y {
                     if later[i] {
@@ -1401,12 +1420,17 @@ impl Spine {
                     }
                     let j = (i..y).find(|&k| later[k]).unwrap_or(y);
                     store(a + i as u64, &now[i..j], false);
+                    if clk.on() {
+                        clk.stores += 1;
+                    }
                     sent[off + i..off + j].copy_from_slice(&now[i..j]);
                     out.stored += (j - i) as u64;
                     i = j;
                 }
             }
+            clk.lap(landsplit::STORE);
         }
+        clk.finish();
         out
     }
 
@@ -1452,6 +1476,7 @@ impl Spine {
         }
         match c.get_mut(&tile) {
             Some(CardTile { sent: Some(sent), undo, .. }) => {
+                let mut clk = landsplit::Clock::new();
                 undo.retain(|u| u.epoch > after);
                 let sent = &mut sent[off..off + len];
                 if undo.iter().any(|u| u.whole) {
@@ -1470,6 +1495,9 @@ impl Spine {
                 for u in undo.iter().rev() {
                     // (A visit's runs do not overlap: their order within it does not matter.)
                     for (f, old) in u.runs() {
+                        if clk.on() {
+                            clk.runs += 1;
+                        }
                         let t = f + old.len();
                         let (f2, t2) = (f.max(off), t.min(off + len));
                         if f2 < t2 {
@@ -1478,7 +1506,11 @@ impl Spine {
                         }
                     }
                 }
-                for (x, y) in differing(now, &then) {
+                clk.span = len as u64;
+                clk.lap(landsplit::PREP);
+                let found = differing(now, &then);
+                clk.lap(landsplit::DIFF);
+                for (x, y) in found {
                     let mut i = x;
                     while i < y {
                         if later[i] {
@@ -1487,11 +1519,16 @@ impl Spine {
                         }
                         let j = (i..y).find(|&k| later[k]).unwrap_or(y);
                         store(a + i as u64, &now[i..j], false);
+                        if clk.on() {
+                            clk.stores += 1;
+                        }
                         sent[i..j].copy_from_slice(&now[i..j]);
                         out.stored += (j - i) as u64;
                         i = j;
                     }
                 }
+                clk.lap(landsplit::STORE);
+                clk.finish();
             }
             _ => match kind {
                 Landed::Written => out.no_sent += len as u64,
@@ -4148,6 +4185,57 @@ pub(crate) mod tests {
         let mut got = Vec::new();
         s.land(0x100_0000, &[0, 0, 0, 0, 2], 2, |a, b| got.push((a, b.to_vec())));
         assert_eq!(got, vec![(0x100_0004, vec![2])], "the card's byte, over the title's older one");
+    }
+
+    /// 2.8l: with `VICTORY_LAND_SPLIT` on, a landing's tile work is cut in
+    /// prep, diff and store, with its span and undo runs; with it off, none of
+    /// them moves. (Both landing paths: `land_piece` by a whole entry,
+    /// `land_tile` by a compare set.) Tests that run beside this one may land
+    /// too, so the on-phase only reads that each part moved.
+    #[test]
+    fn the_landing_split_is_there_with_the_setting_on_and_absent_off() {
+        use crate::budget::{Counter as C, total};
+        let parts = [C::LandPrepNs, C::LandDiffNs, C::LandStoreNs, C::LandSpanBytes, C::LandUndoRuns, C::LandStoreRuns, C::LandDecodeNs];
+        let land_both = || {
+            // A whole entry (land_piece), with an undo run to replay and a byte to store.
+            let (s, mut os, ring, mut mem) = setup();
+            s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
+            s.dir.bind_mark(0, 1);
+            s.card_writes(0x100_0000, TILE);
+            s.harvest(1, &mut os, &ring, &mut mem, || false);
+            os.write(0x100_0000 + 4, &[1]);
+            s.harvest(2, &mut os, &ring, &mut mem, || false);
+            let mut got = Vec::new();
+            s.land(0x100_0000, &[0, 0, 0, 0, 2, 0, 0, 0, 5], 1, |a, b| got.push((a, b.to_vec())));
+            assert_eq!(got, vec![(0x100_0008, vec![5])], "byte 4 is the title's later one; byte 8 is the card's");
+            // A compare set (land_tile), the same shape.
+            let (s, mut os, ring, mut mem) = setup_mode(Mode { scatter: true, compare: true });
+            let mut card = FakeCard::new();
+            s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
+            s.dir.bind_mark(0, 1);
+            s.card_writes(0x100_0000, TILE);
+            let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+            card.apply(&mem, &p);
+            card.mirror[20] = 9;
+            card.mirror[40] = 3;
+            let back = card.read_back(&s, 2, 0x100_0000, TILE);
+            os.write(0x100_0000 + 20, &[7]);
+            let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+            card.apply(&mem, &p);
+            assert_eq!(back.land(&s, 1, &mut os), 1, "byte 40 only: byte 20 was the title's later one");
+        };
+        landsplit::set(Some(false));
+        let before = parts.map(total);
+        land_both();
+        assert_eq!(parts.map(total), before, "off: no part moves");
+        landsplit::set(Some(true));
+        let before = parts.map(total);
+        land_both();
+        let after = parts.map(total);
+        landsplit::set(None);
+        for (i, c) in parts.iter().enumerate() {
+            assert!(after[i] > before[i], "on: {c:?} moved");
+        }
     }
 
     #[test]
