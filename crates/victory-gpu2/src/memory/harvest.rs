@@ -2963,6 +2963,107 @@ pub(crate) mod tests {
         p.copies.is_empty() && p.scatter.is_empty()
     }
 
+    /// The card lock's takes and releases of every main path (2.8i), as
+    /// `7451a8d` + 2.8h make them: written against the code before S, so
+    /// S at one shard (`VICTORY_CARD_SHARDS` unset or 1) is held to it.
+    /// Step 4: one take for the scan, then one a visited tile; a whole
+    /// entry's landing: one over its range; a compare set: one a tile with
+    /// the small fixes, one a block without; the readback step's split,
+    /// declarations, forgets, put-backs and gauges: one a call. With shards
+    /// (any N): never two takes without a release between them.
+    pub(crate) fn card_trace(s: &Spine, small: bool) -> Vec<(&'static str, Vec<(At, At, bool)>)> {
+        use super::super::held::{trace_begin, trace_end};
+        s.set_card_lock(s.card_lock() & !card_lock::SMALL | if small { card_lock::SMALL } else { 0 });
+        let (mut os, ring, mut mem) = (FakeOs::default(), Mutex::new(Ring::new(32 * TILE)), vec![0u8; 32 * TILE as usize]);
+        let mut card = FakeCard::new();
+        s.set_compare(64 * TILE, compare::CAP_MAX);
+        let base = 0x100_0000u64;
+        s.dir.add(base, 40 * TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 40);
+        let mut out = Vec::new();
+        let card_only = |t: Vec<(At, At, bool)>| t.into_iter().filter(|x| x.0 == At::Card).collect::<Vec<_>>();
+        let mut step = |name: &'static str, f: &mut dyn FnMut()| {
+            trace_begin();
+            f();
+            out.push((name, card_only(trace_end())));
+        };
+        step("card_writes", &mut || s.card_writes(base, 24 * TILE));
+        step("card_written", &mut || assert!(s.card_written(base + 20 * TILE, 8 * TILE)));
+        for k in 30..34 {
+            os.write(base + k * TILE + 8, &[1, 2, 3]);
+        }
+        let mut tiles = 0;
+        step("harvest", &mut || {
+            let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+            tiles = p.tiles;
+            card.apply(&mem, &p);
+        });
+        ring.lock().unwrap().landed(1);
+        assert_eq!(tiles, 28, "24 card tiles whole, 4 written plain tiles");
+        // The card writes; the readback of harvest 2 (split, then landed).
+        for (k, off) in [(0u64, 64u64), (3, 64), (3, 5000), (17, 64), (18, 64), (23, 64)] {
+            let m = (k * TILE + off) as usize;
+            card.mirror[m..m + 8].copy_from_slice(&[9; 8]);
+        }
+        let mut back = None;
+        step("compare_split", &mut || back = Some(card.read_back(s, 2, base, 24 * TILE)));
+        let back = back.unwrap();
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        card.apply(&mem, &p);
+        ring.lock().unwrap().landed(2);
+        let landing = |s: &Spine, os: &mut FakeOs, whole: bool| {
+            if whole {
+                for (a, bytes) in &back.whole {
+                    s.land(*a, bytes, 1, |a, b| os.write(a, b));
+                }
+            } else if let Some((set, o)) = &back.set {
+                s.land_compared(set, o, 1, |a, b, _| os.write(a, b)).unwrap();
+            }
+        };
+        step("land whole", &mut || landing(s, &mut os, true));
+        step("land compared", &mut || landing(s, &mut os, false));
+        step("one whole entry", &mut || {
+            let bytes = vec![7u8; (20 * TILE) as usize];
+            s.land(base + 2 * TILE + 5, &bytes, 2, |a, b| os.write(a, b));
+        });
+        step("forget_sent", &mut || s.forget_sent(base + 30 * TILE, 4 * TILE, Src::Other));
+        step("put_back", &mut || s.put_back(&Plan { epoch: 2, touched: vec![base, base + 17 * TILE], ..Plan::default() }));
+        step("sync_unsent", &mut || s.sync_unsent(2));
+        step("card_tiles", &mut || assert_eq!(s.card_tiles(), 24));
+        step("readback_counts", &mut || {
+            s.readback_counts(&[(base, 24 * TILE)]);
+        });
+        out
+    }
+
+    #[test]
+    fn the_card_lock_is_taken_where_it_was_before_shards() {
+        for small in [false, true] {
+            let s = Spine::new(64 * TILE);
+            let t = card_trace(&s, small);
+            let pair = |at: At| vec![(At::Card, at, true), (At::Card, at, false)];
+            let pairs = |at: At, n: usize| pair(at).into_iter().cycle().take(2 * n).collect::<Vec<_>>();
+            let get = |name: &str| t.iter().find(|x| x.0 == name).unwrap().1.clone();
+            assert_eq!(get("card_writes"), pair(At::Declare));
+            assert_eq!(get("card_written"), pair(At::Declare));
+            let mut h = pair(At::HarvestScan);
+            h.extend(pairs(At::HarvestTile, 28));
+            assert_eq!(get("harvest"), h, "small {small}");
+            assert_eq!(get("compare_split"), pair(At::CompareSplit));
+            // (The compare's tiles have ready slots from harvest 1's whole sends.)
+            assert_eq!(get("land whole"), Vec::new(), "every tile compared");
+            let blocks = get("land compared").len() / 2;
+            assert_eq!(get("land compared"), pairs(At::Land, blocks));
+            assert_eq!(blocks, if small { 5 } else { 6 }, "five tiles, six blocks: one take a tile or a block, small {small}");
+            assert_eq!(get("one whole entry"), pair(At::Land));
+            assert_eq!(get("forget_sent"), pair(At::Forget));
+            assert_eq!(get("put_back"), pair(At::PutBack));
+            assert_eq!(get("sync_unsent"), pair(At::PutBack));
+            assert_eq!(get("card_tiles"), pair(At::Gauges));
+            assert_eq!(get("readback_counts"), pair(At::Gauges));
+        }
+    }
+
     /// 2.8h A2: a compare set landed tile by tile (one take a tile, one
     /// undo replay over the tile's blocks) stores exactly what the landing
     /// block by block stores, and leaves "last sent" and the undo logs the
