@@ -195,7 +195,7 @@ fn hang_chain_off() -> bool {
 /// no barrier between the lists of one submission, nor between submissions
 /// on NVIDIA. On the console (and on the old core's separate host queues)
 /// the waiter ran after the producer's flushed write, and one submission
-/// after the one before it on its queue. About 240 pieces a frame at the house.
+/// after the one before it on its queue. About 9 pieces a frame at the house.
 fn piece_barrier() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var("VICTORY_PIECE_BARRIER").is_ok_and(|v| v == "0"))
@@ -686,38 +686,9 @@ impl Recorder {
     /// global barrier, all sync and all access (the old core's
     /// `place::wait_for_all`), at the head of every piece ([`piece_barrier`]).
     fn wait_for_all(l: &ID3D12GraphicsCommandList) {
-        static ENHANCED: OnceLock<bool> = OnceLock::new();
-        let enhanced = *ENHANCED.get_or_init(|| {
-            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
-            // SAFETY: a feature structure of its size.
-            let known = unsafe {
-                crate::host::host().device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS12,
-                    (&raw mut o).cast(),
-                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
-                )
-            };
-            known.is_ok() && o.EnhancedBarriersSupported.as_bool()
-        });
-        let l7 = if enhanced { l.cast::<ID3D12GraphicsCommandList7>().ok() } else { None };
-        let Some(l7) = l7 else {
-            // (The old core's fallback: an aliasing barrier naming nothing,
-            // every access before it, and a UAV barrier.)
-            once!("translate: the host list takes no enhanced barrier: a piece starts after a null aliasing and UAV barrier");
-            let alias = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                        pResourceBefore: std::mem::ManuallyDrop::new(None),
-                        pResourceAfter: std::mem::ManuallyDrop::new(None),
-                    }),
-                },
-            };
-            // SAFETY: an open list; a barrier naming no resource.
-            unsafe { l.ResourceBarrier(&[alias]) };
+        let Ok(l7) = l.cast::<ID3D12GraphicsCommandList7>() else {
+            once!("translate: the host list takes no enhanced barrier: a piece starts after a UAV barrier only");
             Self::uav_barrier(l);
-            count(C::PieceBarriers, 1);
             return;
         };
         let all = [D3D12_GLOBAL_BARRIER {
