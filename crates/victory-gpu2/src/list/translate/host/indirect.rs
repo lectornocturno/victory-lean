@@ -55,14 +55,18 @@ impl Drop for Chunks {
     }
 }
 
-/// Which indirect executions run, by kind: `VICTORY_INDIRECT` unset or
-/// `1`: all; `0`: none (as before C4); else a list of `draw` (draws and
-/// indexed draws), `mesh`, `dispatch` (a diagnosis switch: the others are
-/// left out, counted `off`).
+/// Which indirect executions run, by kind: `VICTORY_INDIRECT` `1`: all;
+/// `0`: none (as before C4); else a list of `draw` (draws and indexed
+/// draws), `mesh`, `dispatch`; the others are left out, counted `off`.
+/// shortcut: unset is `draw,mesh`: indirect dispatches are left out by
+/// default, because one of the title's programs run that way hangs the card
+/// at the house (digest 39: `c4-pic3`, a loop on its inputs, as the compute
+/// chain's; ledger, C4).
 fn on(kind: u32) -> bool {
     static KINDS: OnceLock<[bool; 3]> = OnceLock::new();
     let k = KINDS.get_or_init(|| match std::env::var("VICTORY_INDIRECT").as_deref() {
-        Err(_) | Ok("1") => [true; 3],
+        Ok("1") => [true; 3],
+        Err(_) => [true, true, false],
         Ok(v) => ["draw", "mesh", "dispatch"].map(|n| v.split(',').any(|x| x.trim() == n)),
     });
     match kind {
