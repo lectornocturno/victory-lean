@@ -1299,7 +1299,7 @@ impl Spine {
     /// one view page land in the card's thread order today, so any order of
     /// tiles is valid.
     fn land_blocks(&self, found: &mut [(u64, &[u8])], after: u64, store: &mut impl Store) -> Landing {
-        // 2.8l o (`VICTORY_LAND_OPEN=1`): what a write fault would do for the tile, before the take.
+        // 2.8l o (`VICTORY_LAND_OPEN`, on unless 0): what a write fault would do for the tile, before the take.
         #[cfg(windows)]
         let mut opener = |tile: u64| self.open_tile(tile, &mut super::protect());
         #[cfg(windows)]
@@ -4327,7 +4327,7 @@ pub(crate) mod tests {
         let after = parts.map(total);
         landsplit::set(None);
         for (i, c) in parts.iter().enumerate() {
-            // (With `VICTORY_LAND_SLIM=1` the slim take is timed as a whole into the store part: prep, diff and
+            // (With `VICTORY_LAND_SLIM` on (the default) the slim take is timed as a whole into the store part: prep, diff and
             // the undo runs stay 0 there.)
             if slim::slim() && matches!(c, C::LandPrepNs | C::LandDiffNs | C::LandUndoRuns) {
                 continue;

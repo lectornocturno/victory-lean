@@ -239,7 +239,7 @@ pub enum Counter {
     LandItems,
     LandBlocks,
     LandTakes,
-    /// 2.8l: `store` calls of the landing; tiles pre-opened (`VICTORY_LAND_OPEN=1`) and, of those,
+    /// 2.8l: `store` calls of the landing; tiles pre-opened (`VICTORY_LAND_OPEN`, on unless 0 since 2.8l) and, of those,
     /// the ones where nothing was stored.
     LandStoreRuns,
     LandStoreCalls,

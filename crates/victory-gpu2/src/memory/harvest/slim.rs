@@ -1,5 +1,5 @@
-//! 2.8l: the landing's slim path (`VICTORY_LAND_SLIM=1`, off by default) and the pre-open
-//! (`VICTORY_LAND_OPEN=1`, off by default). Platform-free; tested natively.
+//! 2.8l: the landing's slim path (`VICTORY_LAND_SLIM`, on unless 0 since 2.8l) and the pre-open
+//! (`VICTORY_LAND_OPEN`, on unless 0 since 2.8l). Platform-free; tested natively.
 //!
 //! **Slim.** [`Spine::land_tile`](super::Spine) and `land_piece` copy "last sent" over the span from the
 //! first block to the last, hold `later` as one byte a byte, replay the undo log over the whole span and
@@ -48,16 +48,30 @@ impl<F: FnMut(u64, &[u8], bool)> Store for F {
 
 use std::sync::OnceLock;
 
-/// `VICTORY_LAND_SLIM=1`.
-pub(crate) fn slim() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("VICTORY_LAND_SLIM").is_ok_and(|v| v.trim() == "1"))
+/// A setting that is on unless its value is `0` (as `VICTORY_SEALED_ONCE`, 2.8k).
+pub(crate) fn on_unless_0(v: Option<&str>) -> bool {
+    !v.is_some_and(|v| v.trim() == "0")
 }
 
-/// `VICTORY_LAND_OPEN=1`.
+/// `VICTORY_LAND_SLIM`: on unless `0` (since 2.8l).
+pub(crate) fn slim() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| on_unless_0(std::env::var("VICTORY_LAND_SLIM").ok().as_deref()))
+}
+
+/// `VICTORY_LAND_OPEN`: on unless `0` (since 2.8l).
 pub(crate) fn open_on() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("VICTORY_LAND_OPEN").is_ok_and(|v| v.trim() == "1"))
+    *V.get_or_init(|| on_unless_0(std::env::var("VICTORY_LAND_OPEN").ok().as_deref()))
+}
+
+#[cfg(test)]
+#[test]
+fn the_slim_landing_and_the_pre_open_are_on_unless_the_setting_says_0() {
+    assert!(on_unless_0(None), "unset: on");
+    assert!(on_unless_0(Some("1")), "1: on");
+    assert!(!on_unless_0(Some("0")), "0: the old landing");
+    assert!(!on_unless_0(Some(" 0 ")), "0 with spaces: off");
 }
 
 /// Where one block sits: its offset in the tile, its length, its offset in the packed bytes.
