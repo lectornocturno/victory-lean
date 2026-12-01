@@ -20,7 +20,14 @@
 //!   fetches every sealed tile: title memory, the mirror and the expected
 //!   bytes agree everywhere, and "last sent" equals the mirror on card tiles.
 //! - Random yields at every take of a watched lock; a watchdog prints the
-//!   lock states if nothing moves for 30 s.
+//!   lock states if nothing moves for 30 s, and reads the gauges beside the
+//!   run (2.8i).
+//! - **Shards** (2.8i, S): N in {1, 4, 64}; with N > 1 a shard a tile, so the
+//!   18 tiles spread over the shards and every walk changes shard at every
+//!   tile. The title threads also declare card writes and ask
+//!   `card_written` (translation's takes), over ranges that cross shards.
+//!   A thread that takes a second shard fails the run (the always-on check's
+//!   debug assert).
 //!
 //! Not covered (the fallback the plan allows for, said here): view memory
 //! (guards, the physical lock's write faults, aliases), DMA writes that do
@@ -357,9 +364,11 @@ impl World<'_> {
 }
 
 /// One stress run. Returns nothing; panics on any check.
-fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, epochs: u64, seen: &Seen) {
+#[allow(clippy::too_many_arguments)]
+fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, shards: usize, epochs: u64, seen: &Seen) {
     let s = Spine::new(64 * TILE);
     s.set_card_lock(if small { card_lock::SMALL } else { 0 });
+    s.set_card_shards(shards, if shards > 1 { 0 } else { super::cards::GROUP_SHIFT });
     s.set_threads(threads);
     s.set_scatter(seed % 2 == 0);
     if compare {
@@ -477,6 +486,17 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, epochs
                             let k = rng.next(TILES);
                             wr.s.force(BASE + k * TILE, TILE, Src::Force);
                         }
+                        73..=76 => {
+                            // Translation's takes (2.8i): a declared card
+                            // write over card tiles (they are card tiles
+                            // already: nothing changes), a look over any range.
+                            let k = rng.next(CARD_ONLY);
+                            let n = 1 + rng.next(CARD_ONLY - k);
+                            wr.s.card_writes(BASE + k * TILE + rng.next(TILE), (n - 1) * TILE + 1);
+                            let k = rng.next(TILES);
+                            let any = wr.s.card_written(BASE + k * TILE, (1 + rng.next(TILES - k)) * TILE);
+                            assert!(any || k >= CARD_ONLY, "card_written missed a card tile from {k}");
+                        }
                         88..=89 if tile_kind(k) == 0 => {
                             // The hand-over of a card dword: the card stops,
                             // the title waits to see its value land, then
@@ -551,12 +571,14 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, epochs
         let mut last = (0, std::time::Instant::now());
         while !worker.is_finished() {
             std::thread::sleep(std::time::Duration::from_millis(20));
+            // The watch's gauges beside the run (they never wait).
+            let _ = (s.card_tiles_now(), s.both_now(), s.card_windows(), s.locks_shown(), s.held_over(60_000));
             let m = moved.load(Relaxed);
             if m != last.0 {
                 last = (m, std::time::Instant::now());
             } else if last.1.elapsed().as_secs() > 30 {
-                let st = s.lock_states();
-                panic!("stress: nothing moved for 30 s (seed {seed}): {} | {}", st[0].shown(), st[1].shown());
+                let st = s.locks_shown();
+                panic!("stress: nothing moved for 30 s (seed {seed}, shards {shards}): {} | {}", st[0], st[1]);
             }
         }
         let m = worker.join().expect("the worker");
@@ -596,7 +618,7 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, epochs
             want.insert(a, b);
         }
     }
-    let tag = format!("seed {seed}, small {small}, threads {threads}, compare {compare}, seal {seal}");
+    let tag = format!("seed {seed}, small {small}, threads {threads}, compare {compare}, seal {seal}, shards {shards}");
     for k in 0..TILES {
         let t = BASE + k * TILE;
         let mine = title.snapshot(k);
@@ -641,7 +663,7 @@ fn land(w: &World<'_>, backs: &[Back], after: u64) {
 }
 
 /// Seeded runs over the settings (off and on), harvest threads 1, 2 and 4,
-/// the compare and the labels on and off.
+/// the compare and the labels on and off, card shards 1, 4 and 64 (2.8i).
 #[test]
 fn the_harvest_the_landing_and_the_title_at_once_end_exact() {
     STRESS_YIELDS.fetch_add(1, Relaxed);
@@ -649,13 +671,15 @@ fn the_harvest_the_landing_and_the_title_at_once_end_exact() {
     let mut n = 0u64;
     let seen = Seen::default();
     for round in 0..rounds {
-        for small in [false, true] {
-            for threads in [1, 2, 4] {
-                for compare in [false, true] {
-                    for seal in [false, true] {
-                        n += 1;
-                        let seed = 0x0123_4567_89AB_CDEF ^ (n * 0x9E37_79B9) ^ (round << 40);
-                        run(seed, small, threads, compare, seal, 40, &seen);
+        for shards in [1, 4, 64] {
+            for small in [false, true] {
+                for threads in [1, 2, 4] {
+                    for compare in [false, true] {
+                        for seal in [false, true] {
+                            n += 1;
+                            let seed = 0x0123_4567_89AB_CDEF ^ (n * 0x9E37_79B9) ^ (round << 40);
+                            run(seed, small, threads, compare, seal, shards, 40, &seen);
+                        }
                     }
                 }
             }
