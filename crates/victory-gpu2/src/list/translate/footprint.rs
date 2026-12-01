@@ -152,6 +152,9 @@ mod tests {
         let f = fp(RGBA32F, 5, 1, 1, 256);
         assert!(f.fits(0x10_0000, false));
         assert!(!f.fits(0x10_0010, false));
+        // Placement is 512 bytes, not 256, without unrestricted copies.
+        assert!(!f.fits(0x10_0100, false));
+        assert!(f.fits(0x10_0100, true));
         assert!(f.fits(0x10_0010, true));
         // Off its element: never.
         assert!(!f.fits(0x10_0008, true));
