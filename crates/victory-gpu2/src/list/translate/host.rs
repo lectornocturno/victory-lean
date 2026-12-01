@@ -615,7 +615,8 @@ fn usable(t: &HostTexture) -> bool {
 /// Whether `sub` names a subresource of `t` (both planes of a depth texture
 /// with stencil counted).
 fn sub_ok(t: &HostTexture, sub: u32) -> bool {
-    sub == ALL || sub < t.subresources().saturating_mul(2)
+    // (A smaller copy's subresources are not the title's: C8, `smaller`.)
+    t.base == 0 && (sub == ALL || sub < t.subresources().saturating_mul(2))
 }
 
 /// Whether the shader adds a bias to the root view of `slot` (it begins on

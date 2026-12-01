@@ -97,7 +97,8 @@ mod host {
     /// The last sample (0: none yet) and when it was taken.
     static BUDGET: AtomicU64 = AtomicU64::new(0);
     static USED: AtomicU64 = AtomicU64::new(0);
-    static TEXTURES: AtomicU64 = AtomicU64::new(0);
+    /// The last sample whole (C8 review: its parts read together).
+    static LAST: Mutex<Option<Sample>> = Mutex::new(None);
     static AT_MS: AtomicU64 = AtomicU64::new(0);
 
     fn now_ms() -> u64 {
@@ -141,7 +142,7 @@ mod host {
         let textures = budget::total(Counter::TextureCardBytes);
         let before = BUDGET.swap(own.Budget, Relaxed);
         USED.store(own.CurrentUsage, Relaxed);
-        TEXTURES.store(textures, Relaxed);
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Sample { budget: own.Budget, used: own.CurrentUsage, textures });
         budget::set(Counter::CardBudgetBytes, own.Budget);
         budget::set(Counter::CardUsedBytes, own.CurrentUsage);
         if before == 0 {
@@ -166,8 +167,7 @@ mod host {
     }
 
     fn last() -> Option<Sample> {
-        let budget = BUDGET.load(Relaxed);
-        (budget != 0).then(|| Sample { budget, used: USED.load(Relaxed), textures: TEXTURES.load(Relaxed) })
+        *LAST.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 

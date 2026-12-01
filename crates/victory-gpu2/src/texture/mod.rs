@@ -567,10 +567,13 @@ mod host {
 
     /// Makes the host copy for `key` (title address, description words), or
     /// gives the one there is. `state`/`clear`: the title's at creation.
-    fn make(address: u64, title: &ResourceDesc, title_state: u32, clear: Option<[u32; 5]>, ask: super::Ask, first: u32) -> Option<Arc<HostTexture>> {
+    /// `create` false: only the one there is (C8: a shader view of a written
+    /// texture a placed view made, which may have gone since it looked).
+    #[allow(clippy::too_many_arguments)]
+    fn make(address: u64, title: &ResourceDesc, title_state: u32, clear: Option<[u32; 5]>, ask: super::Ask, first: u32, create: bool) -> Option<Arc<HostTexture>> {
         let key: Key = (address, desc::key_words(title));
         let filled = desc::fills(title);
-        let mut replacing: Option<Arc<HostTexture>> = None;
+        let mut replacing: Option<(Arc<HostTexture>, u32)> = None;
         if let Some(t) = registry(|r| if r.refused.contains(&key) { Some(None) } else { r.by_key.get(&key).map(|t| Some(t.clone())) }) {
             let t = t?;
             t.touch();
@@ -581,9 +584,11 @@ mod host {
                 return Some(t);
             }
             match filled_base(title, first, true) {
-                Some(b) if b < t.base => replacing = Some(t),
+                Some(b) if b < t.base => replacing = Some((t, b)),
                 _ => return Some(t),
             }
+        } else if !create {
+            return None;
         }
         let full_desc = desc::host_desc(title, refused)?;
         let device = device();
@@ -596,7 +601,11 @@ mod host {
         // answers): a filled texture is made from the first level its views
         // show, smaller as the room fills, refused only at the top; a
         // written one is made all the same.
-        let base = if !filled {
+        let base = if let Some((_, b)) = &replacing {
+            // (Admitted above: not asked again, so a second answer cannot
+            // undo it; review of C8.)
+            *b
+        } else if !filled {
             if card_now().is_none() && budget::total(Counter::TextureCardBytes) + alloc(&full_desc) > room() {
                 sweep(true);
                 once_warn("texture room used up: textures the card writes are made all the same");
@@ -634,6 +643,11 @@ mod host {
         let initial = if filled { state::COPY_DEST } else { desc::initial_state(host_desc.flags, title_state) };
         let clear = clear.filter(|_| host_desc.flags & (desc::RENDER_TARGET | desc::DEPTH) != 0).map(|c| desc::host_clear(c, title, &host_desc));
         let Some((texture, mut bytes)) = committed(&device, &host_desc, initial, clear) else {
+            // A larger copy the host would not make: the one there is stays
+            // (its key is not refused).
+            if let Some((old, _)) = replacing {
+                return Some(old);
+            }
             registry(|r| r.refused.insert(key));
             return None;
         };
@@ -683,7 +697,7 @@ mod host {
             if let Some(there) = r.by_key.get(&key) {
                 // Made by another thread meanwhile, or replaced already: that
                 // one is given. The one being replaced goes.
-                let ours = replacing.as_ref().is_some_and(|old| Arc::ptr_eq(old, there));
+                let ours = replacing.as_ref().is_some_and(|(old, _)| Arc::ptr_eq(old, there));
                 if !ours {
                     return there.clone();
                 }
@@ -832,7 +846,7 @@ mod host {
         if off("textures") {
             return None;
         }
-        make(address, title, state, clear, ask, 0)
+        make(address, title, state, clear, ask, 0, true)
     }
 
     /// Notes who asked for `t`; when a written texture is first asked for by
@@ -880,14 +894,20 @@ mod host {
         if title.dimension == sizes::BUFFER || address == 0 {
             return Looked::No;
         }
-        if !desc::fills(&title) {
+        let written = !desc::fills(&title);
+        if written {
             let words = desc::key_words(&title);
             let known = || registry(|r| r.by_key.contains_key(&(address, words)));
             if super::policy::written_ask(false, ask.makes_written() || known(), ask.makes_written()) == super::policy::WrittenAsk::Wait {
                 return Looked::Unnamed(super::wait_id(address, &words));
             }
         }
-        let Some(t) = make(address, &title, 0, None, ask, first) else { return Looked::No };
+        // (A shader view only takes a written texture there is: if it went
+        // since it was looked for, the view waits.)
+        let create = !written || ask.makes_written();
+        let Some(t) = make(address, &title, 0, None, ask, first, create) else {
+            return if create { Looked::No } else { Looked::Unnamed(super::wait_id(address, &desc::key_words(&title))) };
+        };
         note_asked(&t, ask);
         if t.filled {
             let was = t.first.fetch_min(first, Relaxed);
@@ -933,6 +953,18 @@ mod host {
             let known = !made && !ask.makes_written() && registry(|r| r.by_key.contains_key(&(address, words)));
             if super::policy::written_ask(made, known, ask.makes_written()) == super::policy::WrittenAsk::Wait {
                 return Looked::Unnamed(super::wait_id(address, &words));
+            }
+            if known {
+                // Made by a view placed in its memory: the resource takes it,
+                // if it is still there (a shader view never makes it).
+                let Some(t) = make(address, &res.desc, state, clear, ask, 0, false) else {
+                    return Looked::Unnamed(super::wait_id(address, &words));
+                };
+                let h = res.host.get_or_init(|| Some(t));
+                let Some(h) = h.as_ref() else { return Looked::No };
+                h.touch();
+                note_asked(h, ask);
+                return Looked::Ready(h.clone());
             }
             let h = res.host.get_or_init(|| {
                 let made = for_card_written(res.data() as u64, &res.desc, state, clear, ask);
@@ -1013,8 +1045,10 @@ mod host {
     fn sweep_with(now: bool, idle: u64, limited: bool) {
         let t = now_ms();
         // Asked outside the registry's lock (it may ask the system). C8: the
-        // old core's idle times by the card's share (`policy::keep`), never
-        // freeing filled textures below the filled floor.
+        // old core's idle times by the card's share (`policy::keep`); near the
+        // budget filled textures are not freed below the filled floor (under
+        // 88 % what has been idle the long time goes whatever the floor, as in
+        // the old core, whose floor is for making only).
         let card = card_now();
         let line = if card.is_some() { 0 } else { budget() };
         let gone: Vec<Arc<HostTexture>> = registry(|r| {
@@ -1288,6 +1322,9 @@ mod host {
     }
 
     fn index(t: &HostTexture, level: u32, slice: u32, plane: u32) -> u32 {
+        // (A copy made from a later level, C8: its level 0 is title level
+        // `base`; the bench names title levels.)
+        let level = level.saturating_sub(t.base);
         let mips = t.mips();
         let slices = if t.host.dimension == 4 { 1 } else { u32::from(t.host.depth_or_array_size).max(1) };
         level + slice * mips + plane * mips * slices
