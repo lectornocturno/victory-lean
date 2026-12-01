@@ -68,6 +68,7 @@ mod directory;
 pub mod compare;
 pub(crate) mod harvest;
 pub(crate) mod held;
+pub(crate) mod helpers;
 pub(crate) mod instr;
 pub mod narrow;
 mod physical;
@@ -691,6 +692,7 @@ mod take_tests {
 /// stays the last gate of every batch.
 fn worker() {
     held::worker_is_me();
+    crate::budget::add(crate::budget::Counter::HarvestThreads, spine().threads() as u64);
     let mut pre = PreClock::new();
     #[cfg(windows)]
     let mut os = win::Win::new();
@@ -1199,6 +1201,7 @@ fn stage_name(n: u64) -> String {
         3 => "3 (sync list)".into(),
         4 => "4 (readback list)".into(),
         5 => "5 (pre-round)".into(),
+        9 => "9 (the subscribers beside step 4: their join)".into(),
         n => format!("{n} (subscriber {})", n.saturating_sub(10)),
     }
 }
@@ -1328,6 +1331,8 @@ fn stall_watch() {
         crate::line::order::sent(),
         crate::line::landing::landed()
     ));
+    // The harvest's helpers (2.8g): what each busy one does and waits on.
+    parts.extend(spine().helpers.shown());
     let v = StallView {
         ms: stall.ms,
         asked,
@@ -1490,6 +1495,9 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     let seen: Vec<TileParts> = Vec::new();
     #[cfg(not(windows))]
     let _ = (epoch, &taken);
+    // The subscribers ran beside step 4 (2.8g): done.
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut subscribers_beside = false;
     #[cfg(windows)]
     {
         let s = spine();
@@ -1517,7 +1525,10 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             for t in s.sealed_behind_forced() {
                 fetch(t, FetchWhy::Track);
             }
-            let plan = s.harvest(epoch, &mut os, &c.ring, &mut memory, || {
+            // With helpers (2.8g): the subscribers, beside step 4.
+            let mut beside_job: Option<BesideJob> = None;
+            let harvest_epoch = out.epoch;
+            let plan = s.harvest_beside(epoch, &mut os, &c.ring, &mut memory, || {
                 // The ring is full: wait for landings (on this worker, never
                 // the submit thread) if any are out, briefly; else the rest
                 // goes up at the next harvest.
@@ -1528,7 +1539,7 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                 let _waiting = held::waiting(held::At::RingRoom);
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 true
-            });
+            }, |b| beside_job = Some(BesideJob::start(s, harvest_epoch, b)));
             PLAN_COPIES.store(plan.copies.len() as u64, std::sync::atomic::Ordering::Relaxed);
             PLAN_BYTES.store(plan.bytes, std::sync::atomic::Ordering::Relaxed);
             stage(3);
@@ -1579,6 +1590,13 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                 }
             }
             crate::budget::add_since(crate::budget::Counter::HarvestNs, spine_started);
+            // The subscribers' card work goes after the sync list, as when
+            // they ran here; the worker waits for them only now.
+            if let Some(job) = beside_job.take() {
+                subscribers_beside = true;
+                stage(9);
+                job.join(&mut out.work);
+            }
             stats(&plan);
             out.runs = plan.runs;
             parts = plan.parts;
@@ -1595,12 +1613,88 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
         }
     }
     crate::budget::add(crate::budget::Counter::Harvests, 1);
-    let subscribers: Vec<&'static dyn DirtySubscriber> = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for (i, sub) in subscribers.into_iter().enumerate() {
-        stage(10 + i as u64);
-        sub.dirty_seen(out.epoch, &out.runs, &parts, &seen, &mut out.work);
+    if !subscribers_beside {
+        let subscribers: Vec<&'static dyn DirtySubscriber> = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (i, sub) in subscribers.into_iter().enumerate() {
+            stage(10 + i as u64);
+            sub.dirty_seen(out.epoch, &out.runs, &parts, &seen, &mut out.work);
+        }
     }
-    let _ = started;
+    let _ = (started, &parts, &seen);
+}
+
+/// The subscribers of one harvest on helper slot 0, beside step 4 (2.8g):
+/// started once the harvest's dirty runs and parts are final
+/// (`Spine::harvest_beside`), joined by the worker once its sync list is
+/// recorded, before the harvest is done. Their card work goes after the
+/// sync list, in subscriber order (texture uploads, then the descriptor
+/// sync, which adds none), as when they ran on the worker.
+///
+/// They run while the worker holds the mapping lock's and the freeing
+/// lock's read sides: neither subscriber takes those (a subscriber that
+/// did would wait behind a remap or free that waits for the worker). Every
+/// other lock they take (the card and physical locks, the forced set, a
+/// fetch's, binds) is one title threads take beside a harvest too.
+struct BesideJob {
+    ticket: Option<helpers::Ticket>,
+    work: std::sync::Arc<Mutex<Option<SendWork>>>,
+}
+
+/// A harvest's card work moved between threads (its host lists are
+/// free-threaded D3D12 objects).
+struct SendWork(CardWork);
+// SAFETY: D3D12 command lists may be used from any thread; this one is used
+// by one thread at a time (the helper, then the worker after the join).
+unsafe impl Send for SendWork {}
+
+impl BesideJob {
+    fn start(s: &'static Spine, epoch: HarvestEpoch, b: harvest::Beside) -> BesideJob {
+        let subscribers: Vec<&'static dyn DirtySubscriber> = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let work = std::sync::Arc::new(Mutex::new(None));
+        let mine = work.clone();
+        let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let started = std::time::Instant::now();
+            // What the batch pays for the descriptor sync is the worker's
+            // wait at the join (`heap_gate_ms`), not the sync's wall here.
+            let _beside = crate::descriptor::Beside::now();
+            let mut w = CardWork::default();
+            for sub in subscribers {
+                sub.dirty_seen(epoch, &b.runs, &b.parts, &b.seen, &mut w);
+            }
+            crate::budget::add_since(crate::budget::Counter::HarvestBesideNs, started);
+            *mine.lock().unwrap_or_else(|e| e.into_inner()) = Some(SendWork(w));
+        });
+        match s.helpers.post(0, "subscribers", job) {
+            Ok(t) => BesideJob { ticket: Some(t), work },
+            Err(job) => {
+                // No helper: they run here, now (their inputs are final).
+                job();
+                BesideJob { ticket: None, work }
+            }
+        }
+    }
+
+    /// Waits for the subscribers and appends their card work; their panic
+    /// is raised again here (the harvest is then lost, as when they ran on
+    /// the worker).
+    fn join(mut self, into: &mut CardWork) {
+        if let Some(t) = self.ticket.take() {
+            let waited = std::time::Instant::now();
+            let r = t.join();
+            let ns = waited.elapsed().as_nanos() as u64;
+            crate::budget::add(crate::budget::Counter::HarvestJoinNs, ns);
+            crate::descriptor::gate_waited(ns);
+            if let Err(p) = r {
+                std::panic::resume_unwind(p);
+            }
+        }
+        if let Some(SendWork(w)) = self.work.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            #[cfg(windows)]
+            into.host.extend(w.host);
+            into.lists.extend(w.lists);
+            into.bytes += w.bytes;
+        }
+    }
 }
 
 /// The readback list of harvest `epoch` (the first card work it carries),
@@ -1630,7 +1724,10 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     let ranges = if labels_on() {
         let fixed: Vec<(u64, u64)> = readback::fixed().iter().map(|r| (r.address, r.len)).collect();
         let listed = move |t: u64| fixed.iter().any(|&(a, l)| a < t + TILE && t < a + l);
-        s.label(&ranges, &mut win::Win::new(), &listed)
+        let label_started = std::time::Instant::now();
+        let ranges = s.label(&ranges, &mut win::Win::new(), &listed);
+        crate::budget::add_since(crate::budget::Counter::HarvestLabelNs, label_started);
+        ranges
     } else {
         ranges
     };

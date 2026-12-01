@@ -182,6 +182,20 @@ impl Os for Win {
         let _ = checked;
         super::safe::read(at, dst)
     }
+
+    fn shared_read(&self) -> Option<&dyn super::harvest::SharedRead> {
+        Some(&SharedWin)
+    }
+}
+
+/// [`Win::read`] for several threads (step 4's lanes, 2.8g): `safe::read`
+/// keeps no state.
+struct SharedWin;
+
+impl super::harvest::SharedRead for SharedWin {
+    fn read(&self, at: usize, dst: &mut [u8], _checked: bool) -> bool {
+        super::safe::read(at, dst)
+    }
 }
 
 /// Whether `at` is committed read-write memory now.

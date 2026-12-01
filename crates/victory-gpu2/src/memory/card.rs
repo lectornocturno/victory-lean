@@ -1354,6 +1354,9 @@ impl RingMemory for CardRing {
         // ring's allocator to this harvest alone.
         unsafe { std::slice::from_raw_parts_mut((self.ptr + at as usize) as *mut u8, len as usize) }
     }
+    fn shared(&mut self) -> Option<super::harvest::SharedRing> {
+        Some(super::harvest::SharedRing { ptr: self.ptr, len: RING_BYTES })
+    }
 }
 
 /// A log line at most once a second (`memory::Rare`; it lives there so that

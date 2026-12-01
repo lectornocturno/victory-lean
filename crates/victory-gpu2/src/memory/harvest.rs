@@ -62,6 +62,10 @@ use super::physical::{Physical, Protect};
 use super::{PAGE, PageRun, TILE, TileParts};
 
 mod seal;
+#[cfg(test)]
+mod bench;
+#[cfg(test)]
+mod lanes;
 pub(crate) use seal::{Label, PrivateSeal, SEALED};
 
 /// 4 KiB parts of a tile.
@@ -88,6 +92,18 @@ pub(crate) trait Os: Protect {
     fn seal_private(&mut self, at: usize, len: usize) -> PrivateSeal;
     /// Opens a sealed private tile again (read-write); whether done.
     fn unseal_private(&mut self, at: usize, len: usize) -> bool;
+    /// [`read`](Self::read) for several threads at once (step 4's plain
+    /// lanes, 2.8g). None: this platform reads on one thread only (the
+    /// harvest then takes no lanes).
+    fn shared_read(&self) -> Option<&dyn SharedRead> {
+        None
+    }
+}
+
+/// Reads of title memory that any thread may make ([`Os::shared_read`]).
+pub(crate) trait SharedRead: Sync {
+    /// As [`Os::read`].
+    fn read(&self, at: usize, dst: &mut [u8], checked: bool) -> bool;
 }
 
 /// One copy of the sync list: ring bytes to mirror bytes.
@@ -357,11 +373,52 @@ impl Staging {
 /// card side, a vector in tests).
 pub(crate) trait RingMemory {
     fn bytes(&mut self, at: u64, len: u64) -> &mut [u8];
+    /// The memory as a handle several threads write through at once, each
+    /// into the pieces the ring's allocator gave it (step 4's lanes, 2.8g).
+    /// None: one thread only (the harvest then takes no lanes).
+    fn shared(&mut self) -> Option<SharedRing> {
+        None
+    }
 }
 
 impl RingMemory for Vec<u8> {
     fn bytes(&mut self, at: u64, len: u64) -> &mut [u8] {
         &mut self[at as usize..(at + len) as usize]
+    }
+    fn shared(&mut self) -> Option<SharedRing> {
+        Some(SharedRing { ptr: self.as_mut_ptr() as usize, len: self.len() as u64 })
+    }
+}
+
+/// The ring's memory for several threads ([`RingMemory::shared`]): each
+/// writes only pieces the ring's allocator handed to it, so no two threads
+/// touch one byte.
+#[derive(Clone, Copy)]
+pub(crate) struct SharedRing {
+    pub ptr: usize,
+    pub len: u64,
+}
+
+impl SharedRing {
+    /// # Safety
+    /// `[at, at + len)` is a piece of the ring handed out to the caller's
+    /// thread alone for this harvest, and the memory lives for the harvest.
+    #[allow(clippy::mut_from_ref)] // (disjoint pieces by the allocator: see the safety rule)
+    pub(crate) unsafe fn piece(&self, at: u64, len: u64) -> &mut [u8] {
+        assert!(at.checked_add(len).is_some_and(|e| e <= self.len), "a piece outside the ring");
+        // SAFETY: inside the ring; the piece is this thread's (above).
+        unsafe { std::slice::from_raw_parts_mut((self.ptr + at as usize) as *mut u8, len as usize) }
+    }
+}
+
+impl RingMemory for SharedRing {
+    fn bytes(&mut self, at: u64, len: u64) -> &mut [u8] {
+        // SAFETY: the harvest writes only pieces its allocator gave it, on
+        // the thread that took them.
+        unsafe { self.piece(at, len) }
+    }
+    fn shared(&mut self) -> Option<SharedRing> {
+        Some(*self)
     }
 }
 
@@ -422,6 +479,14 @@ pub(crate) struct Spine {
     /// Dirty parts found by pre-rounds since the last harvest
     /// ([`pre_watch`](Self::pre_watch)): the next harvest takes them as dirty.
     early: Mutex<Early>,
+    /// Threads that work a harvest, the worker included
+    /// (`VICTORY_HARVEST_THREADS`, [`set_threads`](Self::set_threads); 2.8g):
+    /// 1, the harvest on the worker alone, as before; 2 and up, the
+    /// subscribers beside step 4 ([`harvest_beside`](Self::harvest_beside));
+    /// over 2, that many less two plain lanes in step 4 too.
+    threads: std::sync::atomic::AtomicUsize,
+    /// The helper threads ([`super::helpers`]).
+    pub(crate) helpers: &'static super::helpers::Pool,
 }
 
 /// What pre-rounds found since the last harvest ([`Spine::pre_watch`]): the
@@ -462,7 +527,19 @@ impl Spine {
             seq: std::sync::atomic::AtomicU64::new(0),
             freeing: RwLock::new(()),
             early: Mutex::new(Early::default()),
+            threads: std::sync::atomic::AtomicUsize::new(super::helpers::threads_from_env()),
+            helpers: Box::leak(Box::new(super::helpers::Pool::new())),
         }
+    }
+
+    /// Threads that work a harvest, the worker included ([`Spine::threads`]).
+    pub fn threads(&self) -> usize {
+        self.threads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets the threads of the harvests to come (tests, the harness).
+    pub fn set_threads(&self, n: usize) {
+        self.threads.store(n.clamp(1, super::helpers::SLOTS + 1), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Turns the scatter pass's records on or off for the harvests to come
@@ -1304,13 +1381,39 @@ impl Spine {
     /// One harvest into `ring` / `memory`. `room` is called when the ring is
     /// full: it waits for landings and says whether to try again (false: the
     /// rest of the harvest is put back for the next one).
-    pub fn harvest(
+    pub fn harvest(&self, epoch: u64, os: &mut impl Os, ring: &Mutex<Ring>, memory: &mut impl RingMemory, room: impl FnMut() -> bool + Send) -> Plan {
+        self.harvest_beside(epoch, os, ring, memory, room, |_| {})
+    }
+
+    /// [`harvest`](Self::harvest), handing `beside` the harvest's dirty runs
+    /// and parts as soon as they are final (after step 3b, before step 4)
+    /// when the harvest has helpers ([`threads`](Self::threads) 2 or more):
+    /// the caller starts the subscribers there, beside step 4 (2.8g). They
+    /// are the plan's `runs`, `parts` and `seen`. With one thread `beside`
+    /// is not called.
+    ///
+    /// With more than two threads, step 4's plain tiles (no card tile) are
+    /// shared out to `threads - 2` helper lanes and the worker (once it is
+    /// through its card tiles), which take them a few at a time. What holds:
+    /// - every lane reads only after steps 1-3b (the resets and guards) are
+    ///   done, on this thread, before the lanes are posted;
+    /// - a card tile is visited by the worker alone, under the card lock per
+    ///   tile, as before (its read, diff, "last sent" and undo, scatter
+    ///   records); a lane that finds a tile has become a card tile since the
+    ///   split hands it back, and the worker visits it after the join;
+    /// - each tile is visited once (the split, then the cursor), and goes
+    ///   whole or not at all (one ring piece a plain tile);
+    /// - one ring: pieces under its lock, `room` behind one lock and sticky
+    ///   (once it says full, full for this harvest), the scatter windows'
+    ///   pieces placed and `close` called once, after every lane joined.
+    pub fn harvest_beside(
         &self,
         epoch: u64,
         os: &mut impl Os,
         ring: &Mutex<Ring>,
         memory: &mut impl RingMemory,
-        mut room: impl FnMut() -> bool,
+        mut room: impl FnMut() -> bool + Send,
+        beside: impl FnOnce(Beside),
     ) -> Plan {
         let _reads = {
             let _waiting = super::held::waiting(At::Freeing);
@@ -1324,13 +1427,15 @@ impl Spine {
         // of thousands of dirty tiles at a scene load, one harvest took
         // minutes and the line stood at its harvest gate; run s28i-pic.)
         let mut full = false;
-        let mut room = move || {
+        // (Behind a lock: step 4's lanes ask it too, 2.8g.)
+        let room_shared = Mutex::new(move || {
             if full {
                 return false;
             }
             full = !room();
             !full
-        };
+        });
+        let mut room = || (room_shared.lock().unwrap_or_else(|e| e.into_inner()))();
         // Tile → dirty parts.
         let mut tiles: BTreeMap<u64, u16> = BTreeMap::new();
         let mut whole_unwatched = 0u64;
@@ -1450,6 +1555,16 @@ impl Spine {
                 seen.push(TileParts { address: t, mask: only });
             }
         }
+        // (2.8g) The dirty runs and parts are final here: with helpers, the
+        // subscribers start now, beside step 4.
+        let threads = self.threads();
+        let early_out = (threads >= 2).then(|| {
+            let parts: Vec<TileParts> = tiles.iter().filter(|&(&t, &m)| m != 0 && self.watched(t)).map(|(&t, &m)| TileParts { address: t, mask: m }).collect();
+            let runs = runs_of(parts.iter().map(|p| p.address));
+            let b = Beside { runs: std::sync::Arc::new(runs), parts: std::sync::Arc::new(parts), seen: std::sync::Arc::new(seen.clone()) };
+            beside(b.clone());
+            b
+        });
         // 4. Read into the ring. Card-written tiles with no "last sent" yet
         // take it now, written or not.
         let all_parts = tiles.values().filter(|&&m| m == WHOLE).count() as u64;
@@ -1468,6 +1583,12 @@ impl Spine {
             b.extend(super::narrow::pending_tiles());
             b
         };
+        // Lanes (2.8g): more than two threads, and a platform that reads and
+        // writes the ring from several threads.
+        let lanes = if threads > 2 && os.shared_read().is_some() && memory.shared().is_some() { threads - 2 } else { 0 };
+        // With lanes: the card tiles of this harvest (the worker's), as of
+        // the scan; every other tile is a plain one (the lanes').
+        let mut card_set: std::collections::HashSet<u64> = std::collections::HashSet::new();
         {
             let card = self.card.lock(At::HarvestScan);
             for (&t, ct) in card.iter() {
@@ -1475,7 +1596,28 @@ impl Spine {
                     tiles.entry(t).or_insert(0);
                 }
             }
+            if lanes != 0 {
+                card_set.extend(tiles.keys().copied().filter(|t| card.contains_key(t)));
+            }
         }
+        let (order, plain): (Vec<(u64, u16)>, Vec<(u64, u16)>) =
+            if lanes != 0 { tiles.iter().map(|(&t, &m)| (t, m)).partition(|(t, _)| card_set.contains(t)) } else { (tiles.iter().map(|(&t, &m)| (t, m)).collect(), Vec::new()) };
+        // Reads and ring writes: through the shared handles once there are
+        // lanes (the worker's own included), else as before.
+        let mut rd = match os.shared_read() {
+            Some(r) if lanes != 0 => Rd::Shared(r),
+            _ => Rd::Own(&mut *os),
+        };
+        let shared_read = match &rd {
+            Rd::Shared(r) => Some(*r),
+            Rd::Own(_) => None,
+        };
+        let mut shared_mem = if lanes != 0 { memory.shared() } else { None };
+        let lane_mem = shared_mem;
+        let memory: &mut dyn RingMemory = match &mut shared_mem {
+            Some(m) => m,
+            None => memory,
+        };
         let mut scratch = vec![0u8; TILE as usize];
         let mut put_back: Vec<(u64, u16)> = Vec::new();
         let scatter_on = self.scatter.load(std::sync::atomic::Ordering::Acquire);
@@ -1517,7 +1659,70 @@ impl Spine {
         // Reading, diffing and copying into the ring, tile by tile, and the
         // scatter windows' records: `harvest_read_ms` (2.8f).
         let read_started = std::time::Instant::now();
-        for (&tile, &mask) in &tiles {
+        // The lanes (2.8g): plain tiles, a few at a time off one cursor.
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+        let lane_outs: Vec<Mutex<LaneOut>> = (0..=lanes).map(|_| Mutex::new(LaneOut::default())).collect();
+        let lane = |k: usize| {
+            let started = std::time::Instant::now();
+            let (Some(reader), Some(mem)) = (shared_read, lane_mem) else { return };
+            let mut out = LaneOut::default();
+            loop {
+                let i = cursor.fetch_add(LANE_CHUNK, std::sync::atomic::Ordering::Relaxed);
+                if i >= plain.len() {
+                    break;
+                }
+                for &(tile, mask) in &plain[i..(i + LANE_CHUNK).min(plain.len())] {
+                    self.plain_tile(tile, mask, checked.contains(&tile), reader, &mem, ring, &room_shared, &mut out);
+                }
+            }
+            out.ns = started.elapsed().as_nanos() as u64;
+            *lane_outs[k].lock().unwrap_or_else(|e| e.into_inner()) = out;
+        };
+        // SAFETY: joined below, or dropped (which waits) if this unwinds:
+        // never forgotten.
+        let mut posted = if lanes != 0 { Some(unsafe { self.helpers.post_lanes(1, lanes, "step 4 plain tiles", &lane) }) } else { None };
+        // The worker's visits: every tile (one thread), or the card tiles
+        // and, after the join, those a lane handed back. Each visit's time
+        // goes to the card or the plain tiles (`harvest_card_ms`,
+        // `harvest_plain_ms`): `tick` is the visit under way and whether it
+        // is a card tile's.
+        let mut queue = order;
+        let mut next = 0;
+        let (mut card_ns, mut plain_ns, mut join_ns) = (0u64, 0u64, 0u64);
+        let mut tick: Option<(std::time::Instant, bool)> = None;
+        let account = |tick: &mut Option<(std::time::Instant, bool)>, card_ns: &mut u64, plain_ns: &mut u64| {
+            if let Some((at, card)) = tick.take() {
+                *if card { card_ns } else { plain_ns } += at.elapsed().as_nanos() as u64;
+            }
+        };
+        loop {
+            account(&mut tick, &mut card_ns, &mut plain_ns);
+            if next == queue.len() {
+                let Some(p) = posted.take() else { break };
+                // Through the card tiles: the worker takes plain tiles too,
+                // then joins the lanes and takes what they handed back.
+                lane(0);
+                let joined = std::time::Instant::now();
+                {
+                    let _waiting = super::held::waiting(At::HelperJoin);
+                    p.join();
+                }
+                join_ns += joined.elapsed().as_nanos() as u64;
+                for o in &lane_outs {
+                    let o = std::mem::take(&mut *o.lock().unwrap_or_else(|e| e.into_inner()));
+                    plan.copies.extend(o.copies);
+                    plan.bytes += o.bytes;
+                    plan.tiles += o.tiles;
+                    plan.touched.extend(o.touched);
+                    put_back.extend(o.put_back);
+                    queue.extend(o.late);
+                    plain_ns += o.ns;
+                }
+                continue;
+            }
+            let (tile, mask) = queue[next];
+            next += 1;
+            tick = Some((std::time::Instant::now(), false));
             let Some(mirror) = self.bound_mirror(tile) else { continue };
             plan.tiles += 1;
             let copies_before = plan.copies.len();
@@ -1541,13 +1746,16 @@ impl Spine {
             let mut card = self.card.lock(At::HarvestTile);
             if !card.contains_key(&tile) {
                 drop(card);
-                if !self.copy_parts(tile, mirror, mask, checked.contains(&tile), os, memory, &mut plan, &mut alloc, &mut room) {
+                if !self.copy_parts(tile, mirror, mask, checked.contains(&tile), &mut rd, memory, &mut plan, &mut alloc, &mut room) {
                     put_back.push((tile, mask));
                 }
                 if plan.copies.len() > copies_before {
                     plan.touched.push(tile);
                 }
                 continue;
+            }
+            if let Some(t) = tick.as_mut() {
+                t.1 = true;
             }
             if card.get(&tile).is_some_and(|ct| ct.label == Label::Sealed) {
                 // Sealed (2.8d): no title store can be there (it would have
@@ -1579,7 +1787,7 @@ impl Spine {
                     // Only what differs from what the mirror was last sent.
                     for (p0, p1) in part_runs(mask) {
                         let (from, to) = ((p0 * PAGE) as usize, (p1 * PAGE) as usize);
-                        os.read(tile as usize + from, &mut scratch[from..to], checked.contains(&tile));
+                        rd.read(tile as usize + from, &mut scratch[from..to], checked.contains(&tile));
                     }
                     let mut runs = changed(&scratch, sent, mask);
                     // (Instruments, the "both" set: parts the title dirtied,
@@ -1714,7 +1922,7 @@ impl Spine {
                     // goes up from one read, and those same bytes are "last
                     // sent". (Two reads would let a title write between them
                     // into "last sent" without reaching the mirror.)
-                    os.read(tile as usize, &mut scratch, true);
+                    rd.read(tile as usize, &mut scratch, true);
                     // With the compare on, the tile's entry of the slot
                     // tables rides the same list (4 ring bytes, taken first
                     // and not counted as title bytes).
@@ -1804,6 +2012,9 @@ impl Spine {
         }
         drop(bufs);
         crate::budget::add_since(crate::budget::Counter::HarvestReadNs, read_started);
+        crate::budget::add(crate::budget::Counter::HarvestCardNs, card_ns);
+        crate::budget::add(crate::budget::Counter::HarvestPlainNs, plain_ns);
+        crate::budget::add(crate::budget::Counter::HarvestJoinNs, join_ns);
         if !put_back.is_empty() {
             let mut f = self.forced.lock().unwrap_or_else(|e| e.into_inner());
             for &(t, _) in &put_back {
@@ -1815,11 +2026,78 @@ impl Spine {
         ring.lock().unwrap_or_else(|e| e.into_inner()).close(epoch);
         instr::plan(&plan.counts, plan.copies.len());
         // Tracked tiles that are not bound were never copied: they are
-        // handed out here alone (for the subscribers).
-        plan.parts = tiles.iter().filter(|&(&t, &m)| m != 0 && self.watched(t)).map(|(&t, &m)| TileParts { address: t, mask: m }).collect();
-        plan.runs = runs_of(plan.parts.iter().map(|p| p.address));
+        // handed out here alone (for the subscribers). With helpers, what
+        // the subscribers were handed before step 4 (the same filter on the
+        // same tiles; step 4 adds only tiles with no dirty part).
+        match early_out {
+            Some(b) => {
+                plan.parts = std::sync::Arc::unwrap_or_clone(b.parts);
+                plan.runs = std::sync::Arc::unwrap_or_clone(b.runs);
+            }
+            None => {
+                plan.parts = tiles.iter().filter(|&(&t, &m)| m != 0 && self.watched(t)).map(|(&t, &m)| TileParts { address: t, mask: m }).collect();
+                plan.runs = runs_of(plan.parts.iter().map(|p| p.address));
+            }
+        }
         plan.seen = seen;
         plan
+    }
+
+    /// Step 4 for one plain tile on a lane (2.8g): as the worker's visit of
+    /// a tile that is not a card tile (one ring piece for its dirty parts,
+    /// whole or not at all). A tile that is a card tile now is handed back
+    /// (`late`) for the worker, untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn plain_tile<R: FnMut() -> bool>(
+        &self,
+        tile: u64,
+        mask: u16,
+        checked: bool,
+        reader: &dyn SharedRead,
+        mem: &SharedRing,
+        ring: &Mutex<Ring>,
+        room: &Mutex<R>,
+        out: &mut LaneOut,
+    ) {
+        let Some(mirror) = self.bound_mirror(tile) else { return };
+        if SEALED.load(std::sync::atomic::Ordering::Relaxed) != 0
+            && self.physical_at(At::HarvestTile).sealed_tile_at(tile as usize).is_some_and(|a| a as u64 != tile)
+        {
+            out.tiles += 1;
+            instr::add(instr::N::SealedPutBack, 1);
+            out.put_back.push((tile, mask));
+            return;
+        }
+        if self.card.lock(At::HarvestTile).contains_key(&tile) {
+            out.late.push((tile, mask));
+            return;
+        }
+        out.tiles += 1;
+        let runs = part_runs(mask);
+        let total: u64 = runs.iter().map(|(p0, p1)| (p1 - p0) * PAGE).sum();
+        let at = loop {
+            if let Some(at) = ring.lock().unwrap_or_else(|e| e.into_inner()).alloc(total) {
+                out.bytes += total;
+                break Some(at);
+            }
+            if !(room.lock().unwrap_or_else(|e| e.into_inner()))() {
+                break None;
+            }
+        };
+        let Some(mut at) = at else {
+            out.put_back.push((tile, mask));
+            return;
+        };
+        for (p0, p1) in runs {
+            let len = (p1 - p0) * PAGE;
+            // SAFETY: the piece was handed to this lane by the allocator above.
+            reader.read((tile + p0 * PAGE) as usize, unsafe { mem.piece(at, len) }, checked);
+            out.copies.push(SyncCopy { ring: at, mirror: mirror + p0 * PAGE, len });
+            at += len;
+        }
+        if mask != 0 {
+            out.touched.push(tile);
+        }
     }
 
     /// Copies the dirty parts of `tile` whole into the ring; false if the
@@ -1831,8 +2109,8 @@ impl Spine {
         mirror: u64,
         mask: u16,
         checked: bool,
-        os: &mut impl Os,
-        memory: &mut impl RingMemory,
+        os: &mut Rd<'_, impl Os>,
+        memory: &mut dyn RingMemory,
         plan: &mut Plan,
         alloc: &mut impl FnMut(u64, &mut Plan, &mut dyn FnMut() -> bool) -> Option<u64>,
         room: &mut dyn FnMut() -> bool,
@@ -1849,6 +2127,48 @@ impl Spine {
         }
         true
     }
+}
+
+/// Plain tiles a lane takes off the cursor at a time (2.8g).
+const LANE_CHUNK: usize = 4;
+
+/// What a lane of step 4 did (2.8g; merged into the plan by the worker).
+#[derive(Default)]
+struct LaneOut {
+    copies: Vec<SyncCopy>,
+    bytes: u64,
+    tiles: u64,
+    touched: Vec<u64>,
+    put_back: Vec<(u64, u16)>,
+    /// Tiles found to be card tiles: the worker's.
+    late: Vec<(u64, u16)>,
+    ns: u64,
+}
+
+/// Step 4's reads of title memory: the platform's own, or with lanes the
+/// shared reader (the worker's too, so that no `&mut` of the platform is
+/// held while lanes read through it).
+pub(crate) enum Rd<'a, O> {
+    Own(&'a mut O),
+    Shared(&'a dyn SharedRead),
+}
+
+impl<O: Os> Rd<'_, O> {
+    fn read(&mut self, at: usize, dst: &mut [u8], checked: bool) -> bool {
+        match self {
+            Rd::Own(o) => o.read(at, dst, checked),
+            Rd::Shared(r) => r.read(at, dst, checked),
+        }
+    }
+}
+
+/// A harvest's dirty runs and parts, handed to the subscribers beside step 4
+/// ([`Spine::harvest_beside`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Beside {
+    pub runs: std::sync::Arc<Vec<PageRun>>,
+    pub parts: std::sync::Arc<Vec<TileParts>>,
+    pub seen: std::sync::Arc<Vec<TileParts>>,
 }
 
 /// What a landing's bytes are ([`Spine::land_as`]).
@@ -2204,6 +2524,9 @@ pub(crate) mod tests {
         pub panic_read: Option<u64>,
         /// Sealed tiles (no-access): a read or a title write there panics.
         pub noaccess: HashSet<u64>,
+        /// Reads from several threads (step 4's lanes, 2.8g): a test of the
+        /// lanes turns it on (off: the harvest takes no lanes).
+        pub shared: bool,
     }
 
     impl FakeOs {
@@ -2260,6 +2583,21 @@ pub(crate) mod tests {
             true
         }
         fn read(&mut self, at: usize, dst: &mut [u8], _checked: bool) -> bool {
+            assert!(self.panic_read != Some(at as u64 / TILE * TILE), "the test's read fault");
+            assert!(!self.noaccess.contains(&(at as u64 / TILE * TILE)), "a read of a sealed (no-access) tile at {at:#x}");
+            for (i, d) in dst.iter_mut().enumerate() {
+                let a = at as u64 + i as u64;
+                *d = self.mem.get(&(a / TILE * TILE)).map_or(0, |t| t[(a % TILE) as usize]);
+            }
+            true
+        }
+        fn shared_read(&self) -> Option<&dyn SharedRead> {
+            self.shared.then_some(self as &dyn SharedRead)
+        }
+    }
+
+    impl SharedRead for FakeOs {
+        fn read(&self, at: usize, dst: &mut [u8], _checked: bool) -> bool {
             assert!(self.panic_read != Some(at as u64 / TILE * TILE), "the test's read fault");
             assert!(!self.noaccess.contains(&(at as u64 / TILE * TILE)), "a read of a sealed (no-access) tile at {at:#x}");
             for (i, d) in dst.iter_mut().enumerate() {
@@ -3652,13 +3990,13 @@ pub(crate) mod tests {
         for k in 0..16 {
             os.write(0x100_0000 + k * TILE, &[1; 64]);
         }
-        let asked = std::cell::Cell::new(0);
+        let asked = std::sync::atomic::AtomicU32::new(0);
         let p = s.harvest(1, &mut os, &ring, &mut mem, || {
-            asked.set(asked.get() + 1);
+            asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             false
         });
         assert_eq!(p.copies.len(), 1, "one part fits");
-        assert_eq!(asked.get(), 1, "asked once, not once per tile");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1, "asked once, not once per tile");
     }
 
     #[test]

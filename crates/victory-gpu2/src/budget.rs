@@ -48,12 +48,17 @@
 //! | `HarvestViewsNs`, `HarvestReadNs`, `HarvestRecordNs` | info | of `HarvestNs` (as `HarvestWatchNs`): step 2, view memory's guards taken and made again; step 4, reading, diffing and copying the dirty tiles into the ring with the scatter records; the recording of the sync list (2.8f) |
 //! | `HarvestReadbackNs` | info | the harvest worker's time in a harvest's readback stage (the narrow readback list), outside `HarvestNs` (2.8f) |
 //! | `HarvestBusyNs` | info | the harvest worker's whole wall in harvests (every stage, its locks and its hand-over), from leaving its idle wait with a harvest asked to the end of that harvest: every batch waits on this one thread, so this plus `HeapPreNs` (pre-rounds, not in it) over the frame is its load (2.8f) |
+//! | `HarvestLabelNs` | info | of `HarvestReadbackNs`: the labels' step (seals; it must stay before step 1) (2.8g) |
+//! | `HarvestCardNs`, `HarvestPlainNs` | info | step 4 split: the worker's visits of card tiles; every thread's visits of plain tiles, summed (with lanes a CPU total, more than its share of `HarvestReadNs`) (2.8g) |
+//! | `HarvestJoinNs` | info | the harvest worker waiting for its helpers: step 4's lane join and the subscribers' join (2.8g) |
+//! | `HarvestBesideNs` | info | the subscribers' wall on their helper beside step 4, with two or more harvest threads; what the batch pays of it is the join wait, in `HeapGateNs` (2.8g) |
+//! | `HarvestThreads` | total | `VICTORY_HARVEST_THREADS`: threads that work a harvest, the worker included (1: the worker alone, as before 2.8g) |
 //! | `PresentWaitNs` | info | title threads blocked in `PresentX` until the present before is sent (the line holds one unsent present): a wait on us that `TitleWaitNs` does not see (2.8f) |
 //! | `EventLagNs` | info | title events handed to `SetEventOnCompletion`, from the asking to the set, summed: an upper bound of the title's waits on fence events, which happen in its own code and are not seen (2.8f) |
 //! | `ScatterFallbacks` | total | the scatter pass was asked for and could not be made: copies are used (2.8b) |
 //! | `SyncDrainNs`, `ReadbackDrainNs` | info | card time from a sync / readback list's start to the end of its opening barrier: the earlier work draining, not ours (2.8b) |
 //! | `HeapSyncSlots`, `HeapSyncNs` | budget | the descriptor diff worker (2.6): the slots the harvests' syncs made and those syncs' wall. A pair: slots made by pre-rounds are not counted here (2.8b) |
-//! | `HeapGateNs` | budget | the harvest worker, from the start of the descriptor sync to its end, plus what a harvest request waited behind a pre-round: what a batch pays for it (2.8b) |
+//! | `HeapGateNs` | budget | the harvest worker, from the start of the descriptor sync to its end, plus what a harvest request waited behind a pre-round: what a batch pays for it (2.8b). With the subscribers beside step 4 (2.8g): the worker's wait at their join instead (the part of their wall step 4 and the recording did not cover) |
 //! | `HeapPreNs`, `HeapPreRounds` | info | the harvest worker's pre-rounds between harvests (the descriptor sync's early look): their wall and their number. Off the batch path: what a request waited behind one is in `HeapGateNs` (2.8b) |
 //! | `HeapPreSlots` | info | the slots the pre-rounds made, apart from `HeapSyncSlots`: with `HeapPreNs` the pre-rounds' pair (that wall includes the write-watch look and the empty rounds). Every slot made over all the time it took: (`HeapSyncSlots` + `HeapPreSlots`) over (`HeapSyncNs` + `HeapPreNs`) (2.8b) |
 //! | `TextureUploadBytes` | budget | texture uploads by dirty page (2.5) |
@@ -184,6 +189,22 @@ pub enum Counter {
     /// which are `HeapPreNs`) (2.8f): with them, its load, since every
     /// batch waits on it.
     HarvestBusyNs,
+    /// Of `HarvestReadbackNs`: the labels' step (seals, before step 1) (2.8g).
+    HarvestLabelNs,
+    /// Step 4 split (2.8g): the worker's visits of card tiles (read, diff,
+    /// "last sent", records), and every thread's visits of plain tiles
+    /// summed (a CPU total: with lanes, more than its share of the wall).
+    HarvestCardNs,
+    HarvestPlainNs,
+    /// The worker waiting for helpers (2.8g): at step 4's lane join, and
+    /// for the subscribers once the sync list is recorded.
+    HarvestJoinNs,
+    /// The subscribers' wall on their helper, beside step 4 (2.8g; 0 with
+    /// one harvest thread: then they run on the worker, in `HeapGateNs`).
+    HarvestBesideNs,
+    /// Threads that work a harvest, the worker included
+    /// (`VICTORY_HARVEST_THREADS`; added once at the worker's start) (2.8g).
+    HarvestThreads,
     /// Title threads blocked in `PresentX` (the line holds one unsent
     /// present): a wait on us, before the card, that `TitleWaitNs` cannot
     /// see (2.8f).
@@ -279,6 +300,12 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::HarvestRecordNs, "harvest_record_ms", Kind::Info, Unit::Ns),
     (Counter::HarvestReadbackNs, "harvest_readback_ms", Kind::Info, Unit::Ns),
     (Counter::HarvestBusyNs, "harvest_busy_ms", Kind::Info, Unit::Ns),
+    (Counter::HarvestLabelNs, "harvest_label_ms", Kind::Info, Unit::Ns),
+    (Counter::HarvestCardNs, "harvest_card_ms", Kind::Info, Unit::Ns),
+    (Counter::HarvestPlainNs, "harvest_plain_ms", Kind::Info, Unit::Ns),
+    (Counter::HarvestJoinNs, "harvest_join_ms", Kind::Info, Unit::Ns),
+    (Counter::HarvestBesideNs, "harvest_beside_ms", Kind::Info, Unit::Ns),
+    (Counter::HarvestThreads, "harvest_threads", Kind::Total, Unit::N),
     (Counter::PresentWaitNs, "present_wait_ms", Kind::Info, Unit::Ns),
     (Counter::EventLagNs, "event_lag_ms", Kind::Info, Unit::Ns),
     (Counter::HeapPreNs, "heap_pre_ms", Kind::Info, Unit::Ns),

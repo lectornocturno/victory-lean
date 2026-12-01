@@ -309,10 +309,11 @@ impl crate::memory::DirtySubscriber for DiffWorker {
 /// sync and its end, since the start, plus what harvest requests waited
 /// behind a pre-round ([`gate_waited`]): what batches paid for the descriptor
 /// sync (`budget::Counter::HeapGateNs`, `heap_gate_ms` on the budget line).
-/// Measured on the worker that the harvest's `done` waits for, so it holds
-/// whatever runs where: if the sync's round is ever started beside other
-/// harvest stages, the guard is taken where the round starts and dropped
-/// where the worker has joined it and finished its tail.
+/// Measured on the worker that the harvest's `done` waits for. With the
+/// subscribers beside step 4 (2.8g, two or more harvest threads), the
+/// sync's own wall is not what the batch pays: the guard counts nothing
+/// there ([`Beside`]) and the worker adds its wait at the subscribers' join
+/// ([`gate_waited`]).
 pub(crate) static GATE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// See [`GATE_NS`]: from [`Gate::start`] to the drop, on the caller's clock
@@ -327,9 +328,37 @@ impl Gate {
 
 impl Drop for Gate {
     fn drop(&mut self) {
+        // Beside step 4 (2.8g) the batch pays only the worker's wait at the
+        // subscribers' join, which the worker counts (`gate_waited`).
+        if BESIDE.get() {
+            return;
+        }
         let ns = self.0.elapsed().as_nanos() as u64;
         GATE_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
         crate::budget::add(crate::budget::Counter::HeapGateNs, ns);
+    }
+}
+
+std::thread_local! {
+    /// This thread runs the subscribers beside step 4 ([`Beside`]).
+    static BESIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Held while the subscribers run on a harvest helper beside step 4 (2.8g,
+/// `memory`'s `BesideJob`): the sync's [`Gate`] then counts nothing, as its
+/// wall is not what the batch pays; the worker counts its wait at the join.
+pub(crate) struct Beside(());
+
+impl Beside {
+    pub(crate) fn now() -> Beside {
+        BESIDE.set(true);
+        Beside(())
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        BESIDE.set(false);
     }
 }
 

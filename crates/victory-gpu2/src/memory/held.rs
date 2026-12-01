@@ -71,12 +71,14 @@ pub(crate) enum At {
     Seal,
     /// A fetch of a sealed tile (its store into title memory).
     Fetch,
+    /// A harvest helper's job, at its join or before a post (2.8g).
+    HelperJoin,
     /// Tests.
     Test,
 }
 
 impl At {
-    const ALL: [At; 26] = [
+    const ALL: [At; 27] = [
         At::Nothing,
         At::Idle,
         At::Mapping,
@@ -102,6 +104,7 @@ impl At {
         At::Notify,
         At::Seal,
         At::Fetch,
+        At::HelperJoin,
         At::Test,
     ];
 
@@ -136,6 +139,7 @@ impl At {
             At::Notify => "notify",
             At::Seal => "seal",
             At::Fetch => "fetch",
+            At::HelperJoin => "a harvest helper's job (the join)",
             At::Test => "test",
         }
     }
@@ -205,6 +209,12 @@ std::thread_local! {
 /// The calling thread is the harvest worker from now on.
 pub(crate) fn worker_is_me() {
     MINE.set(Some(&WORKER));
+}
+
+/// The calling thread is a harvest helper (2.8g, `helpers`): its waits are
+/// noted in its own marker, which the stall line shows beside the worker's.
+pub(crate) fn helper_is_me(marker: &'static Marker) {
+    MINE.set(Some(marker));
 }
 
 /// The worker's marker is put back when this drops.
