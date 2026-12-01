@@ -177,7 +177,13 @@ impl Recorder {
         let Some(l) = self.list() else { return };
         self.need(&l, &s, sub, COPY_SOURCE);
         let b = source_box(w);
-        let recorded = card.record_texture_into(&l, at, len, |mirror, m| {
+        // The bytes it writes, when one run (for a destination no mirror
+        // region covers: staged and landed whole), and the placement a
+        // footprint's offset needs on this host.
+        let size = if boxed { (b.right.saturating_sub(b.left), b.bottom.saturating_sub(b.top), b.back.saturating_sub(b.front)) } else { sub_size(&s, sub) };
+        let written = to.written((x, y, z), size).map(|(o, n)| (at + o, n));
+        let align = if unrestricted_copies() { to.element().unwrap_or(1).max(4) } else { crate::list::translate::footprint::PLACEMENT };
+        let recorded = card.record_texture_into(&l, at, len, written, align, |mirror, m| {
             let mut placed = to;
             placed.offset = m;
             let (dl, sl) = (placed_location(mirror, &placed), subresource_location(&s.texture, sub));
@@ -189,6 +195,9 @@ impl Recorder {
         match recorded {
             Ok(route) => {
                 count(C::BtBack, 1);
+                if matches!(route, crate::memory::card::CopyRoute::Readback(_)) {
+                    count(C::BtBackStaged, 1);
+                }
                 self.routed(at, len, route);
             }
             Err(e) => {
@@ -226,7 +235,10 @@ impl Recorder {
         match recorded {
             Ok(()) => count(C::BtUp, 1),
             Err(e) => {
-                left_out(C::BtUnmirrored);
+                // (From memory no mirror region covers: the old core uploaded
+                // it from title memory at submission, a CPU step the mandate
+                // forbids there.)
+                left_out(C::BtUnmirroredUp);
                 once!(%e, "translate: a copy from a buffer into a texture could not be recorded (counted)");
             }
         }
@@ -377,4 +389,13 @@ fn unrestricted_copies() -> bool {
         tracing::info!(on, asked = asked.is_ok(), "translate: buffer-texture copies with unrestricted pitch and placement (D3D12_OPTIONS13)");
         on
     })
+}
+
+/// The size in texels of subresource `sub` of `t` (width, height, depth).
+fn sub_size(t: &HostTexture, sub: u32) -> (u32, u32, u32) {
+    let mips = u32::from(t.host.mip_levels).max(1);
+    let mip = sub % mips;
+    let at = |n: u64| u32::try_from((n >> mip).max(1)).unwrap_or(u32::MAX);
+    let depth = if t.host.dimension == 4 { at(u64::from(t.host.depth_or_array_size)) } else { 1 };
+    (at(t.host.width), at(u64::from(t.host.height)), depth)
 }

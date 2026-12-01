@@ -1274,22 +1274,73 @@ impl Card {
 
     /// C5: a copy from a texture into title buffer memory `[dst, dst + len)`
     /// (the placed footprint's span), recorded by `copy` at its place in
-    /// `list` with the mirror and the footprint's mirror offset. The
-    /// destination is bound if it is not mirrored yet (its contents go up
-    /// with this batch's harvest, ahead of the copy); then the copy goes as a
-    /// card-route title copy ([`Self::onto_mirror`]): told card-written,
-    /// read back right after it, landed against "last sent", so bytes of the
-    /// span the copy does not write (row ends) are not stored.
+    /// `list` with the buffer to copy into and the footprint's offset there.
+    ///
+    /// - Mirrored (or bound now: its contents go up with this batch's
+    ///   harvest, ahead of the copy): into the mirror, then as a card-route
+    ///   title copy ([`Self::onto_mirror`]): told card-written, read back
+    ///   right after it, landed against "last sent", so bytes of the span the
+    ///   copy does not write (row ends) are not stored.
+    /// - Not mirrored and not bindable (memory no region covers: the title's
+    ///   CPU-side read-back buffers): into readback staging, landed as a
+    ///   title copy into unmirrored memory is ([`CopyRoute::Readback`], a copy
+    ///   entry stored whole at the batch's landing, as the old core did). Only
+    ///   when the bytes the copy writes are one run, `written` (title address,
+    ///   length): the staging holds those alone, so the landing stores no
+    ///   other byte. Its footprint is placed so that run falls on the staging
+    ///   the entry owns; the footprint's bytes before it are never written.
     pub fn record_texture_into(
         &self,
         list: &ID3D12GraphicsCommandList,
         dst: u64,
         len: u64,
+        written: Option<(u64, u64)>,
+        align: u64,
         copy: impl FnOnce(&ID3D12Resource, u64),
     ) -> R<CopyRoute> {
         let spine = super::spine();
         let d = spine.dir.locate(dst, len).or_else(|| self.bind(dst, len).then(|| spine.dir.locate(dst, len)).flatten());
-        let Some((dm, _)) = d else { return Err("the destination is not mirrored and cannot be bound".into()) };
+        let Some((dm, _)) = d else {
+            let Some((w, wlen)) = written.filter(|&(w, n)| w >= dst && n != 0 && w + n <= dst + len) else {
+                return Err("the destination is not mirrored, and the copy writes rows with gaps".into());
+            };
+            let before = w - dst;
+            // The footprint's offset in staging must meet the host's
+            // placement (`align`); the entry's own staging is a 16-byte
+            // piece. A piece with room to slide is taken, and what is not the
+            // entry's is given back at once.
+            let at = {
+                let mut st = self.readback.lock().unwrap_or_else(|e| e.into_inner());
+                let whole = (wlen + align).next_multiple_of(16);
+                let a = st.alloc(whole).ok_or("readback staging full")?;
+                let own = wlen.next_multiple_of(16);
+                let Some(at) = crate::list::translate::footprint::staged_place(a, whole, own, before, align) else {
+                    st.free(a, whole);
+                    return Err("no staging place for the footprint".into());
+                };
+                if at > a {
+                    st.free(a, at - a);
+                }
+                if a + whole > at + own {
+                    st.free(at + own, a + whole - (at + own));
+                }
+                at
+            };
+            let free = || self.readback.lock().unwrap_or_else(|e| e.into_inner()).free(at, wlen);
+            if !super::inside(at - before, before + wlen, self.rb_bytes) {
+                free();
+                return Err("no staging place for the footprint".into());
+            }
+            copy(&self.rb_res, at - before);
+            return match super::readback::copy_entry(w, wlen, super::readback::From::Staging(at)) {
+                Some(i) => Ok(CopyRoute::Readback(i)),
+                None => {
+                    // (The copy into staging is recorded but nothing lands it.)
+                    free();
+                    Err("readback list full".into())
+                }
+            };
+        };
         if !super::inside(dm, len, self.capacity) {
             self.refused("texture copy into a buffer", dm, len);
             return Err("a texture copy outside the mirror".into());

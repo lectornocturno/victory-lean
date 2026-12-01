@@ -109,6 +109,42 @@ impl Footprint {
     }
 }
 
+impl Footprint {
+    /// The bytes a copy writes into it, when they are one run: the copy's
+    /// region (`size`: width, height, depth in texels) placed at `corner`.
+    /// (offset from the footprint's start, length), or None when the region
+    /// is empty, leaves the footprint, or writes rows with gaps between them
+    /// (a landing that stores one run would store the gaps too).
+    pub(crate) fn written(&self, corner: (u32, u32, u32), size: (u32, u32, u32)) -> Option<(u64, u64)> {
+        let (element, block) = self.element_block()?;
+        let ((x, y, z), (w, h, d)) = (corner, size);
+        if w == 0 || h == 0 || d == 0 || x.checked_add(w)? > self.width || y.checked_add(h)? > self.height || z.checked_add(d)? > self.depth {
+            return None;
+        }
+        if u64::from(x) % block != 0 || u64::from(y) % block != 0 {
+            return None;
+        }
+        let pitch = u64::from(self.row_pitch);
+        let rows_per_slice = u64::from(self.height).div_ceil(block);
+        let (row, rows) = (u64::from(w).div_ceil(block) * element, u64::from(h).div_ceil(block));
+        let start = u64::from(z) * rows_per_slice * pitch + u64::from(y) / block * pitch + u64::from(x) / block * element;
+        let one_run = d == 1 && (rows == 1 || row == pitch);
+        one_run.then_some((start, pitch * (rows - 1) + row))
+    }
+}
+
+/// C5: where in a staging piece `[a, a + whole)` (16-aligned) a run of
+/// `own` bytes (a multiple of 16) goes so that the footprint holding it, which
+/// begins `before` bytes earlier, starts on `align`: the first place on 16
+/// bytes with room for the run, not before the buffer's start. None when
+/// there is none.
+pub(crate) fn staged_place(a: u64, whole: u64, own: u64, before: u64, align: u64) -> Option<u64> {
+    if align == 0 || !a.is_multiple_of(16) || own > whole {
+        return None;
+    }
+    (a..=a + (whole - own)).step_by(16).find(|&p| p >= before && (p - before).is_multiple_of(align))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +214,47 @@ mod tests {
         assert!(!fp(R8, 3, 2, 1, 3).fits(0x10_0002, true));
         assert!(!fp(R16, 3, 2, 1, 6).fits(0x10_0002, true));
         assert!(fp(R16, 3, 2, 1, 6).fits(0x10_0008, true));
+    }
+
+    #[test]
+    fn written_bytes_are_one_run_or_none() {
+        // The exposure's: one row, all of it.
+        assert_eq!(fp(RGBA32F, 5, 1, 1, 256).written((0, 0, 0), (5, 1, 1)), Some((0, 80)));
+        // Part of a row at a corner.
+        assert_eq!(fp(RGBA32F, 8, 4, 1, 256).written((2, 3, 0), (3, 1, 1)), Some((3 * 256 + 32, 48)));
+        // Whole rows packed tight: one run.
+        assert_eq!(fp(RGBA32F, 4, 3, 1, 64).written((0, 1, 0), (4, 2, 1)), Some((64, 128)));
+        // Rows with gaps, or two slices: none.
+        assert_eq!(fp(RGBA32F, 4, 3, 1, 256).written((0, 0, 0), (4, 2, 1)), None);
+        assert_eq!(fp(RGBA32F, 2, 1, 2, 32).written((0, 0, 0), (2, 1, 2)), None);
+        // A slice further in.
+        assert_eq!(fp(RGBA32F, 2, 3, 2, 32).written((0, 0, 1), (2, 1, 1)), Some((96, 32)));
+        // Blocks: two blocks of BC1 in the second block row.
+        assert_eq!(fp(BC1, 16, 8, 1, 256).written((4, 4, 0), (8, 4, 1)), Some((256 + 8, 16)));
+        // Off a block, empty, or past the footprint: none.
+        assert_eq!(fp(BC1, 16, 8, 1, 256).written((2, 0, 0), (4, 4, 1)), None);
+        assert_eq!(fp(RGBA32F, 5, 1, 1, 256).written((0, 0, 0), (0, 1, 1)), None);
+        assert_eq!(fp(RGBA32F, 5, 1, 1, 256).written((3, 0, 0), (3, 1, 1)), None);
+    }
+
+    #[test]
+    fn a_staged_run_puts_its_footprint_on_the_hosts_placement() {
+        // The exposure's: the run is the footprint's start.
+        assert_eq!(staged_place(0x1000, 96, 80, 0, 16), Some(0x1000));
+        // 512 without unrestricted copies: the piece slides.
+        assert_eq!(staged_place(0x1010, 512 + 80, 80, 0, 512), Some(0x1200));
+        // The run 48 bytes into its footprint, on 16-byte elements.
+        assert_eq!(staged_place(0x1000, 96, 48, 48, 16), Some(0x1000));
+        assert_eq!(staged_place(0x1000, 528, 48, 48, 512), Some(0x1030));
+        // Not before the buffer's start.
+        assert_eq!(staged_place(0, 96, 48, 48, 16), Some(48));
+        assert_eq!(staged_place(0, 48, 48, 48, 16), None);
+        // A run off 16 inside its footprint cannot sit on a 16-byte piece at a 16-byte placement.
+        assert_eq!(staged_place(0x1000, 64, 16, 4, 16), None);
+        // ... but can at a 4-byte one.
+        assert_eq!(staged_place(0x1000, 64, 16, 4, 4), Some(0x1000));
+        // No room past the run.
+        assert_eq!(staged_place(0x1010, 80, 80, 0, 512), None);
     }
 
     #[test]
