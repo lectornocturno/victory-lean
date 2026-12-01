@@ -491,6 +491,10 @@ pub(crate) fn fetch_sealed(at: u64, len: u64) {
 fn fetch_range(at: u64, len: u64, why: FetchWhy) {
     #[cfg(windows)]
     {
+        // (Nothing sealed: nothing to fetch or count, as before 2.8i.)
+        if harvest::SEALED.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return;
+        }
         let s = spine();
         // Checked before any lock is taken (2.8i: a thread that holds a card
         // shard or the physical lock takes no other; before, `sealed_in`
@@ -2770,7 +2774,9 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         // Checked before any lock is taken (2.8i): such a thread fetches
         // nothing; its sealed tiles' DMA bytes are lost (counted by the
         // sealed bits, no lock).
-        let held = s.held_by_this_thread();
+        // (Nothing sealed: nothing to fetch, as before 2.8i.)
+        let none = harvest::SEALED.load(std::sync::atomic::Ordering::Relaxed) == 0;
+        let held = !none && s.held_by_this_thread();
         if held {
             let n = s.sealed_bits_in(a0, a1 - a0);
             if n != 0 {
@@ -2778,7 +2784,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             }
         }
         let mut b = a0 / TILE * TILE;
-        while b < a1 && !held {
+        while b < a1 && !held && !none {
             let keep = ((a0.max(b) - b) as usize, (a1.min(b + TILE) - b) as usize);
             for t in s.sealed_in(b, TILE) {
                 if !fetch_keeping(t, FetchWhy::Kernel, Some(keep)) {

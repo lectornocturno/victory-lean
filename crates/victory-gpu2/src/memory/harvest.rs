@@ -873,8 +873,7 @@ impl Spine {
     /// fault handler, fetches: such a thread must not take them again).
     /// (2.8i: the shards by this thread's own count, no lock looked at.)
     pub(crate) fn held_by_this_thread(&self) -> bool {
-        let me = super::held::thread();
-        self.card.held_by_me() || self.physical.state().held.is_some_and(|(_, t, _)| t == me)
+        self.card.held_by_me() || self.physical.held_by(super::held::thread())
     }
 
     /// Whether this thread holds a card shard (2.8h: a fault of the

@@ -22,9 +22,11 @@
 //! - Random yields at every take of a watched lock; a watchdog prints the
 //!   lock states if nothing moves for 30 s, and reads the gauges beside the
 //!   run (2.8i).
-//! - **Shards** (2.8i, S): N in {1, 4, 64}; with N > 1 a shard a tile, so the
-//!   18 tiles spread over the shards and every walk changes shard at every
-//!   tile. The title threads also declare card writes and ask
+//! - **Shards** (2.8i, S): N in {1, 4, 64} with a shard a tile, so the 18
+//!   tiles spread over the shards and every walk changes shard at every
+//!   tile; and N = 4 with groups of 4 tiles (as production's groups of 16,
+//!   a walk keeps its shard across tiles, and the 18 tiles share 4 shards:
+//!   contended). The title threads also declare card writes and ask
 //!   `card_written` (translation's takes), over ranges that cross shards.
 //!   A thread that takes a second shard fails the run (the always-on check's
 //!   debug assert).
@@ -368,7 +370,13 @@ impl World<'_> {
 fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, shards: usize, epochs: u64, seen: &Seen) {
     let s = Spine::new(64 * TILE);
     s.set_card_lock(if small { card_lock::SMALL } else { 0 });
-    s.set_card_shards(shards, if shards > 1 { 0 } else { super::cards::GROUP_SHIFT });
+    // (`104`: 4 shards of groups of 4 tiles; any other N > 1: a shard a tile.)
+    let (shards, shift) = match shards {
+        104 => (4, 2),
+        1 => (1, super::cards::GROUP_SHIFT),
+        n => (n, 0),
+    };
+    s.set_card_shards(shards, shift);
     s.set_threads(threads);
     s.set_scatter(seed % 2 == 0);
     if compare {
@@ -578,7 +586,7 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, shards
                 last = (m, std::time::Instant::now());
             } else if last.1.elapsed().as_secs() > 30 {
                 let st = s.locks_shown();
-                panic!("stress: nothing moved for 30 s (seed {seed}, shards {shards}): {} | {}", st[0], st[1]);
+                panic!("stress: nothing moved for 30 s (seed {seed}, shards {shards}, shift {shift}): {} | {}", st[0], st[1]);
             }
         }
         let m = worker.join().expect("the worker");
@@ -618,7 +626,7 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, shards
             want.insert(a, b);
         }
     }
-    let tag = format!("seed {seed}, small {small}, threads {threads}, compare {compare}, seal {seal}, shards {shards}");
+    let tag = format!("seed {seed}, small {small}, threads {threads}, compare {compare}, seal {seal}, shards {shards} of {} tiles", 1u64 << shift);
     for k in 0..TILES {
         let t = BASE + k * TILE;
         let mine = title.snapshot(k);
@@ -663,7 +671,8 @@ fn land(w: &World<'_>, backs: &[Back], after: u64) {
 }
 
 /// Seeded runs over the settings (off and on), harvest threads 1, 2 and 4,
-/// the compare and the labels on and off, card shards 1, 4 and 64 (2.8i).
+/// the compare and the labels on and off, card shards 1, 4 and 64 a tile
+/// each, and 4 of groups of 4 tiles (`104`) (2.8i).
 #[test]
 fn the_harvest_the_landing_and_the_title_at_once_end_exact() {
     STRESS_YIELDS.fetch_add(1, Relaxed);
@@ -672,7 +681,7 @@ fn the_harvest_the_landing_and_the_title_at_once_end_exact() {
     let list: Vec<usize> = std::env::var("VICTORY_STRESS_SHARDS")
         .ok()
         .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
-        .unwrap_or_else(|| vec![1, 4, 64]);
+        .unwrap_or_else(|| vec![1, 4, 64, 104]);
     let mut n = 0u64;
     let seen = Seen::default();
     for round in 0..rounds {

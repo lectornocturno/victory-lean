@@ -52,9 +52,22 @@ fn shift_from_env() -> u32 {
     GROUP_SHIFT
 }
 
+/// One shard on cache lines of its own: a take writes its lock word and
+/// its `by` / `since` notes, so two threads taking neighbouring shards
+/// would else pass one line back and forth.
+#[repr(align(128))]
+struct Padded(Watched<CardMap>);
+
+impl std::ops::Deref for Padded {
+    type Target = Watched<CardMap>;
+    fn deref(&self) -> &Watched<CardMap> {
+        &self.0
+    }
+}
+
 /// The card tiles in shards.
 pub(super) struct Cards {
-    shards: Box<[Watched<CardMap>]>,
+    shards: Box<[Padded]>,
     n: AtomicUsize,
     /// Tiles a group, as a shift ([`GROUP_SHIFT`]; tests may make it 0).
     shift: AtomicU32,
@@ -122,7 +135,7 @@ impl Cards {
     /// `n` shards of `1 << shift` tiles a group.
     pub(super) fn with(n: usize, shift: u32) -> Cards {
         Cards {
-            shards: (0..MAX).map(|_| Watched::new(At::Card, HashMap::new())).collect(),
+            shards: (0..MAX).map(|_| Padded(Watched::new(At::Card, HashMap::new()))).collect(),
             n: AtomicUsize::new(n.clamp(1, MAX)),
             shift: AtomicU32::new(shift),
         }

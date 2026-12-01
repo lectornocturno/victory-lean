@@ -531,6 +531,12 @@ impl<T> Watched<T> {
         }
     }
 
+    /// Whether thread `thread` holds it (a look: no clock read, no lock).
+    pub(crate) fn held_by(&self, thread: u32) -> bool {
+        let by = self.by.load(Relaxed);
+        by != 0 && (by >> 8) as u32 == thread
+    }
+
     /// Whether one taker has held it for over `ms` (a look).
     pub(crate) fn held_over(&self, ms: u64) -> bool {
         self.state().held.is_some_and(|h| h.2 > ms)
