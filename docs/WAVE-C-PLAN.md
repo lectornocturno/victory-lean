@@ -32,6 +32,10 @@ and `CLAUDE.md`). Wave C adds four rules:
 3. **Fix causes, not numbers.** A session builds what its row names. Anything it finds that is larger than a setting
    is named with its measured cause and goes to the design gate or the PM.
 4. **Every row has a run budget, a stop rule and a fallback.** Runs: one hypothesis each, stated before the run.
+5. **Only finished work goes to `main`** (added 2026-12-01, the PM's rule). A session merges what met its exit and
+   is on by default, plus tests and its docs. Anything exploratory, off by default, or diagnostic stays on its own
+   branch pushed to `opti`; the digest names the branch and commit. If in doubt, it stays on the branch and the PM is
+   asked. (On `main` before this rule: C9's probe, C10's `VICTORY_RESULTS_FIRST` and counter.)
 
 ## 3. Stages
 
@@ -87,6 +91,20 @@ R, not yet reproduced) found one defect that fits both hangs:
 | **C6 Small picture items** | Starts now (row below), with one item added and put first: **the black present from ~frame 1800 with indirect draws on** (digest 41): find the cause from C4's picture run and the diag capture; fix it if it is one of C6's own items, name it otherwise. | | |
 
 C5 and C7 wait for C10: C5 works in the landing and readback code C10 changes.
+
+### After Stage 1c (2026-12-01, the PM's decisions; digest 42-43)
+
+- **The hangs are parked.** C10's defect is real (a title store made after "done" and before the results land is
+  lost: 8 of 8 native cases; ~1 KB a minute at the house) and its fix exact, but both hangs remain with it on, and it
+  costs ~55-60 ms a frame of waiting, so `VICTORY_RESULTS_FIRST` stays off. The chain and indirect dispatches stay
+  off as named gaps. No further session tests a guess at the hang. If the picture after C5 shows something missing
+  that the hung work makes, one session, on a branch: a total-work cap in the hanging programs' translation
+  (diagnostics only) so the dispatch ends instead of hanging and reports the count it was fed and where it loaded it.
+- **Unordered-view slots keep making their textures** (C8's question): all 853-932 such textures are created COMMON
+  and written with no barrier naming them. Card memory relief is the mirror's, at the design gate.
+- **The design gate gains an item:** the lost-store defect closed at a cost the frame can carry (a batch's written
+  ranges in its own landing, or another way).
+- **Order now:** C5 (first run a picture run: does the exposure settle), then C7, then the parity check.
 
 ### Stage 2: complete the frame (four to six sessions)
 
