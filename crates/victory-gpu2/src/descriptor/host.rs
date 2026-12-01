@@ -140,8 +140,15 @@ impl HostWrite for Writes<'_> {
     fn unkeep(&self, index: u32) {
         self.host.keep(index, None, (false, 0));
     }
-    fn show_texture(&self, to: u32, from: u32, mark: round::TextureMark) -> bool {
+    fn show_texture(&self, to: u32, from: u32, key: u64, mark: round::TextureMark) -> bool {
         let Some(fast) = &self.host.fast else { return false };
+        // A record of a released resource object (copied on by the title)
+        // names no view any more: the plan path makes its null, as before
+        // texture views were cached. (A texture view kept here would keep
+        // its texture alive through the touch below.)
+        if record::gone_for_good(key) {
+            return false;
+        }
         // The texture as 2.5 holds it now: none once it was let go (its
         // serial leaves the registry with it; one made again has another).
         // Held until the slot keeps its serial.

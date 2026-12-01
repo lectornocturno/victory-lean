@@ -49,7 +49,9 @@ pub(crate) trait HostWrite {
     fn touch(&self, index: u32);
     /// Slot `index` keeps a texture and no longer shows it.
     fn unkeep(&self, index: u32);
-    /// A made texture view found in the key cache: if the host texture with
+    /// A made texture view of record `key` found in the key cache: if the
+    /// record still names a view (its resource object was not released
+    /// since: `record::gone_for_good`) and the host texture with
     /// `mark.serial` is still the one 2.5 holds (not let go), copies slot
     /// `from` of the key cache's heap to host slot `to`, has the slot keep
     /// that texture (`mark`'s kind and dimension) and touches it; else
@@ -57,7 +59,7 @@ pub(crate) trait HostWrite {
     /// lock, with the texture held over the copy and the keep, so 2.5
     /// cannot let it go before the slot has its serial (its sweep lets go
     /// only what nothing else holds).
-    fn show_texture(&self, to: u32, from: u32, mark: TextureMark) -> bool;
+    fn show_texture(&self, to: u32, from: u32, key: u64, mark: TextureMark) -> bool;
 }
 
 impl<T: HostWrite> HostWrite for &T {
@@ -76,8 +78,8 @@ impl<T: HostWrite> HostWrite for &T {
     fn unkeep(&self, index: u32) {
         (**self).unkeep(index);
     }
-    fn show_texture(&self, to: u32, from: u32, mark: TextureMark) -> bool {
-        (**self).show_texture(to, from, mark)
+    fn show_texture(&self, to: u32, from: u32, key: u64, mark: TextureMark) -> bool {
+        (**self).show_texture(to, from, key, mark)
     }
 }
 
@@ -477,7 +479,7 @@ impl<'a, W: HostWrite> Session<'a, W> {
                 // in the memo): shown only while its texture is still 2.5's.
                 Cached::Shown(slot, mark) => {
                     book.show(index, round::UNKNOWN);
-                    (cached, stride, w.show_texture(index, slot, mark))
+                    (cached, stride, w.show_texture(index, slot, key, mark))
                 }
                 _ => (cached, stride, true),
             }
@@ -490,9 +492,11 @@ impl<'a, W: HostWrite> Session<'a, W> {
         let (cached, stride, shown) = table.peek(key, book.sampler, regions, copy).or_else(|| table.find(key, book.sampler, regions, copy))?;
         Some(match cached {
             Cached::Shown(_, mark) if !shown => {
-                // Its texture was let go, or let go and made again: the entry
-                // goes, and the plan path asks 2.5 for the texture (and puts
-                // the view of the one it gets). Nothing was written.
+                // Its texture was let go, or let go and made again, or the
+                // record's resource was released: the entry goes, and the
+                // plan path makes the slot (the view of the texture 2.5 gives
+                // now, put afresh; a released record's null). Nothing was
+                // written.
                 self.tally.stats[TEXTURE_VIEW_STALE] += 1;
                 table.forget_texture(key, regions, mark.serial);
                 return None;
@@ -751,7 +755,7 @@ pub(crate) mod tests {
         fn unkeep(&self, _: u32) {
             self.unkept.fetch_add(1, Ordering::Relaxed);
         }
-        fn show_texture(&self, _: u32, _: u32, _: TextureMark) -> bool {
+        fn show_texture(&self, _: u32, _: u32, _: u64, _: TextureMark) -> bool {
             // (No textures here: `Textured` is the texture test bed.)
             false
         }
@@ -928,8 +932,8 @@ pub(crate) mod tests {
         fn unkeep(&self, index: u32) {
             self.plain.unkeep(index);
         }
-        fn show_texture(&self, to: u32, from: u32, mark: TextureMark) -> bool {
-            self.plain.show_texture(to, from, mark)
+        fn show_texture(&self, to: u32, from: u32, key: u64, mark: TextureMark) -> bool {
+            self.plain.show_texture(to, from, key, mark)
         }
     }
 
@@ -1194,6 +1198,8 @@ pub(crate) mod tests {
         pub current: Box<[AtomicU32]>,
         /// Host slot -> the serial it keeps (`HostHeap::keep`).
         pub kept: Mutex<std::collections::HashMap<u32, u32>>,
+        /// Record keys whose resource was released (`record::gone_for_good`).
+        pub gone: Mutex<std::collections::HashSet<u64>>,
     }
 
     /// [`Textured::current`]: the generation of a texture's serial, and the
@@ -1218,6 +1224,7 @@ pub(crate) mod tests {
                 cache: (0..cache).map(|_| std::cell::UnsafeCell::new(Slot([0; 4]))).collect(),
                 current: (0..textures).map(|_| AtomicU32::new(0)).collect(),
                 kept: Mutex::new(Default::default()),
+                gone: Mutex::new(Default::default()),
             }
         }
 
@@ -1274,8 +1281,8 @@ pub(crate) mod tests {
         fn unkeep(&self, index: u32) {
             self.kept.lock().unwrap().remove(&index);
         }
-        fn show_texture(&self, to: u32, from: u32, mark: TextureMark) -> bool {
-            if !self.alive(mark.serial) {
+        fn show_texture(&self, to: u32, from: u32, key: u64, mark: TextureMark) -> bool {
+            if self.gone.lock().unwrap().contains(&key) || !self.alive(mark.serial) {
                 return false;
             }
             self.copy(to, from);
@@ -1381,6 +1388,13 @@ pub(crate) mod tests {
         }), Some(fourth));
         assert_eq!(w.slot(6), texture_slot(key, fourth));
         assert!(matches!(table.find(key, false, 0, |c, _| c), Some(Cached::Shown(_, m)) if m.serial == fourth));
+        // A record whose resource was released (the title copies the stale record on): its texture is
+        // still alive, but the cache does not show it; the plan path makes the slot (the null).
+        w.gone.lock().unwrap().insert(key);
+        s.begin(11);
+        assert_eq!(s.quick(11, key, false, true), None, "a released record is not shown from the cache");
+        assert_eq!(table.find(key, false, 0, |c, _| c), None);
+        w.gone.lock().unwrap().remove(&key);
         // Waiting for the first upload: the null, never cached (a later slot is the plan path's again).
         let waiting = texture_key(2);
         let made = make_texture(s, 7, waiting, || Resolved::Waiting(9));
