@@ -68,6 +68,8 @@ pub(crate) use seal::OnFault;
 mod bench;
 #[cfg(test)]
 mod lanes;
+#[cfg(test)]
+mod stress;
 pub(crate) use seal::{Label, PrivateSeal, SEALED};
 
 /// 4 KiB parts of a tile.

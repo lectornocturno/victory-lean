@@ -335,7 +335,8 @@ pub(crate) struct Watched<T> {
 }
 
 pub(crate) struct Held<'a, T> {
-    g: MutexGuard<'a, T>,
+    /// Let go in `drop`, after `by` is cleared (as a plain field would be).
+    g: std::mem::ManuallyDrop<MutexGuard<'a, T>>,
     by: &'a AtomicU64,
     #[cfg(test)]
     what: (At, At),
@@ -381,8 +382,10 @@ fn stress_yield() {
         s.set(x);
         x
     });
-    if r % 3 == 0 {
-        std::thread::yield_now();
+    match r % 24 {
+        0 => std::thread::sleep(std::time::Duration::from_micros(20 + r % 80)),
+        1..=7 => std::thread::yield_now(),
+        _ => {}
     }
 }
 
@@ -413,6 +416,11 @@ impl<T> Drop for Held<'_, T> {
         self.by.store(0, Relaxed);
         #[cfg(test)]
         traced(self.what.0, self.what.1, false);
+        // SAFETY: dropped once, here; never used after.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.g) };
+        // (The stress test's yield right after the release.)
+        #[cfg(test)]
+        stress_yield();
     }
 }
 
@@ -447,7 +455,7 @@ impl<T> Watched<T> {
         #[cfg(test)]
         traced(self.what, at, true);
         Held {
-            g,
+            g: std::mem::ManuallyDrop::new(g),
             by: &self.by,
             #[cfg(test)]
             what: (self.what, at),
