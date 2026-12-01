@@ -66,6 +66,28 @@ inside the mandate. The joint run of C1 + C2 on `main` was never made: C8's firs
 
 C5-C7 wait for C8: they cannot be judged while texture slots are null.
 
+### Stage 1c: results before signals (added 2026-12-01, the PM's go; C10 alone on the memory layer, C6 beside it)
+
+Stage 1b closed (digest 39-41): the 3D world draws (C4), textures follow the old core's rules at 92 % of the card
+budget (C8), the chain still hangs (C9), indirect dispatches hang the same way in a title program (C4), and the whole
+present goes black from ~frame 1800 with indirect draws on. A read of the memory layer (this plan's session, no runs;
+R, not yet reproduced) found one defect that fits both hangs:
+
+- A batch's fence, value and timestamp stores land at that batch's landing (`line/landing.rs` `serve` / `land`), but
+  its card results reach title memory and "last sent" one harvest later (`narrow.rs`, `line/order.rs`
+  `batch_landing`). So the title is told "done" before the results are in its memory.
+- A title store made in that window is lost in two ways: equal to "last sent", it is not sent up (step 4 of
+  `Spine::harvest_beside` diffs against "last sent"; the card keeps its own value); and the late landing stores the
+  card's older result over it (`write_title` is a plain store; the undo log covers only bytes a later harvest sent).
+- Both hanging programs loop on counts read from memory, and both hangs go away when the piece is sent later.
+
+| # | Scope | Exit | Read / reuse |
+|---|---|---|---|
+| **C10 Results before signals** | (1) **A native test first, no game run:** the title stores the old value between a card write and the next harvest (from `a_byte_both_wrote_in_one_batch_ends_as_the_titles_everywhere_in`, `harvest.rs`), and a different value after the harvest's scan and before the readback lands. If both end as the title's, the defect is not real: stop and report. (2) The fix: a batch's `FenceSet`, `Value` and `Timestamp` landings are held until the harvest readback covering that batch has landed; the line still treats them as met by order on the card side. Behind a setting, the old path when off, until the runs. (3) A counter in the landing: bytes where title memory differs from what the harvest read (a title store about to be overwritten). (4) The chain probe on in every chain-on run. (5) Riding on the runs, no extra run: of the written textures held only by unordered-view slots (1.65 GB), how many the title ever puts in a writable state (creation state or barrier), for the PM's unordered-view decision (digest 40). Runs: 3 (chain on; indirect dispatches on, `VICTORY_INDIRECT=1`; one spare). | The native test fails before the fix and passes after; mutations caught; line and harvest stress pass; one fresh review. Two 600 s house runs clean, one with the chain on and one with indirect dispatches on, or what the probe and the counter show at the hang. The cost reported, not tuned: title-waited ms, `present_wait`, frame. If the hangs remain with the defect fixed, the fix stays (it is exactness) and the hang goes back to the PM with the probe's output. | Digest 17, 36, 39, 41. `N/line/landing.rs`, `N/line/order.rs` (`batch_landing`, `Step::Signal`), `N/memory/narrow.rs`, `N/memory/harvest.rs`, `harvest/slim.rs`, `N/list/probe.rs`, `harvest/stress.rs`, `line/order/stress.rs` |
+| **C6 Small picture items** | Starts now (row below), with one item added and put first: **the black present from ~frame 1800 with indirect draws on** (digest 41): find the cause from C4's picture run and the diag capture; fix it if it is one of C6's own items, name it otherwise. | | |
+
+C5 and C7 wait for C10: C5 works in the landing and readback code C10 changes.
+
 ### Stage 2: complete the frame (four to six sessions)
 
 Opens with a one-commit preparation by the C4 session, merged before the others start: the per-op arms of
