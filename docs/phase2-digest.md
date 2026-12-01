@@ -1558,3 +1558,82 @@ the first five; run 2 all.
   content if they parallelise cleanly (I); they change the worker's design, so they go to the PM. No fix made in 2.8f.
 - **The budget line now sees the frame:** `harvest_busy_ms` against the frame time, and `present_wait_ms`, read 0
   when the worker keeps up.
+
+## 28. Session 2.8g: parallel harvest (2026-11-30). Helpers work; the worker is held by the card and physical locks, not by its own work
+
+Branch `parallel-harvest` on opti (not merged to main, the PM's call). Commits `25e5464` (helpers: subscribers beside
+step 4, step 4's plain tiles on lanes), `a07d23d` (the readback list beside steps 1-2), `4489309` / `aab9b36` / `5de2f56`
+(three fresh reviews' fixes), `fc7a9da` (labels hold the card lock over 64 tiles; lock-wait counters), `6bbc2cb`
+(landings back to one hold a range), `1a09115` (proof `ringcopy`). Setting `VICTORY_HARVEST_THREADS` (default 1: the
+harvest on the worker alone; 2: subscribers and readback list on helpers; more: also step-4 lanes). Native tests 301
+pass, at 1 and at 4 threads and with lanes forced into every test. Harness proofs spine / textures pass at 1 and 4,
+house and heaps fail exactly as on main at 1 (card time over 3 ms; issue #7's speed cases); at 4 the heaps speed
+cases pass (the batch pays only the join wait). Runs: release, headless house, 300 s, fresh `frozen-house1`, speed check
+1's switches; under `/mnt/M.2/gta6/victory-linux/runs/` (`*-s28g-g1` .. `-g5`, `-s28g-ctl-f28`), numbers by
+`/mnt/M.2/gta6/victory-lean/s28g/pace.py` (medians, t >= 120 s; all in `s28g/pace.jsonl`). M unless marked.
+
+**Offline, before any game run.**
+- Forced card tiles: 0.4 a frame in 2.8f's runs (digest 22 had ~200). `VICTORY_BIND_FORCE_NEW` cannot help: closed.
+- Card-tile CPU work (native bench `memory::harvest::bench`, house-shaped tiles): read 0.6, diff 5.2, records 1.4, undo
+  0.8 us a tile: ~2.6 ms a frame.
+- Under Wine, `GetWriteWatch` (reset) and `VirtualProtect` slow down with threads (write watch over 1 GiB: 0.50 ms on 1
+  thread, 1.13 on 8; 2000 protects x2: 1.8 ms on 1, 5.2-5.7 on 2-8; write watch beside a protecting thread 1.5x).
+  Steps 1-2 stay on one thread. Plain copies scale (64 MiB: 12.4 ms on 1 thread, 5.5 on 4).
+- After g1: proof `ringcopy`: the CPU writes the card-memory ring (`GPU_UPLOAD`) at 20-22 GB/s on 1-4 threads (rep
+  movsb, memcpy and 32-byte streaming stores alike; PC-memory upload heap 28-29). 62 MB a frame is ~3 ms: the ring is
+  not what step 4 waits on.
+
+| House, per frame (medians) | 2.8f (f28-new1 / -new2) | g1: 4 thr | g2: 2 thr, landing per tile | g3: 2 thr | g4: 1 thr | g5: 2 thr |
+|---|---|---|---|---|---|---|
+| fps / frame p50 / p90 (ms) | 17.6 / 54.9 / 70.9; 18.3 / 53.0 / 67.4 | 16.5 / 57.9 / 93.6 | 13.2 / 80.0 / 110 | 19.1 / 50.2 / 88.4 | 18.1 / 52.7 / 93.5 | 19.8 / 47.8 / 84.2 |
+| frame mean (ms); frames < 25 / > 80 ms | 56.7, 54.7; 0 / 2-4 % | | | 52.4; 20 / 15 % | 55.3; 19 / 18 % | 50.5; 16 / 12 % |
+| worker load; `harvest_busy_ms` | 0.99; 55.7, 54.8 | 0.95; 56.8 | 0.68; 50.8 | 0.90; 47.1 | 0.94; 51.5 | 0.92; 47.0 |
+| `present_wait_ms` | 23.2, 22.5 | 13.6 | 3.2 | 9.3 | 14.3 | 12.1 |
+| step 1 watch / step 2 views | 7.9 / -, 7.6 / 6.0 | 8.4 / 6.7 | 8.2 / 6.8 | 7.8 / 6.2 | 7.9 / 6.3 | 8.4 / 6.1 |
+| step 4 wall (card / plain CPU) | -, 19.0 | 17.0 (10.0 / 37.3) | 23.1 (7.9 / 14.2) | 21.3 (6.8 / 13.7) | 20.2 (6.9 / 12.6) | 21.0 (6.8 / 14.1) |
+| readback stage (of it labels) | 10.9, 9.4 (not split) | 16.5 (14.8) | 6.4 (4.6) | 5.1 (3.5) | 4.5 (3.3) | 5.1 (3.6) |
+| descriptor sync wall / what the batch paid | 7.4 / 7.4, 7.6 / 7.6 | 15.1 / 4.1 | 15.3 / 2.7 | 13.4 / 2.3 | 7.6 / 7.6 | 13.7 / 1.9 |
+| worker's waits: card lock / physical lock | | | 11.0 / 4.3 | 8.4 / 5.1 | 8.5 / 5.6 | 8.1 / 6.1 |
+| landings' card-lock hold | | | 44.4 | 20.6 | 20.9 | 18.0 |
+| landing thread (CPU s, run) | 91 (new2) | 121 | 157 | 113 | 108 | 106 |
+
+Control, 2.8f's build after the 2.8g runs (`s28g-ctl-f28`): fps 18.2, p50 52.7, p90 69.9, mean 55.1 ms (0 % of frames under
+25 ms, 4 % over 80), `harvest_busy_ms` 54.9, load 0.99, `present_wait_ms` 22.6, readback stage 10.8, step 4 18.5.
+
+All runs to time, Xid 0, no device loss, stuck_waits / fallbacks / invariants 0, no stall or helper lines.
+
+**What it says.**
+- **More threads in step 4 is the wrong lever** (g1): three lanes moved no more bytes (17 ms wall for 37 ms of lane
+  CPU), and everything beside them slowed: the descriptor sync doubled (its time followed the lanes' copy volume,
+  correlation 0.83 second by second), the title's own frame went from ~31 to ~44 ms. The ring is not the limit
+  (`ringcopy`); the per-tile locks are (below).
+- **The labels were a lock walk** (I from M): ~4,500 tiles a frame, one card-lock take each, ~3 us a take in g1 (waits).
+  Holding the lock over 64 tiles (let go after any seal attempt) took them from 14.8 to 3.3-3.6 ms. Same labels.
+- **The landing is on the frame's path and shares the card lock** (g2): a landing taking the lock per tile instead of
+  per range made the landing thread take ~1.7x its time and the frame 80 ms (fence sets come after landings), while the
+  worker went to 68 % load. Back to one hold a range in g3-g5.
+- **Subscribers and readback list beside the worker** (g5 vs g4, same build): fps 19.8 vs 18.1, p50 47.8 vs 52.7, mean
+  50.5 vs 55.3 ms, `harvest_busy_ms` 47.0 vs 51.5, the descriptor gate the batch pays 1.9 vs 7.6. A real but small gain:
+  on its helper the sync takes 13.7 ms instead of 7.6 (it waits ~4.5 ms for the locks), so the join and the worker's own
+  lock waits stay.
+- **What still holds the worker** (g5): step 4 ~21 ms on one thread, of which ~14 ms are waits for the card lock (8.1)
+  and the physical lock (6.1): the landing holds the card lock ~18-21 ms a frame, the title's write faults hold the
+  physical lock across protection calls. Steps 1-2 (~14.5 ms) are OS calls that do not parallelise under Wine.
+- **The tail is 2.8g's** (M): every 2.8g run, the default path included (g4), has a bimodal frame time (15-20 % of frames
+  under 25 ms, 12-18 % over 80 ms; mean unchanged at one thread: 55.3 ms). The control, 2.8f's build run after them
+  (`20261130-180626-s28g-ctl-f28`: fps 18.2, p50 52.7, p90 69.9, mean 55.1, 0 % under 25, 4 % over 80, busy 54.9,
+  load 0.99), is as 2.8f was: the machine did not change. On the default path the code differs from 2.8f by the labels'
+  64-tile card-lock holds, `try_lock` first in the watched lock, and counters. Suspect (I, not tested): the labels'
+  longer holds delay landings, so fence sets and presents bunch. The test: one run of g4's shape with the labels back
+  to one tile a hold.
+
+**Not done, and why.** Lanes for card tiles (sharding the card lock): the card tiles are ~7 ms of the worker and their
+lock is the one the landing needs; the brief said design and review first, and g2 showed the landing pays for every
+card-lock hand-off: a design question for the PM, not built. Pipelining harvests: not in scope. The readback's
+internals: untouched except the labels' lock granularity (the PM allowed it).
+
+**What would remove the rest (for the PM).** (a) Take the landing's work out from under the card lock (copy "last sent"
+and the undo replay for the range under the lock, diff and store outside it, re-check under the lock per tile only
+where it changed): the landing's ~20 ms of hold is what step 4, the labels and the helpers wait on. (b) A step-4 pass
+that takes the physical lock once for all plain tiles' sealed checks (today once a tile). (c) Fewer harvests a frame (26;
+steps 1-2 cost ~0.55 ms each whatever they find). (a) is the large one; none is small.
