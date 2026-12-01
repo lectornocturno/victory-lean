@@ -207,6 +207,33 @@ pub(crate) enum Cached {
     /// A texture view while texture views are off: this null, and the slot
     /// is kept among those wanting a texture.
     Texture(NullKind),
+    /// A made texture view (texture views on): the slot of the cache's own
+    /// heap its descriptor is in, and the host texture it shows. Valid only
+    /// while that texture is still the one 2.5 holds for its key: the hit
+    /// asks 2.5 for the texture by serial (`HostWrite::show_texture`), and a
+    /// texture let go and made again has a new serial. Never in the memo:
+    /// a hit must make its slot keep the texture, which a plain copy does not.
+    Shown(u32, TextureMark),
+}
+
+/// What a made texture view in the key cache shows: the host texture's
+/// serial (2.5 hands out a new one at every make, so a texture let go and
+/// made again is another), and the view's kind and dimension (the slot
+/// keeps them, for the null written if the texture goes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TextureMark {
+    pub serial: u32,
+    pub unordered: bool,
+    pub dimension: u32,
+}
+
+/// A key's view in the cache: the slot of the cache's heap, the strides
+/// word, and for a made texture view what it shows.
+#[derive(Clone, Copy)]
+struct ViewEntry {
+    slot: u32,
+    stride: u32,
+    texture: Option<TextureMark>,
 }
 
 /// Host results by record key, in shards: one look-up in place of the
@@ -243,8 +270,8 @@ pub(crate) struct KeyTable {
 struct Padded<T>(T);
 
 struct KeyShard {
-    /// (Record key, sampler heap) → (slot of the cache's heap, strides word).
-    views: KeyMap<(u32, u32)>,
+    /// (Record key, sampler heap) → the view in the cache's heap.
+    views: KeyMap<ViewEntry>,
     /// (Record key, sampler heap) → (null or texture null, strides word):
     /// these do not depend on the mirror, and outlive region changes.
     nulls: KeyMap<(Cached, u32)>,
@@ -283,6 +310,8 @@ fn memo_value(cached: Cached, stride: u32, sampler: bool) -> u64 {
         Cached::View(slot) => (1u64, u64::from(slot)),
         Cached::Null(kind) => (2, u64::from(kind.code())),
         Cached::Texture(kind) => (3, u64::from(kind.code())),
+        // (Never noted: `KeyTable::note`.)
+        Cached::Shown(..) => (0, 0),
     };
     u64::from(stride) | (payload & 0xff_ffff) << 32 | what << 56 | u64::from(sampler) << 58
 }
@@ -348,6 +377,9 @@ impl KeyTable {
     /// under the lock notes it).
     fn note(&self, key: u64, sampler: bool, cached: Cached, stride: u32, epoch: u64, shard: usize) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+        if matches!(cached, Cached::Shown(..)) {
+            return;
+        }
         let set = self.memo_of(key);
         let v = set.version.load(Acquire);
         if v & 1 != 0 || set.version.compare_exchange(v, v + 1, AcqRel, Acquire).is_err() {
@@ -409,11 +441,14 @@ impl KeyTable {
 
     /// What is cached for `key` in a heap of this kind, handed to `copy`
     /// (with its strides word) while the shard's lock is held.
+    /// A made texture view is handed over as [`Cached::Shown`] and not noted
+    /// in the memo.
     pub(crate) fn find<R>(&self, key: u64, sampler: bool, regions: u64, copy: impl FnOnce(Cached, u32) -> R) -> Option<R> {
         let (s, i) = self.shard(key, regions);
-        if let Some(&(slot, stride)) = s.views.get(&(key, sampler)) {
-            self.note(key, sampler, Cached::View(slot), stride, s.epoch, i);
-            return Some(copy(Cached::View(slot), stride));
+        if let Some(&ViewEntry { slot, stride, texture }) = s.views.get(&(key, sampler)) {
+            let cached = texture.map_or(Cached::View(slot), |mark| Cached::Shown(slot, mark));
+            self.note(key, sampler, cached, stride, s.epoch, i);
+            return Some(copy(cached, stride));
         }
         let &(cached, stride) = s.nulls.get(&(key, sampler))?;
         self.note(key, sampler, cached, stride, s.epoch, i);
@@ -430,8 +465,13 @@ impl KeyTable {
     /// makes it in place).
     pub(crate) fn put_view<R>(&self, key: u64, sampler: bool, regions: u64, stride: u32, make: impl FnOnce(u32, bool) -> (bool, R)) -> Option<R> {
         let (mut s, i) = self.shard(key, regions);
-        if let Some(&(slot, _)) = s.views.get(&(key, sampler)) {
-            return Some(make(slot, false).1);
+        match s.views.get(&(key, sampler)) {
+            Some(&ViewEntry { slot, texture: None, .. }) => return Some(make(slot, false).1),
+            // (A key's plan does not change, so a key held as a made texture
+            // view is not put as another view; were it, the texture entry
+            // goes and the view is made afresh.)
+            Some(&ViewEntry { texture: Some(_), .. }) => self.drop_view(&mut s, key, sampler),
+            None => {}
         }
         if s.free.is_empty() {
             // Full: the shard starts afresh (slots that copied from it hold
@@ -443,12 +483,74 @@ impl KeyTable {
         // (A shard that moved on to a later epoch: the view was made of a
         // mirror place looked up before a region left.)
         if keep && s.epoch == regions {
-            s.views.insert((key, sampler), (slot, stride));
+            s.views.insert((key, sampler), ViewEntry { slot, stride, texture: None });
             self.note(key, sampler, Cached::View(slot), stride, s.epoch, i);
         } else {
             s.free.push(slot);
         }
         Some(r)
+    }
+
+    /// Removes `key`'s view entry and frees its slot (under the shard's
+    /// lock). Only for made texture views: their slots are never in the
+    /// memo, so no copy without the lock can be reading the slot freed.
+    fn drop_view(&self, s: &mut KeyShard, key: u64, sampler: bool) {
+        if let Some(e) = s.views.remove(&(key, sampler)) {
+            debug_assert!(e.texture.is_some());
+            s.free.push(e.slot);
+        }
+    }
+
+    /// Makes the texture view of `key` showing the texture `mark` names
+    /// once, in a slot of the cache's heap, and copies it from there:
+    /// `make(slot, fresh)` runs under the shard's lock (`fresh`: the slot
+    /// must be made first; else the key holds this very texture's view
+    /// already, put meanwhile, and the slot is only copied from) and says
+    /// whether the entry is kept (a view was made). An entry of the key that
+    /// shows another texture (one let go and made again: a new serial) is
+    /// made over, in its own slot. Texture views do not depend on the
+    /// mirror: the regions epoch only drops them with the shard's other
+    /// views. Never noted in the memo. `None`: no slot to make it in.
+    pub(crate) fn put_texture<R>(&self, key: u64, regions: u64, stride: u32, mark: TextureMark, make: impl FnOnce(u32, bool) -> (bool, R)) -> Option<R> {
+        let (mut s, i) = self.shard(key, regions);
+        let slot = match s.views.get(&(key, false)) {
+            Some(&ViewEntry { slot, texture: Some(m), .. }) if m == mark => return Some(make(slot, false).1),
+            // Another texture's view (or, were the key's plan to change, a
+            // mirror view: then its memo entries must go first, so it is
+            // dropped with the shard's generation moved).
+            Some(&ViewEntry { slot, texture: Some(_), .. }) => Some(slot),
+            Some(&ViewEntry { texture: None, .. }) => {
+                self.afresh(&mut s, i);
+                None
+            }
+            None => None,
+        };
+        let slot = match slot {
+            Some(slot) => slot,
+            None => {
+                if s.free.is_empty() {
+                    self.afresh(&mut s, i);
+                }
+                s.free.pop()?
+            }
+        };
+        let (keep, r) = make(slot, true);
+        if keep {
+            s.views.insert((key, false), ViewEntry { slot, stride, texture: Some(mark) });
+        } else {
+            s.views.remove(&(key, false));
+            s.free.push(slot);
+        }
+        Some(r)
+    }
+
+    /// Forgets `key`'s made texture view if it still shows the texture with
+    /// `serial` (the hit found that texture gone: let go, or made again).
+    pub(crate) fn forget_texture(&self, key: u64, regions: u64, serial: u32) {
+        let (mut s, _) = self.shard(key, regions);
+        if s.views.get(&(key, false)).is_some_and(|e| e.texture.is_some_and(|m| m.serial == serial)) {
+            self.drop_view(&mut s, key, false);
+        }
     }
 
     /// `key` makes no view in a heap of this kind, whatever the mirror holds.
@@ -983,6 +1085,56 @@ mod tests {
         assert_eq!(found(6, false, 1), None);
         assert!(t.put_view(6, false, 1, 12, |_, fresh| (true, fresh)).unwrap());
         assert!(found(6, false, 1).is_some());
+    }
+
+    /// C1: made texture views are keyed by record key and texture serial,
+    /// never noted in the memo, made over in their own slot for another
+    /// texture, and forgotten only for the texture they show.
+    #[test]
+    fn made_texture_views_are_keyed_by_texture_and_never_in_the_memo() {
+        let t = KeyTable::new(64 * 4);
+        let found = |key, regions| t.find(key, false, regions, |c, stride| (c, stride));
+        let mark = |serial| TextureMark { serial, unordered: false, dimension: 4 };
+        let (slot, fresh) = t.put_texture(10, 0, 0, mark(5), |slot, fresh| (true, (slot, fresh))).unwrap();
+        assert!(fresh);
+        assert_eq!(found(10, 0), Some((Cached::Shown(slot, mark(5)), 0)));
+        assert_eq!(t.peek(10, false, 0, |c, _| c), None, "never in the memo");
+        assert_eq!(t.find(10, true, 0, |c, _| c), None, "nor in a sampler heap's");
+        // The same texture again (put meanwhile): only copied.
+        assert_eq!(t.put_texture(10, 0, 0, mark(5), |slot, fresh| (true, (slot, fresh))), Some((slot, false)));
+        // The same serial with another shape is another view: made again.
+        let other = TextureMark { unordered: true, ..mark(5) };
+        assert_eq!(t.put_texture(10, 0, 0, other, |slot, fresh| (true, (slot, fresh))), Some((slot, true)));
+        // Another texture (made again): made over, in the entry's own slot.
+        assert_eq!(t.put_texture(10, 0, 0, mark(6), |slot, fresh| (true, (slot, fresh))), Some((slot, true)));
+        assert_eq!(found(10, 0), Some((Cached::Shown(slot, mark(6)), 0)));
+        // Forgotten only for the texture it shows.
+        t.forget_texture(10, 0, 5);
+        assert!(found(10, 0).is_some());
+        t.forget_texture(10, 0, 6);
+        assert_eq!(found(10, 0), None);
+        // A view that could not be made is not kept, and drops what was there.
+        t.put_texture(11, 0, 0, mark(7), |_, _| (true, ())).unwrap();
+        t.put_texture(11, 0, 0, mark(8), |_, _| (false, ())).unwrap();
+        assert_eq!(found(11, 0), None);
+        // A mirror view put for a key held as a texture view (never in the
+        // title: a key's plan is fixed) replaces it.
+        t.put_texture(12, 0, 0, mark(9), |_, _| (true, ())).unwrap();
+        assert!(t.put_view(12, false, 0, 4, |_, fresh| (true, fresh)).unwrap());
+        assert!(matches!(found(12, 0), Some((Cached::View(_), 4))));
+        // A region leaves: texture views go with the shard's views.
+        t.put_texture(13, 0, 0, mark(10), |_, _| (true, ())).unwrap();
+        assert_eq!(found(13, 1), None);
+        // Slots freed by forgetting are handed out again: a shard never fills from it.
+        t.put_texture(100, 1, 0, mark(1), |_, _| (true, ())).unwrap();
+        let generation = || t.generations[KeyTable::shard_of(100)].load(std::sync::atomic::Ordering::SeqCst);
+        let before = generation();
+        for i in 0..10_000u32 {
+            let (slot, fresh) = t.put_texture(100, 1, 0, mark(i + 2), |slot, fresh| (true, (slot, fresh))).unwrap();
+            assert!(fresh && slot < 64 * 4);
+            t.forget_texture(100, 1, i + 2);
+        }
+        assert_eq!(generation(), before, "the shard never started afresh");
     }
 
     #[test]

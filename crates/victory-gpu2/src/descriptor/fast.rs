@@ -13,17 +13,23 @@
 //! - records that make no view (a view that is gone, one of the other heap
 //!   kind, a refused one): the null of their kind, written from the heap's
 //!   typed null block;
-//! - texture views while texture views are off: the null of their dimension.
+//! - texture views while texture views are off: the null of their dimension;
+//! - texture views that are made (texture views on), by record key **and
+//!   the host texture's serial** (`round::KeyTable::put_texture`): a hit
+//!   shows the view only while 2.5 still holds that texture, and makes the
+//!   slot keep it (`book::HostWrite::show_texture`); a texture let go, or
+//!   made again (a new serial), is put afresh. Never in the memo.
 //!
-//! Texture views that are made, and slots left null for want of mirror
-//! memory, are never put here (the latter are `round::UnmirroredKeys`').
+//! Texture views waiting for their texture's first upload, or not made (no
+//! host copy, a depth texture with no twin), and slots left null for want of
+//! mirror memory, are never put here (the last are `round::UnmirroredKeys`').
 
 use std::sync::atomic::Ordering;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::round::{Cached, KeyTable};
-pub(crate) use super::book::{NULL_HITS, NULL_PUTS, STATS, TEXTURE_HITS, VIEW_HITS, VIEW_PUTS};
+pub(crate) use super::book::{NULL_HITS, NULL_PUTS, STATS, TEXTURE_HITS, TEXTURE_VIEW_HITS, TEXTURE_VIEW_PUTS, TEXTURE_VIEW_STALE, VIEW_HITS, VIEW_PUTS};
 
 pub(crate) struct Fast {
     _heap: ID3D12DescriptorHeap,
@@ -52,7 +58,7 @@ impl Fast {
         Some(Fast { _heap: heap, cpu, step, kind, count })
     }
 
-    fn at(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    pub(crate) fn at(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + slot as usize * self.step }
     }
 

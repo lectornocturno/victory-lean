@@ -34,7 +34,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::heap::Slots;
-use super::round::{self, Cached, KeyTable, NullKind};
+use super::round::{self, Cached, KeyTable, NullKind, TextureMark};
 
 /// The host writes of a make (one slot each).
 pub(crate) trait HostWrite {
@@ -49,6 +49,15 @@ pub(crate) trait HostWrite {
     fn touch(&self, index: u32);
     /// Slot `index` keeps a texture and no longer shows it.
     fn unkeep(&self, index: u32);
+    /// A made texture view found in the key cache: if the host texture with
+    /// `mark.serial` is still the one 2.5 holds (not let go), copies slot
+    /// `from` of the key cache's heap to host slot `to`, has the slot keep
+    /// that texture (`mark`'s kind and dimension) and touches it; else
+    /// writes nothing. Whether it was shown. Called under the cache shard's
+    /// lock, with the texture held over the copy and the keep, so 2.5
+    /// cannot let it go before the slot has its serial (its sweep lets go
+    /// only what nothing else holds).
+    fn show_texture(&self, to: u32, from: u32, mark: TextureMark) -> bool;
 }
 
 impl<T: HostWrite> HostWrite for &T {
@@ -67,6 +76,32 @@ impl<T: HostWrite> HostWrite for &T {
     fn unkeep(&self, index: u32) {
         (**self).unkeep(index);
     }
+    fn show_texture(&self, to: u32, from: u32, mark: TextureMark) -> bool {
+        (**self).show_texture(to, from, mark)
+    }
+}
+
+/// A texture view's host texture as the plan path found it (texture views
+/// on; `texture::resolve`): `T` is what the slot then keeps.
+pub(crate) enum Resolved<T> {
+    /// Made (or there already) and showable: its serial.
+    Ready(T, u32),
+    /// A filled texture whose first upload is not recorded yet (its serial):
+    /// the slot is null until it is. **Never cached.**
+    Waiting(u32),
+    /// No host copy (refused, past the room, unknown resource).
+    No,
+}
+
+/// What the plan path of a texture view came to (the caller notes the slot's
+/// sets and what it keeps).
+pub(crate) enum TextureMade<T> {
+    /// The view was written: the slot shows `T` and must keep it.
+    Shown(T),
+    /// Null, waiting for the first upload of the texture with this serial.
+    Waiting(u32),
+    /// Null: no host copy, or no view could be made of it.
+    Null,
 }
 
 /// Slots of a heap share a lock by **stripe**: `1 << STRIPE_BITS` slots in
@@ -92,9 +127,9 @@ const TIMED: u32 = 8;
 #[derive(Default)]
 pub(crate) struct Tally {
     pub kinds: [u64; 10],
-    pub make_ns: [u64; 11],
+    pub make_ns: [u64; 12],
     pub none: [u64; 4],
-    pub stats: [u64; 5],
+    pub stats: [u64; 8],
     pub unmirrored_hits: u64,
 }
 
@@ -122,8 +157,11 @@ pub(crate) static KINDS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 /// Thread nanoseconds of the makes, since the start: by plan kind as
 /// [`KINDS`] (slots 0-8, the plan path), and slot [`HIT`] the makes that
 /// were one copy from the record-key cache.
-pub(crate) static MAKE_NS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+pub(crate) static MAKE_NS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 pub(crate) const HIT: usize = 9;
+/// [`MAKE_NS`]: the makes that were one copy of a made texture view from the
+/// record-key cache (with the texture's serial checked and kept).
+pub(crate) const TEXTURE_HIT: usize = 11;
 /// [`MAKE_NS`]: the makes that were a null known by the record's key (the
 /// key cache's nulls and texture nulls, and keys known unmirrored).
 pub(crate) const NULL_HIT: usize = 10;
@@ -144,13 +182,19 @@ pub(crate) const NULL_ALREADY: usize = 3;
 pub(crate) static UNMIRRORED_HITS: AtomicU64 = AtomicU64::new(0);
 
 /// The key cache's counters since the start: view hits (one copy), views
-/// put (made once into the cache), null hits, texture-null hits, nulls put.
-pub(crate) static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// put (made once into the cache), null hits, texture-null hits, nulls put;
+/// made texture views: hits (one copy, the texture kept), puts (made into
+/// the cache: the first sight of a record on a texture, or one made again),
+/// and stale entries found (the texture let go or made again since).
+pub(crate) static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 pub(crate) const VIEW_HITS: usize = 0;
 pub(crate) const VIEW_PUTS: usize = 1;
 pub(crate) const NULL_HITS: usize = 2;
 pub(crate) const TEXTURE_HITS: usize = 3;
 pub(crate) const NULL_PUTS: usize = 4;
+pub(crate) const TEXTURE_VIEW_HITS: usize = 5;
+pub(crate) const TEXTURE_VIEW_PUTS: usize = 6;
+pub(crate) const TEXTURE_VIEW_STALE: usize = 7;
 
 pub(crate) struct Book {
     /// Title slots that have host slots.
@@ -415,26 +459,50 @@ impl<'a, W: HostWrite> Session<'a, W> {
         let w = &self.w;
         let regions = book.regions.load(Ordering::Acquire);
         let copy = |cached: Cached, stride: u32| {
-            if let Cached::View(slot) = cached {
-                // "Unknown" **before** the host write, not after the
-                // look-up: a memo copy whose after-check fails
-                // (`KeyTable::peek`) has written the slot, and the shard may
-                // then know nothing of the key (handed out afresh), so the
-                // plan path makes the slot. A null it ends in is then always
-                // written, whatever null the slot showed before. (A plain
-                // store under the stripe's lock: no locked instruction.)
-                book.show(index, round::UNKNOWN);
-                w.copy(index, slot);
+            match cached {
+                Cached::View(slot) => {
+                    // "Unknown" **before** the host write, not after the
+                    // look-up: a memo copy whose after-check fails
+                    // (`KeyTable::peek`) has written the slot, and the shard
+                    // may then know nothing of the key (handed out afresh),
+                    // so the plan path makes the slot. A null it ends in is
+                    // then always written, whatever null the slot showed
+                    // before. (A plain store under the stripe's lock: no
+                    // locked instruction.)
+                    book.show(index, round::UNKNOWN);
+                    w.copy(index, slot);
+                    (cached, stride, true)
+                }
+                // A made texture view (found under the shard's lock, never
+                // in the memo): shown only while its texture is still 2.5's.
+                Cached::Shown(slot, mark) => {
+                    book.show(index, round::UNKNOWN);
+                    (cached, stride, w.show_texture(index, slot, mark))
+                }
+                _ => (cached, stride, true),
             }
-            (cached, stride)
         };
         // The memo first: no lock, and no locked instruction between this
         // slot's streaming stores and the last one's (`KeyTable::peek`). What
         // it is not sure of, the shard answers under its lock, and the copy
         // is made again there; if the shard does not know the key any more,
         // the plan path writes the slot (it shows "unknown" by then).
-        let (cached, stride) = table.peek(key, book.sampler, regions, copy).or_else(|| table.find(key, book.sampler, regions, copy))?;
+        let (cached, stride, shown) = table.peek(key, book.sampler, regions, copy).or_else(|| table.find(key, book.sampler, regions, copy))?;
         Some(match cached {
+            Cached::Shown(_, mark) if !shown => {
+                // Its texture was let go, or let go and made again: the entry
+                // goes, and the plan path asks 2.5 for the texture (and puts
+                // the view of the one it gets). Nothing was written.
+                self.tally.stats[TEXTURE_VIEW_STALE] += 1;
+                table.forget_texture(key, regions, mark.serial);
+                return None;
+            }
+            Cached::Shown(..) => {
+                self.tally.stats[TEXTURE_VIEW_HITS] += 1;
+                self.w.stride(index, stride);
+                self.shows_texture(index);
+                self.done(index, key, TEXTURE_HIT)
+            }
             Cached::View(_) => {
                 self.tally.stats[VIEW_HITS] += 1;
                 if !book.sampler {
@@ -459,6 +527,81 @@ impl<'a, W: HostWrite> Session<'a, W> {
                 self.done(index, key, NULL_HIT)
             }
         })
+    }
+
+    /// The sets of a slot that now shows a texture view (its texture kept by
+    /// the host write): not unmirrored, not wanting a texture, not evicted,
+    /// not a mirror view.
+    pub fn shows_texture(&mut self, index: u32) {
+        let book = self.book;
+        book.set_mirror(index, false);
+        book.unmirrored.remove(index);
+        book.textures.remove(index);
+        book.evicted.remove(index);
+    }
+
+    /// The plan path of a texture view with texture views on, after
+    /// [`begin`](Self::begin), with its host texture resolved (`got`).
+    /// A ready texture's view is made **once per (record key, texture
+    /// serial)** in the key cache (`write(Some(cache slot), t)`) and copied
+    /// to the slot; a key already holding this texture's view is one copy.
+    /// Without a key cache (or `keyed` false, or no slot) it is made in
+    /// place (`write(None, t)`). `write` says whether a view was made (an
+    /// unordered view of a depth texture with no twin is not); a waiting or
+    /// missing texture, or a view not made, is the null `null` (stride
+    /// `stride`) and **never cached**. The caller notes the slot's sets and
+    /// keep from what this returns.
+    pub fn texture_view<T>(
+        &mut self,
+        index: u32,
+        key: u64,
+        keyed: bool,
+        stride: u32,
+        shape: (bool, u32),
+        null: NullKind,
+        got: Resolved<T>,
+        mut write: impl FnMut(Option<u32>, &T) -> bool,
+    ) -> TextureMade<T> {
+        let book = self.book;
+        let (t, serial) = match got {
+            Resolved::Ready(t, serial) => (t, serial),
+            Resolved::Waiting(serial) => {
+                self.write_null(index, null, stride);
+                return TextureMade::Waiting(serial);
+            }
+            Resolved::No => {
+                self.write_null(index, null, stride);
+                return TextureMade::Null;
+            }
+        };
+        let mark = TextureMark { serial, unordered: shape.0, dimension: shape.1 };
+        if keyed && let Some(table) = book.table.as_ref() {
+            let w = &self.w;
+            let regions = book.regions.load(Ordering::Acquire);
+            let put = table.put_texture(key, regions, stride, mark, |slot, fresh| {
+                let made = !fresh || write(Some(slot), &t);
+                if made {
+                    book.show(index, round::UNKNOWN);
+                    w.copy(index, slot);
+                }
+                (made, (made, fresh))
+            });
+            if let Some((made, fresh)) = put {
+                if !made {
+                    self.write_null(index, null, stride);
+                    return TextureMade::Null;
+                }
+                self.tally.stats[if fresh { TEXTURE_VIEW_PUTS } else { TEXTURE_VIEW_HITS }] += 1;
+                return TextureMade::Shown(t);
+            }
+        }
+        book.show(index, round::UNKNOWN);
+        if write(None, &t) {
+            TextureMade::Shown(t)
+        } else {
+            self.write_null(index, null, stride);
+            TextureMade::Null
+        }
     }
 
     /// The sets of a slot that now keeps no texture and waits for no upload:
@@ -607,6 +750,10 @@ pub(crate) mod tests {
         }
         fn unkeep(&self, _: u32) {
             self.unkept.fetch_add(1, Ordering::Relaxed);
+        }
+        fn show_texture(&self, _: u32, _: u32, _: TextureMark) -> bool {
+            // (No textures here: `Textured` is the texture test bed.)
+            false
         }
     }
 
@@ -780,6 +927,9 @@ pub(crate) mod tests {
         }
         fn unkeep(&self, index: u32) {
             self.plain.unkeep(index);
+        }
+        fn show_texture(&self, to: u32, from: u32, mark: TextureMark) -> bool {
+            self.plain.show_texture(to, from, mark)
         }
     }
 
@@ -1031,5 +1181,325 @@ pub(crate) mod tests {
                 if plain { "plain    " } else { "streaming" }
             );
         }
+    }
+
+    /// The texture test bed: host slots and a key cache heap that texture
+    /// views are written into (`write`: the record's key and the texture's
+    /// serial), and 2.5's registry as one current serial per texture
+    /// (`serial >> 16` names the texture; a serial is alive while it is its
+    /// texture's current one: one let go has none, one made again a later).
+    pub(crate) struct Textured {
+        host: Box<[std::cell::UnsafeCell<Slot>]>,
+        cache: Box<[std::cell::UnsafeCell<Slot>]>,
+        pub current: Box<[AtomicU32]>,
+        /// Host slot -> the serial it keeps (`HostHeap::keep`).
+        pub kept: Mutex<std::collections::HashMap<u32, u32>>,
+    }
+
+    /// [`Textured::current`]: the generation of a texture's serial, and the
+    /// bit that says its last one was let go (never in a serial handed out).
+    const GEN: u32 = 0x7fff;
+    const GONE: u32 = 0x8000;
+
+    // SAFETY: a host slot is written by the one thread that makes it (its
+    // stripe's lock, or its own slots in the stress); a cache slot is written
+    // and copied from under its key shard's lock.
+    unsafe impl Sync for Textured {}
+
+    /// What a texture view of record `key` on texture serial `serial` is.
+    pub(crate) fn texture_slot(key: u64, serial: u32) -> Slot {
+        Slot([key, u64::from(serial), 0xAB, 0])
+    }
+
+    impl Textured {
+        pub(crate) fn new(count: u32, cache: u32, textures: u32) -> Textured {
+            Textured {
+                host: (0..count).map(|_| std::cell::UnsafeCell::new(Slot([0; 4]))).collect(),
+                cache: (0..cache).map(|_| std::cell::UnsafeCell::new(Slot([0; 4]))).collect(),
+                current: (0..textures).map(|_| AtomicU32::new(0)).collect(),
+                kept: Mutex::new(Default::default()),
+            }
+        }
+
+        pub(crate) fn slot(&self, index: u32) -> Slot {
+            // SAFETY: see `Sync`.
+            unsafe { *self.host[index as usize].get() }
+        }
+
+        pub(crate) fn alive(&self, serial: u32) -> bool {
+            self.current[(serial >> 16) as usize].load(Ordering::SeqCst) == serial
+        }
+
+        /// Texture `id` made (again): its new serial (one writer at a time).
+        pub(crate) fn remake(&self, id: u32) -> u32 {
+            let c = &self.current[id as usize];
+            let serial = id << 16 | ((c.load(Ordering::SeqCst) & GEN) + 1);
+            c.store(serial, Ordering::SeqCst);
+            serial
+        }
+
+        /// Texture `id` let go: no serial of it is alive (one writer at a time).
+        pub(crate) fn let_go(&self, id: u32) {
+            let c = &self.current[id as usize];
+            c.store(id << 16 | (c.load(Ordering::SeqCst) & GEN) | GONE, Ordering::SeqCst);
+        }
+
+        /// `texture::write`: the view of `key` on `serial`, into slot `slot`
+        /// of the cache heap or (none) host slot `index`.
+        pub(crate) fn write(&self, slot: Option<u32>, index: u32, key: u64, serial: u32) {
+            let to = match slot {
+                Some(slot) => self.cache[slot as usize].get(),
+                None => self.host[index as usize].get(),
+            };
+            // SAFETY: see `Sync`.
+            unsafe { *to = texture_slot(key, serial) };
+        }
+
+        pub(crate) fn kept(&self, index: u32) -> Option<u32> {
+            self.kept.lock().unwrap().get(&index).copied()
+        }
+    }
+
+    impl HostWrite for Textured {
+        fn copy(&self, to: u32, from: u32) {
+            // SAFETY: see `Sync`.
+            unsafe { *self.host[to as usize].get() = *self.cache[from as usize].get() };
+        }
+        fn null(&self, to: u32, kind: NullKind) {
+            // SAFETY: see `Sync`.
+            unsafe { *self.host[to as usize].get() = null_slot(kind) };
+        }
+        fn stride(&self, _: u32, _: u32) {}
+        fn touch(&self, _: u32) {}
+        fn unkeep(&self, index: u32) {
+            self.kept.lock().unwrap().remove(&index);
+        }
+        fn show_texture(&self, to: u32, from: u32, mark: TextureMark) -> bool {
+            if !self.alive(mark.serial) {
+                return false;
+            }
+            self.copy(to, from);
+            self.kept.lock().unwrap().insert(to, mark.serial);
+            true
+        }
+    }
+
+    /// A make of a texture record as `Maker::make_locked` does it: the quick
+    /// part, else the plan path with the texture resolved now (`got`: the
+    /// texture's current serial, or waiting), noting what the slot keeps.
+    pub(crate) fn make_texture(s: &mut Session<'_, &Textured>, index: u32, key: u64, got: impl FnOnce() -> Resolved<u32>) -> TextureMade<u32> {
+        s.begin(index);
+        if let Some(made) = s.quick(index, key, false, true) {
+            assert!(made);
+            let w = s.w;
+            return TextureMade::Shown(w.kept(index).expect("a hit keeps its texture"));
+        }
+        let w = s.w;
+        let made = s.texture_view(index, key, true, 0, (false, 4), NullKind::texture_srv(4), got(), |slot, &serial| {
+            w.write(slot, index, key, serial);
+            true
+        });
+        match made {
+            TextureMade::Shown(serial) => {
+                w.kept.lock().unwrap().insert(index, serial);
+                s.shows_texture(index);
+            }
+            TextureMade::Waiting(_) | TextureMade::Null => {
+                w.kept.lock().unwrap().remove(&index);
+            }
+        }
+        s.done(index, key, 6);
+        made
+    }
+
+    fn shown(made: &TextureMade<u32>) -> Option<u32> {
+        match made {
+            TextureMade::Shown(serial) => Some(*serial),
+            _ => None,
+        }
+    }
+
+    /// C1: a made texture view is made once per (record key, texture serial)
+    /// and copied after that; a hit keeps its texture; a texture let go (by
+    /// eviction) or made again is never shown from the cache; a waiting or
+    /// missing texture, or a view not made, is never cached.
+    #[test]
+    fn made_texture_views_are_copied_while_their_texture_lives() {
+        let book = warm(4096, 0, 0);
+        let w = Textured::new(4096, 1 << 18, 8);
+        let s = &mut Session::new(&book, &w);
+        let key = texture_key(1);
+        let first = w.remake(1);
+        let ready = |serial| move || Resolved::Ready(serial, serial);
+        // First sight: made into the cache, copied to the slot.
+        assert_eq!(shown(&make_texture(s, 3, key, ready(first))), Some(first));
+        assert_eq!(w.slot(3), texture_slot(key, first));
+        assert_eq!(s.tally.stats[TEXTURE_VIEW_PUTS], 1);
+        // Seen again in another slot: one copy (the plan path's resolve is never asked), kept, touched.
+        let never = || -> Resolved<u32> { panic!("a hit does not resolve") };
+        assert_eq!(shown(&make_texture(s, 4, key, never)), Some(first));
+        assert_eq!((w.slot(4), w.kept(4), book.made_key(4)), (texture_slot(key, first), Some(first), key));
+        assert_eq!(s.tally.stats[TEXTURE_VIEW_HITS], 1);
+        assert!(!book.textures.contains(4) && !book.evicted.contains(4) && !book.unmirrored.contains(4));
+        // Not in the memo: a hit goes through the shard (where the texture is checked).
+        let table = book.table.as_ref().unwrap();
+        assert_eq!(table.peek(key, false, 0, |c, _| c), None);
+        // A slot nulled by eviction (its texture went: `evict_textures`) asked for again with its texture
+        // let go: nothing is copied from the cache; the entry goes; the plan path makes the texture again.
+        w.let_go(1);
+        book.evicted.put(4);
+        // SAFETY: as `evict_textures` (the slot's null).
+        unsafe { *w.host[4].get() = null_slot(NullKind::texture_srv(4)) };
+        s.begin(4);
+        assert_eq!(s.quick(4, key, false, true), None, "the cache does not show a texture let go");
+        assert_eq!(w.slot(4), null_slot(NullKind::texture_srv(4)));
+        assert_eq!(s.tally.stats[TEXTURE_VIEW_STALE], 1);
+        assert_eq!(table.find(key, false, 0, |c, _| c), None, "the stale entry is gone");
+        let again = w.remake(1);
+        assert_ne!(again, first);
+        assert_eq!(shown(&make_texture(s, 4, key, ready(again))), Some(again));
+        assert_eq!((w.slot(4), w.kept(4)), (texture_slot(key, again), Some(again)));
+        assert!(!book.evicted.contains(4));
+        assert_eq!(s.tally.stats[TEXTURE_VIEW_PUTS], 2);
+        // Made again while an entry of the old texture is still there (no slot asked in between).
+        let third = w.remake(1);
+        s.begin(5);
+        assert_eq!(s.quick(5, key, false, true), None);
+        assert_eq!(shown(&make_texture(s, 5, key, ready(third))), Some(third));
+        assert_eq!(w.slot(5), texture_slot(key, third));
+        // ... and the plan path itself makes the view over an entry of another texture.
+        let fourth = w.remake(1);
+        assert_eq!(shown(&{
+            s.begin(6);
+            let w = s.w;
+            let m = s.texture_view(6, key, true, 0, (false, 4), NullKind::texture_srv(4), Resolved::Ready(fourth, fourth), |slot, &serial| {
+                w.write(slot, 6, key, serial);
+                true
+            });
+            s.done(6, key, 6);
+            m
+        }), Some(fourth));
+        assert_eq!(w.slot(6), texture_slot(key, fourth));
+        assert!(matches!(table.find(key, false, 0, |c, _| c), Some(Cached::Shown(_, m)) if m.serial == fourth));
+        // Waiting for the first upload: the null, never cached (a later slot is the plan path's again).
+        let waiting = texture_key(2);
+        let made = make_texture(s, 7, waiting, || Resolved::Waiting(9));
+        assert!(matches!(made, TextureMade::Waiting(9)));
+        assert_eq!(w.slot(7), null_slot(NullKind::texture_srv(4)));
+        assert_eq!(table.find(waiting, false, 0, |c, _| c), None);
+        s.begin(8);
+        assert_eq!(s.quick(8, waiting, false, true), None);
+        // No host copy: the null, never cached.
+        let missing = texture_key(3);
+        assert!(matches!(make_texture(s, 8, missing, || Resolved::No), TextureMade::Null));
+        assert_eq!(table.find(missing, false, 0, |c, _| c), None);
+        // A view that could not be made (a depth texture with no twin): the null, not cached.
+        let depth = texture_key(4);
+        let serial = w.remake(4);
+        s.begin(9);
+        let made = s.texture_view(9, depth, true, 0, (true, 4), NullKind::texture_uav(4), Resolved::Ready(serial, serial), |_, _| false);
+        assert!(matches!(made, TextureMade::Null));
+        assert_eq!(w.slot(9), null_slot(NullKind::texture_uav(4)));
+        assert_eq!(table.find(depth, false, 0, |c, _| c), None);
+        // Not keyed (or no key cache): made in place, nothing cached.
+        let in_place = texture_key(5);
+        let serial = w.remake(5);
+        s.begin(10);
+        let made = s.texture_view(10, in_place, false, 0, (false, 4), NullKind::texture_srv(4), Resolved::Ready(serial, serial), |slot, &t| {
+            assert_eq!(slot, None);
+            w.write(slot, 10, in_place, t);
+            true
+        });
+        assert_eq!(shown(&made), Some(serial));
+        assert_eq!(w.slot(10), texture_slot(in_place, serial));
+        assert_eq!(table.find(in_place, false, 0, |c, _| c), None);
+    }
+
+    /// C1: many threads make texture slots while textures are let go and
+    /// made again: a slot never shows another record's view, nor a texture
+    /// older than the one its record named when the make began, and a hit
+    /// always keeps what it shows.
+    #[test]
+    fn texture_views_stay_exact_while_textures_come_and_go() {
+        const THREADS: u32 = 8;
+        const KEYS: u32 = 48;
+        const ROUNDS: u32 = 20_000;
+        let mut book = warm(THREADS << STRIPE_BITS, 0, 0);
+        // (Few slots in the cache: shards fill and start afresh too.)
+        book.table = Some(KeyTable::new(64 * 8));
+        let w = Textured::new(THREADS << STRIPE_BITS, 64 * 8, KEYS);
+        for id in 0..KEYS {
+            w.remake(id);
+        }
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            let (w, book, stop) = (&w, &book, &stop);
+            // (Stopped however the workers end: a worker's failed check must
+            // fail the test, not leave this thread spinning.)
+            struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let _stop = Stop(stop);
+            sc.spawn(move || {
+                let mut n = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    n = n.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    let id = n >> 8 & 0xffff;
+                    if n & 1 == 0 {
+                        w.let_go(id % KEYS);
+                    } else {
+                        w.remake(id % KEYS);
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(20));
+                }
+            });
+            let workers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    sc.spawn(move || {
+                        let s = &mut Session::new(book, w);
+                        let mut n = t + 1;
+                        let (mut hits, mut shown_n) = (0u64, 0u64);
+                        for r in 0..ROUNDS {
+                            n = n.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                            let id = (n >> 8) % KEYS;
+                            let key = texture_key(id);
+                            // (Its own stripe of slots: what it reads back is its own write.)
+                            let index = t << STRIPE_BITS | r % 512;
+                            let before = w.current[id as usize].load(Ordering::SeqCst);
+                            let hit = std::cell::Cell::new(true);
+                            let made = make_texture(s, index, key, || {
+                                hit.set(false);
+                                let now = w.current[id as usize].load(Ordering::SeqCst);
+                                if now & GONE != 0 { Resolved::No } else { Resolved::Ready(now, now) }
+                            });
+                            match made {
+                                TextureMade::Shown(serial) => {
+                                    shown_n += 1;
+                                    hits += u64::from(hit.get());
+                                    let slot = w.slot(index);
+                                    assert_eq!(slot, texture_slot(key, serial), "round {r}: another record's or texture's view");
+                                    assert_eq!(serial >> 16, id);
+                                    assert!(serial & GEN >= before & GEN, "round {r}: an older texture ({serial:#x} < {before:#x})");
+                                    assert_eq!(w.kept(index), Some(serial));
+                                }
+                                _ => assert_eq!(w.slot(index), null_slot(NullKind::texture_srv(4))),
+                            }
+                        }
+                        (hits, shown_n)
+                    })
+                })
+                .collect();
+            let (mut hits, mut shown_n) = (0, 0);
+            for h in workers {
+                let (a, b) = h.join().unwrap();
+                hits += a;
+                shown_n += b;
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert!(hits > 0 && hits < shown_n, "hits {hits} of {shown_n}");
+        });
     }
 }

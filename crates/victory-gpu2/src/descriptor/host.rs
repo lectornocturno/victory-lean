@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::book::{Book, HostWrite, Session};
-pub(crate) use super::book::{HIT, KINDS, MAKE_NS, NONE, NONE_KEY0, NONE_STALE, NONE_WRONG_KIND, NULL_ALREADY, NULL_HIT, UNMIRRORED_HITS};
+pub(crate) use super::book::{HIT, KINDS, TEXTURE_HIT, MAKE_NS, NONE, NONE_KEY0, NONE_STALE, NONE_WRONG_KIND, NULL_ALREADY, NULL_HIT, UNMIRRORED_HITS};
 use super::make::{self, Made};
 use super::plan::{self, ObjectInfo, Plan};
 use super::record;
@@ -139,6 +139,17 @@ impl HostWrite for Writes<'_> {
     }
     fn unkeep(&self, index: u32) {
         self.host.keep(index, None, (false, 0));
+    }
+    fn show_texture(&self, to: u32, from: u32, mark: round::TextureMark) -> bool {
+        let Some(fast) = &self.host.fast else { return false };
+        // The texture as 2.5 holds it now: none once it was let go (its
+        // serial leaves the registry with it; one made again has another).
+        // Held until the slot keeps its serial.
+        let Some(t) = crate::texture::by_serial(crate::resource::HostResource(mark.serial)) else { return false };
+        fast.copy(self.device, self.host.cpu(to), from);
+        t.touch();
+        self.host.keep(to, Some(t), (mark.unordered, mark.dimension));
+        true
     }
 }
 
@@ -474,11 +485,38 @@ impl Maker<'_> {
                 return self.s.done(index, key, class);
             }
         }
-        // In place: texture views (they keep their texture), T2's raw
-        // constants, and anything the key cache had no slot for.
+        // In place: T2's raw constants, and anything the key cache had no
+        // slot for. Texture views (texture views on): made once per record
+        // key and texture in the key cache (`Session::texture_view`), and
+        // kept by the slot below.
         let made = if host.sampler && matches!(plan, Plan::Nothing) {
             make::null_sampler(device, host.cpu(index));
             Made::Null
+        } else if let Plan::Texture { unordered, dimension } = plan
+            && super::texture::views_on()
+            && let Some(v) = view.as_ref()
+            && let Some(null) = round::null_kind(&plan, false, host.sampler)
+        {
+            let got = match super::texture::resolve(v) {
+                super::texture::Got::View(t) => {
+                    let serial = t.serial;
+                    super::book::Resolved::Ready(t, serial)
+                }
+                super::texture::Got::Waiting(serial) => super::book::Resolved::Waiting(serial),
+                super::texture::Got::No => super::book::Resolved::No,
+            };
+            let fast = host.fast.as_ref();
+            let write = |slot: Option<u32>, t: &super::texture::Kept| match (slot, fast) {
+                (Some(slot), Some(fast)) => super::texture::write(device, v, t, fast.at(slot)),
+                (Some(_), None) => false,
+                (None, _) => super::texture::write(device, v, t, host.cpu(index)),
+            };
+            // (No key cache heap: no table either, `Book::new`; so `Some(slot)` comes with `fast`.)
+            match self.s.texture_view(index, key, keyed && fast.is_some(), stride, (unordered, dimension), null, got, write) {
+                super::book::TextureMade::Shown(t) => Made::View(Some(t)),
+                super::book::TextureMade::Waiting(serial) => Made::Waiting(serial),
+                super::book::TextureMade::Null => Made::Texture,
+            }
         } else {
             make::make(device, &plan, view.as_ref(), host.cpu(index))
         };

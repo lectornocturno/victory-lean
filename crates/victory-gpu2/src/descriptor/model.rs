@@ -240,6 +240,8 @@ impl Model {
         match self.book.table.as_ref().unwrap().find(key, false, 0, |c, _| c).expect("a key the cache knows") {
             Cached::View(slot) => cache_slot(slot),
             Cached::Null(kind) | Cached::Texture(kind) => null_slot(kind),
+            // (No made texture views in the model: texture views are off here.)
+            Cached::Shown(..) => unreachable!("a made texture view in the model"),
         }
     }
 
