@@ -34,6 +34,7 @@
 pub(crate) mod checks;
 #[cfg(windows)]
 mod host;
+pub(crate) mod footprint;
 pub(crate) mod ranges;
 pub(crate) mod rest;
 

@@ -114,8 +114,18 @@ enum C {
     /// reasons a direct one would not run (no pipeline, no heap, the hang
     /// chain, ...: counted there too). Their records are still charged.
     IndirectNotRun,
+    /// C5: copies between a buffer's placed footprint and a texture made,
+    /// into the texture (up) and out of it (back); and left out (all also in
+    /// `BufferTextureCopies`) by reason.
+    BtUp,
+    BtBack,
+    BtUnaligned,
+    BtFormat,
+    BtUnmirrored,
+    BtResource,
+    BtOther,
 }
-const COUNTERS: usize = C::IndirectNotRun as usize + 1;
+const COUNTERS: usize = C::BtOther as usize + 1;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 fn count(c: C, n: u64) {
@@ -150,7 +160,7 @@ fn line() {
     tracing::info!(
         target: "translate",
         "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} \
-         unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
+         unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} (unaligned {} format {} unmirrored {} resource {} other {}) | buffer-texture made: up {} back {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
          | indirect ran {} (mesh-x asked {}) clamp passes {} placed {} not run {} | indirect left out: off {} layout {} no-clamp {} (arena full {}) unmirrored {} | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} hang-chain dispatches {} | readbacks sent alone {} (harvests asked for carried ranges {}) | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {} | ambient stand-in (since the start): resolve {} radiance {} air {} not followed {} | translated again (since the start) {}",
         d(C::Recordings),
         d(C::Pieces),
@@ -169,6 +179,13 @@ fn line() {
         d(C::NotTarget),
         d(C::NotUploaded),
         d(C::BufferTextureCopies),
+        d(C::BtUnaligned),
+        d(C::BtFormat),
+        d(C::BtUnmirrored),
+        d(C::BtResource),
+        d(C::BtOther),
+        d(C::BtUp),
+        d(C::BtBack),
         d(C::TargetViews),
         d(C::Written),
         d(C::WrittenBytes) as f64 / 1e6,

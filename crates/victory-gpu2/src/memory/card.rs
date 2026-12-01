@@ -1212,6 +1212,19 @@ impl Card {
     /// carries it for as long as the staging is full (`narrow::read_back`):
     /// the result reaches title memory that much later, and is not lost.
     fn copy_on_card(&self, list: &ID3D12GraphicsCommandList, dst: u64, dm: u64, sm: u64, len: u64) -> R<CopyRoute> {
+        self.onto_mirror(list, dst, len, || {
+            // SAFETY: ranges inside the mirror (located).
+            unsafe { list.CopyBufferRegion(&self.mirror, dm, &self.mirror, sm, len) };
+        })
+    }
+
+    /// A card write into the mirror's `[dst, dst + len)` (title addresses)
+    /// that `copy` records between the mirror's copy barriers, taken as a
+    /// card-route title copy is ([`Self::copy_on_card`]): the range is told
+    /// card-written and read back right after the write by a written entry
+    /// of its own when there is one to be had ([`CopyRoute::Card`]), else
+    /// it comes back with the harvest's readback ([`CopyRoute::Carried`]).
+    fn onto_mirror(&self, list: &ID3D12GraphicsCommandList, dst: u64, len: u64, copy: impl FnOnce()) -> R<CopyRoute> {
         let spine = super::spine();
         let index = super::readback::written(dst, len).and_then(|index| {
             let room = super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(len));
@@ -1232,8 +1245,7 @@ impl Card {
         spine.card_writes(dst, len);
         let recorded = (|| {
             before_copy(list, &self.mirror)?;
-            // SAFETY: ranges inside the mirror (located).
-            unsafe { list.CopyBufferRegion(&self.mirror, dm, &self.mirror, sm, len) };
+            copy();
             after_copy(list, &self.mirror)?;
             match index {
                 Some(index) => self.record_readback(list, index),
@@ -1258,6 +1270,57 @@ impl Card {
             return Err(e);
         }
         Ok(index.map_or(CopyRoute::Carried, CopyRoute::Card))
+    }
+
+    /// C5: a copy from a texture into title buffer memory `[dst, dst + len)`
+    /// (the placed footprint's span), recorded by `copy` at its place in
+    /// `list` with the mirror and the footprint's mirror offset. The
+    /// destination is bound if it is not mirrored yet (its contents go up
+    /// with this batch's harvest, ahead of the copy); then the copy goes as a
+    /// card-route title copy ([`Self::onto_mirror`]): told card-written,
+    /// read back right after it, landed against "last sent", so bytes of the
+    /// span the copy does not write (row ends) are not stored.
+    pub fn record_texture_into(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        dst: u64,
+        len: u64,
+        copy: impl FnOnce(&ID3D12Resource, u64),
+    ) -> R<CopyRoute> {
+        let spine = super::spine();
+        let d = spine.dir.locate(dst, len).or_else(|| self.bind(dst, len).then(|| spine.dir.locate(dst, len)).flatten());
+        let Some((dm, _)) = d else { return Err("the destination is not mirrored and cannot be bound".into()) };
+        if !super::inside(dm, len, self.capacity) {
+            self.refused("texture copy into a buffer", dm, len);
+            return Err("a texture copy outside the mirror".into());
+        }
+        self.onto_mirror(list, dst, len, || copy(&self.mirror, dm))
+    }
+
+    /// C5: a copy into a texture from title buffer memory `[src, src + len)`
+    /// (the placed footprint's span), recorded by `copy` at its place in
+    /// `list` with the mirror and the footprint's mirror offset, between the
+    /// mirror's copy barriers (earlier work, the sync list's page copies
+    /// among it, before it). The source is bound if it is not mirrored yet:
+    /// its contents go up with this batch's harvest, ahead of the copy.
+    pub fn record_texture_from(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        src: u64,
+        len: u64,
+        copy: impl FnOnce(&ID3D12Resource, u64),
+    ) -> R<()> {
+        let spine = super::spine();
+        let s = spine.dir.locate(src, len).or_else(|| self.bind(src, len).then(|| spine.dir.locate(src, len)).flatten());
+        let Some((sm, _)) = s else { return Err("the source is not mirrored and cannot be bound".into()) };
+        if !super::inside(sm, len, self.capacity) {
+            self.refused("buffer copy into a texture", sm, len);
+            return Err("a buffer copy outside the mirror".into());
+        }
+        before_copy(list, &self.mirror)?;
+        copy(&self.mirror, sm);
+        after_copy(list, &self.mirror)?;
+        Ok(())
     }
 
     /// Records the card-side part of a fixed or written readback entry (a
