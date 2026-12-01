@@ -153,6 +153,33 @@ impl Pool {
         Lanes { tickets, mine, lane }
     }
 
+    /// Slot `i`'s job is now doing `what` (the stall line says it).
+    pub(crate) fn doing(&self, i: usize, what: &'static str) {
+        if let Ok(mut s) = self.slots[i].state.lock() {
+            s.what = what;
+        }
+    }
+
+    /// A harvest begins: every helper's longest wait starts afresh.
+    pub(crate) fn reset_longest(&self) {
+        for slot in &self.slots {
+            slot.marker.reset_longest();
+        }
+    }
+
+    /// The longest wait of each started helper since the harvest began
+    /// (for the slow-harvest line).
+    pub(crate) fn longest_waits(&self) -> String {
+        let l: Vec<String> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.started.get().is_some())
+            .map(|(i, s)| format!("helper {i}: {}", s.marker.longest_shown()))
+            .collect();
+        if l.is_empty() { "no helpers".into() } else { l.join(", ") }
+    }
+
     /// The busy slots in words, for the stall line (no lock waited for: a
     /// slot whose lock is taken right now is said as such).
     pub(crate) fn shown(&self) -> Vec<String> {

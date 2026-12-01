@@ -752,7 +752,18 @@ fn worker() {
                 if let Some(c) = card::card() {
                     c.unsent(first);
                 }
-                Harvest { epoch: HarvestEpoch(first), ..Harvest::default() }
+                let mut empty = Harvest { epoch: HarvestEpoch(first), ..Harvest::default() };
+                // Card work the subscribers recorded beside step 4 before the
+                // panic (texture uploads: they marked their textures done):
+                // sent with the empty harvest, so it is not lost (it does not
+                // depend on the sync list).
+                for SendWork(w) in std::mem::take(&mut *ORPHANED.lock().unwrap_or_else(|e| e.into_inner())) {
+                    #[cfg(windows)]
+                    empty.work.host.extend(w.host);
+                    empty.work.lists.extend(w.lists);
+                    empty.work.bytes += w.bytes;
+                }
+                empty
             }
         };
         let mut h = harvests_waited();
@@ -1456,6 +1467,7 @@ fn harvest_now(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
     use std::sync::atomic::Ordering::Relaxed;
     let started = std::time::Instant::now();
     held::harvest_begins();
+    spine().helpers.reset_longest();
     stage(0);
     for s in &SPENT {
         s.store(0, Relaxed);
@@ -1469,13 +1481,14 @@ fn harvest_now(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
         let spent: Vec<u64> = SPENT.iter().map(|s| s.load(Relaxed)).collect();
         tracing::warn!(
             target: "memory",
-            "memory: harvest {epoch} took {ms} ms: remap lock {} spine {} sync list {} readback list {} subscribers {} | longest wait: {} | readback entries {}",
+            "memory: harvest {epoch} took {ms} ms: remap lock {} spine {} sync list {} readback list {} subscribers {} | longest wait: {} | helpers' longest waits: {} | readback entries {}",
             spent[1],
             spent[2],
             spent[3],
             spent[4],
             spent[5],
             held::longest_wait(),
+            spine().helpers.longest_waits(),
             out.readbacks.len(),
         );
     }
@@ -1503,7 +1516,7 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
         let s = spine();
         // No remap while title memory is read.
         stage(1);
-        let _reading = {
+        let reading = {
             let _waiting = held::waiting(held::At::Mapping);
             title_memory_reading()
         };
@@ -1604,15 +1617,22 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             // The subscribers' card work goes after the sync list, as when
             // they ran here; the worker waits for them only now.
             if let Some(job) = beside_job.take() {
+                // Title memory is not read from here on: remaps need not wait
+                // for the subscribers (when they ran here, the lock was let
+                // go before them too).
+                drop(reading);
                 subscribers_beside = true;
                 stage(9);
                 job.join(&mut out.work);
+            } else {
+                drop(reading);
             }
             stats(&plan);
             out.runs = plan.runs;
             parts = plan.parts;
             seen = plan.seen;
         } else {
+            let _reading = reading;
             // No card side yet: nothing is bound, so nothing goes up; the
             // dirty state is still taken (guards, resets).
             let _ = narrow::take_handed();
@@ -1648,8 +1668,26 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
 /// fetch's, binds) is one title threads take beside a harvest too.
 struct BesideJob {
     ticket: Option<helpers::Ticket>,
-    work: std::sync::Arc<Mutex<Option<SendWork>>>,
+    /// No helper could take it: run at the join, on the worker, where the
+    /// subscribers ran before 2.8g.
+    pending: Option<Box<dyn FnOnce() + Send>>,
+    shared: std::sync::Arc<BesideShared>,
 }
+
+/// What the subscribers' job hands back ([`BesideJob`]).
+#[derive(Default)]
+struct BesideShared {
+    work: Mutex<Option<SendWork>>,
+    /// The job runs on a helper (else on the worker: the descriptor sync's
+    /// gate counts as before).
+    on_helper: std::sync::atomic::AtomicBool,
+    /// When the last subscriber (the descriptor sync) started.
+    last_started: Mutex<Option<std::time::Instant>>,
+}
+
+/// Card work of subscribers whose harvest panicked after they recorded it
+/// (`BesideJob`'s drop): the worker sends it with the empty harvest.
+static ORPHANED: Mutex<Vec<SendWork>> = Mutex::new(Vec::new());
 
 /// A harvest's card work moved between threads (its host lists are
 /// free-threaded D3D12 objects).
@@ -1660,50 +1698,89 @@ unsafe impl Send for SendWork {}
 
 impl BesideJob {
     fn start(s: &'static Spine, epoch: HarvestEpoch, b: harvest::Beside) -> BesideJob {
+        const STEPS: [&str; 4] = ["subscriber 0 (texture uploads)", "subscriber 1 (descriptor sync)", "subscriber 2", "subscriber 3"];
         let subscribers: Vec<&'static dyn DirtySubscriber> = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let work = std::sync::Arc::new(Mutex::new(None));
-        let mine = work.clone();
+        let shared = std::sync::Arc::new(BesideShared::default());
+        let mine = shared.clone();
+        let pool = s.helpers;
         let job: Box<dyn FnOnce() + Send> = Box::new(move || {
             let started = std::time::Instant::now();
-            // What the batch pays for the descriptor sync is the worker's
-            // wait at the join (`heap_gate_ms`), not the sync's wall here.
-            let _beside = crate::descriptor::Beside::now();
+            let on_helper = mine.on_helper.load(std::sync::atomic::Ordering::Acquire);
+            // On a helper, what the batch pays for the descriptor sync is the
+            // worker's wait at the join (`heap_gate_ms`), not its wall here.
+            let _beside = on_helper.then(crate::descriptor::Beside::now);
             let mut w = CardWork::default();
-            for sub in subscribers {
+            let n = subscribers.len();
+            for (i, sub) in subscribers.into_iter().enumerate() {
+                if on_helper {
+                    pool.doing(0, STEPS[i.min(STEPS.len() - 1)]);
+                } else {
+                    stage(10 + i as u64);
+                }
+                if i + 1 == n {
+                    *mine.last_started.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+                }
                 sub.dirty_seen(epoch, &b.runs, &b.parts, &b.seen, &mut w);
             }
-            crate::budget::add_since(crate::budget::Counter::HarvestBesideNs, started);
-            *mine.lock().unwrap_or_else(|e| e.into_inner()) = Some(SendWork(w));
+            if on_helper {
+                crate::budget::add_since(crate::budget::Counter::HarvestBesideNs, started);
+            }
+            *mine.work.lock().unwrap_or_else(|e| e.into_inner()) = Some(SendWork(w));
         });
+        shared.on_helper.store(true, std::sync::atomic::Ordering::Release);
         match s.helpers.post(0, "subscribers", job) {
-            Ok(t) => BesideJob { ticket: Some(t), work },
+            Ok(t) => BesideJob { ticket: Some(t), pending: None, shared },
             Err(job) => {
-                // No helper: they run here, now (their inputs are final).
-                job();
-                BesideJob { ticket: None, work }
+                // No helper: they run at the join, on the worker.
+                shared.on_helper.store(false, std::sync::atomic::Ordering::Release);
+                BesideJob { ticket: None, pending: Some(job), shared }
             }
         }
     }
 
     /// Waits for the subscribers and appends their card work; their panic
     /// is raised again here (the harvest is then lost, as when they ran on
-    /// the worker).
+    /// the worker). What the batch paid for the descriptor sync
+    /// (`heap_gate_ms`): the part of the wait after the sync began (the
+    /// texture subscriber's overhang is not the sync's).
     fn join(mut self, into: &mut CardWork) {
+        if let Some(job) = self.pending.take() {
+            job();
+        }
         if let Some(t) = self.ticket.take() {
             let waited = std::time::Instant::now();
             let r = t.join();
-            let ns = waited.elapsed().as_nanos() as u64;
-            crate::budget::add(crate::budget::Counter::HarvestJoinNs, ns);
-            crate::descriptor::gate_waited(ns);
+            let end = std::time::Instant::now();
+            crate::budget::add(crate::budget::Counter::HarvestJoinNs, (end - waited).as_nanos() as u64);
+            let from = match *self.shared.last_started.lock().unwrap_or_else(|e| e.into_inner()) {
+                Some(at) if at > waited => at,
+                _ => waited,
+            };
+            crate::descriptor::gate_waited(end.saturating_duration_since(from).as_nanos() as u64);
             if let Err(p) = r {
                 std::panic::resume_unwind(p);
             }
         }
-        if let Some(SendWork(w)) = self.work.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(SendWork(w)) = self.shared.work.lock().unwrap_or_else(|e| e.into_inner()).take() {
             #[cfg(windows)]
             into.host.extend(w.host);
             into.lists.extend(w.lists);
             into.bytes += w.bytes;
+        }
+    }
+}
+
+impl Drop for BesideJob {
+    /// Dropped unjoined (the harvest panicked): waits for the helper, and
+    /// keeps what the subscribers recorded for the worker's empty harvest
+    /// (`ORPHANED`): the texture subscriber marks its textures uploaded as
+    /// it records, so its lists must go.
+    fn drop(&mut self) {
+        if let Some(t) = self.ticket.take() {
+            let _ = t.join();
+        }
+        if let Some(w) = self.shared.work.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            ORPHANED.lock().unwrap_or_else(|e| e.into_inner()).push(w);
         }
     }
 }

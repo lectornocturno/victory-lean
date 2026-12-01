@@ -189,6 +189,17 @@ impl Marker {
         WorkerWait { what: At::of(code >> 8), at: At::of(code & 0xff), ms: if code == 0 { 0 } else { now_ms().saturating_sub(since) } }
     }
 
+    /// Its longest wait since the last reset, in words.
+    pub(crate) fn longest_shown(&self) -> String {
+        self.longest()
+    }
+
+    /// Starts its longest wait afresh (a harvest begins).
+    pub(crate) fn reset_longest(&self) {
+        self.longest_ms.store(0, Relaxed);
+        self.longest.store(0, Relaxed);
+    }
+
     fn longest(&self) -> String {
         match self.longest_ms.load(Relaxed) {
             0 => "none".into(),

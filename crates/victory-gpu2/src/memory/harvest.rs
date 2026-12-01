@@ -376,7 +376,12 @@ pub(crate) trait RingMemory {
     /// The memory as a handle several threads write through at once, each
     /// into the pieces the ring's allocator gave it (step 4's lanes, 2.8g).
     /// None: one thread only (the harvest then takes no lanes).
-    fn shared(&mut self) -> Option<SharedRing> {
+    ///
+    /// # Safety
+    /// The handle carries no lifetime: the caller must not use it after
+    /// `self`'s memory goes, nor write through it a piece the allocator did
+    /// not hand to the writing thread.
+    unsafe fn shared(&mut self) -> Option<SharedRing> {
         None
     }
 }
@@ -385,7 +390,7 @@ impl RingMemory for Vec<u8> {
     fn bytes(&mut self, at: u64, len: u64) -> &mut [u8] {
         &mut self[at as usize..(at + len) as usize]
     }
-    fn shared(&mut self) -> Option<SharedRing> {
+    unsafe fn shared(&mut self) -> Option<SharedRing> {
         Some(SharedRing { ptr: self.as_mut_ptr() as usize, len: self.len() as u64 })
     }
 }
@@ -417,7 +422,7 @@ impl RingMemory for SharedRing {
         // the thread that took them.
         unsafe { self.piece(at, len) }
     }
-    fn shared(&mut self) -> Option<SharedRing> {
+    unsafe fn shared(&mut self) -> Option<SharedRing> {
         Some(*self)
     }
 }
@@ -1592,7 +1597,10 @@ impl Spine {
         };
         // Lanes (2.8g): more than two threads, and a platform that reads and
         // writes the ring from several threads.
-        let lanes = if threads > 2 && os.shared_read().is_some() && memory.shared().is_some() { threads - 2 } else { 0 };
+        // SAFETY (both `shared` calls): the handle is used only inside this
+        // call, while `memory` is borrowed by it; lanes write only pieces the
+        // allocator gave them.
+        let lanes = if threads > 2 && os.shared_read().is_some() && unsafe { memory.shared() }.is_some() { threads - 2 } else { 0 };
         // With lanes: the card tiles of this harvest (the worker's), as of
         // the scan; every other tile is a plain one (the lanes').
         let mut card_set: std::collections::HashSet<u64> = std::collections::HashSet::new();
@@ -1619,7 +1627,7 @@ impl Spine {
             Rd::Shared(r) => Some(*r),
             Rd::Own(_) => None,
         };
-        let mut shared_mem = if lanes != 0 { memory.shared() } else { None };
+        let mut shared_mem = if lanes != 0 { unsafe { memory.shared() } } else { None };
         let lane_mem = shared_mem;
         let memory: &mut dyn RingMemory = match &mut shared_mem {
             Some(m) => m,
