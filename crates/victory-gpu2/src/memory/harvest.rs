@@ -1065,11 +1065,13 @@ impl Spine {
     pub fn land_traced(&self, kind: Landed, at: u64, bytes: &[u8], after: u64, mut store: impl FnMut(u64, &[u8], bool)) -> Landing {
         let mut out = Landing::default();
         self.landed_after.fetch_max(after, std::sync::atomic::Ordering::AcqRel);
-        // The card lock a tile at a time (2.8g): every state a tile's landing
-        // reads or writes is its own ("last sent", undo log, label), so each
-        // tile's landing stays one critical section against harvests,
-        // fetches and seals, and the harvest's walks no longer wait behind a
-        // whole range (up to 16 MiB) of landings.
+        // The card lock over the whole range. (2.8g run g2 took it a tile at a
+        // time: under Wine every tile became a contended hand-off with the
+        // harvest, the landing thread took twice its time, and the frame,
+        // which waits on landings, went from 53 to 80 ms. Its hold is on the
+        // budget line, `land_card_hold_ms`.)
+        let mut c = self.card.lock(At::Land);
+        let held = std::time::Instant::now();
         let end = at + bytes.len() as u64;
         let mut a = at;
         while a < end {
@@ -1077,8 +1079,6 @@ impl Spine {
             let to = (tile + TILE).min(end);
             let now = &bytes[(a - at) as usize..(to - at) as usize];
             let (off, len) = ((a - tile) as usize, now.len());
-            let mut c = self.card.lock(At::Land);
-            let held = std::time::Instant::now();
             'tile: {
             // (Under the lock, as before 2.8g: a free's `forget_sent` holds it
             // while it takes the tile's "last sent", before the address can go.)
@@ -1150,10 +1150,10 @@ impl Spine {
                 },
             }
             }
-            drop(c);
-            crate::budget::add_since(crate::budget::Counter::LandCardHoldNs, held);
             a = to;
         }
+        drop(c);
+        crate::budget::add_since(crate::budget::Counter::LandCardHoldNs, held);
         out
     }
 
