@@ -352,6 +352,12 @@ mod host {
     /// (`cardmem::texture_lines`: what our other card memory leaves, up to
     /// 90 % and 95 % of it), or the fixed 5,000 MB / 7 GiB of before C2 when
     /// the system does not answer (said once, at its first failure).
+    ///
+    /// shortcut: textures take what the rest of our card memory leaves; the
+    /// mirror and the compare never give way to them (no priority order
+    /// shared between textures and the mirror), and written textures are
+    /// never evicted (ledger: `room`; the design gate, card memory in the
+    /// city).
     fn lines() -> (u64, u64) {
         match crate::cardmem::sample() {
             Some(s) => crate::cardmem::texture_lines(s.budget, s.used, budget::total(Counter::TextureCardBytes)),
@@ -600,6 +606,11 @@ mod host {
     /// the card writes gets a host texture of its own, filled from title
     /// memory the card never wrote (the old core's `alias_of` showed the
     /// written texture through it): castable views, 2.9.
+    ///
+    /// shortcut (C2): a view placed in memory over a written texture's
+    /// memory, asked before its resource's first use, makes the texture
+    /// here, in state 0 (common) and without the title's clear value; its
+    /// resource then shares it (ledger: `at`, written first use).
     pub fn at(address: u64, desc_words: &[u32; 14], first: u32) -> Option<Arc<HostTexture>> {
         let title = desc::from_words(desc_words);
         if title.dimension == sizes::BUFFER || address == 0 {

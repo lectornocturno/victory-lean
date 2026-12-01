@@ -2190,3 +2190,88 @@ barrier per piece; the run-2 and run-3 changes were run-only. Code on `main` is 
 **Consequence for Wave C.** The chain stays off (`VICTORY_HANG_CHAIN_OFF=1` stays in the run line) and is a named
 gap at the parity check: the title's per-frame chain of 12 compute programs (~24 dispatches a frame at the house) is
 not run, so whatever it produces for the frame is missing on the new core.
+## 37. Session C2: fit on the card (2026-12-01). Built (a)-(d); the house does not fit with margin; two causes larger than a setting, to the PM
+
+Code 8d7a829 + review fixes 32dccd8; run tree `/mnt/M.2/gta6/victory-lean/c2/run-tree` (1a1d8a0 = 32dccd8 + run-only core-new),
+release build `lean-c2a`. One game run of the two allowed: `20261201-083952-c2-on1`, headless house 300 s, fresh
+`frozen-house1`, LEAN3, speed check 1's five switches + `VICTORY_TEXTURE_VIEWS=1` (2.9a's on run, `074027-s29a-on1`,
+is the before). Ran to time, Xid 0, no loss or stall; invariants 0. Old core still builds (`lean-c2-old`, diag). Native
+tests 333 pass. One fresh-eyes review before the run (no bugs; two fixes taken: `R` committed whole if it cannot be
+reserved, a failing memory query not repeated at every texture made). M unless marked.
+
+### What was built (R)
+- **(a) The system's budget.** `cardmem.rs` asks DXGI (`QueryVideoMemoryInfo`, local segment, the card side's adapter
+  by LUID) for the process's budget and use, at most every 250 ms and each second for the line. The budget line ends
+  with `texture_remakes`, `texture_refused`, `card_budget_mb`, `card_used_mb` (beside `texture_card_mb`); the
+  `texture` 10 s line adds `room_mb` and `written_first_use`.
+- **(b) Written textures at first use.** A render-target / depth / UAV texture's host copy is made at the first
+  `texture::of_resource` for it (a `OnceLock` on the resource), the lookup that view making, list translation and
+  presents already did. Nothing new is looked at per draw.
+- **(c) Texture budget and room follow the system.** `cardmem::texture_lines`: textures get what the rest of our card
+  memory leaves of 90 % (budget) and 95 % (room) of the system's budget, floor 512 MiB; the env settings still fix them
+  when set; the fixed 5,000 MB / 7 GiB only when the system does not answer.
+- **(d) The compare's `R` sized to use.** `R` is a reserved buffer; 64 MiB steps of card memory are mapped as slots are
+  handed out (`compare::Slots::grow`, at least 256 slots ahead, on the harvest thread, queue-ordered before the sync
+  list that fills the slot).
+
+### The run (M)
+| House, views on | 2.9a on (before) | **C2 on1** | Old core 1a |
+|---|---|---|---|
+| System's budget for the process / our use (DXGI) | not asked | **11,040 / 10,887 MB at t 295 (98.6 %)**; 10,951 at t 120 | budget 10.3-10.5 GB (study C) |
+| MangoHud card memory | 11.98 GB from t 30 s | avg 11.1, peak 12.0 GB | 10.84-10.87 GB |
+| Host textures (`texture_card_mb`) | 7.19 GB | 5.25 GB (filled 1.55, **written 3.45**) | 5.1 GB (written 1.9 + filled 3.2) |
+| Texture budget / room (followed) | 5,000 / 7,168 MB fixed | ~4,100 / ~4,630 MB | |
+| Re-makes | 38k a run; ~1.2k / 10 s | 4,843 total, **0 a 10 s window after t 200** (bursts at t 120 and 180-190) | |
+| Filled refused | refused from t 30 s | **~10-27k refusals a 10 s window all run, 1.02 M total**; ~7.8k slots null | |
+| Compare card memory | ~1,065 MiB | **580 MiB** (`R` 512 of 1,024 MiB; 7,877 slots; grew 7 steps at t 47-48 s; `ref_no_room` 0) | |
+| Mirror bound | ~3.0 GB, rising | 3.2-3.35 GB, rising (~1 MB/s, as views off) | |
+| Frame (recorded only, not judged; cost arriving) | p50 59.1 | p50 44.4, p90 53.4, p99 69.7; land_blocks 11.5k | 43-46 |
+
+### What it says
+- **Under the system's budget, but without margin** (98.6 %). The 4 % saved is the compare (-0.5 GB) and the filled
+  textures the policy now refuses; the textures give way, not the rest.
+- **Churn stopped as re-makes, came back as refusals.** Filled textures are 1.55 GB against a working set of ~3.15
+  (2.9a): the policy cannot evict below the written 3.45 GB, so the room is full of written textures and filled ones
+  are refused at every ask. Mandate's "no thrash" is not met in spirit; slots stay null (picture loses textures).
+- **(b) saved nothing.** `written_first_use` 1,196 by t 100 s: every written texture is asked for within load, so
+  first use as this core can find it (a view made over it, a list naming it, a present) is creation in effect. The
+  old core's 1.9 GB comes from its own `hosted()` asks (`victory-gpu` `resource.rs`); which of its callers delay
+  them was not traced (I: draw-time recording among them). **Delaying further would need first use found per draw,
+  which the mandate forbids: stopped here and reported (C2 row).**
+- Textures 5.25 GB: just over the old core's 5.1, with the filled side starved.
+- Accounting check (I): `card_used_mb` 10,887 = textures 5,247 + mirror ~3,200-3,350 + compare 580 + ring 256 + rest
+  ~1.5 GB: the parts add up. Not reconciled: MangoHud's whole-card average (11.1 GB, desktop included) is below
+  DXGI's 10.9 GB for us plus ~1.1 for the desktop (averages over the whole run against late values). The lines did not
+  rise as use rose (no sign of the feedback the review warned of).
+
+### Named causes, larger than a setting (to the PM / design gate)
+1. **Written textures 3.45 GB, never evicted, all asked at load (M).** Options are design-level: let idle written
+   textures go (their contents are card-only: going means losing them, unless written back or re-made cleared when
+   the title's next use rewrites them whole), or make view slots of written textures without a host copy until a list
+   names the texture (a null view until then: a picture risk). Either is the PM's.
+2. **The mirror binds every address ever named, never releases (R + M; part (e) below).** 3.2-3.35 GB at the house and
+   rising ~1 MB/s with views on or off.
+
+### Part (e), offline (no fix)
+- **Mirror rise (R/M).** Tiles are bound by buffer creation (`bind_soon`), buffer views (`make_resident`),
+  translation's root / vertex / index views, title copies, the placed descriptor heap and the upload arena; nothing
+  unbinds (`Card::bind_many` only adds; `Resource::drop` does not unbind; heap tiles are a cursor, never reused).
+  Regions (15) stay constant after load: the rise is the title's sub-allocators reaching new addresses inside the same
+  regions. Slope after t 120 s: 0.83 MiB/s views on, 0.99 views off (2.9a runs). Make-up (I): ~a third title buffers,
+  two thirds memory reached only through views (the loose memory the old core left in PC memory).
+- **Landing 2.4x with views on (M, cause I).** A landing block is a 256-byte block the compare finds changed
+  (`land_blocks` = `compare_blocks_found`). On / off: blocks 23.6k / 9.8k, compared MB 348 / 277, tiles 5.4k / 4.3k,
+  card tiles told 7.8k both, declared written bytes +5 %, `ref_no_room` 0, overflows ~250 blocks. Blocks per compared
+  MB 68 / 35 and store runs 5.5x: **more bytes really change** once shaders sample real textures (with null textures
+  outputs were constant frame to frame). Not `R` filling, not more declared tiles. In C2's run the blocks were 11.5k
+  (refused textures sample null again: I).
+- **City estimate (all I).** Budget 9.2-10.5 GB (11.0 in this run). Before filled textures: written 2.4-3.5, mirror
+  3.7-4.6 (house 3.2 scaled by the city's dirty pages 825/635, or study C's sizes summed, plus drift), compare 0.55-0.75,
+  ring 0.27, rest 0.4-0.6 = **7.3-9.7 GB, leaving 2.9 to -0.5 GB for filled textures** (old core in the city: 2.6 and
+  churning). **The city fits only with textures giving way; at the high end, or if the mirror keeps creeping through a
+  drive, it does not fit.** Largest unknown: the mirror's city size (±0.9 GB); next, written textures.
+
+**For the PM.** C2's exit is not met: the house is under the system's budget at 98.6 % with filled textures starved.
+What is left is not settings: written textures (cause 1, a policy decision with picture risk) and the mirror's growth
+(cause 2, release or priority order at the design gate). Run 2 was not spent: no setting could close a gap of
+~2-3 GB, and the decision is the PM's.
