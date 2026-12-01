@@ -58,6 +58,8 @@ pub mod gauges;
 pub mod indirect;
 #[cfg(windows)]
 mod host;
+#[cfg(windows)]
+pub(crate) mod texback;
 pub mod line;
 pub mod list;
 pub mod memory;

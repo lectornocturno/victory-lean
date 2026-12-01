@@ -400,6 +400,18 @@ pub(crate) const WATER_KINDS: [(u64, u32, u32); 4] = [(256, 256, 41), (256, 256,
 /// (said for the first 16).
 pub(crate) static WATER_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Whether a texture of this description is of a water kind with unordered
+/// access (the water read back's targets).
+pub(crate) fn is_water(width: u64, height: u32, format: u32, flags: u32) -> bool {
+    flags & UNORDERED != 0 && WATER_KINDS.contains(&(width, height, format))
+}
+
+/// Whether any water-kind texture was made (translation looks no further
+/// while none is).
+pub(crate) fn water_made() -> bool {
+    WATER_MADE[0].load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 /// Counts `desc` if it is of a water kind with unordered access.
 pub(crate) fn note_water(desc: &ResourceDesc, bytes: u64) {
     use std::sync::atomic::Ordering::Relaxed;

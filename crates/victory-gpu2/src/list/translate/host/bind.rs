@@ -277,12 +277,18 @@ impl Recorder {
                         let handle = table + u64::from(u.table_offset_dwords) * 4;
                         // (A view of memory the mirror does not hold is null:
                         // nothing is written there.)
-                        if let Some((address, bytes, true)) = crate::descriptor::buffer_view(handle)
-                            && let Some(r) = crate::memory::locate_clipped(address, bytes)
-                        {
-                            count(C::TableUavs, 1);
-                            let in_set = self.instr && tr.writes.table(group.slot, u.table_offset_dwords);
-                            self.writes(address, r.len, true, in_set);
+                        match crate::descriptor::buffer_view(handle) {
+                            Some((address, bytes, true)) => {
+                                if let Some(r) = crate::memory::locate_clipped(address, bytes) {
+                                    count(C::TableUavs, 1);
+                                    let in_set = self.instr && tr.writes.table(group.slot, u.table_offset_dwords);
+                                    self.writes(address, r.len, true, in_set);
+                                }
+                            }
+                            // C5: a texture of a water kind the title's CPU
+                            // reads: copied back at the piece's end.
+                            None if crate::texture::desc::water_made() => self.note_water(handle),
+                            _ => {}
                         }
                     }
                 }

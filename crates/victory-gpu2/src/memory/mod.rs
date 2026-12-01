@@ -2615,7 +2615,7 @@ pub(crate) fn read_title_plain(at: u64, dst: &mut [u8]) -> bool {
 /// and the guards see it; a guarded view page is opened by the handler);
 /// what cannot be stored is dropped, counted in the log.
 #[cfg(windows)]
-fn write_title(at: u64, bytes: &[u8]) {
+pub(crate) fn write_title(at: u64, bytes: &[u8]) {
     let _ = spine();
     if !safe::store(at as usize, bytes) {
         tracing::debug!(len = bytes.len(), "readback: title memory not there (or not writable), store dropped");

@@ -1348,6 +1348,65 @@ impl Card {
         self.onto_mirror(list, dst, len, || copy(&self.mirror, dm))
     }
 
+    /// C5: a water texture's read back (`texback`): every subresource of
+    /// `texture` (in the copy-source state) copied into readback staging at
+    /// its place in `list`, at the target's footprints from a base on 512
+    /// bytes; a copy entry lands it ([`super::readback::texture_entry`]).
+    pub(crate) fn record_texture_back(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        texture: &ID3D12Resource,
+        target: &std::sync::Arc<crate::texback::Target>,
+    ) -> R<super::ReadbackIndex> {
+        let own = target.total.next_multiple_of(16);
+        let at = {
+            let mut st = self.readback.lock().unwrap_or_else(|e| e.into_inner());
+            let whole = own + 512;
+            let a = st.alloc(whole).ok_or("readback staging full")?;
+            let Some(at) = crate::list::translate::footprint::staged_place(a, whole, own, 0, 512) else {
+                st.free(a, whole);
+                return Err("no staging place for the texture".into());
+            };
+            if at > a {
+                st.free(a, at - a);
+            }
+            if a + whole > at + own {
+                st.free(at + own, a + whole - (at + own));
+            }
+            at
+        };
+        if !super::inside(at, own, self.rb_bytes) {
+            self.readback.lock().unwrap_or_else(|e| e.into_inner()).free(at, own);
+            return Err("a texture read back outside the staging".into());
+        }
+        for (i, (fp, _)) in target.footprints.iter().enumerate() {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(&self.rb_res) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at + fp.Offset, Footprint: fp.Footprint } },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
+            };
+            // SAFETY: an open list; the texture kept with the translation; the
+            // footprints inside the staging piece (`total` spans them).
+            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+        match super::readback::texture_entry(target.clone(), at, target.total) {
+            Some(i) => Ok(i),
+            None => {
+                // (The copies are recorded but nothing lands them; the piece
+                // is the entry's alone until freed, as `record_copy`'s.)
+                self.readback.lock().unwrap_or_else(|e| e.into_inner()).free(at, own);
+                Err("readback list full".into())
+            }
+        }
+    }
+
     /// C5: a copy into a texture from title buffer memory `[src, src + len)`
     /// (the placed footprint's span), recorded by `copy` at its place in
     /// `list` with the mirror and the footprint's mirror offset, between the
