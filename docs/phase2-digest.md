@@ -2146,3 +2146,47 @@ cost); (b) let 2.9 build coverage with views off and take textures after; (c) vi
 
 Ledger: the 2.5 exit row "texture card memory not yet compared with the old core's" is removed (compared above); the
 texture-view default row and the room row carry the numbers.
+
+## 36. Session C3: the compute chain (2026-12-01). Not fixed; both open leads ruled out, and card-side ordering with them; the box is spent
+
+Wave C row C3, timeboxed to one session and three game runs. Run trees and the check script are in
+`/mnt/M.2/gta6/victory-lean/c3/` (`run1-tree`, `run2-tree`, `run3-tree`; run-only, never merged). All three runs:
+`--headless lean-house`, fresh `frozen-house1`, LEAN3, `VICTORY_TRANSLATE=1 VICTORY_ROOT_VIEW_MB=1 VICTORY_COMPARE=1
+VICTORY_SEAL=1`, **`VICTORY_HANG_CHAIN_OFF` not set**, texture views off (as in 2.8c/2.8e), 600 s asked. M unless marked.
+
+| Run | Hypothesis tested | Change (only this) | Result |
+|---|---|---|---|
+| `20261201-082657-c3-run1-on` | Lead 2: a gate met by order puts producer and waiter pieces of different title queues back to back on the one host queue with nothing between them | A global barrier (SYNC_ALL -> SYNC_ALL, ACCESS_COMMON, the old core's `place::wait_for_all`) at the head of every piece's host list (~240 a frame; 32k counted in the last 10 s window) | **HUNG** frame 4,772 (~260 s), card-stuck in the chain (11 programs, batch 101 behind), Xid 109 then 31 |
+| `20261201-083455-c3-run2-on` | Lead 1: the heap sync's CPU stores into the shader-visible host heap (VK_EXT_descriptor_heap) rewrite slots a sent, unfinished batch still reads | Before every harvest's descriptor sync the harvest worker waits until the card has run everything sent (waited at 35k of 66k syncs, 64 s in all); piece barrier off | **HUNG** frame 3,715, card-stuck in the chain with only 4 batches waiting, Xid 109 then 31 |
+| `20261201-084550-c3-run3-on` | A hazard between dispatches inside a piece that the title's barriers do not cover (the dispatch marks' ordering without their copies or their time) | Run 1's piece barrier + a global barrier before and after every translated dispatch | **HUNG** frame 1,277 (~60 s), card-stuck in the chain, Xid 109, 31, device loss |
+
+**What that rules out** (added to sections 23-24):
+- **Lead 2, cross-queue pieces with no barrier: ruled out** (run 1). Every piece ran after everything sent before it
+  was done and visible; our own lists (harvest copies, readbacks, compare) already sit between SYNC_ALL barriers.
+- **Lead 1, heap slots rewritten while the card reads them: ruled out** (run 2). No sync wrote a slot while any sent
+  batch was unfinished. The title running far ahead of the card is ruled out with it (4 batches waiting at the hang).
+- **Card-side ordering of any kind: ruled out** (run 3, with 2.8e's h1 and h2). Every translated dispatch ran alone,
+  after all earlier work and before all later work, at all access. The chain still hung, earlier than in any run.
+- So the dispatch marks' clean run (2.8e `m1-on1`, one run, 6,297 frames at ~10.5 fps) cannot have worked by
+  ordering. Left: the time they added (the card ran at about half speed), their extra card writes, or luck (one
+  run; hang frames seen so far are 1,255-5,706). Not separable without more runs.
+
+**What is left (I, for whoever takes it up; not tested here).** The chain reads data the console never gives it, and
+the cause is not when the card runs it. That points at *what* the chain is fed:
+1. **Its inputs as data.** The loop counts come from title memory (constant buffers, per-dispatch upload memory, and
+   buffers earlier dispatches fill by atomic appends). The memory layer may hand the chain a value the console would
+   not: a card result that has not landed yet when the title's CPU reads or rewrites around it, a CPU upload of a page
+   over card-written bytes (the "last sent" path, section 17), or a root view that reaches memory the old core's 64 KiB
+   cap never let it reach (`VICTORY_ROOT_VIEW_MB=1` here; the old core caps UAV root views at 64 KiB).
+2. **The time the card takes** (only if 1 is clean): a race between the title's CPU and a card result, which the
+   marks' half speed would hide.
+The cheapest next step costs no extra run of its own: in a diagnostics build, have the card-stuck report read the
+chain's loop-count inputs (the root constant buffer and the per-dispatch upload words of the stuck dispatch) from the
+mirror and from title memory, and print both. A garbage or differing count names the input and the layer that fed it.
+
+**Not merged.** The piece barrier (commits fa07aad, 34e7592, reverted on the branch) fixed nothing and costs a global
+barrier per piece; the run-2 and run-3 changes were run-only. Code on `main` is unchanged by C3.
+
+**Consequence for Wave C.** The chain stays off (`VICTORY_HANG_CHAIN_OFF=1` stays in the run line) and is a named
+gap at the parity check: the title's per-frame chain of 12 compute programs (~24 dispatches a frame at the house) is
+not run, so whatever it produces for the frame is missing on the new core.
