@@ -109,6 +109,20 @@ C5 and C7 wait for C10: C5 works in the landing and readback code C10 changes.
   legs are all parked or left-out work. For the PM: merge `c5-copies` or not, memory by address (a/b/c), the water
   read back's counter run.
 
+### The design gate, brought forward (2026-12-01, the PM's decision after C5, digest 44)
+
+C5's read-backs run and the scene still swings; five pieces are still missing, each blocked by something hard (the
+chain and indirect dispatches by the hang, memory by address and the copies from unmirrored memory by the memory
+layer's rules, twins by a design). The three problems the gate exists to decide are already measured and all sit in
+the memory layer: the pacing thread (35-57 ms a frame), card memory (92 %, a mirror that never shrinks), and title
+stores lost after "done" (exact fix: ~55-60 ms a frame). A correct picture is not needed to decide them. So: **new
+coverage work pauses** (C7, by-address, the hang; branch `c5-copies` stays unmerged), and two sessions run now, ∥.
+
+| # | Scope | Exit |
+|---|---|---|
+| **G1 Knock-out on the old core** | The old core draws the house right with all five pieces running. On a branch (diagnostics-only switches, never merged; the old core on `main` stays frozen) leave out, by switch: the compute chain, indirect dispatches, memory by address, texture copies from unmirrored memory, twins kept alike. Short headless house runs with captures, compared with `picpair.py` against a baseline of the same build. **First run: all five out.** If the scene does not swing, the swing is the new core's own fault and not missing work: stop and report. If it does: one piece out a run. At most 7 runs of ~120 s. | A table: piece, what its absence does to the picture (the swing, something else visible, nothing at the house). To the PM and to G2. |
+| **G2 The memory layer, rule by rule** (read-only: no code, no runs) | For each memory rule, the old core's way beside the new core's: what it is (R), why the old one is correct, what made it slow (the rule, or doing it serially and per draw), whether it can run on the new core's workers inside the mandate, and its cost (M / I). Rules: title-to-card sync (when, what, how often, how many threads); card-to-title results (what comes back, when against the "done" signal, how card writes are known: 29 MB a frame read back against the old core's 12); where memory lives and what is released (the mirror against in-place and capped card copies); memory by address; texture copies from unmirrored memory; twins; what each core feeds the hanging programs. **Default to argue against: the old core's rules on the new core's threads.** One independent reviewer argues against the recommendation before it goes to the PM. | `docs/WAVE-C-GATE.md`: the table; a recommendation (targeted fixes, or the card-to-title direction redone, or more) with what is measured and what is not; the rows that would follow, sized; the decisions that are the PM's, including any exception to the mandate asked for, with its cost. |
+
 ### Stage 2: complete the frame (four to six sessions)
 
 Opens with a one-commit preparation by the C4 session, merged before the others start: the per-op arms of
