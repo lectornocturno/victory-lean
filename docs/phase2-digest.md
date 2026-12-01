@@ -2275,3 +2275,65 @@ reserved, a failing memory query not repeated at every texture made). M unless m
 What is left is not settings: written textures (cause 1, a policy decision with picture risk) and the mirror's growth
 (cause 2, release or priority order at the design gate). Run 2 was not spent: no setting could close a gap of
 ~2-3 GB, and the decision is the PM's.
+## 38. Session C1: texture views made once (2026-12-01). Rebuilds of cacheable views gone; exit not met: ~4.1k uncacheable texture makes a frame remain and the sync wall did not move; to the PM
+
+**Built (R; `N/descriptor/`).** Made texture views enter the record-key cache, keyed by record key **and the host
+texture's serial** (`round::TextureMark`; `KeyTable::put_texture`, `forget_texture`). A slot made from a record seen
+before is one descriptor copy (`book::Session::quick`, `HostWrite::show_texture`): under the cache shard's lock the
+hit asks 2.5 for the texture by serial (`texture::by_serial`; a texture let go leaves the registry, one made again has
+a new serial), checks the record was not released (`record::gone_for_good`, review 1), copies, keeps the texture in the
+slot (`host.rs` `keep`, so `evict_textures` nulls it when it goes) and touches it, with the texture held across copy
+and keep (2.5's sweep lets go only what nothing else holds). A stale entry is forgotten and the plan path makes the
+slot. The plan path (`Session::texture_view`) makes a ready texture's view once into the cache; waiting, missing or
+unmade views (no host copy, no twin) are the null and **never cached**. Texture entries are never in the lock-free memo.
+`texture.rs` `make` split into `resolve` + `write`. Views off: unchanged (the new branch is gated on `views_on`).
+Descriptor line: `texture_view_hits / _puts / _stale / _hit_ns`, and (after the run) `texture_not_made: no_host_copy
+no_twin waiting` per frame.
+
+**Exactness (M).** Native: 331 pass (3 new: key-table cases; hit / evicted / re-made / waiting / no copy / no twin /
+not keyed / released record; an 8-thread churn stress with textures let go and made again under it). Mutations: 10 of
+10 caught (no liveness check, waiting cached, memo hands out texture views as plain views, put ignores the serial,
+stale entry not forgotten, hit as a plain copy, hit leaves the slot evicted, unmade view cached, forget drops another
+texture's entry, freed slots not reused); one equivalent mutant (noting texture entries in the memo: its encoding
+already reads as empty). Windows type check clean. Harness proofs (`c1-all`, `c1-ht-off`, `c1-ht-on`): views,
+constants, copies, mirror, textures pass; heaps passes every exactness case, fails its speed cases as before (`house`:
+issue #7, at 2.8l's numbers; `house_pre` only with views on, where pre-rounds are off by design). The harness has no
+real texture views through heaps: the hit path on the real stack is shown by the game run only. Fresh review: no
+defect in the six properties asked (no let-go or older texture on a hit, keep with no gap, waiting never cached, memo,
+slot bookkeeping, lock order); one behaviour change found and fixed (a released record would have shown, and through
+the touch kept alive, a texture the old path left null).
+
+**The run (one; plan written before: `/mnt/M.2/gta6/victory-lean/c1/runs-plan.md`).** `20261201-085842-c1-on1`, build
+`lean-c1-c5c9014` (release, c5c9014 + run-only core-new), 2.9a's on configuration exactly. Ran to time, Xid 0, no device
+loss, no stall, invariants 0. Medians of the 10 s descriptor lines over t >= 120 s (`c1/dline.py`; digest 35 used last
+windows, so its 4.6 / 14.1 read here as 6.0 / 12.4):
+
+| House, per frame | Off (sc1a) | 2.9a on | **C1 on** |
+|---|---|---|---|
+| Texture slots made by the plan path (`textures`) | 7.5 | 9,718 | **4,134** |
+| Texture view hits / puts / stale | - | - | **5,821 / 73 / 0** |
+| ns a texture hit / a plan-path texture make | - | - / 2,362 | 1,026 / 2,377 |
+| Slots made from byte copies | 68.9k | 80.2k | 84.1k |
+| Sync wall a frame (ms), us a sync | 6.0, 230 | 12.4, 474 | **12.4, 473** |
+| Thread ms a frame: compare / make | 8.3 / 31.9 | 13.0 / 66.4 | 15.3 / 61.4 |
+| Budget line: heap_sync_ms / heap_gate_ms | | 12.7 / 4.9 | 12.1 / 5.8 |
+| Textures (10 s): made / evicted / refused; alive; card MB | | 1.6-2.3k / 1.8k / 0-1.8k; 9.3-9.6k; 6.6 GB | 1.4-2.0k / 1.0-1.6k / 0.7-3.6k; 10.4k; 7.0-7.2 GB |
+| Frame p50 / card memory (cost arriving, not judged) | 34.9 / 10.1 GB | 59.1 / 11.98 GB | 70.3 / 11.99 GB |
+
+**What it says.**
+- **Cacheable views are no longer rebuilt** (M): 73 puts and 5.8k one-copy hits a frame, 0 stale hits. A hit costs
+  ~1.0 us of thread time against ~2.4 us for a make.
+- **Exit not met** (M): 4,134 texture slots a frame still take the plan path, ~4.06k of them not puts, so their results
+  are the uncacheable kind (no host copy, waiting for upload, no twin), repeated at every sight. Which of the three was
+  not counted per frame in this run (counters added after it, commit 2729d0c; C2's exit run on main will print them).
+  Not refusals by room alone: those were 5-26 a frame (I). And the sync wall did not move (12.4 ms against off 6.0):
+  make thread time fell only 66 -> 61 ms, compare rose 13.0 -> 15.3 ms, and byte-copy slots rose by 4k a frame. While
+  any slot keeps a texture, every record of a dirty tile is compared (`sync.rs`, the `keeping / evicted` branch: what
+  tells a texture it is still wanted). Where the wall goes past thread time on the pool is not separated (I).
+- The frame read 70 ms against 2.9a's 59 on the same configuration. It is recorded, not judged (Wave C rule 1). One run
+  each, card full in both, textures still thrashing (C2's scope).
+- **Named, larger than a setting (to the PM, not built here):** (1) the ~4k uncacheable texture makes a frame: the split
+  first (no extra run needed: C2's exit run prints it), then the fix depends on which. "No host copy" under the room is
+  C2's; "waiting" is 2.5's upload timing. A negative cache would be wrong, because `retexture` and uploads must make
+  those slots again. (2) The compare on the texture path, which walks every record of every dirty tile while textures are
+  kept (2.6's `seen_again` design). Its share of the 6.4 ms wall gap is unmeasured.
