@@ -360,6 +360,32 @@ pub(crate) fn trace_end() -> Vec<(At, At, bool)> {
     TRACE.with(|t| t.borrow_mut().take().unwrap_or_default())
 }
 
+/// Random yields at every take of a watched lock (the stress test, 2.8h):
+/// on while any stress run is on.
+#[cfg(test)]
+pub(crate) static STRESS_YIELDS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(test)]
+fn stress_yield() {
+    if STRESS_YIELDS.load(Relaxed) == 0 {
+        return;
+    }
+    std::thread_local! {
+        static SEED: std::cell::Cell<u64> = std::cell::Cell::new(0x9E37_79B9_7F4A_7C15 ^ u64::from(thread()) << 17);
+    }
+    let r = SEED.with(|s| {
+        let mut x = s.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        s.set(x);
+        x
+    });
+    if r % 3 == 0 {
+        std::thread::yield_now();
+    }
+}
+
 #[cfg(test)]
 fn traced(what: At, at: At, taken: bool) {
     TRACE.with(|t| {
@@ -428,10 +454,24 @@ impl<T> Watched<T> {
         }
     }
 
-    /// Takes the lock at `at` (waits for it). A harvest thread's wait is
-    /// counted (2.8g: `harvest_card_wait_ms`, `harvest_physical_wait_ms`,
-    /// `helper_lock_wait_ms`); a lock found free costs no clock read.
+    /// Takes the lock at `at` (waits for it). With waits timed
+    /// ([`time_waits`]: a card-lock setting is on) a wait is counted (2.8g:
+    /// `harvest_card_wait_ms`, `harvest_physical_wait_ms`,
+    /// `helper_lock_wait_ms`; 2.8h: `land_card_wait_ms`,
+    /// `title_card_wait_ms`), and a lock found free costs no clock read.
+    /// Without, the take is as before 2.8g (2.8h run R1b: the build before
+    /// the timed path had no paired presents; R1, with it, had).
     pub(crate) fn lock(&self, at: At) -> Held<'_, T> {
+        #[cfg(test)]
+        stress_yield();
+        if !TIME_WAITS.load(Relaxed) {
+            self.waiting.fetch_add(1, Relaxed);
+            let mark = waiting_at(self.what, at);
+            let g = self.m.lock().unwrap_or_else(|e| e.into_inner());
+            drop(mark);
+            self.waiting.fetch_sub(1, Relaxed);
+            return self.taken(g, at);
+        }
         match self.m.try_lock() {
             Ok(g) => return self.taken(g, at),
             Err(std::sync::TryLockError::Poisoned(e)) => return self.taken(e.into_inner(), at),
@@ -470,6 +510,15 @@ impl<T> Watched<T> {
     pub(crate) fn held_over(&self, ms: u64) -> bool {
         self.state().held.is_some_and(|h| h.2 > ms)
     }
+}
+
+/// Whether watched locks time their waits ([`Watched::lock`]).
+static TIME_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Watched locks time their waits from now on (2.8h: only with a card-lock
+/// setting on; the default takes them as before 2.8g).
+pub(crate) fn time_waits() {
+    TIME_WAITS.store(true, Relaxed);
 }
 
 /// A watched lock was waited for `ns` (2.8g): counted when the waiter is

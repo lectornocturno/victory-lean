@@ -568,6 +568,15 @@ impl Spine {
             helpers: Box::leak(Box::new(super::helpers::Pool::new())),
             card_lock: std::sync::atomic::AtomicU8::new(card_lock::from_env()),
         }
+        .timing()
+    }
+
+    /// Lock waits are timed when a card-lock setting is on (2.8h, `held`).
+    fn timing(self) -> Spine {
+        if self.card_lock() != 0 {
+            super::held::time_waits();
+        }
+        self
     }
 
     /// The card lock's settings ([`card_lock`]), as bits.
@@ -579,6 +588,9 @@ impl Spine {
     #[cfg(test)]
     pub(crate) fn set_card_lock(&self, bits: u8) {
         self.card_lock.store(bits, std::sync::atomic::Ordering::Relaxed);
+        if bits != 0 {
+            super::held::time_waits();
+        }
     }
 
     /// Whether the small fixes are on (`VICTORY_CARD_LOCK=1`).

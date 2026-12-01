@@ -53,11 +53,11 @@
 //! | `HarvestJoinNs` | info | the harvest worker waiting for its helpers: step 4's lane join and the subscribers' join (2.8g) |
 //! | `HarvestBesideNs` | info | the subscribers' wall on their helper beside step 4, with two or more harvest threads; what the batch pays of it is the join wait, in `HeapGateNs` (2.8g) |
 //! | `HarvestThreads` | total | `VICTORY_HARVEST_THREADS`: threads that work a harvest, the worker included (1: the worker alone, as before 2.8g) |
-//! | `HarvestCardWaitNs`, `HarvestPhysicalWaitNs`, `HelperLockWaitNs` | info | waits for the spine's card and physical locks: the harvest worker's, by lock; the helpers', both together (a lock found free is not timed) (2.8g) |
+//! | `HarvestCardWaitNs`, `HarvestPhysicalWaitNs`, `HelperLockWaitNs` | info | waits for the spine's card and physical locks: the harvest worker's, by lock; the helpers', both together (a lock found free is not timed) (2.8g). Since 2.8h only with a card-lock setting on (`CardLock` not 0): the default takes locks as before 2.8g, untimed |
 //! | `LandCardHoldNs` | info | the landings' hold of the card lock, its waits included (`land_card_wait_ms`): per landing item since 2.8h (a whole entry's range; a compare set's whole landing, its decode included) (2.8g) |
 //! | `LandNs`, `LandItems`, `LandBlocks`, `LandTakes` | info | the landing thread's wall in readback landings; the items landed (whole entries and compare sets), the compare blocks among them, and the card-lock takes they made (2.8h) |
 //! | `LandFaultNs` | info | write faults taken on the landing thread while it holds the card lock (its stores into guarded title memory) (2.8h) |
-//! | `LandCardWaitNs`, `TitleCardWaitNs` | info | waits for the card lock: the landing thread's; every thread that is neither a harvest thread nor the landing thread (fault handlers, fetches, translation, frees). A lock found free is not timed (2.8h) |
+//! | `LandCardWaitNs`, `TitleCardWaitNs` | info | waits for the card lock: the landing thread's; every thread that is neither a harvest thread nor the landing thread (fault handlers, fetches, translation, frees). A lock found free is not timed; only with a card-lock setting on (2.8h) |
 //! | `CardLock` | total | the card lock's settings, as bits: 1 `VICTORY_CARD_LOCK=1` (small fixes), 2 `VICTORY_CARD_SHARDS`, 4 `VICTORY_SEALED_ONCE=1` (2.8h) |
 //! | `PresentWaitNs` | info | title threads blocked in `PresentX` until the present before is sent (the line holds one unsent present): a wait on us that `TitleWaitNs` does not see (2.8f) |
 //! | `EventLagNs` | info | title events handed to `SetEventOnCompletion`, from the asking to the set, summed: an upper bound of the title's waits on fence events, which happen in its own code and are not seen (2.8f) |
