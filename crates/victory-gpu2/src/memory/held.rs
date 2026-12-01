@@ -373,13 +373,22 @@ impl<T> Watched<T> {
         Held { g, by: &self.by }
     }
 
-    /// Takes the lock at `at` (waits for it).
+    /// Takes the lock at `at` (waits for it). A harvest thread's wait is
+    /// counted (2.8g: `harvest_card_wait_ms`, `harvest_physical_wait_ms`,
+    /// `helper_lock_wait_ms`); a lock found free costs no clock read.
     pub(crate) fn lock(&self, at: At) -> Held<'_, T> {
+        match self.m.try_lock() {
+            Ok(g) => return self.taken(g, at),
+            Err(std::sync::TryLockError::Poisoned(e)) => return self.taken(e.into_inner(), at),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        let started = std::time::Instant::now();
         self.waiting.fetch_add(1, Relaxed);
         let mark = waiting_at(self.what, at);
         let g = self.m.lock().unwrap_or_else(|e| e.into_inner());
         drop(mark);
         self.waiting.fetch_sub(1, Relaxed);
+        waited(self.what, started.elapsed().as_nanos() as u64);
         self.taken(g, at)
     }
 
@@ -405,6 +414,21 @@ impl<T> Watched<T> {
     /// Whether one taker has held it for over `ms` (a look).
     pub(crate) fn held_over(&self, ms: u64) -> bool {
         self.state().held.is_some_and(|h| h.2 > ms)
+    }
+}
+
+/// A watched lock was waited for `ns` (2.8g): counted when the waiter is
+/// the harvest worker (by lock) or a helper (both locks together).
+fn waited(what: At, ns: u64) {
+    use crate::budget::{Counter, add};
+    match MINE.get() {
+        Some(m) if std::ptr::eq(m, &WORKER) => match what {
+            At::Card => add(Counter::HarvestCardWaitNs, ns),
+            At::Physical => add(Counter::HarvestPhysicalWaitNs, ns),
+            _ => {}
+        },
+        Some(_) => add(Counter::HelperLockWaitNs, ns),
+        None => {}
     }
 }
 

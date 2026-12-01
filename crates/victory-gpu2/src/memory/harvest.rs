@@ -1065,7 +1065,11 @@ impl Spine {
     pub fn land_traced(&self, kind: Landed, at: u64, bytes: &[u8], after: u64, mut store: impl FnMut(u64, &[u8], bool)) -> Landing {
         let mut out = Landing::default();
         self.landed_after.fetch_max(after, std::sync::atomic::Ordering::AcqRel);
-        let mut c = self.card.lock(At::Land);
+        // The card lock a tile at a time (2.8g): every state a tile's landing
+        // reads or writes is its own ("last sent", undo log, label), so each
+        // tile's landing stays one critical section against harvests,
+        // fetches and seals, and the harvest's walks no longer wait behind a
+        // whole range (up to 16 MiB) of landings.
         let end = at + bytes.len() as u64;
         let mut a = at;
         while a < end {
@@ -1077,18 +1081,19 @@ impl Spine {
                 a = to;
                 continue;
             }
+            let mut c = self.card.lock(At::Land);
+            let held = std::time::Instant::now();
+            'tile: {
             match c.get(&tile) {
                 Some(ct) if ct.label == Label::Sealed => {
                     // The mirror holds it; the title has not touched it.
                     instr::add(instr::N::LandSkipSealedBytes, len as u64);
-                    a = to;
-                    continue;
+                    break 'tile;
                 }
                 Some(ct) if after < ct.fetched => {
                     // A fetch after this readback's harvest was sent brought it.
                     instr::add(instr::N::LandSkipFetchedBytes, len as u64);
-                    a = to;
-                    continue;
+                    break 'tile;
                 }
                 _ => {}
             }
@@ -1104,8 +1109,7 @@ impl Spine {
                                 out.stored += len as u64;
                             }
                         }
-                        a = to;
-                        continue;
+                        break 'tile;
                     }
                     // "Last sent" when the batch ran, and which bytes later harvests sent.
                     let mut then = sent.to_vec();
@@ -1144,6 +1148,9 @@ impl Spine {
                     }
                 },
             }
+            }
+            drop(c);
+            crate::budget::add_since(crate::budget::Counter::LandCardHoldNs, held);
             a = to;
         }
         out

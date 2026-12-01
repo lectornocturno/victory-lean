@@ -90,6 +90,11 @@ impl Spine {
     pub(crate) fn label(&self, ranges: &[(u64, u64)], os: &mut impl Os, listed: &dyn Fn(u64) -> bool) -> Vec<(u64, u64)> {
         let seq = self.seq.load(std::sync::atomic::Ordering::Relaxed) as u32;
         let mut keep = Vec::with_capacity(ranges.len());
+        // The card lock over up to `HOLD` tiles at a time, let go after any
+        // seal attempt (2.8g): landings and faults wait for one seal at
+        // most, as before, and the walk takes the lock some 64 times fewer.
+        const HOLD: u32 = 64;
+        let mut held: Option<(super::super::held::Held<'_, std::collections::HashMap<u64, CardTile>>, u32)> = None;
         for &(a, len) in ranges {
             let end = a.saturating_add(len);
             let mut at = a;
@@ -97,18 +102,21 @@ impl Spine {
             while at < end {
                 let tile = at / TILE * TILE;
                 let to = (tile + TILE).min(end);
-                // The card lock a tile at a time: landings and faults wait
-                // for one tile's seal at most.
                 let sealed = {
-                    let mut c = self.card.lock(At::Seal);
-                    match c.get_mut(&tile) {
+                    let (c, n) = held.get_or_insert_with(|| (self.card.lock(At::Seal), 0));
+                    *n += 1;
+                    let (sealed, tried) = match c.get_mut(&tile) {
                         Some(ct) => match ct.label {
-                            Label::Sealed => true,
-                            Label::Shared | Label::Listed => false,
+                            Label::Sealed => (true, false),
+                            Label::Shared | Label::Listed => (false, false),
                             Label::New => self.try_seal(tile, ct, os, listed, seq),
                         },
-                        None => false,
+                        None => (false, false),
+                    };
+                    if tried || *n >= HOLD {
+                        held = None;
                     }
+                    sealed
                 };
                 if sealed {
                     instr::add(instr::N::SealedSkipBytes, to - at);
@@ -124,12 +132,19 @@ impl Spine {
                 keep.push((f, end - f));
             }
         }
+        drop(held);
         keep
     }
 
     /// Seals new card tile `tile` if it can be (card lock held; takes the
-    /// physical lock after it, the landing's order). Whether it is sealed.
-    fn try_seal(&self, tile: u64, ct: &mut CardTile, os: &mut impl Os, listed: &dyn Fn(u64) -> bool, seq: u32) -> bool {
+    /// physical lock after it, the landing's order). Whether it is sealed,
+    /// and whether it was tried (past the retry gate).
+    fn try_seal(&self, tile: u64, ct: &mut CardTile, os: &mut impl Os, listed: &dyn Fn(u64) -> bool, seq: u32) -> (bool, bool) {
+        let sealed = self.try_seal_at(tile, ct, os, listed, seq);
+        (sealed, ct.tried == seq.max(1))
+    }
+
+    fn try_seal_at(&self, tile: u64, ct: &mut CardTile, os: &mut impl Os, listed: &dyn Fn(u64) -> bool, seq: u32) -> bool {
         use instr::{N, add};
         // A tile that could not be sealed is asked again a frame or so
         // later, not at every harvest (2.8d run m1-seal1: 80k tries a second,

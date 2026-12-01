@@ -53,6 +53,8 @@
 //! | `HarvestJoinNs` | info | the harvest worker waiting for its helpers: step 4's lane join and the subscribers' join (2.8g) |
 //! | `HarvestBesideNs` | info | the subscribers' wall on their helper beside step 4, with two or more harvest threads; what the batch pays of it is the join wait, in `HeapGateNs` (2.8g) |
 //! | `HarvestThreads` | total | `VICTORY_HARVEST_THREADS`: threads that work a harvest, the worker included (1: the worker alone, as before 2.8g) |
+//! | `HarvestCardWaitNs`, `HarvestPhysicalWaitNs`, `HelperLockWaitNs` | info | waits for the spine's card and physical locks: the harvest worker's, by lock; the helpers', both together (a lock found free is not timed) (2.8g) |
+//! | `LandCardHoldNs` | info | the landings' hold of the card lock, summed over their tiles (2.8g) |
 //! | `PresentWaitNs` | info | title threads blocked in `PresentX` until the present before is sent (the line holds one unsent present): a wait on us that `TitleWaitNs` does not see (2.8f) |
 //! | `EventLagNs` | info | title events handed to `SetEventOnCompletion`, from the asking to the set, summed: an upper bound of the title's waits on fence events, which happen in its own code and are not seen (2.8f) |
 //! | `ScatterFallbacks` | total | the scatter pass was asked for and could not be made: copies are used (2.8b) |
@@ -205,6 +207,13 @@ pub enum Counter {
     /// Threads that work a harvest, the worker included
     /// (`VICTORY_HARVEST_THREADS`; added once at the worker's start) (2.8g).
     HarvestThreads,
+    /// Waits for the spine's locks (2.8g): the harvest worker's for the card
+    /// lock and for the physical lock, the helpers' for both; and the
+    /// landing thread's hold of the card lock (its tiles' landings).
+    HarvestCardWaitNs,
+    HarvestPhysicalWaitNs,
+    HelperLockWaitNs,
+    LandCardHoldNs,
     /// Title threads blocked in `PresentX` (the line holds one unsent
     /// present): a wait on us, before the card, that `TitleWaitNs` cannot
     /// see (2.8f).
@@ -306,6 +315,10 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::HarvestJoinNs, "harvest_join_ms", Kind::Info, Unit::Ns),
     (Counter::HarvestBesideNs, "harvest_beside_ms", Kind::Info, Unit::Ns),
     (Counter::HarvestThreads, "harvest_threads", Kind::Total, Unit::N),
+    (Counter::HarvestCardWaitNs, "harvest_card_wait_ms", Kind::Info, Unit::Ns),
+    (Counter::HarvestPhysicalWaitNs, "harvest_physical_wait_ms", Kind::Info, Unit::Ns),
+    (Counter::HelperLockWaitNs, "helper_lock_wait_ms", Kind::Info, Unit::Ns),
+    (Counter::LandCardHoldNs, "land_card_hold_ms", Kind::Info, Unit::Ns),
     (Counter::PresentWaitNs, "present_wait_ms", Kind::Info, Unit::Ns),
     (Counter::EventLagNs, "event_lag_ms", Kind::Info, Unit::Ns),
     (Counter::HeapPreNs, "heap_pre_ms", Kind::Info, Unit::Ns),
