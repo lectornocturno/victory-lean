@@ -89,24 +89,42 @@ pub(crate) fn pairs(w: &ResourceDesc, v: &ResourceDesc) -> bool {
         && PAIRS.iter().any(|p| p.0 == w.format && p.1 == v.format)
 }
 
-/// For a view placed at `address` with description `v`: the written title
-/// resource there that it reads, if casting is proven here.
+/// A written title resource a placed view reads, with a reference of ours
+/// on it (taken under [`SOURCES`]' lock, which a resource's drop takes
+/// before its memory goes; given back when this goes).
 #[cfg(windows)]
-pub(crate) fn source_for(address: u64, v: &ResourceDesc) -> Option<crate::resource::ResourceRef> {
-    if !PAIRS.iter().any(|p| p.1 == v.format) {
+pub(crate) struct Source(usize);
+
+#[cfg(windows)]
+impl Source {
+    pub(crate) fn resource(&self) -> crate::resource::ResourceRef {
+        crate::resource::ResourceRef(self.0)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Source {
+    fn drop(&mut self) {
+        crate::object::release(self.0 as crate::object::This);
+    }
+}
+
+/// For a view placed at `address` with description `v`: the written title
+/// resource there that it reads, held, if casting is proven here.
+#[cfg(windows)]
+pub(crate) fn source_for(address: u64, v: &ResourceDesc) -> Option<Source> {
+    if !PAIRS.iter().any(|p| p.1 == v.format) || !ready() {
         return None;
     }
-    let found = {
-        let s = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
-        s.get(&address)?
-            .iter()
-            .copied()
-            .find(|&r| crate::resource::of(crate::resource::ResourceRef(r)).is_some_and(|res| pairs(&res.desc, v)))
-    };
-    match found {
-        Some(r) if ready() => Some(crate::resource::ResourceRef(r)),
-        _ => None,
-    }
+    let s = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    s.get(&address)?
+        .iter()
+        .copied()
+        .find(|&r| {
+            crate::resource::of(crate::resource::ResourceRef(r)).is_some_and(|res| pairs(&res.desc, v))
+                && crate::object::try_add_ref(r as crate::object::This)
+        })
+        .map(Source)
 }
 
 #[cfg(windows)]

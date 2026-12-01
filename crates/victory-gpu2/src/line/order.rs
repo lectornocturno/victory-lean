@@ -834,6 +834,8 @@ impl State {
                 }
                 let mut pieces = Vec::new();
                 for r in &lists {
+                    // (C6: a recording unfolded again may be translated again.)
+                    r.unfolded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     for p in &r.translated().expect("checked").pieces {
                         let mut e = Entry::new(
                             seq,
@@ -1026,7 +1028,7 @@ mod tests {
     }
 
     fn translated(pieces: Vec<Piece>) -> Arc<Recorded> {
-        let r = Recorded { list: 1, number: 1, kind: 0, words: Vec::new(), calls: 0, held: Default::default(), translated: OnceLock::new(), again: OnceLock::new(), uploads: Default::default() };
+        let r = Recorded { list: 1, number: 1, kind: 0, words: Vec::new(), calls: 0, held: Default::default(), translated: OnceLock::new(), again: OnceLock::new(), unfolded: Default::default(), uploads: Default::default() };
         let _ = r.translated.set(Translated { pieces, ..Translated::default() });
         Arc::new(r)
     }

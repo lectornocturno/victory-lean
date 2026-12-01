@@ -141,6 +141,9 @@ pub struct Recorded {
     /// whose pipelines were still being made and the recording is submitted
     /// again later (`translate::again`): submissions from then on run it.
     pub again: OnceLock<Translated>,
+    /// Submissions the line has unfolded (C6: only a recording unfolded more
+    /// than once is translated again).
+    pub unfolded: std::sync::atomic::AtomicU32,
     /// Its allocator's `AllocateUploadX` memory, held with the recording
     /// (given back once its allocator was reset and every recording made
     /// from it is gone: after the landing of every batch that sent them; 2.8c).
@@ -285,6 +288,7 @@ fn close(this: This) {
         held: std::mem::take(&mut f.held),
         translated: OnceLock::new(),
         again: OnceLock::new(),
+        unfolded: Default::default(),
         uploads: f.uploads.clone(),
     });
     f.closed = Some(recorded.clone());

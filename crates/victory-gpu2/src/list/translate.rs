@@ -122,7 +122,8 @@ fn guarded(recorded: &Recorded) -> Translated {
 /// (weakly: a recording the title has re-recorded and the line has let go is
 /// forgotten), and once they have all settled (made, refused or given up)
 /// and the recording is still alive [`KEPT_FOR`] after its first
-/// translation, a translation worker translates it again, once; the line
+/// translation and the line has unfolded it at least twice, a translation
+/// worker translates it again, once; the line
 /// unfolds its later submissions from that one (`Recorded::translated`).
 /// Nothing of it runs on the submit thread or per draw.
 mod again {
@@ -190,7 +191,11 @@ mod again {
                 let settled = n.waits.iter().all(|h| h.settled());
                 #[cfg(not(windows))]
                 let settled = true;
-                if settled && n.at.elapsed() >= KEPT_FOR {
+                // (Only one the line has unfolded again: a recording kept
+                // but not submitted again names title objects that may be
+                // gone by now.)
+                let again = r.unfolded.load(std::sync::atomic::Ordering::Relaxed) >= 2;
+                if settled && again && n.at.elapsed() >= KEPT_FOR {
                     due.push(r);
                     return false;
                 }
@@ -199,7 +204,12 @@ mod again {
             due
         };
         for r in due {
-            let mut t = super::guarded(&r);
+            // (A second translation that panicked is not taken: the first
+            // stays.)
+            let Ok(mut t) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::run(&r))) else {
+                tracing::error!(list = r.list, number = r.number, "translate: a second translation panicked: the first stays");
+                continue;
+            };
             // (Once: what it missed this time stays missed.)
             t.waits = Default::default();
             if r.again.set(t).is_ok() {
@@ -411,7 +421,7 @@ mod tests {
     use super::*;
 
     fn recorded(f: Front) -> Recorded {
-        Recorded { list: 0, number: 1, kind: 0, words: f.words, calls: f.calls, held: Default::default(), translated: Default::default(), again: Default::default(), uploads: Default::default() }
+        Recorded { list: 0, number: 1, kind: 0, words: f.words, calls: f.calls, held: Default::default(), translated: Default::default(), again: Default::default(), unfolded: Default::default(), uploads: Default::default() }
     }
 
     /// A sink that names one readback entry per piece and counts calls.

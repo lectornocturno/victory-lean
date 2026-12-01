@@ -907,7 +907,7 @@ mod host {
         // C6: a view in a castable pair's read format over a written texture
         // of the pair: that texture, by its own rules (a shader view).
         if let Some(source) = crate::cast::source_for(address, &title) {
-            let looked = look(source, first, if ask == super::Ask::PlacedShader { super::Ask::ShaderView } else { ask });
+            let looked = look(source.resource(), first, if ask == super::Ask::PlacedShader { super::Ask::ShaderView } else { ask });
             match &looked {
                 Looked::Ready(t) if !crate::cast::castable(&t.texture) => {
                     crate::cast::COUNTS[3].fetch_add(1, Relaxed);
