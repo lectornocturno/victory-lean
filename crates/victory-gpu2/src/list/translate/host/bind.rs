@@ -1,0 +1,421 @@
+//! Binding for a draw or dispatch: heaps, root signature, pipeline, root
+//! constants and views (mirror addresses), and the draw state besides the
+//! pipeline's ([`Recorder::graphics`], [`Recorder::fixed`]).
+
+use super::*;
+
+
+/// The most of a root view that is bound and, when written, read back:
+/// `VICTORY_ROOT_VIEW_MB`, default 16 MiB. shortcut: a root view has no
+/// size (the console's has none either); it reaches to the end of its
+/// region, capped here (taken overnight, for the PM to confirm).
+fn root_view_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| std::env::var("VICTORY_ROOT_VIEW_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(16u64) << 20)
+}
+
+/// The most of a root UAV taken as written (told to the spine and read
+/// back): `VICTORY_ROOT_WRITE_MB`, default 1 MiB (taken overnight, for the
+/// PM to confirm; the view is still bound to its region's end, capped by
+/// [`root_view_cap`]). shortcut: a shader that writes past it through a root
+/// view leaves "last sent" stale there.
+fn root_write_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| std::env::var("VICTORY_ROOT_WRITE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(1u64) << 20)
+}
+
+/// Bytes of a root constant buffer that are bound (D3D12's limit).
+const ROOT_CBV_BYTES: u64 = 64 << 10;
+
+// ---------------------------------------------------------------- fallback heaps
+
+/// One-slot heaps bound when the title's heap is not there yet (a root
+/// signature that indexes heaps directly needs both set).
+fn fallback(sampler: bool) -> Option<ID3D12DescriptorHeap> {
+    static F: OnceLock<[Option<ID3D12DescriptorHeap>; 2]> = OnceLock::new();
+    F.get_or_init(|| {
+        let device = &crate::host::host().device;
+        let make = |kind| -> Option<ID3D12DescriptorHeap> {
+            // SAFETY: plain creation; the slot is left as the runtime makes it.
+            unsafe {
+                device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: kind,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .ok()
+            }
+        };
+        [make(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV), make(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)]
+    })[usize::from(sampler)]
+        .clone()
+}
+
+impl Recorder {
+    // ------------------------------------------------------------ binding
+
+    /// Brings the open list up to date for a draw (`compute` false) or
+    /// dispatch; the host pipeline, or None if it must not run (counted).
+    pub(super) fn prepare(&mut self, compute: bool, mesh: bool, threads_x: Option<u32>) -> Option<(ID3D12GraphicsCommandList, Arc<PipelineInfo>)> {
+        self.pending.clear();
+        self.pending_how.clear();
+        self.pending_stages = (0, 0);
+        let Some(p) = self.info(self.t.pipeline) else {
+            count(C::NoPipeline, 1);
+            once!("translate: a draw or dispatch without a host pipeline is left out (counted)");
+            return None;
+        };
+        if p.compute != compute || (!compute && p.mesh != mesh) {
+            count(C::WrongKind, 1);
+            once!(compute, mesh, "translate: a draw or dispatch with another kind of pipeline is left out");
+            return None;
+        }
+        let l = self.list()?;
+        // Title memory by address (the structure builder): off.
+        if p.stages.iter().any(|s| s.root_srvs.iter().any(|&(slot, _)| slot == SLOT_MEMORY) || s.root_uavs.iter().any(|&(slot, _)| slot == SLOT_FAULTS)) {
+            count(C::Memory, 1);
+            once!(pipeline = p.name, "translate: a shader that reads title memory by address is left out (the structure builder is off)");
+            return None;
+        }
+        // Heaps first: a root signature that indexes heaps directly is set
+        // after them.
+        let mut view_heap = None;
+        let mut sampler_heap = None;
+        let mut strides = None;
+        let mut missing = false;
+        for &start in &self.t.heaps {
+            // A heap the title set that shaders cannot read (or that is gone):
+            // its tables would index a heap of one slot.
+            let Some((_, _, sampler)) = crate::descriptor::heap_of(start) else {
+                missing = true;
+                continue;
+            };
+            match crate::descriptor::host_heap(start as usize) {
+                Some((heap, _)) if sampler => sampler_heap = Some(heap),
+                Some((heap, s)) => {
+                    view_heap = Some(heap);
+                    strides = s;
+                }
+                // Not made yet (2.6 makes it at its first sync): shaders
+                // would index a heap of one slot.
+                None => missing = true,
+            }
+        }
+        // A one-slot heap only where the title set none of that kind.
+        // (Counted: its one slot is as the runtime makes it, so a shader
+        // that indexes it reads an unwritten descriptor.)
+        if view_heap.is_none() || sampler_heap.is_none() {
+            count(C::FallbackHeap, 1);
+        }
+        let view_heap = view_heap.or_else(|| fallback(false));
+        let sampler_heap = sampler_heap.or_else(|| fallback(true));
+        let (false, Some(view_heap), Some(sampler_heap)) = (missing, view_heap, sampler_heap) else {
+            count(C::NoHeap, 1);
+            once!("translate: no host heap to bind: the draw is left out");
+            return None;
+        };
+        // Every table a stage reads must lie in a heap the list set (its
+        // offset is taken against that heap).
+        for stage in &p.stages {
+            for u in stage.translated().host.user_data.iter().filter(|u| u.root == RootType::Table) {
+                if let Root::Table(handle) = self.t.root(compute, u.slot)
+                    && !crate::descriptor::heap_of(*handle).is_some_and(|(start, _, _)| self.t.heaps.contains(&start))
+                {
+                    count(C::NoHeap, 1);
+                    once!("translate: a descriptor table outside the heaps the list set: the draw is left out");
+                    return None;
+                }
+            }
+        }
+        let key = (view_heap.as_raw() as usize, sampler_heap.as_raw() as usize);
+        if self.set.heaps != Some(key) {
+            // SAFETY: an open list and shader-visible heaps, kept below.
+            unsafe { l.SetDescriptorHeaps(&[Some(view_heap.clone()), Some(sampler_heap.clone())]) };
+            self.set.heaps = Some(key);
+            self.set.signatures = [0; 2];
+            self.kept.push(Box::new(Keep(view_heap.clone())));
+            self.kept.push(Box::new(Keep(sampler_heap.clone())));
+        }
+        let k = usize::from(compute);
+        let root = p.root.as_raw() as usize;
+        if self.set.signatures[k] != root {
+            // SAFETY: an open list and a live root signature (the info is kept).
+            unsafe {
+                if compute {
+                    l.SetComputeRootSignature(&p.root);
+                } else {
+                    l.SetGraphicsRootSignature(&p.root);
+                }
+            }
+            self.set.signatures[k] = root;
+        }
+        if self.set.pso != p.pso.as_raw() as usize {
+            // SAFETY: an open list and a live pipeline (the info is kept).
+            unsafe { l.SetPipelineState(&p.pso) };
+            self.set.pso = p.pso.as_raw() as usize;
+        }
+        for stage in &p.stages {
+            let tr = stage.translated();
+            let stores = tr.stores;
+            if stores && self.instr {
+                self.pending_stages.0 += 1;
+                self.pending_stages.1 += u64::from(tr.writes.unknown);
+            }
+            if let Some((param, dwords)) = stage.user_data {
+                let mut values = vec![0u32; dwords as usize];
+                for u in &tr.host.user_data {
+                    let Some(v) = values.get_mut(u.index as usize) else { continue };
+                    *v = self.user_word(compute, u, threads_x);
+                }
+                // SAFETY: an open list; `values` covers the parameter.
+                unsafe {
+                    if compute {
+                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                    } else {
+                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                    }
+                }
+            }
+            for &(slot, param) in &stage.root_cbvs {
+                let gpu = match self.t.root(compute, slot) {
+                    Root::View(address) => self.mirror(*address, ROOT_CBV_BYTES).map(|(g, _)| g),
+                    _ => None,
+                };
+                let Some(gpu) = gpu else {
+                    count(C::Unmirrored, 1);
+                    once!(slot, "translate: a root constant buffer that is not set or not mirrored: the draw is left out");
+                    return None;
+                };
+                // SAFETY: an open list; the mirror lives as long as the process.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootConstantBufferView(param, gpu);
+                    } else {
+                        l.SetGraphicsRootConstantBufferView(param, gpu);
+                    }
+                }
+            }
+            for &(slot, param) in &stage.root_srvs {
+                let gpu = if slot == SLOT_STRIDES || slot == SLOT_TABLE_STRIDES {
+                    strides
+                } else {
+                    match self.t.root(compute, slot) {
+                        Root::View(address) => {
+                            let bias = if biased(tr, slot) { address & 15 } else { 0 };
+                            self.mirror(address - bias, root_view_cap()).map(|(g, _)| g)
+                        }
+                        _ => None,
+                    }
+                };
+                let Some(gpu) = gpu else {
+                    count(C::Unmirrored, 1);
+                    once!(slot, "translate: a root SRV that is not set or not mirrored: the draw is left out");
+                    return None;
+                };
+                // SAFETY: an open list; the mirror lives as long as the process.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootShaderResourceView(param, gpu);
+                    } else {
+                        l.SetGraphicsRootShaderResourceView(param, gpu);
+                    }
+                }
+            }
+            for &(slot, param) in &stage.root_uavs {
+                let found = match self.t.root(compute, slot) {
+                    Root::View(address) => {
+                        let address = *address;
+                        let bias = if biased(tr, slot) { address & 15 } else { 0 };
+                        self.mirror(address - bias, root_view_cap()).map(|(g, len)| (g, address - bias, len))
+                    }
+                    _ => None,
+                };
+                let Some((gpu, at, len)) = found else {
+                    count(C::Unmirrored, 1);
+                    once!(slot, "translate: a root UAV that is not set or not mirrored: the draw is left out");
+                    return None;
+                };
+                if stores {
+                    let in_set = self.instr && tr.writes.root(slot);
+                    self.writes(at, len.min(root_write_cap()), false, in_set);
+                }
+                // SAFETY: an open list; the mirror lives as long as the process.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootUnorderedAccessView(param, gpu);
+                    } else {
+                        l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                    }
+                }
+            }
+            // Unordered buffer views its tables name: written ranges.
+            if stores {
+                for group in tr.tables.groups.iter().filter(|g| g.has_uav) {
+                    let Root::Table(table) = self.t.root(compute, group.slot) else { continue };
+                    let table = *table;
+                    for u in group.entries.iter().filter(|u| u.kind == victory_shader::ResourceType::Uav) {
+                        let handle = table + u64::from(u.table_offset_dwords) * 4;
+                        // (A view of memory the mirror does not hold is null:
+                        // nothing is written there.)
+                        if let Some((address, bytes, true)) = crate::descriptor::buffer_view(handle)
+                            && let Some(r) = crate::memory::locate_clipped(address, bytes)
+                        {
+                            count(C::TableUavs, 1);
+                            let in_set = self.instr && tr.writes.table(group.slot, u.table_offset_dwords);
+                            self.writes(address, r.len, true, in_set);
+                        }
+                    }
+                }
+            }
+        }
+        Some((l, p))
+    }
+
+    /// A user-data dword (`draw.rs` `user_value` and `host_word`).
+    pub(super) fn user_word(&self, compute: bool, u: &victory_shader::emit::UserData, threads_x: Option<u32>) -> u32 {
+        use victory_shader::emit::{USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+        let root = self.t.root(compute, u.slot);
+        match u.root {
+            RootType::Table => match root {
+                // The byte offset of its first descriptor in its heap.
+                Root::Table(handle) => crate::descriptor::heap_of(*handle).map_or_else(
+                    || {
+                        once!("translate: a descriptor table outside the heaps shaders read: it reads offset 0");
+                        0
+                    },
+                    |(start, _, _)| (handle - start) as u32,
+                ),
+                _ => 0,
+            },
+            RootType::Constants => match root {
+                Root::Constants(c) => c.get(u.dword as usize).copied().unwrap_or(0),
+                _ => 0,
+            },
+            RootType::Other(kind) if kind == USER_DISPATCH_THREADS_X => threads_x.unwrap_or(0),
+            RootType::Other(kind) if kind == USER_MEMORY_BASE => 0,
+            RootType::Other(kind) if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 => match root {
+                Root::View(a) if kind == USER_ROOT_ADDRESS => *a as u32,
+                Root::View(a) => (*a >> 32) as u32,
+                _ => 0,
+            },
+            RootType::Other(kind) if kind == USER_VIEW_BIAS => match root {
+                Root::View(a) => (*a & 15) as u32,
+                _ => 0,
+            },
+            RootType::Other(kind) if kind == USER_VIEW_ADDRESS || kind == USER_VIEW_ADDRESS + 1 => {
+                let address = match root {
+                    Root::Table(table) => {
+                        crate::descriptor::buffer_view(table + u64::from(u.dword) * 4).map_or(0, |(a, _, _)| a)
+                    }
+                    _ => 0,
+                };
+                if kind == USER_VIEW_ADDRESS { address as u32 } else { (address >> 32) as u32 }
+            }
+            _ => 0,
+        }
+    }
+
+    /// Draw state the draw needs besides the pipeline's: vertex and index
+    /// views, topology, targets, viewports and the rest.
+    pub(super) fn graphics(&mut self, l: &ID3D12GraphicsCommandList, p: &PipelineInfo, indexed: bool, expanded: bool) -> bool {
+        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+        let mut n = 0;
+        for (slot, view) in views.iter_mut().enumerate() {
+            if p.slots & 1 << slot == 0 {
+                continue;
+            }
+            n = slot + 1;
+            let v = self.t.vertex[slot];
+            if let Some((gpu, len)) = self.mirror(v.address, u64::from(v.size)) {
+                *view = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: gpu, SizeInBytes: len as u32, StrideInBytes: v.stride };
+            }
+        }
+        // SAFETY: an open list; the views are in the mirror.
+        unsafe {
+            if n > 0 {
+                l.IASetVertexBuffers(0, Some(&views[..n]));
+            }
+        }
+        if indexed {
+            let v = self.t.index;
+            let Some((gpu, len)) = self.mirror(v.address, u64::from(v.size)) else {
+                count(C::Unmirrored, 1);
+                once!("translate: an index buffer that is not mirrored: the draw is left out");
+                return false;
+            };
+            let view = D3D12_INDEX_BUFFER_VIEW { BufferLocation: gpu, SizeInBytes: len as u32, Format: DXGI_FORMAT(v.format as i32) };
+            // SAFETY: an open list; the view is in the mirror.
+            unsafe { l.IASetIndexBuffer(Some(&view)) };
+        }
+        // A mesh pipeline has no input assembly: the topology the list last
+        // set is not its (2.8c review: a rectangle topology left over from an
+        // earlier draw must not leave a mesh dispatch out).
+        if !p.mesh {
+            let topology = match self.t.topology {
+                RECTANGLES if p.rects || expanded => 4,
+                RECTANGLES => {
+                    count(C::Rects, 1);
+                    once!(pipeline = p.name, "translate: an indexed rectangle list without the rectangle stage is left out (counted)");
+                    return false;
+                }
+                LINE_LOOP | QUADS | QUAD_STRIP => {
+                    count(C::Quads, 1);
+                    once!(topology = self.t.topology, "translate: a console topology with no host form (line loop, quads, quad strip) is left out (counted on `quads`)");
+                    return false;
+                }
+                // Not set (D3D12's default is undefined): triangles.
+                u32::MAX => 4,
+                // D3D's: points, lines, strips, fans, the adjacency ones, patches.
+                t @ (1..=6 | 10..=13 | 33..=64) => t,
+                t => {
+                    // A value the host does not know is never sent (the host
+                    // layer would draw something else on a pipeline made for
+                    // another kind: 2.8c).
+                    count(C::UnknownTopology, 1);
+                    once!(topology = t, "translate: a draw with a topology the host does not know is left out (counted)");
+                    return false;
+                }
+            };
+            if self.set.topology != Some(topology) {
+                // SAFETY: an open list.
+                unsafe { l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topology as i32)) };
+                self.set.topology = Some(topology);
+            }
+        }
+        if !self.set.fixed {
+            self.fixed(l);
+        }
+        if !self.set.targets && !self.bind_targets(l) {
+            return false;
+        }
+        // States: what a barrier or copy since moved comes back for the draw
+        // (a lookup per bound target).
+        self.target_states(l);
+        true
+    }
+
+    /// Viewports, scissors, blend factor, stencil reference, depth bounds.
+    pub(super) fn fixed(&mut self, l: &ID3D12GraphicsCommandList) {
+        // SAFETY: an open list.
+        unsafe {
+            if !self.t.viewports.is_empty() {
+                l.RSSetViewports(&self.t.viewports);
+            }
+            if !self.t.scissors.is_empty() {
+                l.RSSetScissorRects(&self.t.scissors);
+            }
+            l.OMSetBlendFactor(self.t.blend.as_ref());
+            if let Some(s) = self.t.stencil {
+                l.OMSetStencilRef(s);
+            }
+            if let Some((min, max)) = self.t.depth_bounds
+                && let Ok(l1) = l.cast::<ID3D12GraphicsCommandList1>()
+            {
+                l1.OMSetDepthBounds(min, max);
+            }
+        }
+        self.set.fixed = true;
+    }
+}
