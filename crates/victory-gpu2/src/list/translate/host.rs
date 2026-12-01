@@ -87,6 +87,8 @@ enum C {
     UnknownTopology,
     /// Dispatches of the hanging compute chain left out (`VICTORY_HANG_CHAIN_OFF`).
     HangChain,
+    /// Pieces whose host list starts with a global barrier ([`piece_barrier`]).
+    PieceBarriers,
     Failed,
 }
 const COUNTERS: usize = C::Failed as usize + 1;
@@ -125,7 +127,7 @@ fn line() {
         target: "translate",
         "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} \
          unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
-         | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} hang-chain dispatches {} | readbacks sent alone {} (harvests asked for carried ranges {}) | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
+         | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} hang-chain dispatches {} | piece barriers {} | readbacks sent alone {} (harvests asked for carried ranges {}) | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
         d(C::Recordings),
         d(C::Pieces),
         d(C::Draws),
@@ -153,6 +155,7 @@ fn line() {
         d(C::FallbackHeap),
         d(C::UnknownTopology),
         d(C::HangChain),
+        d(C::PieceBarriers),
         crate::line::order::ALONE.load(Relaxed),
         crate::line::order::CARRIED_ASKS.load(Relaxed),
         v[0],
@@ -182,6 +185,20 @@ const HANG_CHAIN: [&str; 12] = [
 fn hang_chain_off() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_HANG_CHAIN_OFF").is_ok_and(|v| v == "1"))
+}
+
+/// C3 (the compute chain): every piece's host list starts with a global
+/// barrier, all sync to all (`VICTORY_PIECE_BARRIER=0` turns it off, for an
+/// A/B). The five title queues share one host queue, and a gate met by order
+/// (a fence or value wait on work already sent) puts the producer's and the
+/// waiter's pieces one after the other with nothing between them: vkd3d adds
+/// no barrier between the lists of one submission, nor between submissions
+/// on NVIDIA. On the console (and on the old core's separate host queues)
+/// the waiter ran after the producer's flushed write, and one submission
+/// after the one before it on its queue. About 9 pieces a frame at the house.
+fn piece_barrier() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_PIECE_BARRIER").is_ok_and(|v| v == "0"))
 }
 
 
@@ -585,6 +602,9 @@ impl Recorder {
                 let l = o.list.clone();
                 self.open = Some(o);
                 self.set = Set::default();
+                if piece_barrier() {
+                    Self::wait_for_all(&l);
+                }
                 Some(l)
             }
             Err(e) => {
@@ -660,6 +680,27 @@ impl Recorder {
         };
         // SAFETY: an open list; a barrier naming no resource.
         unsafe { l.ResourceBarrier(&[b]) };
+    }
+
+    /// Everything sent before is done, and seen, before what follows: a
+    /// global barrier, all sync and all access (the old core's
+    /// `place::wait_for_all`), at the head of every piece ([`piece_barrier`]).
+    fn wait_for_all(l: &ID3D12GraphicsCommandList) {
+        let Ok(l7) = l.cast::<ID3D12GraphicsCommandList7>() else {
+            once!("translate: the host list takes no enhanced barrier: a piece starts after a UAV barrier only");
+            Self::uav_barrier(l);
+            return;
+        };
+        let all = [D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        }];
+        let g = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() } };
+        // SAFETY: an open list; the barrier lives through the call.
+        unsafe { l7.Barrier(&[g]) };
+        count(C::PieceBarriers, 1);
     }
 
     /// The card address and length of `[address, address + want)` cut at
