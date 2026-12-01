@@ -2560,3 +2560,84 @@ differently on today's `main`; the clamp rows do not depend on it.
      (none seen: `unmirrored` 0; the mirror's capacity is 128 GiB), indirect `DispatchMeshX` (none asked: `mesh-x` 0).
 - Exit of the row: the 3D world draws (frame 1500), but not held; indirect left out is 0 for draws and mesh, not for
   dispatches; the clamps' card ms are on the budget line; the resubmitted list's budget is re-zeroed (proof `again`).
+
+## 42. Session C6: small picture items (2026-12-01). The black present is the exposure swinging, not C6's: castable views bring the daylight back, the exposure readbacks (C5) are what is left; four items built, one moved to the carried-over list
+
+Code b5e0864, 60b4f1d (review 1), d67c09b, 684a1ae, 75989c3, bf9ea0b (review 2). Run trees `c6/run1-tree` (60b4f1d) and
+`c6/run2-tree` (bf9ea0b), each + run-only core-new. Builds `lean-c6-diag1`, `lean-c6-diag2`. Two game runs, each 300 s
+headless house, fresh `frozen-house1`, LEAN3, c4-pic4's eight switches with `VICTORY_INDIRECT` at its default (draw,
+mesh), frame captures; plans written before each (`/mnt/M.2/gta6/victory-lean/c6/runs-plan.md`). Both ran to time,
+Xid 0, no loss, stall or card-stuck line. M unless marked.
+
+### The black present: cause found offline, then two runs, one hypothesis each
+- **Offline (C4's `c4-pic4`).** The present is not wholly black: the interface plane (money) still draws at 1800+, only
+  the scene is black. Frame 1500 is wrong before it goes black: a night sky with stars and a blown-out beige veil where
+  the old core (`v2a-X1`, same save) shows a sunlit afternoon at 1200-2100. Two of C6's items fit: the ambient
+  stand-in (without rays the probe resolve leaves the sky's light and other memory in its image, and a brown veil in the
+  air; I) and castable views (the title samples its sky, sky-probe and bounced light through R9G9B9E5 views placed over
+  R32_UINT textures its compute shaders write; in the new core those views had textures of their own filled from title
+  memory, R). The irradiance cache's shading is issued through indirect dispatches (off): named as the fallback.
+- **Run 1 `20261201-114809-c6-pic1` (stand-in only).** The passes ran (~2.3k of each role over the run, none failed to
+  compile; 2.8k role dispatches not followed, all "other tables" on the air program). Still black (1500-2220 luma <= 2);
+  the frames that draw are night-like. **The stand-in alone is not the cause.**
+- **Run 2 `20261201-120037-c6-pic2` (+ castable views, re-translation, scaled present).** The cast probe passed
+  (1.0 / 0.5 / 0.25 read back as written); 122 textures made castable, ~6k placed views shown on the written texture,
+  20 not cast, 0 refused. **The daylight is back**: the lit frames are day-coloured sky and fog, not night. But the
+  scene now swings between all-black (luma 0-1, 33 of 52 captures) and flat blown-out white (luma 218-249, clip 56-86 %,
+  at 1680, 2160, 2850, 3450, 3750, 4096), never settling (sheet `/mnt/M.2/gta6/victory-lean/c6/pic-c6p2/pairs.png`).
+- **What is left is the auto-exposure, and it belongs to C5 (I, strong).** A swing of the whole scene between black and
+  white while the interface plane is steady is the exposure, not light or coverage. Its feedback runs through the
+  exposure readbacks, which are among the buffer-texture copies the new core leaves out (710 in the last 10 s of run 2;
+  C4 named them). C5's row (copies, readbacks) removes that gap; its first picture run will show whether the exposure
+  settles. Not tested here: fixing it is C5's work in code C10 is changing, and a third run would only restate it.
+
+### Items (R: code; M: runs)
+- **The ambient stand-in** (`N/ambient.rs`, forked; `host/draw.rs` `ambient`): roles classified when a container is
+  first seen (`Shader::ambient`); after a direct dispatch of a role's program its passes are recorded on the same host
+  list through the title's own heap slots (the host heap keeps the title's slot order: the GPU handle is the slot's,
+  nothing made); passes and two buffers made once. The old core's "light kept" gate, set at recording, became a card-side
+  check (`cells[CELLS].a`), as translation runs on several workers (review 1). Counted on the translate line. Ledger row
+  removed. M: runs in both runs.
+- **Draws lost from the resubmitted list** (`translate.rs` `again`, `Recorded::again`): a translation that missed
+  pipelines still being made notes them; once they have settled, the recording still lives 2 s on and the line has
+  unfolded it twice, a worker translates it once more and later submissions run that one (an atomic count at unfold is
+  the only submit-thread addition; review 2 made it the condition, as a kept recording not submitted again may name
+  freed objects). **Not seen to trigger: "translated again" 0 in run 2**: the resubmitted list's first translation
+  missed no pipeline that was still being made (the house's pipelines are prewarmed by the library), or it was left
+  out for another reason. Ledger row removed (the mechanism is there and counted; the PM may want it kept as a
+  ledger watch instead).
+- **The scaled compose plane** (`host.rs` `show`, `compose.rs`): a scene presented alone in another shape is drawn
+  scaled by the composer with a null interface view, black only when no view of its format can be sampled (said once).
+  Not seen at the house (the title presents two planes there). Ledger row removed.
+- **Castable views** (`N/cast.rs`, forked; `texture` `committed`, `at_by`; `resource` create and drop): written R32_UINT
+  textures of unordered access made castable to R9G9B9E5 after the old core's probe; a view placed in R9G9B9E5 over one
+  of the same shape (dimension, size, levels, layers) shows it by its own rules (C8: waits until named), the source held
+  by a reference across the lookup (review 2). Other pairs keep their own texture (the old core copied for them, card
+  work per read: not brought back). Ledger row narrowed to that, for the PM if a run shows other pairs mattering.
+- **Filled textures with plane != 0 or in the XOR swizzle modes**: neither once-line appears in any December house run,
+  and the old core uploaded neither. Not a gap against the old core: the row moved to "carried over from the old core".
+- Exactness: native 363 pass (new: roles, images by role, cast pairs and the address index); Windows type checks clean
+  with and without diagnostics. Two fresh reviews before the runs. Review 1: the KEPT gate (taken), slot bounds (taken),
+  the heaps' device (taken), static tables in the stand-in's root signature (inherited from the old core, not legal
+  D3D12 but fine on vkd3d-proton: noted). Review 2: two use-after-free races (taken), a panicked second translation
+  replacing the first (taken); not taken: a placed view made before its source exists keeps its own texture until the
+  title makes the view again, the cast texture's starting layout against the legacy state 0x40 (vkd3d tolerates it),
+  an sRGB lone scene drawn darker (none at the house).
+
+### Picture tooling (about 30 minutes; works, with one caveat)
+`/mnt/M.2/gta6/victory-lean/tools/picpair.py <reference run> <run> --out <dir> [--anchor A,B] [--step N] [--count K]`
+(outside the repository: the asset policy refuses Python files there; kept beside `sc1.py`). Pairs two runs' captures by
+presents since each run's first gameplay capture, writes a side-by-side sheet and a table of luma, PSNR and mean
+difference. Runs to capture with: `VICTORY_CAPTURE_FRAMES` every 60 frames over 900-2400 and every 150-300 after.
+Caveat: the automatic anchor (first capture at or after frame 1000 with luma >= 40) can take a bright loading-art frame
+(run 2: 1080); give `--anchor` when it does. `tcompare` is for capture replays (presents and checksums) and was not
+used. Reference: the old core's `v2a-X1` (frozen-house1, captures every 300); a denser old-core capture run would line
+the moments up better (not spent).
+
+### Cost arriving (recorded, not judged)
+card_ms median 8.47 (run 1), 8.28 (run 2; C4's release run 6.74, diag builds here); MangoHud card memory median 10.9 /
+11.1 GB (peak 11.3).
+
+**For the PM.** (1) The black scene is the auto-exposure swinging: C5's exposure readbacks are next, and C5's first run
+should be a picture run. (2) Castable views are on (122 textures, probe-gated): the sky and probe light now reach the
+lighting. (3) Re-translation never triggered at the house: keep it (cheap, counted) or drop it.
