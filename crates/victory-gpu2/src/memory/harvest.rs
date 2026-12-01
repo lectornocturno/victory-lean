@@ -573,10 +573,12 @@ impl Spine {
         .timing()
     }
 
-    /// Lock waits are timed when a card-lock setting is on (2.8h, `held`).
+    /// Lock waits are timed when a card-lock setting is on (2.8h, `held`),
+    /// unless `VICTORY_LOCK_WAITS=0` (the settings without the timed path).
     fn timing(self) -> Spine {
-        if self.card_lock() != 0 {
-            super::held::time_waits();
+        let off = std::env::var("VICTORY_LOCK_WAITS").is_ok_and(|v| v == "0");
+        if self.card_lock() != 0 && !off {
+            super::held::time_waits(true);
         }
         self
     }
@@ -590,9 +592,7 @@ impl Spine {
     #[cfg(test)]
     pub(crate) fn set_card_lock(&self, bits: u8) {
         self.card_lock.store(bits, std::sync::atomic::Ordering::Relaxed);
-        if bits != 0 {
-            super::held::time_waits();
-        }
+        super::held::time_waits(bits != 0);
     }
 
     /// Whether the small fixes are on (`VICTORY_CARD_LOCK=1`).

@@ -330,6 +330,7 @@ pub(crate) struct Watched<T> {
     what: At,
     /// `thread << 8 | where`; 0: free (or about to be).
     by: AtomicU64,
+    /// When it was taken (ns, `line::now_ns`).
     since: AtomicU64,
     waiting: AtomicU32,
 }
@@ -391,8 +392,11 @@ fn stress_yield() {
 
 #[cfg(test)]
 fn traced(what: At, at: At, taken: bool) {
-    TRACE.with(|t| {
-        if let Some(v) = t.borrow_mut().as_mut() {
+    // (try_with: a lock let go while the thread's locals go away.)
+    let _ = TRACE.try_with(|t| {
+        if let Ok(mut t) = t.try_borrow_mut()
+            && let Some(v) = t.as_mut()
+        {
             v.push((what, at, taken));
         }
     });
@@ -450,23 +454,32 @@ impl<T> Watched<T> {
     }
 
     fn taken<'a>(&'a self, g: MutexGuard<'a, T>, at: At) -> Held<'a, T> {
-        self.since.store(now_ms(), Relaxed);
+        self.taken_at(g, at).0
+    }
+
+    /// [`taken`](Self::taken), and the clock it read (ns, `line::now_ns`).
+    fn taken_at<'a>(&'a self, g: MutexGuard<'a, T>, at: At) -> (Held<'a, T>, u64) {
+        let now = crate::line::now_ns();
+        self.since.store(now, Relaxed);
         self.by.store(u64::from(thread()) << 8 | at as u64, Relaxed);
         #[cfg(test)]
         traced(self.what, at, true);
-        Held {
+        let held = Held {
             g: std::mem::ManuallyDrop::new(g),
             by: &self.by,
             #[cfg(test)]
             what: (self.what, at),
-        }
+        };
+        (held, now)
     }
 
     /// Takes the lock at `at` (waits for it). With waits timed
     /// ([`time_waits`]: a card-lock setting is on) a wait is counted (2.8g:
     /// `harvest_card_wait_ms`, `harvest_physical_wait_ms`,
     /// `helper_lock_wait_ms`; 2.8h: `land_card_wait_ms`,
-    /// `title_card_wait_ms`), and a lock found free costs no clock read.
+    /// `title_card_wait_ms`): a lock found free costs no clock read, and a
+    /// wait no clock read under the lock beyond the one every take makes
+    /// (its end is the time the take notes).
     /// Without, the take is as before 2.8g (2.8h run R1b: the build before
     /// the timed path had no paired presents; R1, with it, had).
     pub(crate) fn lock(&self, at: At) -> Held<'_, T> {
@@ -485,14 +498,15 @@ impl<T> Watched<T> {
             Err(std::sync::TryLockError::Poisoned(e)) => return self.taken(e.into_inner(), at),
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
-        let started = std::time::Instant::now();
+        let started = crate::line::now_ns();
         self.waiting.fetch_add(1, Relaxed);
         let mark = waiting_at(self.what, at);
         let g = self.m.lock().unwrap_or_else(|e| e.into_inner());
         drop(mark);
         self.waiting.fetch_sub(1, Relaxed);
-        waited(self.what, started.elapsed().as_nanos() as u64);
-        self.taken(g, at)
+        let (held, now) = self.taken_at(g, at);
+        waited(self.what, now.saturating_sub(started));
+        held
     }
 
     /// Takes the lock if it is free now (the watch: it never waits).
@@ -509,7 +523,7 @@ impl<T> Watched<T> {
         let (by, since) = (self.by.load(Relaxed), self.since.load(Relaxed));
         LockState {
             what: self.what,
-            held: (by != 0).then(|| (At::of(by & 0xff), (by >> 8) as u32, now_ms().saturating_sub(since))),
+            held: (by != 0).then(|| (At::of(by & 0xff), (by >> 8) as u32, (crate::line::now_ns().saturating_sub(since)) / 1_000_000)),
             waiting: self.waiting.load(Relaxed),
         }
     }
@@ -523,10 +537,11 @@ impl<T> Watched<T> {
 /// Whether watched locks time their waits ([`Watched::lock`]).
 static TIME_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Watched locks time their waits from now on (2.8h: only with a card-lock
-/// setting on; the default takes them as before 2.8g).
-pub(crate) fn time_waits() {
-    TIME_WAITS.store(true, Relaxed);
+/// Whether watched locks time their waits from now on (2.8h: only with a
+/// card-lock setting on, unless `VICTORY_LOCK_WAITS=0`; the default takes
+/// them as before 2.8g).
+pub(crate) fn time_waits(on: bool) {
+    TIME_WAITS.store(on, Relaxed);
 }
 
 /// A watched lock was waited for `ns` (2.8g): counted when the waiter is

@@ -52,12 +52,14 @@ fn tile_kind(k: u64) -> u8 {
     }
 }
 
-/// Whether title address `a` is in a card-owned dword.
+/// Whether title address `a` is in a card-owned dword (card-only tiles: the
+/// first half of every 64 bytes; the title writes the other half now and
+/// then, so seals race with its stores).
 fn card_owned(a: u64) -> bool {
     let k = (a - BASE) / TILE;
     match tile_kind(k) {
         0 => a % PAGE < 64,
-        1 => true,
+        1 => a % 64 < 32,
         _ => false,
     }
 }
@@ -87,6 +89,10 @@ struct TileMem {
     bytes: Vec<u8>,
     dirty: u16,
     noaccess: bool,
+    /// Opened by a fetch that has not stored the card's bytes yet: title
+    /// accesses wait (the known shortcut: a title store in that window is
+    /// overwritten by the fetch, ledger: labels; not what this test is for).
+    opening: bool,
 }
 
 /// Title memory: a lock a tile.
@@ -163,7 +169,9 @@ impl super::Os for Os<'_> {
         PrivateSeal::Sealed
     }
     fn unseal_private(&mut self, at: usize, _len: usize) -> bool {
-        self.0.tile(at as u64).noaccess = false;
+        let mut t = self.0.tile(at as u64);
+        t.noaccess = false;
+        t.opening = true;
         true
     }
     fn shared_read(&self) -> Option<&dyn SharedRead> {
@@ -283,6 +291,7 @@ impl World<'_> {
             (bytes, c.sent_through)
         };
         let f = self.s.fetch_apply(tile, &bytes, v, &mut Os(self.title), |a, b| self.title.store(a, b, "a fetch"));
+        self.title.tile(tile).opening = false;
         self.seen.fetches.fetch_add(u64::from(f.done), Relaxed);
         self.s.sealed_at(tile).is_none()
     }
@@ -294,7 +303,7 @@ impl World<'_> {
         loop {
             {
                 let mut t = self.title.tile(at);
-                if !t.noaccess {
+                if !t.noaccess && !t.opening {
                     let off = (at % TILE) as usize;
                     t.bytes[off..off + bytes.len()].copy_from_slice(bytes);
                     for p in off / PAGE as usize..=(off + bytes.len() - 1) / PAGE as usize {
@@ -313,7 +322,7 @@ impl World<'_> {
         loop {
             {
                 let t = self.title.tile(at);
-                if !t.noaccess {
+                if !t.noaccess && !t.opening {
                     let off = (at % TILE) as usize;
                     return t.bytes[off..off + len].to_vec();
                 }
@@ -325,11 +334,22 @@ impl World<'_> {
     fn fault(&self, at: u64, tries: &mut u32) {
         *tries += 1;
         self.seen.faults.fetch_add(1, Relaxed);
-        assert!(*tries < 10_000, "a title access at {at:#x} faults for ever");
+        assert!(*tries < 10_000_000, "a title access at {at:#x} faults for ever");
+        if self.title.tile(at).opening {
+            // (A fetch is storing: wait for it.)
+            std::thread::yield_now();
+            return;
+        }
         let r = self.s.on_fault(at, false, |tile| self.fetch(tile), || !self.title.tile(at).noaccess);
         match r {
             OnFault::Fetched | OnFault::Again => {}
-            OnFault::NotSealed => assert!(!self.title.tile(at).noaccess, "a fault at {at:#x} on a no-access tile the spine does not know as sealed"),
+            OnFault::NotSealed => {
+                // A missed bit: the label still says sealed (its debug check
+                // fires in `sealed_at`), or the tile is still closed.
+                let _ = self.s.sealed_at(at);
+                let t = self.title.tile(at);
+                assert!(!t.noaccess || t.opening, "a fault at {at:#x} on a no-access tile the spine does not know as sealed");
+            }
             OnFault::Pass => panic!("a fetch failed at {at:#x}"),
             OnFault::RefusedOurs => panic!("a title access taken for ours"),
         }
@@ -431,6 +451,20 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, epochs
                             // A touch of a card-only tile (sealed: a fetch).
                             let k = SHARED + rng.next(CARD_ONLY - SHARED);
                             let _ = wr.title_read(BASE + k * TILE + rng.next(TILE - 4), 4);
+                        }
+                        72 => {
+                            // A store into a card-only tile this thread owns
+                            // the title bytes of (races with its seal).
+                            let k = SHARED + rng.next(CARD_ONLY - SHARED);
+                            if k as usize % titles == t {
+                                let at = BASE + k * TILE + rng.next(TILE / 64) * 64 + 32 + rng.next(28);
+                                let bytes: Vec<u8> = (0..1 + rng.next(4)).map(|_| rng.next(256) as u8).collect();
+                                wr.title_write(at, &bytes);
+                                let mut e = exp.lock().unwrap();
+                                for (i, &b) in bytes.iter().enumerate() {
+                                    e.insert(at + i as u64, b);
+                                }
+                            }
                         }
                         80..=83 if tile_kind(k) == 2 => {
                             if rng.next(2) == 0 {
