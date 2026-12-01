@@ -2852,3 +2852,88 @@ path; the chain and memory by address are next by visible effect. (2) The white 
 picture session on the new core with indirect dispatches still out should find why it goes white instead of staying
 black. (3) The upload copies are needed at load: the new core loads without them, so it differs from the old core
 there (I).
+
+## 46. Session S0: the hold, measured (2026-12-01). In a like-for-like pair the hold costs +4.6 ms of frame p50, inside the noise floor set before the runs but the same sign in every block; +5 harvests and +7 ms of worker a frame. The split: the card writes only inside buffer objects, and two thirds of the mirror is loose memory
+
+Wave C row S0 (`WAVE-C-GATE.md` section 5). No change to the core. Build `lean-s0-rel`: release, `main` f9a1c0b + the
+run-only "app default core-new" commit. Headless house, 300 s, fresh `frozen-house1`, LEAN3 + c5-rel1's eight switches
+(`COMPARE`, `HANG_CHAIN_OFF`, `NO_WATCHDOG`, `ROOT_VIEW_MB=1`, `SEAL`, `SHADER_LOOP_LIMIT=256`, `TRANSLATE`,
+`TEXTURE_VIEWS`). Medians over t >= 120 s by `/mnt/M.2/gta6/victory-lean/s0/s0.py`. Each run's purpose was stated
+before it ran (`s0/runs-plan.md`). 4 runs of 4, all ran to time, Xid 0, no device loss. M unless marked.
+
+**The noise floor, defined before the runs:** the larger of (a) two same-setting runs in the same `land_blocks` class
+and (b) the spread of p50 over the three 60 s blocks of t 120-300 s in each run. (a) never came: R4 was needed for the
+pairing. (b) is 5.5-7.3 ms. Most of it is a downward drift over the window, not scatter. For scale, 1a's two
+same-setting runs (digest 33) differed by 0.1 ms.
+
+| Run | Setting | `land_blocks` | Frame p50 / p90 / p99 | p50 by 60 s block | fps | `present_wait` | Harvests | Worker busy | Held a frame / hold ms summed |
+|---|---|---|---|---|---|---|---|---|---|
+| R1 `162432-s0-off1` | off | 11.9k (light) | 50.2 / 73.9 / 192 | 52.5 / 50.8 / 47.1 | 17.6 | 18.6 | 26 | 48.6 | 0 |
+| R4 `164108-s0-on2` | **on** | 12.3k (light) | **54.8** / 72.2 / 133 | 54.9 / 57.5 / 51.2 | 17.0 | 20.3 | 31 | 55.4 | 118 / 578 |
+| R3 `163520-s0-split1` | off, split counter on (worker +work) | 23.6k (heavy) | 61.9 / 95.5 / 192 | 65.6 / 59.9 / 58.4 | 14.4 | 23.2 | 26 | 61.6 | 0 |
+| R2 `162944-s0-on1` | **on** | 23.3k (heavy) | **61.7** / 94.9 / 172 | 65.3 / 60.7 / 58.9 | 14.8 | 21.6 | 30 | 61.8 | 121 / 1,357 |
+
+The light pair, R1 against R4 (both clean timing runs), by worker step in ms a frame: watch 8.8 -> 10.4, views
+7.2 -> 7.8, card tiles 10.8 -> 11.5, plain 4.5 -> 4.6, join 7.6 -> 10.3, readback stage 4.9 -> 5.3, landing 17.2 ->
+19.2, `card_ms` 6.9 -> 7.2, compare 278 -> 278 MB. `title_wait_ms` and `event_lag_ms` were 0 in all four runs, and
+`land_clobber_bytes` 0 (the counter is off in release).
+
+**What it says.**
+- **The hold's frame cost is 0-5 ms.** In the light pair p50 is +4.6 ms (+9 %). That is inside the noise floor stated
+  before the runs, but each 60 s block moves the same way: +2.4 / +6.7 / +4.2. p90 and p99 do not get worse. In the
+  heavy pair it is -0.2 ms, but the "off" run there carries the counter, so that pair is weaker evidence. Read
+  honestly: probably a few ms in light runs, not separable from noise with these runs.
+- **The cost is worker time, not title waits.** +5 harvests a frame (the gate's inference from C10's window, now
+  measured in release) and +6.8 ms of worker busy, most of it in the write watch and the join. `present_wait` +1.7 ms.
+  No signal reached the title as a wait (`title_wait_ms` 0). C10's "55-60 ms a frame" was the diag build and other
+  windows; it does not hold in release.
+- **R2's doubled landing is not the hold's.** R3, with the hold off, landed the same 23.6k blocks and 333 MB of
+  compare. The classes are the bimodality already known (digest 32), here ~12k / ~23k.
+- Seen, not judged: both hold-on runs had one PresentX wait over 2 s at load (frame ~1,540-1,578, t ~65 s, before the
+  window; on1's queue front was behind a harvest gate). The two hold-off runs had none.
+
+### The split (R3, `VICTORY_SPLIT=1`, diagnostics)
+
+The counter is on branch **`s0-split`** (opti, `8da2ee5`; `2b1a7e3` + review fix). It is not on `main` (rule 5).
+- **Unit:** the mirror tile. A tile counts as a buffer tile while any live title buffer object overlaps it; every other
+  mirrored tile is loose. Buffer objects are noted at creation and release, and the tile bits are rebuilt once a second.
+- **Fresh review:** nothing that changes behaviour. Two caveats are documented: `s4p_tiles` counts tiles handed back
+  late twice, and `sent_mb` leaves out scatter records.
+- **Per frame, medians over t >= 120 s** (`s0/split.py`).
+- **Cross-checks against the budget line:** compare 333 = 333 MB; card-tile time 13.7 vs `harvest_card_ms` 13.6; plain
+  time 4.7 vs 4.8; sent 55.8 vs `page_copy_mb` 57.6 (the scatter records).
+
+| | Buffer objects | Loose | Loose share |
+|---|---|---|---|
+| Our card copy (the mirror, bound now) | 1,036 MB (3,921 buffers, 1,028 MB of them) | 2,343 MB (2,402 at the end, still rising) | **69 %** |
+| Declared card writes (summed over declarations) | all | **0** | **0 %** |
+| Compare bytes | 333 MB | **0** | **0 %** |
+| Page bytes sent up (sync copies) | 22.2 MB | 33.6 MB | 60 % |
+| Step 1, write watch: tiles scanned / time / dirty parts | 199k / 5.65 ms / 998 | 63k / 2.74 ms / 755 | 24 / 33 / 43 % |
+| Step 2, view guards: tiles named | 477 | 591 | 55 % (I: ~5 of the 9.25 ms by that share) |
+| Step 4, card tiles: visits / time | 313 / 13.0 ms | 83 / 0.66 ms | 21 / **5 %** |
+| Step 4, plain tiles: tiles / worker's own time | 353 / 2.0 ms | 660 / 2.7 ms | 65 / 58 % |
+
+**What the split says.**
+- **The card writes only inside buffer objects at the house.** Declared writes and the compare are 0 % loose (M). The
+  old core showed the same: 0 card writes to loose memory, house and city. So the gate's condition for M2 holds: loose
+  memory can leave the card without touching anything the card writes or compares.
+- **Two thirds of our card copy is loose memory** (2.34 of 3.38 GB, M; the gate had "two thirds" as I). It is also
+  where the mirror's growth is. Moving it off the card would free more than the ~1.3 GB the gate wants (I: a PC-side
+  copy still needs its harvest work, and only "in place" removes that).
+- **The pacing thread's time is mostly buffer memory.**
+  - Step 4's card tiles are 13.0 of 13.7 ms on buffer tiles, which is P1's target.
+  - Step 1 is two thirds buffer.
+  - Loose memory accounts for ~6 ms of the ~27 ms the counter splits directly (I: ~11 of ~36 with step 2 by its tile
+    share).
+  - So moving loose memory off the card saves the pacing thread a third at most, and only with in-place memory.
+
+**For the PM.**
+1. **The hold.** Its cost is inside the noise floor set beforehand: +4.6 ms of p50 in the like-for-like pair, the
+   same sign in every block, and +7 ms of worker. Recommendation: turn it on, and do not build M1 (tails, 2-2.5
+   sessions) for at most ~5 ms. Time the switch with P1's merge so that P1 compares like with like. The worker
+   target (<= 30 ms) then carries +5 harvests.
+2. **M2.** The counter answers the gate's question: loose memory is the PC side's candidate, and the card-written
+   classes are all buffer objects. Next is the harness proof for PC-memory tiles.
+3. Not measured: a same-setting, same-class pair (noise floor (a)), the city, and the hold with the chain or indirect
+   dispatches on.

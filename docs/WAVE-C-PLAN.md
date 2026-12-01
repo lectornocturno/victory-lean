@@ -145,6 +145,15 @@ counter (the PM's choice of form); M1 only if S0 says the hold costs; M4 with M3
 PM's indirect-dispatch decision after M3 (one run with M3's readers in, `VICTORY_INDIRECT=1`; the work-cap diagnostic
 session only if it still hangs).
 
+- **S0 done 2026-12-01 (digest 46), 4 runs:** in the like-for-like pair the hold costs +4.6 ms of frame p50. That is
+  inside the noise floor set beforehand (5.5-7.3 ms), with the same sign in every block, plus +5 harvests and +7 ms of
+  worker a frame; no title waits. The heavy pair showed ~0. Recommendation to the PM: on by default (at P1's merge), M1
+  not built. The split counter (branch `s0-split`, opti `8da2ee5`, not merged):
+  - declared writes and the compare are 0 % loose memory;
+  - the mirror is 69 % loose (2.34 of 3.38 GB);
+  - the worker's time is mostly buffer memory (step 4's card tiles 95 %).
+  M2's PC side for loose memory is supported by that; the harness proof is next.
+
 | # | Scope | Exit |
 |---|---|---|
 | **W1 The white phase** | With indirect dispatches out the old core's scene is steadily black; the new core's swings to blown-out white. Find what in the new core makes the white frames (from C6's and C5's picture runs and a diag capture first; candidates I: the ambient stand-in, castable views, the exposure fed by work left out). Runs: 2. | The cause named with its evidence; fixed if small and exact, else to the PM. The new core's scene steady (black, like the old core's with indirect dispatches out) until those run. |

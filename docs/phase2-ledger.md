@@ -25,7 +25,7 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 
 | Where | What stands in | Removed by |
 |---|---|---|
-| `N/line/landing.rs` `results_first`, `Hold`; `N/memory/narrow.rs` `Results` | `VICTORY_RESULTS_FIRST=1` (off by default) holds a batch's fence sets, values and timestamps until the card results of every batch handed over before them have landed in title memory. Off, the old path tells the title "done" one readback early, and a title store in that window is lost (digest 43: native test, all 8 cases). Not on by default: the runs left both hangs and a large wait (digest 43) | the PM: on by default (exactness) once its cost is decided; or the readback brought into the batch's own landing (a design change) |
+| `N/line/landing.rs` `results_first`, `Hold`; `N/memory/narrow.rs` `Results` | `VICTORY_RESULTS_FIRST=1` (off by default) holds a batch's fence sets, values and timestamps until the card results of every batch handed over before them have landed in title memory. Off, the old path tells the title "done" one readback early, and a title store in that window is lost (digest 43: native test, all 8 cases). Not on by default: the runs left both hangs and a large wait (digest 43) | the PM: on by default (exactness) once its cost is decided (S0, digest 46: +4.6 ms p50 in the like-for-like release pair, inside the noise floor; +5 harvests, +7 ms worker; on recommended); or the readback brought into the batch's own landing (a design change) |
 
 ## Shortcuts of session C4 (indirect draws)
 
