@@ -124,8 +124,11 @@ enum C {
     BtUnmirrored,
     BtResource,
     BtOther,
+    /// C5: of `Memory`, draws and dispatches whose programs can store by
+    /// address (the rest only read).
+    MemoryStores,
 }
-const COUNTERS: usize = C::BtOther as usize + 1;
+const COUNTERS: usize = C::MemoryStores as usize + 1;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 fn count(c: C, n: u64) {
@@ -159,7 +162,7 @@ fn line() {
     let v = checks::counts();
     tracing::info!(
         target: "translate",
-        "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} \
+        "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} (can store {}) \
          unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} (unaligned {} format {} unmirrored {} resource {} other {}) | buffer-texture made: up {} back {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
          | indirect ran {} (mesh-x asked {}) clamp passes {} placed {} not run {} | indirect left out: off {} layout {} no-clamp {} (arena full {}) unmirrored {} | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} hang-chain dispatches {} | readbacks sent alone {} (harvests asked for carried ranges {}) | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {} | ambient stand-in (since the start): resolve {} radiance {} air {} not followed {} | translated again (since the start) {}",
         d(C::Recordings),
@@ -171,6 +174,7 @@ fn line() {
         d(C::WrongKind),
         d(C::NoHeap),
         d(C::Memory),
+        d(C::MemoryStores),
         d(C::Unmirrored),
         d(C::Indirect),
         d(C::Rects),

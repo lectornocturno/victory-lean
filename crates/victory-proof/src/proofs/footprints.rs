@@ -39,7 +39,7 @@ struct Case {
     aligned: bool,
 }
 
-const CASES: [Case; 7] = [
+const CASES: [Case; 8] = [
     Case { name: "5x1 RGBA32F, offset 512, pitch 256", format: DXGI_FORMAT_R32G32B32A32_FLOAT, element: 16, width: 5, height: 1, pitch: 256, offset: 512, boxed: None, corner: (0, 0), aligned: true },
     Case { name: "5x1 RGBA32F, offset 16, pitch 80", format: DXGI_FORMAT_R32G32B32A32_FLOAT, element: 16, width: 5, height: 1, pitch: 80, offset: 16, boxed: None, corner: (0, 0), aligned: false },
     Case { name: "1x1 RGBA32F, offset 1040, pitch 16", format: DXGI_FORMAT_R32G32B32A32_FLOAT, element: 16, width: 1, height: 1, pitch: 16, offset: 1040, boxed: None, corner: (0, 0), aligned: false },
@@ -47,6 +47,7 @@ const CASES: [Case; 7] = [
     Case { name: "13x7 RGBA8, offset 4, pitch 52", format: DXGI_FORMAT_R8G8B8A8_UNORM, element: 4, width: 13, height: 7, pitch: 52, offset: 4, boxed: None, corner: (0, 0), aligned: false },
     Case { name: "13x7 RGBA8, offset 64, pitch 64", format: DXGI_FORMAT_R8G8B8A8_UNORM, element: 4, width: 13, height: 7, pitch: 64, offset: 64, boxed: None, corner: (0, 0), aligned: false },
     Case { name: "8x4 RGBA32F, box 2..6 x 1..3 at corner 1,2, offset 32, pitch 160", format: DXGI_FORMAT_R32G32B32A32_FLOAT, element: 16, width: 8, height: 4, pitch: 160, offset: 32, boxed: Some([2, 1, 6, 3]), corner: (1, 2), aligned: false },
+    Case { name: "13x7 RGBA8 across a 64 KiB tile, offset 65440, pitch 64", format: DXGI_FORMAT_R8G8B8A8_UNORM, element: 4, width: 13, height: 7, pitch: 64, offset: 65440, boxed: None, corner: (0, 0), aligned: false },
 ];
 
 /// The span checked around a footprint, and where the footprints sit in the reserved buffer.

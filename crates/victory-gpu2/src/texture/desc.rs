@@ -389,6 +389,30 @@ pub(crate) fn from_words(words: &[u32; 14]) -> ResourceDesc {
     unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() }
 }
 
+
+/// C5 (counted only, for the water readback's design): the kinds of texture
+/// the old core copied back into title memory after the lists whose shaders
+/// wrote them (`G/texback.rs` `KINDS`: width, height, format; the ocean's
+/// height and displacement maps found by the upstream trace).
+pub(crate) const WATER_KINDS: [(u64, u32, u32); 4] = [(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)];
+
+/// Textures made of a water kind with unordered access, and their bytes
+/// (said for the first 16).
+pub(crate) static WATER_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Counts `desc` if it is of a water kind with unordered access.
+pub(crate) fn note_water(desc: &ResourceDesc, bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if desc.dimension == BUFFER || desc.flags & UNORDERED == 0 || !WATER_KINDS.contains(&(desc.width, desc.height, desc.format)) {
+        return;
+    }
+    let n = WATER_MADE[0].fetch_add(1, Relaxed) + 1;
+    let all = WATER_MADE[1].fetch_add(bytes, Relaxed) + bytes;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::info!(n, width = desc.width, height = desc.height, format = desc.format, mips = desc.mip_levels, layers = desc.depth_or_array_size, all_bytes = all, "texture: one of a water kind with unordered access made (C5, counted)");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

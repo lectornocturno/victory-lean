@@ -79,6 +79,10 @@ impl Recorder {
         // Title memory by address (the structure builder): off.
         if p.stages.iter().any(|s| s.root_srvs.iter().any(|&(slot, _)| slot == SLOT_MEMORY) || s.root_uavs.iter().any(|&(slot, _)| slot == SLOT_FAULTS)) {
             count(C::Memory, 1);
+            // (C5: of them, those that can store by address.)
+            if p.stages.iter().any(|s| s.translated().stores_by_address) {
+                count(C::MemoryStores, 1);
+            }
             once!(pipeline = p.name, "translate: a shader that reads title memory by address is left out (the structure builder is off)");
             return None;
         }

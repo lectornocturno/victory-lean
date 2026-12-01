@@ -275,8 +275,10 @@ impl Recorder {
             once!(sub, "translate: a buffer-texture copy naming a subresource the host texture lacks (or a second plane) is left out (counted)");
             return false;
         }
-        let host = crate::resource::sizes::element(t.host.format).map(|(b, _)| b);
-        if t.host.flags & ALLOW_DEPTH != 0 || host.is_none() || host != f.element() {
+        // (Bytes and block shape both: a BC1 texture and an R32G32
+        // footprint are both 8 bytes; review of C5.)
+        let host = crate::resource::sizes::element(t.host.format);
+        if t.host.flags & ALLOW_DEPTH != 0 || host.is_none() || host != f.element_block() {
             left_out(C::BtFormat);
             once!(host = t.host.format, footprint = f.format, depth = t.host.flags & ALLOW_DEPTH != 0, "translate: a buffer-texture copy whose footprint format is not the host texture's size, or of a depth texture, is left out (counted)");
             return false;
@@ -350,7 +352,7 @@ fn placed_location(b: &ID3D12Resource, f: &Footprint) -> D3D12_TEXTURE_COPY_LOCA
                     Width: f.width,
                     Height: f.height,
                     Depth: f.depth,
-                    RowPitch: f.row_pitch,
+                    RowPitch: f.host_pitch(),
                 },
             },
         },

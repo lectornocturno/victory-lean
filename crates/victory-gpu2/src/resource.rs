@@ -271,6 +271,8 @@ fn hand_out_resource(
     let at = r.data() as u64;
     // (C6: written textures a view placed in their memory may read cast.)
     crate::cast::note(std::ptr::from_ref(&*r) as usize, at, &desc);
+    // (C5: water-kind textures, counted.)
+    crate::texture::desc::note_water(&desc, sizes::footprint(&desc).map_or(0, |i| i.size));
     #[cfg(not(windows))]
     let _ = (state, clear);
     if desc.dimension == BUFFER {
