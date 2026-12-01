@@ -2476,3 +2476,84 @@ Medians t >= 120 s (`sc1/sc1.py`), last values where marked.
 through a table never made) or make as now (2.77 GB). (2) The card stays near 92 % until our other card memory gives
 way: the mirror (~3.3 GB, the design gate) is what is left once written textures are settled. (3) The ring in PC memory:
 +1.1 ms card work for 256 MiB; worth taking only together with a cap on what textures may take of what it frees.
+
+## 41. Session C4: indirect draws (2026-12-01). The 3D world draws; indirect dispatches hang the card in a title program and stay out; the frame goes black past ~frame 1800 for another cause
+
+**In short.** `ExecuteIndirect` and indirect mesh dispatches run, each record bounded first by the old core's batched
+clamp, ported (`N/indirect.rs`, `N/list/translate/host/indirect.rs`). At the house ~1.1 M indirect draws and mesh
+dispatches run per 10 s with none left out, and the clamps cost ~1.1 ms of card time a frame (`clamp_ms`, in
+`card_ms`). The first gameplay frame shows the 3D world's shapes. Two things are left, both larger than this row:
+(1) **indirect dispatches** hang the card in one of the title's own programs (not in our pass), so they are left out by
+default (~1.5k a frame, counted `off`); (2) from ~frame 1800 on the **whole present is black** (HUD included) with
+indirect draws on. Not judged here: the cause is not in the clamps (the run stays live, records are bounded and none
+refused).
+
+**Built (M: code, tests, proof).**
+- **Preparation commit** (merged alone first, `16f352a`): `N/list/translate/host.rs`'s calls in one file per family
+  (`host/{state,bind,targets,barrier,copy,draw,indirect}.rs`), every line checked moved unchanged.
+- **The pass:** the old core's `batch::SOURCE`, with one source (the mirror, read through four 4 GiB windows: records in
+  the first 16 GiB), jobs of one group (64, tied by a compile-time assert), and a list's first pass zeroing its budget,
+  so the resubmitted list starts each run whole. The bounds, the budget (2^27 a host list), and the batch-end rules are
+  the old core's (`Batching`: dispatches mark a batch written, storing draws and copies end it, the title's waits end a
+  written one, a draw after dispatches waits).
+- **Made once:** the pass pipeline, four command signatures (one argument, 32-byte records), and an arena of 8,192
+  chunks (scratch 18 MiB of card memory, tables 8.1 MiB of upload memory, timestamps). A batch takes a chunk from a free
+  list, held with the translation until it goes. Nothing per draw (`per_draw_objects` 0), nothing on the submit thread.
+- **Card time:** stamps around each pass, read at the list's landing (`Landing::Clamps`): `clamp_ms` (also in
+  `card_ms`), `clamp_drain_ms`, `clamp_passes`, `clamp_refused` on the budget line; the translate line counts `indirect
+  ran`, passes, placed, `not run`, and the left-out reasons.
+- **Exactness:** 8 native tests (table, batch rules, the CPU model of the pass, budget); 15 mutations of them, all
+  killed (one survived the first round: a case at 2^23 vertices was added). Proof `indirect` on the card
+  (`scripts/p2/selftest.sh … --only indirect`): 16/16 checks, driver lines 0. It checks every kind bounded as modelled
+  from two windows, budget saturation (one refused), a list with two passes sent twice (second pass continues the
+  budget, the second run starts whole), and real `ExecuteIndirect` dispatches reading shared, unfilled and run records
+  (53 of 53 groups). The proof's first run caught a real bug (the constant buffer named `Pass`, an HLSL keyword: the
+  shader did not compile). One fresh review before the first game run: nothing serious; its three low findings fixed
+  (executions placed and not run counted, `JOBS` tied to the one group, zeroing with no jobs).
+
+**Runs** (M; headless house 300 s, fresh `frozen-house1`, LEAN3 with `c8-main1`'s eight switches; 4 game runs + 1 void):
+- `c4-pic1`: **void** (my brief: LEAN3 does not carry the switches, so translation was off).
+- `c4-pic2` (diag, all kinds): the clamps came up and ran (300-500 passes a second, `clamp_ms` ~3); the card stopped at
+  t ~61 s, Xid 109, then 31; the run crashed at 95 s.
+- `c4-pic3` (diag, + `VICTORY_MARKS=1`): the same hang at t ~58 s. The marks name it: an **indirect dispatch of the
+  title's program `3b471c122be79b3e`** has started and not finished (recording 21, dispatch 8; the one before it,
+  `9146291b38ea9ce1`, finished). The mark is written after our pass has finished, so the pass is not what hangs; the
+  dispatch's group counts are bounded. So the program loops on its inputs (I), the same kind as the compute chain's hang
+  (digest 36). The recordings holding it also hold mesh pipelines (I: the mesh path's culling work).
+- `c4-pic4` (diag, `VICTORY_INDIRECT=draw,mesh`): **300 s, no hang, Xid 0.** Indirect ran 0.9-1.3 M per 10 s, `not
+  run` 0-2, layout / no-clamp / arena full / unmirrored 0, `clamp_refused` 0. Frame 1500 (gameplay, HUD on) shows the
+  3D world's shapes: a lit building face, wall panels, furniture against a night sky (grid
+  `/mnt/M.2/gta6/victory-linux/runs/20261201-110330-c4-pic4/frames/`). **Frames 1800 to the end are black, HUD
+  included** (max pixel 0 from 2048 on).
+- `c4-rel1` (release, the final default: draw and mesh), the cost run, against `c8-main1` (main with views on, release,
+  C8's first run), medians t >= 120 s by `sc1/sc1.py`:
+
+| House, per frame (cost arriving, not judged) | `c8-main1` (before) | **`c4-rel1` (after)** |
+|---|---|---|
+| Frame p50 / p90 / p99 (ms); fps | 46.3 / 59.5 / 148.0; 19.7 | 48.1 / 57.3 / 86.7; 20.3 |
+| Card memory (MangoHud) median / max (GB) | 11.70 / 11.99 | 11.77 / 11.78 |
+| `card_used_mb` / `card_budget_mb` (last line) | 10,514 / 11,035 | 10,760 / 11,020 |
+| `texture_card_mb`; `texture_refused` (since start) | 4,908; 518k | 4,300; **11.8 M** |
+| `card_ms`; of it `clamp_ms` (median); `clamp_passes` a frame | 5.78; - | 6.74; **1.08**; 115 |
+| `heap_sync_ms` / `heap_gate_ms` | 10.1 / 4.3 | 17.7 / 9.5 |
+| `texture_upload_mb` | 10.2 | 0.0 |
+| Indirect a 10 s: ran / left out | 0 / 1.46-1.85 M | 1.07-1.14 M / 0.30-0.32 M (dispatches, `off`) |
+| `stuck_waits` (since start); invariants | 0; 0 | 1; 0 |
+
+**What it says.**
+- **The clamps are cheap and safe:** ~1.1 ms of card time a frame for ~115 passes (the design's estimate: ~1 ms), no
+  record emptied by the budget, no hang from them in three live runs.
+- **Indirect draws name many more textures**, and the room is full: filled textures refused 23x (C8's scope), and
+  uploads stop. The heap sync wall grows ~7.5 ms (more texture slots). As the plan said, the frame gets worse before
+  the gate; here p50 is about even and the tail is better, which is not judged.
+- **Left, to the PM, each larger than a setting:**
+  1. Indirect dispatches (`VICTORY_INDIRECT=1`) hang the card in `3b471c122be79b3e`. The program, not the clamps, loops
+     on its inputs (I). Its inputs likely come from work still left out (the compute chain, memory by address). This is
+     C9's question; until then they stay out (ledger), and the mesh records they would write are not written (I).
+  2. The black frame from ~1800: the whole present, so not a 3D-only coverage gap. Candidates (I, not tested): the
+     exposure readbacks among the buffer-texture copies left out (C5's row), a twin read (C7), or textures refused at a
+     full room (C8). The first look belongs in C5 or C6's picture tooling.
+  3. Not done: indirect executions with a count buffer (none seen: `layout` 0), records past the mirror's first 16 GiB
+     (none seen: `unmirrored` 0; the mirror's capacity is 128 GiB), indirect `DispatchMeshX` (none asked: `mesh-x` 0).
+- Exit of the row: the 3D world draws (frame 1500), but not held; indirect left out is 0 for draws and mesh, not for
+  dispatches; the clamps' card ms are on the budget line; the resubmitted list's budget is re-zeroed (proof `again`).
