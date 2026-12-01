@@ -51,6 +51,21 @@ After C1 and C2 merge, C2's exit run is repeated once on `main` with both in (1 
 texture-view default.** Recommendation written into the row: on from here, whatever the frame reads, because nothing
 after this can be judged without a picture. The frame is recorded, not judged.
 
+### Stage 1b: what Stage 1 left (added 2026-12-01, the PM's go; three sessions, ∥)
+
+Stage 1 closed with its exits mostly not met (digest 36-38): the house sits at 98.6 % of the card budget with filled
+textures refused, ~4.1k texture views a frame are still made at every sight, and the chain still hangs with ordering
+ruled out. A read-only study of the old core (this plan's session, no runs) found its texture policy can come over
+inside the mandate. The joint run of C1 + C2 on `main` was never made: C8's first run is that run.
+
+| # | Scope | Exit | Read / reuse |
+|---|---|---|---|
+| **C8 Textures the old core's way** | (a) First run, before any change: `main` as is, views on (the owed C1 + C2 run): the split of the uncacheable texture makes (`texture_not_made`), `written_first_use` split by caller (a counter, added first). (b) A written texture's host copy is made when a list names it (barrier, targets, clear, copy, resolve), a present, or a UAV slot, and **not** when an SRV view is made: SRV slots of an unmade written texture wait as null and are made when the texture is (the old core's `wait_for` / `make_waiting`). Never from a draw reading a table. (c) Filled textures under pressure: made from the first viewed level, smaller mips as the room fills (`room_cut`: 1024 / 512 / 256), refusal only at the very top, a filled floor, a separate room kept for written textures, the old core's idle times. (d) The upload ring in PC memory (`VICTORY_RING=upload`) if its sync-copy cost is small; measured. Runs: 3. | House, views on: under the system's budget with margin (target <= 90 %), `texture_refused` ~0, re-makes ~0 after settling, written textures near the old core's 1.9 GB, no slot null for want of room. Texture slots made a frame by the plan path near the count of new records, or the remaining kind named. Exact: native cases for waiting slots made at the first naming and for a UAV-first texture; mutations; one fresh review. Frame recorded, not judged. The mirror is not touched (the PM's, at the gate). | Digest 37-38. `G/resource.rs` `hosted`, `G/descriptor.rs` `wait_for` / `make_waiting`, `G/texture.rs` `room`, `room_cut`, `let_go_idle`, `texture_floor_bytes`, `targets_room_kept`, `vram_keep`; `N/descriptor/texture.rs` `resolve`, `N/texture/mod.rs`, `N/texture/policy.rs`, `N/cardmem.rs`, `N/list/translate/host.rs` (where lists name textures), `N/memory/card.rs` (ring) |
+| **C9 The compute chain, second box** | Ordering is ruled out (digest 36): what is left is what the chain is fed. (a) In a diagnostics build the card-stuck report reads the stuck dispatch's loop-count inputs (root constant buffer, per-dispatch upload words) from the mirror and from title memory and prints both. (b) One hypothesis run: the old core's 64 KiB cap on UAV root views against our `VICTORY_ROOT_VIEW_MB=1`. **Timebox: one session, 2 runs.** | As C3: two clean 600 s runs with the chain on and the cause written down; or, at the cap, the input and layer the diagnostic names (or that it names none), to the PM. The chain stays off meanwhile. | Digest 23-24, 36. `N/list/translate/host.rs` `dispatch`, the card-stuck report, `N/pipeline/root_layout.rs`, `G/` root view cap |
+| **C4 Indirect draws** | Starts now (row below, with its preparation commit). | | |
+
+C5-C7 wait for C8: they cannot be judged while texture slots are null.
+
 ### Stage 2: complete the frame (four to six sessions)
 
 Opens with a one-commit preparation by the C4 session, merged before the others start: the per-op arms of
