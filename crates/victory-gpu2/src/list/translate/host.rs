@@ -401,6 +401,8 @@ pub(crate) struct Recorder {
     copied: Vec<(u64, u64)>,
     /// C5: water-kind textures the piece's shaders write (resource objects).
     water: Vec<usize>,
+    /// C5: unordered-view resources found not of a water kind (this recording).
+    not_water: std::collections::HashSet<usize>,
     /// The recording's translation was handed over ([`Sink::finish`]).
     finished: bool,
     /// Readback entries of the open piece, in recording order (landings).
@@ -450,6 +452,7 @@ impl Recorder {
             told: Vec::new(),
             copied: Vec::new(),
             water: Vec::new(),
+            not_water: std::collections::HashSet::new(),
             finished: false,
             piece: Vec::new(),
             entries: Vec::new(),

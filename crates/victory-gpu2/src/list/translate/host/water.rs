@@ -10,12 +10,15 @@ impl Recorder {
     /// copies that texture back at its end.
     pub(super) fn note_water(&mut self, handle: u64) {
         let Some(r) = crate::descriptor::unordered_resource(handle) else { return };
-        if self.water.contains(&r) {
+        if self.water.contains(&r) || self.not_water.contains(&r) {
             return;
         }
         let Some(d) = crate::resource::describe(crate::resource::ResourceRef(r)) else { return };
         if crate::texture::desc::is_water(d.width, d.height, d.format, d.flags) {
             self.water.push(r);
+        } else {
+            // (Looked at once a recording: review of C5.)
+            self.not_water.insert(r);
         }
     }
 

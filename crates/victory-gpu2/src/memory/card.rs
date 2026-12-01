@@ -1379,6 +1379,12 @@ impl Card {
             self.readback.lock().unwrap_or_else(|e| e.into_inner()).free(at, own);
             return Err("a texture read back outside the staging".into());
         }
+        // The entry first: with none to be had, nothing is recorded into a
+        // staging piece given back (review of C5).
+        let Some(index) = super::readback::texture_entry(target.clone(), at, target.total) else {
+            self.readback.lock().unwrap_or_else(|e| e.into_inner()).free(at, own);
+            return Err("readback list full".into());
+        };
         for (i, (fp, _)) in target.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
@@ -1396,15 +1402,7 @@ impl Card {
             // footprints inside the staging piece (`total` spans them).
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
-        match super::readback::texture_entry(target.clone(), at, target.total) {
-            Some(i) => Ok(i),
-            None => {
-                // (The copies are recorded but nothing lands them; the piece
-                // is the entry's alone until freed, as `record_copy`'s.)
-                self.readback.lock().unwrap_or_else(|e| e.into_inner()).free(at, own);
-                Err("readback list full".into())
-            }
-        }
+        Ok(index)
     }
 
     /// C5: a copy into a texture from title buffer memory `[src, src + len)`

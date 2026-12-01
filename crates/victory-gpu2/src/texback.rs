@@ -17,10 +17,12 @@
 //! shortcut: by kind, not by what the title reads (as the old core): textures
 //! of those kinds the title never reads are copied back too. The copy shows
 //! what the piece's last write left; a title read before the landing sees the
-//! earlier contents. A landing whose texture's memory was given to another
-//! resource meanwhile is skipped ([`land`]: the resource must still hold the
-//! same host copy at the same address); a remap of that memory under a live
-//! resource is not seen (the old core's tickets saw it).
+//! earlier contents. A landing is skipped once its resource was released or
+//! other memory came over its range ([`released`], [`replaced`]: the old
+//! core's tickets), and when the resource no longer holds the same host copy
+//! at the same address ([`land`]). A check and the store are not atomic: a
+//! release racing the landing itself can still be stored over (as in the old
+//! core).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -43,6 +45,9 @@ pub(crate) struct Target {
     pub(crate) footprints: Vec<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32)>,
     /// Staging bytes the footprints span.
     pub(crate) total: u64,
+    /// Cleared when its resource is released, or other memory comes over its
+    /// range (a resource made there, a free, a remap): its landings stop.
+    alive: std::sync::atomic::AtomicBool,
 }
 
 static TARGETS: Mutex<Option<HashMap<u32, Arc<Target>>>> = Mutex::new(None);
@@ -85,16 +90,35 @@ pub(crate) fn target(r: crate::resource::ResourceRef, t: &HostTexture) -> Result
         total = total.max(fp.Offset + u64::from(f.RowPitch) * u64::from(r) * u64::from(f.Depth.max(1)));
     }
     let size = layout.size;
-    let x = Arc::new(Target { resource: r, serial: t.serial, address: t.address, size, layout, footprints: fps.into_iter().zip(rows).collect(), total });
+    let x = Arc::new(Target { resource: r, serial: t.serial, address: t.address, size, layout, footprints: fps.into_iter().zip(rows).collect(), total, alive: std::sync::atomic::AtomicBool::new(true) });
     map.insert(t.serial, x.clone());
     Ok(x)
 }
 
-/// Forgets the plan of host copy `serial` (it was let go).
-pub(crate) fn forget(serial: u32) {
+/// Targets matching `gone` are dead and forgotten (review of C5: the old
+/// core's `released`, `replaced` and `remapped` tickets).
+fn invalidate(gone: impl Fn(&Target) -> bool) {
     if let Some(map) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        map.remove(&serial);
+        map.retain(|_, t| {
+            let dead = gone(t);
+            if dead {
+                t.alive.store(false, Relaxed);
+            }
+            !dead
+        });
     }
+}
+
+/// Resource object `r` was released.
+pub(crate) fn released(r: usize) {
+    invalidate(|t| t.resource.0 == r);
+}
+
+/// Title memory `[at, at + len)` changed hands: a resource was made over it,
+/// or it was freed or remapped.
+pub(crate) fn replaced(at: u64, len: u64) {
+    let end = at.saturating_add(len);
+    invalidate(|t| at < t.address + t.size && t.address < end);
 }
 
 /// After the batch has run: the texels in `staging` (the footprints' bytes
@@ -104,6 +128,10 @@ pub(crate) fn forget(serial: u32) {
 pub(crate) fn land(t: &Target, staging: &[u8]) -> u64 {
     // The resource must still hold this host copy at this address: its memory
     // may have been given to another one meanwhile.
+    if !t.alive.load(Relaxed) {
+        SKIPPED.fetch_add(1, Relaxed);
+        return 0;
+    }
     let same = crate::resource::describe(t.resource).is_some_and(|d| d.address == t.address && d.host == Some(crate::resource::HostResource(t.serial)));
     if !same {
         SKIPPED.fetch_add(1, Relaxed);

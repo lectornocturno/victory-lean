@@ -2739,6 +2739,9 @@ pub fn title_memory_freed(at: usize, len: usize) {
             _ => return,
         }
     };
+    // (C5: a water read back over this memory no longer lands.)
+    #[cfg(windows)]
+    crate::texback::replaced(at as u64, len);
     // Sealed tiles the free does not take whole, or that show a view's page
     // (which outlives the address), keep their bytes: fetched first.
     if harvest::SEALED.load(std::sync::atomic::Ordering::Relaxed) != 0 {
@@ -2768,6 +2771,9 @@ pub fn title_memory_freeing(at: usize, len: usize) {
 /// Title memory now shows other pages (a view follows): its tiles take
 /// them whole at the next harvest.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // (C5: a water read back over this memory no longer lands.)
+    #[cfg(windows)]
+    crate::texback::replaced(at as u64, len as u64);
     let s = spine();
     // forget_sent + force: the addresses show other physical pages now. The
     // mirror tile holds the old pages' bytes (card results included), which
