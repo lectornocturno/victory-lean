@@ -394,8 +394,16 @@ fn target(gpu: &Gpu, _s: &Sampler, r: &mut Report) -> R<()> {
     let clear = [RGBA8, 0, 0, 0, 0x3f80_0000]; // (0, 0, 0, 1)
     let res = resource::make::committed(1, &desc, state::RENDER_TARGET, Some(clear)).ok_or("render target not created")?;
     let d = resource::describe(res).ok_or("not described")?;
-    r.check("target: its host copy is made at creation", d.host.is_some(), format!("{:?}", d.host));
+    // C2: made at first use, not at creation. C8: a shader view does not
+    // make it (its slot waits to be named); a list, present, unordered view
+    // or the bench does.
+    r.check("target: no host copy at creation", d.host.is_none(), format!("{:?}", d.host));
+    let waits = matches!(texture::look(res, 0, texture::Ask::ShaderView), texture::Looked::Unnamed(id) if id >= 1 << 63);
+    r.check("target: a shader view of it before it is named waits", waits, String::new());
+    r.check("target: ... and makes nothing", resource::describe(res).is_some_and(|d| d.host.is_none()), String::new());
     let t = texture::of_resource(res, 0).ok_or("no host texture")?;
+    let used = matches!(texture::look(res, 0, texture::Ask::ShaderView), texture::Looked::Ready(ref u) if u.serial == t.serial);
+    r.check("target: once named, a shader view shows it", used, String::new());
     r.check("target: in the state it was created in", t.state.load(Relaxed) == state::RENDER_TARGET, format!("{:#x}", t.state.load(Relaxed)));
 
     // The state model: two lists recorded as the title would, each starting from "render target".
