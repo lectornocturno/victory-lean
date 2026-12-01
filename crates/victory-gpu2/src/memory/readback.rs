@@ -267,7 +267,58 @@ struct TitleStore {
     through: u64,
 }
 
+/// C10 (`VICTORY_CLOBBER_COUNT=1`): counts the bytes of title memory at
+/// `at` that differ from `then` ("last sent" as of the landing's `through`)
+/// right before a landing stores there: title stores no harvest has read,
+/// which the landing overwrites with an older card result (or a race the
+/// title made with the card). Counted only where title memory could be read.
+fn count_over(at: u64, then: &[u8]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_CLOBBER_COUNT").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    let mut buf = [0u8; 256];
+    let mut n = 0u64;
+    for (k, want) in then.chunks(buf.len()).enumerate() {
+        let got = &mut buf[..want.len()];
+        // (No fetch: the landing holds the card lock. A tile it stores into is not sealed.)
+        if !super::safe::read(at as usize + k * 256, got) {
+            continue;
+        }
+        n += got.iter().zip(want).filter(|(a, b)| a != b).count() as u64;
+    }
+    if n != 0 {
+        crate::budget::add(crate::budget::Counter::LandClobberBytes, n);
+        static TOLD: AtomicU64 = AtomicU64::new(0);
+        if TOLD.fetch_add(1, Ordering::Relaxed) < 20 {
+            tracing::warn!(target: "memory", at = format_args!("{at:#x}"), bytes = n, "landing: stores a card result over a title store no harvest has read (C10 counter)");
+        }
+    }
+}
+
+/// A written entry's stores (`trace` notes them).
+struct TracedStore {
+    traced: super::trace::Kind,
+    after: u64,
+}
+
+impl super::harvest::Store for TracedStore {
+    fn run(&mut self, a: u64, b: &[u8], whole: bool) {
+        // (Diagnostics: the last stores of landings, `trace`.)
+        super::trace::note(a, b.len() as u64, self.traced, whole, self.after);
+        super::write_title(a, b);
+    }
+
+    fn over(&mut self, at: u64, then: &[u8]) {
+        count_over(at, then);
+    }
+}
+
 impl super::harvest::Store for TitleStore {
+    fn over(&mut self, at: u64, then: &[u8]) {
+        count_over(at, then);
+    }
+
     fn run(&mut self, at: u64, bytes: &[u8], whole: bool) {
         // (Diagnostics: the last stores of landings, `trace`.)
         super::trace::note(at, bytes.len() as u64, super::trace::Kind::Written, whole, self.through);
@@ -336,11 +387,7 @@ pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
                 _ => super::harvest::Landed::Written,
             };
             let traced = if kind == super::harvest::Landed::CopyDest { super::trace::Kind::CopyDest } else { super::trace::Kind::Written };
-            let l = super::spine().land_traced(kind, dst, bytes, after.0, |a, b, whole| {
-                // (Diagnostics: the last stores of landings, `trace`.)
-                super::trace::note(a, b.len() as u64, traced, whole, after.0);
-                super::write_title(a, b);
-            });
+            let l = super::spine().land_traced_with(kind, dst, bytes, after.0, TracedStore { traced, after: after.0 });
             if l.no_sent + l.whole_undo != 0 {
                 use super::instr::{N, add};
                 add(N::RbWholeSkippedBytes, l.no_sent + l.whole_undo);

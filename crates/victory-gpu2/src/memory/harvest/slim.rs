@@ -31,6 +31,14 @@ pub(crate) struct Run {
 /// path's; the default is a call a run, in the same order).
 pub(crate) trait Store {
     fn run(&mut self, at: u64, bytes: &[u8], whole: bool);
+    /// C10: right before a run is stored at `at` (not whole), "last sent" of
+    /// its bytes as of the landing's `through` (what the harvests up to the
+    /// batch read of title memory). Title memory that differs from it there
+    /// is a title store no harvest has read: the run stores over it (the
+    /// `land_clobber_bytes` counter). Nothing by default.
+    fn over(&mut self, at: u64, then: &[u8]) {
+        let _ = (at, then);
+    }
     /// The runs of `block`, whose first byte is at title address `base` (ascending, not overlapping, never
     /// touching an equal byte: only these bytes may be written).
     fn runs(&mut self, base: u64, block: &[u8], runs: &[Run]) {
@@ -211,6 +219,10 @@ pub(super) fn land(
         if rl.is_empty() {
             continue;
         }
+        for r in rl.iter() {
+            let (s, e) = (r.off as usize, (r.off + r.len) as usize);
+            store.over(a + s as u64, &then[s..e]);
+        }
         store.runs(a, now, rl);
         calls += 1;
         let sent_at = g.start - sent_off;
@@ -368,8 +380,25 @@ mod tests {
         v: Stores,
         calls: usize,
         batches: usize,
+        /// C10: what `over` was told, in order.
+        overs: Vec<(u64, Vec<u8>)>,
+    }
+    impl Batching {
+        /// C10: `over` names exactly the runs stored (not whole), each before
+        /// its store, with "last sent" bytes that all differ from the stored ones.
+        fn overs_match(&self) {
+            let runs: Vec<&(u64, Vec<u8>, bool)> = self.v.iter().filter(|x| !x.2).collect();
+            assert_eq!(self.overs.len(), runs.len(), "one `over` a run");
+            for ((at, then), (a, b, _)) in self.overs.iter().zip(runs) {
+                assert_eq!((*at, then.len()), (*a, b.len()), "`over` names the run stored");
+                assert!(then.iter().zip(b).all(|(x, y)| x != y), "a stored byte differs from last sent");
+            }
+        }
     }
     impl Store for Batching {
+        fn over(&mut self, at: u64, then: &[u8]) {
+            self.overs.push((at, then.to_vec()));
+        }
         fn run(&mut self, at: u64, bytes: &[u8], whole: bool) {
             self.calls += 1;
             self.v.push((at, bytes.to_vec(), whole));
@@ -469,6 +498,15 @@ mod tests {
                 s.land_tile_mode(&mut c, BASE, &blocks, case.after, &mut bt, &mut LandScratch::default(), true)
             };
             assert_eq!((&bt.v, (l.stored, l.no_sent, l.whole_undo), dump(&s)), (&a.0, a.1, a.2.clone()), "land_tile, batched: seed {seed0:#x}, case {case_no}");
+            // C10: both paths tell `over` the same, right for each run.
+            let s = build(&case);
+            let mut b0 = Batching::default();
+            {
+                let mut c = s.card.lock(BASE, At::Test);
+                s.land_tile_mode(&mut c, BASE, &blocks, case.after, &mut b0, &mut LandScratch::default(), false);
+            }
+            assert_eq!(b0.overs, bt.overs, "land_tile's over, slim or not: seed {seed0:#x}, case {case_no}");
+            bt.overs_match();
             assert_eq!(bt.calls, 0, "no single run a call");
             assert!(bt.batches <= geo.len());
             assert_eq!(a, b, "land_tile: seed {seed0:#x}, case {case_no} (VICTORY_SLIM_SEED={seed0} VICTORY_SLIM_CASES={})", case_no + 1);
@@ -510,6 +548,16 @@ mod tests {
                     s.land_piece_mode(&mut c, kind, BASE + at as u64, &now, case.after, &mut bt, &mut out, true);
                 }
                 assert_eq!((&bt.v, (out.stored, out.no_sent, out.whole_undo), dump(&s)), (&a.0, a.1, a.2.clone()), "land_piece, batched: seed {seed0:#x}, case {case_no}");
+                // C10: both paths tell `over` the same, right for each run.
+                let s = build(&case);
+                let mut b0 = Batching::default();
+                let mut out = Landing::default();
+                {
+                    let mut c = s.card.lock(BASE, At::Test);
+                    s.land_piece_mode(&mut c, kind, BASE + at as u64, &now, case.after, &mut b0, &mut out, false);
+                }
+                assert_eq!(b0.overs, bt.overs, "land_piece's over, slim or not: seed {seed0:#x}, case {case_no}");
+                bt.overs_match();
                 assert!(bt.batches <= 1);
             }
             assert_eq!(a, b, "land_piece: seed {seed0:#x}, case {case_no} (VICTORY_SLIM_SEED={seed0} VICTORY_SLIM_CASES={})", case_no + 1);

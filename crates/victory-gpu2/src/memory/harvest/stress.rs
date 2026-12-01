@@ -37,6 +37,15 @@
 //!   page sealed for another tile, with P's one-take snapshot off and on. A
 //!   read of the alias while sealed trips the no-access read assert.
 //!
+//! - **Results before signals** (C10): every batch is followed by a signal
+//!   (its "done") that goes through the landing's hold (`line::landing::Hold`,
+//!   `narrow::Results`, as `VICTORY_RESULTS_FIRST` sets it). A title thread
+//!   takes a card dword over **on the signal** of the last batch that could
+//!   have written it (not on seeing its value land): it stores a value of its
+//!   own at once, which must be the last. With results first off, the late
+//!   landing of that batch's result puts the card's value back
+//!   (`the_stress_finds_signals_told_before_results`).
+//!
 //! Not covered (the fallback the plan allows for, said here): view memory
 //! beyond P's aliases (guards, the physical lock's write faults), DMA writes that do
 //! not fault, frees and remaps of live tiles, and the readback list recorded
@@ -233,6 +242,10 @@ struct Card {
     handed: HashSet<u64>,
     sent_through: u64,
     writes: bool,
+    /// The last batch whose writes the card made (C10: a signal hand-over
+    /// waits for its "done"), and the shared-tile dwords it wrote.
+    batches: u64,
+    last: Vec<u64>,
 }
 
 impl Card {
@@ -255,6 +268,7 @@ impl Card {
 
     /// The batch's own writes: read-modify-write counters on card dwords.
     fn write(&mut self, s: &Spine, rng: &mut Rng) {
+        self.last.clear();
         if !self.writes {
             return;
         }
@@ -275,6 +289,9 @@ impl Card {
             let m = s.dir.mirror_of(a).unwrap() as usize;
             self.fake.mirror[m..m + 4].copy_from_slice(&v.to_le_bytes());
             self.latest.insert(a, v);
+            if tile_kind(k) == 0 {
+                self.last.push(a);
+            }
         }
     }
 }
@@ -297,6 +314,9 @@ struct Seen {
     landed: AtomicU64,
     handovers: AtomicU64,
     epochs: AtomicU64,
+    /// C10: hand-overs on a signal, and signals the hold kept.
+    signal_handovers: AtomicU64,
+    held: AtomicU64,
 }
 
 impl World<'_> {
@@ -391,6 +411,12 @@ impl World<'_> {
 /// One stress run. Returns nothing; panics on any check.
 #[allow(clippy::too_many_arguments)]
 fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, p_once: bool, shards: usize, epochs: u64, seen: &Seen) {
+    run_with(seed, small, threads, compare, seal, p_once, shards, epochs, seen, true);
+}
+
+/// [`run`], with results first (C10) on or off.
+#[allow(clippy::too_many_arguments)]
+fn run_with(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, p_once: bool, shards: usize, epochs: u64, seen: &Seen, first: bool) {
     let s = Spine::new(64 * TILE);
     s.set_card_lock(if small { card_lock::SMALL } else { 0 } | if p_once { card_lock::SEALED_ONCE } else { 0 });
     // (`104`: 4 shards of groups of 4 tiles; any other N > 1: a shard a tile.)
@@ -418,7 +444,7 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, p_once
     }
     s.card_writes(vbase, (ALIASES - TILES) * TILE);
     let title = Title::new();
-    let card = Mutex::new(Card { fake: FakeCard::new(), latest: HashMap::new(), handed: HashSet::new(), sent_through: 0, writes: true });
+    let card = Mutex::new(Card { fake: FakeCard::new(), latest: HashMap::new(), handed: HashSet::new(), sent_through: 0, writes: true, batches: 0, last: Vec::new() });
     let (one, moved) = (Mutex::new(()), AtomicU64::new(0));
     let w = World { s: &s, title: &title, card: &card, one: &one, moved: &moved, seen };
     let ring = Mutex::new(Ring::new(32 * TILE));
@@ -436,17 +462,28 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, p_once
     let titles = if seed % 3 == 0 { 1 } else { 2 };
     // Each title thread's expected bytes (title-owned, and dwords it took over).
     let expected: Vec<Mutex<BTreeMap<u64, u8>>> = (0..titles).map(|_| Mutex::new(BTreeMap::new())).collect();
-    let (tx, rx) = mpsc::channel::<(Vec<Back>, u64)>();
+    let (tx, rx) = mpsc::channel::<(Vec<Back>, u64, crate::line::Landing, u64)>();
     let wr = &w;
+    // C10: the batches whose results have landed, and the last batch whose
+    // signal the title was told.
+    let results = Mutex::new(super::super::narrow::Results::new());
+    let signalled = AtomicU64::new(0);
+    let (results, signalled) = (&results, &signalled);
     let mut mem = std::thread::scope(|sc| {
         // (Any thread's panic, or the watchdog's, stops the title threads.)
         let _stop = StopOnDrop(&stop_title);
         // The landing thread: in order, two or more batches behind while
         // the worker runs.
         let landing = sc.spawn(move || {
-            let mut queue: std::collections::VecDeque<(Vec<Back>, u64)> = Default::default();
+            let mut queue: std::collections::VecDeque<(Vec<Back>, u64, crate::line::Landing, u64)> = Default::default();
             let mut rng = Rng(seed ^ 0x5555);
             let mut ended = false;
+            let mut hold = crate::line::landing::Hold::default();
+            let told = |l: &crate::line::Landing| {
+                if let crate::line::Landing::Value { value, .. } = *l {
+                    signalled.fetch_max(value, Release);
+                }
+            };
             loop {
                 match rx.recv_timeout(std::time::Duration::from_millis(1)) {
                     Ok(item) => queue.push_back(item),
@@ -460,9 +497,24 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, p_once
                     }
                     continue;
                 }
-                let (backs, after) = queue.pop_front().unwrap();
+                let (backs, after, done, needs) = queue.pop_front().unwrap();
                 land(wr, &backs, after);
                 wr.s.landed(after);
+                // (`Harvested`: the batch that took harvest `after + 1` landed its readbacks.)
+                let upto = {
+                    let mut r = results.lock().unwrap();
+                    r.landed(after + 1);
+                    r.upto()
+                };
+                for h in hold.take(upto) {
+                    told(&h.landing);
+                }
+                match hold.offer(after + 1, needs, done, 0, upto) {
+                    Some(l) => told(&l),
+                    None => {
+                        wr.seen.held.fetch_add(1, Relaxed);
+                    }
+                }
                 wr.moved.fetch_add(1, Relaxed);
             }
         });
@@ -590,6 +642,38 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, p_once
                                 e.insert(a + i as u64, b);
                             }
                         }
+                        90..=93 => {
+                            // C10, the hand-over on a signal: the card stops
+                            // writing a dword the last batch wrote (on a tile
+                            // of this thread's); the title waits for that
+                            // batch's "done", then stores at once (no look at
+                            // the value).
+                            let (want, mine, a) = {
+                                let mut c = wr.card();
+                                let Some(&a) = c.last.iter().find(|&&a| ((a - BASE) / TILE) as usize % titles == t && !c.handed.contains(&a)) else {
+                                    continue;
+                                };
+                                c.handed.insert(a);
+                                let v = c.latest.get(&a).copied().unwrap_or(0);
+                                (c.batches, v.wrapping_sub(1 + rng.next(2) as u32), a)
+                            };
+                            let started = std::time::Instant::now();
+                            while signalled.load(Acquire) < want && !stop.load(Acquire) {
+                                assert!(started.elapsed().as_secs() < 20, "the done of batch {want} never came");
+                                std::thread::yield_now();
+                            }
+                            if stop.load(Acquire) {
+                                wr.card().handed.remove(&a);
+                                continue;
+                            }
+                            let bytes = mine.to_le_bytes();
+                            wr.title_write(a, &bytes);
+                            wr.seen.signal_handovers.fetch_add(1, Relaxed);
+                            let mut e = exp.lock().unwrap();
+                            for (i, &b) in bytes.iter().enumerate() {
+                                e.insert(a + i as u64, b);
+                            }
+                        }
                         _ => std::thread::sleep(std::time::Duration::from_micros(50)),
                     }
                 }
@@ -603,7 +687,15 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, p_once
             let mut rng = Rng(seed ^ 0xABCD);
             let mut os = Os(wr.title);
             super::super::held::worker_is_me();
+            let mut taken_upto = 0u64;
             for e in 2..epochs {
+                // C10: harvest `e` takes the batches handed over since the last one.
+                {
+                    let mut r = results.lock().unwrap();
+                    let issued = r.issued();
+                    r.taken(e, taken_upto + 1..=issued);
+                    taken_upto = issued;
+                }
                 let keep = if seal { wr.s.label(&[(BASE, ALIASES * TILE)], &mut os, &|_| false) } else { vec![(BASE, ALIASES * TILE)] };
                 let backs: Vec<Back> = {
                     let mut c = wr.card();
@@ -615,13 +707,20 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, p_once
                     let _ = wr.fetch(t);
                 }
                 let p = wr.s.harvest(e, &mut os, &ring, &mut mem, || false);
-                {
+                // Batch `e`: the card's writes; its ranges handed over (a ticket),
+                // its "done" put behind it.
+                let needs = {
                     let mut c = wr.card();
                     c.sync(wr.s, &mem, &p, e);
                     c.write(wr.s, &mut rng);
-                }
+                    c.batches = e;
+                    let mut r = results.lock().unwrap();
+                    r.handed(1);
+                    if first { r.issued() } else { 0 }
+                };
                 ring.lock().unwrap().landed(e);
-                tx.send((backs, e - 1)).unwrap();
+                let done = crate::line::Landing::Value { address: 0x8, value: e, wide: false };
+                tx.send((backs, e - 1, done, needs)).unwrap();
                 wr.moved.fetch_add(1, Relaxed);
                 wr.seen.epochs.fetch_add(1, Relaxed);
             }
@@ -763,6 +862,34 @@ fn the_harvest_the_landing_and_the_title_at_once_end_exact() {
         got(&seen.landed),
         got(&seen.handovers)
     );
+    let said = format!("{said}, {} hand-overs on a signal ({} signals held)", got(&seen.signal_handovers), got(&seen.held));
     eprintln!("stress: {said}");
     assert!(got(&seen.fetches) >= n / 2 && got(&seen.faults) > 0 && got(&seen.landed) > 0 && got(&seen.handovers) > 0, "the runs did too little: {said}");
+    assert!(got(&seen.signal_handovers) > 0 && got(&seen.held) > 0, "no hand-over on a signal: {said}");
+}
+
+/// C10: with results first off (the old path: "done" lands with its batch),
+/// the stress's hand-overs on a signal lose the title's store: the stress
+/// sees the defect it is there to catch.
+#[test]
+fn the_stress_finds_signals_told_before_results() {
+    STRESS_YIELDS.fetch_add(1, Relaxed);
+    let seen = Seen::default();
+    let mut failed = 0;
+    let mut tried = 0;
+    for n in 0..24u64 {
+        let seed = 0x0C10_0000_0000_0001 ^ (n * 0x9E37_79B9);
+        tried += 1;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_with(seed, n % 2 == 0, 1 + (n as usize % 2), n % 3 == 0, false, false, 4, 40, &seen, false)
+        }));
+        if r.is_err() {
+            failed += 1;
+            if failed >= 2 {
+                break;
+            }
+        }
+    }
+    STRESS_YIELDS.fetch_sub(1, Relaxed);
+    assert!(failed > 0, "{tried} runs with results first off ended exact ({} hand-overs on a signal)", seen.signal_handovers.load(Relaxed));
 }

@@ -236,6 +236,9 @@ mod host {
         named: AtomicBool,
         /// Who asked for it, a bit per [`super::Ask`] (counted only).
         asks: AtomicU32,
+        /// The console state the title created it in (C10, counted only: for
+        /// the PM's choice on textures held by unordered-view slots alone).
+        title_state: u32,
         /// The title level its host copy's level 0 is (C8: a filled texture
         /// made from the first level its views show, or smaller for room;
         /// 0 otherwise). Views and uploads shift by it.
@@ -689,6 +692,7 @@ mod host {
             uploaded: AtomicBool::new(false),
             named: AtomicBool::new(false),
             asks: AtomicU32::new(0),
+            title_state,
             base,
             ever_uploaded: AtomicBool::new(false),
             first: AtomicU32::new(u32::MAX),
@@ -1191,6 +1195,12 @@ mod host {
         let (alive, bytes, ..) = stats();
         // Written alive by who asked: a list or present; only unordered
         // views (no list or present); neither.
+        // C10: those held by unordered views only, by the state the title
+        // created them in: (count, bytes) writable (unordered access, render
+        // target, depth write, copy destination), common, other (read only).
+        // A barrier naming one would have made it "named by a list", so their
+        // only writable state can be the one they were created in.
+        let mut uv_by_state = [(0u64, 0u64); 3];
         let (filled_mb, written_mb, unnamed, unnamed_mb, uv_only_mb, listed_mb) = registry(|r| {
             let (mut f, mut w, mut un, mut unb, mut uv, mut li) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
             let lists: u32 = [super::Ask::ListBarrier, super::Ask::ListTargets, super::Ask::ListClear, super::Ask::ListCopy, super::Ask::ListResolve, super::Ask::Present]
@@ -1208,6 +1218,16 @@ mod host {
                         li += h.bytes;
                     } else if asks & uvs != 0 {
                         uv += h.bytes;
+                        let st = desc::texture_state(h.title_state);
+                        let class = if st & (state::UNORDERED_ACCESS | state::RENDER_TARGET | state::DEPTH_WRITE | state::COPY_DEST) != 0 {
+                            0
+                        } else if st == state::COMMON {
+                            1
+                        } else {
+                            2
+                        };
+                        uv_by_state[class].0 += 1;
+                        uv_by_state[class].1 += h.bytes;
                     } else {
                         un += 1;
                         unb += h.bytes;
@@ -1230,6 +1250,14 @@ mod host {
             "written textures (C8): first asked by (count) {} | (MB) {} | alive: named by a list or present {} MB, only by unordered views {} MB, by neither {} ({} MB) | filled (since the start): made smaller for room {} (saved {} MB), from their first shown level {}, grown {}, refused at the top {}, refused as not reducible {}; copies of a smaller copy left out of lists {}",
             by(&super::WRITTEN_BY, 0), by(&super::WRITTEN_BY_BYTES, 20), listed_mb, uv_only_mb, unnamed, unnamed_mb,
             ld(&super::REDUCED), ld(&super::REDUCED_SAVED) >> 20, ld(&super::FROM_FIRST), ld(&super::GROWN), ld(&super::REFUSED_TOP), ld(&super::REFUSED_SHAPE), ld(&super::SMALLER_LEFT_OUT)
+        );
+        tracing::info!(
+            target: "texture",
+            uv_only_created_writable = uv_by_state[0].0, uv_only_created_writable_mb = uv_by_state[0].1 >> 20,
+            uv_only_created_common = uv_by_state[1].0, uv_only_created_common_mb = uv_by_state[1].1 >> 20,
+            uv_only_created_read = uv_by_state[2].0, uv_only_created_read_mb = uv_by_state[2].1 >> 20,
+            "written textures held by unordered views only (C10), by the state the title created them in: writable {} ({} MB), common {} ({} MB), read only {} ({} MB)",
+            uv_by_state[0].0, uv_by_state[0].1 >> 20, uv_by_state[1].0, uv_by_state[1].1 >> 20, uv_by_state[2].0, uv_by_state[2].1 >> 20
         );
         tracing::info!(
             target: "texture",

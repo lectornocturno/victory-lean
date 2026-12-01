@@ -804,6 +804,10 @@ fn worker() {
                 empty
             }
         };
+        // C10: a harvest with no readback entry lands nothing of what it took
+        // (its ranges were sealed, given up or carried, or it died): its
+        // take lets go now, not at a landing that may never come.
+        let entries = !harvest.readbacks.is_empty();
         let mut h = harvests_waited();
         h.ready.insert(first, (upto, Some(harvest)));
         h.done = upto;
@@ -814,6 +818,7 @@ fn worker() {
             // Its readbacks never land: their ranges go up whole.
             if let Some((_, Some(x))) = h.ready.remove(&f) {
                 abandon(&x.readbacks, &Taken::default());
+                narrow::results_resolved(f);
                 spine().sync_unsent(f);
                 #[cfg(windows)]
                 if let Some(c) = card::card() {
@@ -823,6 +828,9 @@ fn worker() {
         }
         HARVESTS.1.notify_all();
         drop(h);
+        if !entries {
+            narrow::results_resolved(first);
+        }
         // The line's submit thread sleeps on an entry blocked at its harvest
         // gate (it polls only memory values): it must be woken, or it waits
         // for the next title call (the house boot ran at one frame in 3 s).
@@ -1567,7 +1575,7 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             let readback_started = std::time::Instant::now();
             // With helpers (2.8g): the labels here, the list beside steps 1-2.
             let beside_ranges = if s.threads() >= 2 {
-                let r = readback_ranges(true);
+                let r = readback_ranges(true, epoch);
                 // Until the job has them, they are the worker's: abandoned
                 // (resent) if it panics before then.
                 taken.ranges = r.clone().unwrap_or_default();
@@ -1686,7 +1694,7 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             let _reading = reading;
             // No card side yet: nothing is bound, so nothing goes up; the
             // dirty state is still taken (guards, resets).
-            let _ = narrow::take_handed();
+            let _ = narrow::take_handed_at(epoch);
             let ring = Mutex::new(harvest::Ring::new(0));
             let plan = s.harvest(epoch, &mut os, &ring, &mut Vec::new(), || false);
             out.runs = plan.runs;
@@ -1847,7 +1855,7 @@ impl Drop for BesideJob {
 /// the next harvest: nothing is forced for it.
 #[cfg(windows)]
 fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
-    let Some(ranges) = readback_ranges(false) else { return };
+    let Some(ranges) = readback_ranges(false, epoch) else { return };
     let mut got = Vec::new();
     let list = readback_record(c, epoch, &ranges, &mut got, taken);
     out.readbacks.extend(got);
@@ -1863,8 +1871,8 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
 /// `beside`: the list will be recorded on a helper ([`ReadbackJob`]); the
 /// hand-over knows a step is under way until it ends (`narrow::step_done`).
 #[cfg(windows)]
-fn readback_ranges(beside: bool) -> Option<Vec<(u64, u64)>> {
-    let handed = if beside { narrow::take_handed_beside() } else { narrow::take_handed() };
+fn readback_ranges(beside: bool, epoch: u64) -> Option<Vec<(u64, u64)>> {
+    let handed = if beside { narrow::take_handed_beside(epoch) } else { narrow::take_handed_at(epoch) };
     let ranges = narrow::union(&handed);
     // (2.8j census) The union's bytes, and those the last one had too.
     instr::readback_union(&ranges, false);
@@ -2250,6 +2258,9 @@ fn stats(plan: &harvest::Plan) {
 /// batch's readback landings: a harvest waiting for ring room holds the
 /// spine's card-tile lock that the landings take.
 pub fn landed(epoch: HarvestEpoch) {
+    // C10: the readback entries of the harvests up to `epoch` have landed
+    // (they come before `Harvested` in a batch's landing).
+    narrow::results_landed(epoch.0);
     spine().landed(epoch.0);
     #[cfg(windows)]
     if let Some(c) = card::card() {

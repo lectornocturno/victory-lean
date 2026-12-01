@@ -1235,7 +1235,13 @@ impl Spine {
 
     /// [`land_as`](Self::land_as); `store` is also told whether the chunk is
     /// stored whole (else: only what differed from "last sent").
-    pub fn land_traced(&self, kind: Landed, at: u64, bytes: &[u8], after: u64, mut store: impl FnMut(u64, &[u8], bool)) -> Landing {
+    pub fn land_traced(&self, kind: Landed, at: u64, bytes: &[u8], after: u64, store: impl FnMut(u64, &[u8], bool)) -> Landing {
+        self.land_traced_with(kind, at, bytes, after, store)
+    }
+
+    /// [`land_traced`](Self::land_traced) with any [`Store`] (C10: one that
+    /// counts what it stores over).
+    pub(crate) fn land_traced_with(&self, kind: Landed, at: u64, bytes: &[u8], after: u64, mut store: impl Store) -> Landing {
         // The card lock over the whole range. (2.8g run g2 took it a tile at a
         // time: under Wine every tile became a contended hand-off with the
         // harvest, the landing thread took twice its time, and the frame,
@@ -1487,6 +1493,7 @@ impl Spine {
                         continue;
                     }
                     let j = (i..y).find(|&k| later[k]).unwrap_or(y);
+                    store.over(a + i as u64, &then[i..j]);
                     store.run(a + i as u64, &now[i..j], false);
                     sent[off + i..off + j].copy_from_slice(&now[i..j]);
                     out.stored += (j - i) as u64;
@@ -1607,6 +1614,7 @@ impl Spine {
                             continue;
                         }
                         let j = (i..y).find(|&k| later[k]).unwrap_or(y);
+                        store.over(a + i as u64, &then[i..j]);
                         store.run(a + i as u64, &now[i..j], false);
                         sent[i..j].copy_from_slice(&now[i..j]);
                         out.stored += (j - i) as u64;
@@ -4267,6 +4275,142 @@ pub(crate) mod tests {
         assert_eq!((os.mem[&0x100_0000][20], card.mirror[20]), (7, 7), "title and mirror agree");
         assert!(nothing(&s.harvest(3, &mut os, &ring, &mut mem, || false)));
         assert!(!mode.compare || card.settled(&s, 0x100_0000), "and R agrees");
+    }
+
+    /// C10, results before signals. Batch B writes a counter on the card (5
+    /// over 0) and is followed by a value the title waits on (its "done").
+    /// B's result reaches title memory with the readback of the next harvest
+    /// (`narrow`). The title, once told "done", (a) stores the old value 0
+    /// before that harvest's scan, or (b) stores 7 after the scan and before
+    /// the readback lands; told later, it stores when told. On the console
+    /// the title's store is the last one in both cases. The order is the
+    /// landing's own (`line::landing::Hold`, `narrow::Results`): with results
+    /// first off (the old path) "done" lands with B, and the title's store is
+    /// lost in every mode; with it on, "done" waits for the readback.
+    #[test]
+    fn c10_a_title_store_after_its_batch_is_told_done_ends_as_the_titles() {
+        let mut lost = Vec::new();
+        for on in [false, true] {
+            for after_scan in [false, true] {
+                for compare in [false, true] {
+                    for scatter in [false, true] {
+                        let mode = Mode { scatter, compare };
+                        let title = if after_scan { 7 } else { 0 };
+                        let got = c10_run(mode, after_scan, on);
+                        if got != (title, title) {
+                            lost.push((on, format!("{mode:?} after the scan {after_scan}: (title, mirror) = {got:?}, the title stored {title}")));
+                        }
+                    }
+                }
+            }
+        }
+        let (old, new): (Vec<_>, Vec<_>) = lost.into_iter().partition(|x| !x.0);
+        assert!(new.is_empty(), "results first: the title's store is lost:\n{}", new.into_iter().map(|x| x.1).collect::<Vec<_>>().join("\n"));
+        assert_eq!(old.len(), 8, "the old path loses the title's store in every case (the defect this test is for): {old:?}");
+    }
+
+    /// One case of the test above: (title memory, mirror) at the counter in the end.
+    fn c10_run(mode: Mode, after_scan: bool, on: bool) -> (u8, u8) {
+        use crate::line::Landing;
+        use crate::line::landing::Hold;
+        let (s, mut os, ring, mut mem) = setup_mode(mode);
+        let mut card = FakeCard::new();
+        let (mut results, mut hold) = (super::super::narrow::Results::new(), Hold::default());
+        s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 1);
+        s.card_writes(0x100_0000, TILE);
+        results.taken(1, []);
+        let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+        card.apply(&mem, &p);
+        // Batch B is sent (the line hands its range over), its "done" put
+        // behind it (what it waits for: the tickets handed over so far).
+        results.handed(1);
+        let done = Landing::Value { address: 0x200_0000, value: 1, wide: false };
+        let needs = if on { results.issued() } else { 0 };
+        // B runs: the card bumps the counter. B lands.
+        card.mirror[0..4].copy_from_slice(&[5, 0, 0, 0]);
+        let mut told = hold.offer(2, needs, done, 0, results.upto()).is_some();
+        let title = if after_scan { 7u8 } else { 0 };
+        let mut stored = false;
+        let mut act = |told: bool, now: bool, os: &mut FakeOs| {
+            if told && now && !stored {
+                os.write(0x100_0000, &[title, 0, 0, 0]);
+                stored = true;
+            }
+        };
+        act(told, !after_scan, &mut os);
+        // Harvest 2 takes B's range: its readback list (first card work), its
+        // scan, its sync.
+        results.taken(2, [1]);
+        let back = card.read_back(&s, 2, 0x100_0000, TILE);
+        let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        card.apply(&mem, &p);
+        act(told, after_scan, &mut os);
+        // The batch that took harvest 2 lands: the readback, then `Harvested`.
+        back.land(&s, 1, &mut os);
+        results.landed(2);
+        let let_go = hold.take(results.upto());
+        assert!(on || let_go.is_empty(), "nothing is held on the old path");
+        told |= let_go.iter().any(|h| h.landing == done);
+        assert!(told, "the title is told by now");
+        act(told, true, &mut os);
+        let p = s.harvest(3, &mut os, &ring, &mut mem, || false);
+        card.apply(&mem, &p);
+        (os.mem[&0x100_0000][0], card.mirror[0])
+    }
+
+    /// C10, the counter: a landing is told "last sent" (as of its `through`)
+    /// right before each run it stores; title memory that differs from it
+    /// there is a title store no harvest read, about to be overwritten.
+    #[test]
+    fn a_landing_says_what_it_stores_over() {
+        use std::cell::Cell;
+        struct Over<'a> {
+            os: &'a mut FakeOs,
+            over: &'a Cell<u64>,
+            told: &'a Cell<u64>,
+        }
+        impl Store for Over<'_> {
+            fn run(&mut self, at: u64, bytes: &[u8], _whole: bool) {
+                self.os.write(at, bytes);
+            }
+            fn over(&mut self, at: u64, then: &[u8]) {
+                self.told.set(self.told.get() + then.len() as u64);
+                for (i, b) in then.iter().enumerate() {
+                    let a = at + i as u64;
+                    let now = self.os.mem.get(&(a / TILE * TILE)).map_or(0, |t| t[(a % TILE) as usize]);
+                    self.over.set(self.over.get() + u64::from(now != *b));
+                }
+            }
+        }
+        for mode in [Mode { scatter: false, compare: false }, Mode { scatter: true, compare: true }] {
+            for title_stores in [false, true] {
+                let (s, mut os, ring, mut mem) = setup_mode(mode);
+                let mut card = FakeCard::new();
+                s.dir.add(0x100_0000, TILE, RegionKind::Watched).unwrap();
+                s.dir.bind_mark(0, 1);
+                s.card_writes(0x100_0000, TILE);
+                let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+                card.apply(&mem, &p);
+                card.mirror[0..4].copy_from_slice(&[5, 6, 0, 0]);
+                let back = card.read_back(&s, 2, 0x100_0000, TILE);
+                let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+                card.apply(&mem, &p);
+                if title_stores {
+                    // After the scan, before the landing: byte 0 only.
+                    os.write(0x100_0000, &[7]);
+                }
+                let (over, told) = (Cell::new(0), Cell::new(0));
+                for (a, bytes) in &back.whole {
+                    s.land_traced_with(Landed::Written, *a, bytes, 1, Over { os: &mut os, over: &over, told: &told });
+                }
+                if let Some((set, out)) = &back.set {
+                    s.land_compared_with(set, out, 1, Over { os: &mut os, over: &over, told: &told }).unwrap();
+                }
+                assert_eq!(told.get(), 2, "the two bytes the card changed, {mode:?}");
+                assert_eq!(over.get(), u64::from(title_stores), "{mode:?}, the title stored: {title_stores}");
+            }
+        }
     }
 
     #[test]

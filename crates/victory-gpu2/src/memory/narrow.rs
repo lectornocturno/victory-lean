@@ -97,8 +97,54 @@ use super::harvest::Spine;
 use super::instr::{self, N, Src};
 use super::{HarvestEpoch, ReadbackIndex, TILE, Taken};
 
-/// Written ranges of batches sent since the last harvest took them.
-static HANDED: Mutex<Vec<Arc<Vec<(u64, u64)>>>> = Mutex::new(Vec::new());
+/// Written ranges of batches sent since the last harvest took them, each
+/// set with its ticket ([`Results`]), and which batches' results have
+/// reached title memory.
+static HANDED: Mutex<Hand> = Mutex::new(Hand { sets: Vec::new(), results: Results::new() });
+
+pub(crate) struct Hand {
+    sets: Vec<(u64, Arc<Vec<(u64, u64)>>)>,
+    results: Results,
+}
+
+impl Hand {
+    #[cfg(test)]
+    pub(crate) const fn new() -> Hand {
+        Hand { sets: Vec::new(), results: Results::new() }
+    }
+
+    /// One batch's written ranges: one ticket for all of them, if any.
+    pub(crate) fn hand_over(&mut self, ranges: impl IntoIterator<Item = Arc<Vec<(u64, u64)>>>) {
+        let sets: Vec<_> = ranges.into_iter().filter(|r| !r.is_empty()).collect();
+        if sets.is_empty() {
+            return;
+        }
+        // (Each set holds its ticket once: a take lets go once a set.)
+        let ticket = self.results.handed(sets.len() as u32);
+        self.sets.extend(sets.into_iter().map(|r| (ticket, r)));
+    }
+
+    /// Everything handed over, taken by harvest `epoch` with its tickets.
+    pub(crate) fn take(&mut self, epoch: u64) -> Vec<Arc<Vec<(u64, u64)>>> {
+        let sets = std::mem::take(&mut self.sets);
+        self.results.taken(epoch, sets.iter().map(|&(t, _)| t));
+        sets.into_iter().map(|(_, r)| r).collect()
+    }
+
+    /// Ranges carried back: under the lowest open ticket.
+    pub(crate) fn carry(&mut self, ranges: Vec<(u64, u64)>) {
+        let ticket = self.results.carried();
+        self.sets.push((ticket, Arc::new(ranges)));
+    }
+
+    pub(crate) fn results(&mut self) -> &mut Results {
+        &mut self.results
+    }
+}
+
+fn hand() -> std::sync::MutexGuard<'static, Hand> {
+    HANDED.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Whether the hand-over's lock is taken right now (a look by the watch).
 pub(crate) fn busy() -> bool {
@@ -106,17 +152,19 @@ pub(crate) fn busy() -> bool {
 }
 
 /// The line sent pieces that wrote `ranges` (submit thread: `Arc` clones).
+/// They are one batch: one ticket ([`Results`]) if any range is there.
 pub fn handed(ranges: impl IntoIterator<Item = Arc<Vec<(u64, u64)>>>) {
-    let mut h = HANDED.lock().unwrap_or_else(|e| e.into_inner());
-    h.extend(ranges.into_iter().filter(|r| !r.is_empty()));
+    let mut h = hand();
+    h.hand_over(ranges);
+    publish(&h);
 }
 
 /// The tiles of ranges handed over and not yet taken by a harvest: a
 /// write in flight from its send (the harvest's join must not touch them).
 pub(crate) fn pending_tiles() -> std::collections::HashSet<u64> {
-    let h = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+    let h = hand();
     let mut out = std::collections::HashSet::new();
-    for set in h.iter() {
+    for (_, set) in h.sets.iter() {
         for &(at, len) in set.iter() {
             for t in InFlight::span(at, len) {
                 out.insert(t * TILE);
@@ -126,21 +174,31 @@ pub(crate) fn pending_tiles() -> std::collections::HashSet<u64> {
     out
 }
 
-/// Everything handed over since the last take (the harvest worker).
+/// Everything handed over since the last take (tests; the worker uses
+/// [`take_handed_at`]).
 pub(crate) fn take_handed() -> Vec<Arc<Vec<(u64, u64)>>> {
-    let mut h = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+    take_handed_at(0)
+}
+
+/// Everything handed over since the last take, by harvest `epoch` (the
+/// harvest worker): its batches' results are this harvest's to land
+/// ([`Results::taken`]).
+pub(crate) fn take_handed_at(epoch: u64) -> Vec<Arc<Vec<(u64, u64)>>> {
+    let mut h = hand();
     // (Whatever was carried is in this harvest's hands now.)
     CARRIED.store(false, Ordering::Release);
     AGAIN.store(false, Ordering::Release);
-    std::mem::take(&mut *h)
+    let taken = h.take(epoch);
+    publish(&h);
+    taken
 }
 
 /// [`take_handed`] for a readback step recorded on a helper beside steps
 /// 1-2 (2.8g): until [`step_done`], a landing counts as if ranges were
 /// carried ([`entries_landed`]), since the step may carry some only at its
 /// end, long after the take.
-pub(crate) fn take_handed_beside() -> Vec<Arc<Vec<(u64, u64)>>> {
-    let taken = take_handed();
+pub(crate) fn take_handed_beside(epoch: u64) -> Vec<Arc<Vec<(u64, u64)>>> {
+    let taken = take_handed_at(epoch);
     STEP.store(true, Ordering::Release);
     taken
 }
@@ -159,8 +217,10 @@ static STEP: AtomicBool = AtomicBool::new(false);
 /// ([`pending_tiles`]).
 pub(crate) fn carry(ranges: Vec<(u64, u64)>) {
     if !ranges.is_empty() {
-        let mut h = HANDED.lock().unwrap_or_else(|e| e.into_inner());
-        h.push(Arc::new(ranges));
+        let mut h = hand();
+        // (Their batches' results have not landed: the carry keeps them open.)
+        h.carry(ranges);
+        publish(&h);
         CARRIED.store(true, Ordering::Release);
     }
 }
@@ -198,6 +258,143 @@ pub(crate) fn entries_landed() {
 /// recorded, while no harvest entry is out).
 pub(crate) fn carried_wants_harvest() -> bool {
     AGAIN.swap(false, Ordering::AcqRel) && CARRIED.load(Ordering::Acquire)
+}
+
+/// C10, results before signals: which sent batches' card results have
+/// reached title memory. A batch that wrote gets a **ticket** when the line
+/// hands its ranges over ([`handed`]); the ticket stays open until the
+/// readback of every one of its ranges has landed:
+/// - the harvest that takes the ranges ([`take_handed_at`]) holds the
+///   ticket; once the batch that took that harvest's card work has landed
+///   its readback entries (`Landing::Harvested`, [`results_landed`]), or the
+///   harvest made no entry at all ([`results_resolved`]: nothing of it
+///   lands), the take lets go of it;
+/// - a range carried to a later harvest ([`carry`]: no room, or a compare's
+///   overflow) opens the **lowest open ticket** again, which is at most its
+///   own batch's (whose take is not let go before the carry), until a take
+///   of it lets go in turn.
+///
+/// [`Results::upto`]: every ticket at or below it has its results in title
+/// memory. The landing holds a batch's signals until `upto` reaches the
+/// tickets issued when they were put (`line::landing`, `VICTORY_RESULTS_FIRST`).
+#[derive(Debug, Default)]
+pub(crate) struct Results {
+    issued: u64,
+    /// Open tickets: how many holders (a hand-over set, a take, a carry) each has.
+    open: std::collections::BTreeMap<u64, u32>,
+    /// Harvest epoch -> the tickets its take holds.
+    takes: std::collections::BTreeMap<u64, Vec<u64>>,
+}
+
+impl Results {
+    pub(crate) const fn new() -> Results {
+        Results { issued: 0, open: std::collections::BTreeMap::new(), takes: std::collections::BTreeMap::new() }
+    }
+
+    /// A batch's ranges handed over in `sets` sets: its ticket, open once a
+    /// set (each set is let go once, by the take that took it).
+    pub(crate) fn handed(&mut self, sets: u32) -> u64 {
+        self.issued += 1;
+        *self.open.entry(self.issued).or_default() += sets.max(1);
+        self.issued
+    }
+
+    /// Ranges carried back into the hand-over: the ticket they go under (the
+    /// lowest open one), opened once more.
+    pub(crate) fn carried(&mut self) -> u64 {
+        let t = self.open.keys().next().copied().unwrap_or(self.issued);
+        *self.open.entry(t).or_default() += 1;
+        t
+    }
+
+    /// Harvest `epoch` took sets of these tickets (each set's hold moves to
+    /// the take).
+    pub(crate) fn taken(&mut self, epoch: u64, tickets: impl IntoIterator<Item = u64>) {
+        let t: Vec<u64> = tickets.into_iter().collect();
+        if !t.is_empty() {
+            self.takes.entry(epoch).or_default().extend(t);
+        }
+    }
+
+    fn close(&mut self, tickets: Vec<u64>) {
+        for t in tickets {
+            if let std::collections::btree_map::Entry::Occupied(mut e) = self.open.entry(t) {
+                *e.get_mut() -= 1;
+                if *e.get() == 0 {
+                    e.remove();
+                }
+            }
+        }
+    }
+
+    /// The batch that took harvests up to `epoch` landed their readback
+    /// entries: their takes let go.
+    pub(crate) fn landed(&mut self, epoch: u64) {
+        let rest = self.takes.split_off(&(epoch + 1));
+        let done = std::mem::replace(&mut self.takes, rest);
+        for (_, t) in done {
+            self.close(t);
+        }
+    }
+
+    /// Harvest `epoch` made no readback entry (nothing it took lands later;
+    /// what it carried is open again under its own hold): its take lets go.
+    pub(crate) fn resolved(&mut self, epoch: u64) {
+        if let Some(t) = self.takes.remove(&epoch) {
+            self.close(t);
+        }
+    }
+
+    /// Tickets issued so far.
+    pub(crate) fn issued(&self) -> u64 {
+        self.issued
+    }
+
+    /// Every ticket at or below this has its results in title memory.
+    pub(crate) fn upto(&self) -> u64 {
+        self.open.keys().next().map_or(self.issued, |&t| t - 1)
+    }
+}
+
+/// [`Results::upto`] of the hand-over, kept for readers with no lock.
+static UPTO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn publish(h: &Hand) -> bool {
+    let upto = h.results.upto();
+    UPTO.swap(upto, Ordering::AcqRel) != upto
+}
+
+/// Tickets issued so far (the line, when it puts a landing: the batches
+/// its signals must wait for).
+pub(crate) fn results_issued() -> u64 {
+    hand().results.issued()
+}
+
+/// Every batch up to this ticket has its results in title memory.
+pub(crate) fn results_upto() -> u64 {
+    UPTO.load(Ordering::Acquire)
+}
+
+/// The landing thread, at `Landing::Harvested(epoch)` (after the batch's
+/// readback entries landed): takes up to `epoch` let go.
+pub(crate) fn results_landed(epoch: u64) {
+    let mut h = hand();
+    h.results.landed(epoch);
+    publish(&h);
+}
+
+/// The harvest worker: harvest `epoch` was made with no readback entry
+/// (nothing to land, or it died): its take lets go. Off the landing thread,
+/// so the landing is woken if that moved [`results_upto`].
+pub(crate) fn results_resolved(epoch: u64) {
+    let moved = {
+        let mut h = hand();
+        h.results.resolved(epoch);
+        publish(&h)
+    };
+    if moved {
+        crate::line::landing::results_moved();
+    }
 }
 
 /// How the copy of one readback entry went ([`Stage::record`]).
@@ -1256,5 +1453,99 @@ mod tests {
             assert!(harvests.iter().filter(|&&s| s <= through).all(|s| synced.contains(s)), "a sync below {h} ran after");
         }
         assert_eq!(through_of(1), HarvestEpoch(0));
+    }
+}
+
+/// C10: the results tracker on its own.
+#[cfg(test)]
+mod results_tests {
+    use super::{Hand, Results};
+    use std::sync::Arc;
+
+    /// The hand-over's own bookkeeping: a batch's sets share a ticket; a take
+    /// holds every ticket it took; a carry holds the lowest open one.
+    #[test]
+    fn the_hand_over_gives_tickets_to_batches_and_takes() {
+        let mut h = Hand::new();
+        h.hand_over([Arc::new(vec![(0x1000, 8)]), Arc::new(Vec::new()), Arc::new(vec![(0x3000, 4)])]);
+        h.hand_over([Arc::new(Vec::new())]);
+        assert_eq!(h.results().issued(), 1, "one batch that wrote: one ticket; nothing written: none");
+        h.hand_over([Arc::new(vec![(0x5000, 4)])]);
+        let taken = h.take(3);
+        assert_eq!(taken.len(), 3);
+        assert_eq!(h.results().upto(), 0, "both batches open in the take");
+        // Harvest 3 carries one range; its landing lets go of its take.
+        h.carry(vec![(0x5000, 4)]);
+        h.results().landed(3);
+        assert_eq!(h.results().upto(), 0, "the carry holds the lowest open ticket (1)");
+        h.hand_over([Arc::new(vec![(0x7000, 4)])]);
+        assert_eq!(h.take(4).len(), 2, "the carried set and batch 3's");
+        h.results().landed(4);
+        assert_eq!(h.results().upto(), 3);
+        assert!(h.take(5).is_empty());
+    }
+
+    #[test]
+    fn a_ticket_closes_once_the_take_that_holds_it_lands() {
+        let mut r = Results::new();
+        assert_eq!((r.issued(), r.upto()), (0, 0));
+        let (a, b) = (r.handed(1), r.handed(1));
+        assert_eq!((a, b, r.upto()), (1, 2, 0), "both open");
+        r.taken(5, [a, b]);
+        assert_eq!(r.upto(), 0, "taken is not landed");
+        r.landed(4);
+        assert_eq!(r.upto(), 0, "an earlier harvest's landing lets go of nothing of 5");
+        let c = r.handed(1);
+        r.landed(5);
+        assert_eq!(r.upto(), 2, "1 and 2 landed; 3 is still in the hand-over");
+        r.taken(6, [c]);
+        r.landed(9);
+        assert_eq!(r.upto(), 3);
+    }
+
+    #[test]
+    fn a_carried_range_keeps_the_lowest_open_ticket_until_a_later_take_lands() {
+        let mut r = Results::new();
+        let (a, b) = (r.handed(1), r.handed(1));
+        r.taken(1, [a, b]);
+        // Harvest 1 could not read one range back: carried, under ticket 1.
+        assert_eq!(r.carried(), a);
+        r.landed(1);
+        assert_eq!(r.upto(), 0, "the carry holds ticket 1, so 2 counts as not landed either");
+        let c = r.handed(1);
+        // Harvest 2 takes the carried set (ticket 1) and batch 3's.
+        r.taken(2, [a, c]);
+        r.landed(2);
+        assert_eq!(r.upto(), 3);
+    }
+
+    #[test]
+    fn a_compare_that_overflows_at_its_landing_carries_before_its_take_lets_go() {
+        let mut r = Results::new();
+        let a = r.handed(1);
+        r.taken(1, [a]);
+        let b = r.handed(1);
+        // The landing of harvest 1's entries carries (overflow), then `Harvested(1)`.
+        assert_eq!(r.carried(), a);
+        r.landed(1);
+        assert_eq!(r.upto(), 0);
+        r.taken(2, [a, b]);
+        r.landed(2);
+        assert_eq!(r.upto(), 2);
+    }
+
+    #[test]
+    fn a_harvest_with_no_entry_lets_go_of_its_take_alone() {
+        let mut r = Results::new();
+        let (a, b) = (r.handed(1), r.handed(1));
+        r.taken(1, [a]);
+        r.taken(2, [b]);
+        // Harvest 2 made no entry (sealed, given up): resolved at once; 1 is still out.
+        r.resolved(2);
+        assert_eq!(r.upto(), 0, "ticket 1 is still out");
+        r.landed(1);
+        assert_eq!(r.upto(), 2);
+        r.resolved(7);
+        assert_eq!(r.upto(), 2, "a harvest that took nothing changes nothing");
     }
 }

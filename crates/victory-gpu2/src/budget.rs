@@ -312,9 +312,21 @@ pub enum Counter {
     ClampDrainNs,
     ClampPasses,
     ClampRefused,
+    /// C10, results before signals (`VICTORY_RESULTS_FIRST=1`): signals
+    /// (fence sets, values, timestamps) held until the results before them
+    /// landed, and the time from their card finish to their landing, summed
+    /// (the title's extra wait, at most: also in `title_wait_ms` where the
+    /// title waits on them).
+    ResultsHeld,
+    ResultsHoldNs,
+    /// C10: bytes a landing stored over a title store the harvest had not
+    /// read (title memory differed there from what the harvest last sent):
+    /// a title store overwritten by an older card result, or a race the
+    /// title made with the card (`VICTORY_CLOBBER_COUNT=1`).
+    LandClobberBytes,
 }
 
-const COUNT: usize = Counter::ClampRefused as usize + 1;
+const COUNT: usize = Counter::LandClobberBytes as usize + 1;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -431,6 +443,9 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::ClampDrainNs, "clamp_drain_ms", Kind::Info, Unit::Ns),
     (Counter::ClampPasses, "clamp_passes", Kind::Budget, Unit::N),
     (Counter::ClampRefused, "clamp_refused", Kind::Total, Unit::N),
+    (Counter::ResultsHeld, "results_held", Kind::Info, Unit::N),
+    (Counter::ResultsHoldNs, "results_hold_ms", Kind::Info, Unit::Ns),
+    (Counter::LandClobberBytes, "land_clobber_bytes", Kind::Info, Unit::Bytes),
 ];
 const _: () = {
     let mut i = 0;

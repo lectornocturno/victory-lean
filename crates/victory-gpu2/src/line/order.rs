@@ -769,9 +769,12 @@ impl State {
         doing(0);
         // A harvest after this batch reads its results back, whether or not
         // the title submits again (sent alone if no batch takes it).
-        if wrote && self.queues.iter().all(|q| q.entries.is_empty()) {
+        if wrote && (super::landing::results_first() || self.queues.iter().all(|q| q.entries.is_empty())) {
             // (Only when nothing waits in any queue: a waiting submission asks
-            // a harvest of its own, which reads these ranges back.)
+            // a harvest of its own, which reads these ranges back. C10: with
+            // results first, always: this batch's signals wait for that
+            // readback, and a submission waiting at a gate may have asked
+            // its harvest before this batch was sent.)
             crate::memory::request_harvest_why(AskWhy::Flush);
         }
         // The readback protocol's checks: what this batch names.
