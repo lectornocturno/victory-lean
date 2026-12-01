@@ -1529,7 +1529,11 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             let readback_started = std::time::Instant::now();
             // With helpers (2.8g): the labels here, the list beside steps 1-2.
             let beside_ranges = if s.threads() >= 2 {
-                readback_ranges()
+                let r = readback_ranges(true);
+                // Until the job has them, they are the worker's: abandoned
+                // (resent) if it panics before then.
+                taken.ranges = r.clone().unwrap_or_default();
+                r
             } else {
                 readbacks(c, epoch, out, taken);
                 None
@@ -1544,7 +1548,10 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             for t in s.sealed_behind_forced() {
                 fetch(t, FetchWhy::Track);
             }
-            let mut readback_job = beside_ranges.map(|r| ReadbackJob::start(s, c, epoch, r));
+            let mut readback_job = beside_ranges.map(|r| {
+                taken.ranges.clear();
+                ReadbackJob::start(s, c, epoch, r)
+            });
             // With helpers (2.8g): the subscribers, beside step 4.
             let mut beside_job: Option<BesideJob> = None;
             let harvest_epoch = out.epoch;
@@ -1562,6 +1569,12 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
             }, || {
                 if let Some(j) = readback_job.take() {
                     j.join(out, taken);
+                    // Its resends forced tiles after the look above: one
+                    // that shows a page sealed for another tile is fetched
+                    // first here too (2.8d review).
+                    for t in s.sealed_behind_forced() {
+                        fetch(t, FetchWhy::Track);
+                    }
                 }
             }, |b| beside_job = Some(BesideJob::start(s, harvest_epoch, b)));
             PLAN_COPIES.store(plan.copies.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1796,7 +1809,7 @@ impl Drop for BesideJob {
 /// the next harvest: nothing is forced for it.
 #[cfg(windows)]
 fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
-    let Some(ranges) = readback_ranges() else { return };
+    let Some(ranges) = readback_ranges(false) else { return };
     let mut got = Vec::new();
     let list = readback_record(c, epoch, &ranges, &mut got, taken);
     out.readbacks.extend(got);
@@ -1809,10 +1822,16 @@ fn readbacks(c: &card::Card, epoch: u64, out: &mut Harvest, taken: &mut Taken) {
 /// The readback step's first part, on the worker: the ranges handed over
 /// since the last harvest, and the labels (seals: they must come before
 /// step 1's write-watch resets). None: nothing to read back.
+/// `beside`: the list will be recorded on a helper ([`ReadbackJob`]); the
+/// hand-over knows a step is under way until it ends (`narrow::step_done`).
 #[cfg(windows)]
-fn readback_ranges() -> Option<Vec<(u64, u64)>> {
-    let ranges = narrow::union(&narrow::take_handed());
+fn readback_ranges(beside: bool) -> Option<Vec<(u64, u64)>> {
+    let handed = if beside { narrow::take_handed_beside() } else { narrow::take_handed() };
+    let ranges = narrow::union(&handed);
     if ranges.is_empty() {
+        if beside {
+            narrow::step_done();
+        }
         return None;
     }
     instr::add(instr::N::RbRanges, ranges.len() as u64);
@@ -1834,7 +1853,13 @@ fn readback_ranges() -> Option<Vec<(u64, u64)>> {
     } else {
         ranges
     };
-    (!ranges.is_empty()).then_some(ranges)
+    if ranges.is_empty() {
+        if beside {
+            narrow::step_done();
+        }
+        return None;
+    }
+    Some(ranges)
 }
 
 /// The readback step's second part: the readback list of `ranges` (the
@@ -1929,6 +1954,7 @@ impl ReadbackJob {
             let started = std::time::Instant::now();
             let (mut readbacks, mut taken) = (Vec::new(), Taken::default());
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| readback_record(c, epoch, &ranges, &mut readbacks, &mut taken)));
+            narrow::step_done();
             crate::budget::add_since(crate::budget::Counter::HarvestReadbackNs, started);
             let (list, panic) = match r {
                 Ok(l) => (l.map(SendList), None),
@@ -1948,27 +1974,39 @@ impl ReadbackJob {
     fn wait(&mut self) -> Option<ReadbackDone> {
         if let Some(t) = self.ticket.take() {
             let waited = std::time::Instant::now();
-            // (The job catches its own panic: it comes back in `done`.)
-            let _ = t.join();
+            // (The job catches the step's panic: it comes back in `done`.)
+            let r = t.join();
             crate::budget::add_since(crate::budget::Counter::HarvestJoinNs, waited);
+            if let Err(p) = r {
+                // Outside the step (its counters or hand-back): nothing came
+                // back; said, and raised again.
+                narrow::step_done();
+                tracing::error!("harvest: the readback list's helper job panicked outside its step");
+                std::panic::resume_unwind(p);
+            }
         }
         self.done.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// Waits for the list and takes its entries into the harvest (the list
-    /// first in its card work); a panic of the step is raised again here,
-    /// after its entries are the harvest's (so the worker abandons them).
+    /// first in its card work). If the step panicked, what it took is
+    /// abandoned here (its ranges resent: they are forced before this
+    /// harvest's step 3, so they go up whole now) and the harvest goes on:
+    /// steps 1-2 have taken their finds already, and a panic raised now
+    /// would lose them.
     fn join(mut self, out: &mut Harvest, taken: &mut Taken) {
         let Some(d) = self.wait() else { return };
+        if d.panic.is_some() {
+            tracing::error!(epoch = out.epoch.0, "harvest: the readback step panicked on its helper; its ranges are resent whole");
+            abandon(&d.readbacks, &d.taken);
+            return;
+        }
         out.readbacks.extend(d.readbacks);
         taken.ranges.extend(d.taken.ranges);
         taken.entries.extend(d.taken.entries);
         if let Some(SendList(list)) = d.list {
             instr::add(instr::N::RbLists, 1);
             out.work.host.insert(0, list);
-        }
-        if let Some(p) = d.panic {
-            std::panic::resume_unwind(p);
         }
     }
 }

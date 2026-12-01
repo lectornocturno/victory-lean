@@ -135,6 +135,24 @@ pub(crate) fn take_handed() -> Vec<Arc<Vec<(u64, u64)>>> {
     std::mem::take(&mut *h)
 }
 
+/// [`take_handed`] for a readback step recorded on a helper beside steps
+/// 1-2 (2.8g): until [`step_done`], a landing counts as if ranges were
+/// carried ([`entries_landed`]), since the step may carry some only at its
+/// end, long after the take.
+pub(crate) fn take_handed_beside() -> Vec<Arc<Vec<(u64, u64)>>> {
+    let taken = take_handed();
+    STEP.store(true, Ordering::Release);
+    taken
+}
+
+/// The readback step begun by [`take_handed_beside`] is over (its carry done).
+pub(crate) fn step_done() {
+    STEP.store(false, Ordering::Release);
+}
+
+/// A readback step on a helper is under way ([`take_handed_beside`]).
+static STEP: AtomicBool = AtomicBool::new(false);
+
 /// Ranges a harvest could not read back now ([`read_back`]), or whose
 /// compare overflowed ([`land_set`]): back into the hand-over, for the next
 /// harvest's readback step. Until then their tiles count as in flight
@@ -162,7 +180,7 @@ static AGAIN: AtomicBool = AtomicBool::new(false);
 /// Nothing is asked here: the line does, when it has nothing else coming
 /// ([`carried_wants_harvest`]).
 pub(crate) fn entries_landed() {
-    if CARRIED.load(Ordering::Acquire) {
+    if CARRIED.load(Ordering::Acquire) || STEP.load(Ordering::Acquire) {
         AGAIN.store(true, Ordering::Release);
     }
 }
