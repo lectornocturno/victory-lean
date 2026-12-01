@@ -53,6 +53,7 @@ pub mod families;
 pub mod frame;
 pub(crate) mod ftrace;
 pub mod gauges;
+pub mod indirect;
 #[cfg(windows)]
 mod host;
 pub mod line;

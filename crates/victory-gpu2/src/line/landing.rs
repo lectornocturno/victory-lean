@@ -293,6 +293,7 @@ fn land(l: Landing, done: u64) {
         Landing::Readback(..) | Landing::ReadbackOnce(..) => 3,
         Landing::Value { .. } | Landing::Timestamp { .. } => 4,
         Landing::FenceSet { .. } => 5,
+        Landing::Clamps(_) => 4,
     });
     match l {
         Landing::Harvested(epoch) => crate::memory::landed(epoch),
@@ -308,6 +309,10 @@ fn land(l: Landing, done: u64) {
             store(address, value, true, done);
         }
         Landing::FenceSet { fence, value } => super::fence::set(fence.0 as *const _, value, done),
+        #[cfg(windows)]
+        Landing::Clamps(id) => crate::indirect::land(id),
+        #[cfg(not(windows))]
+        Landing::Clamps(_) => {}
     }
 }
 

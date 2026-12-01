@@ -23,6 +23,11 @@ fn hang_chain_off() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_HANG_CHAIN_OFF").is_ok_and(|v| v == "1"))
 }
 
+/// Whether `p` is one of the chain's programs and the chain is left out.
+pub(super) fn hang_chain(p: &PipelineInfo) -> bool {
+    hang_chain_off() && HANG_CHAIN.iter().any(|h| p.name.contains(h))
+}
+
 impl Recorder {
     pub(super) fn draw(&mut self, indexed: bool, w: &[u64]) {
         let word = |i: usize| w.get(i).copied().unwrap_or(0);
@@ -125,7 +130,7 @@ impl Recorder {
         let threads = flags & THREAD_DIMENSIONS != 0;
         let threads_x = threads.then_some(x);
         let Some((l, p)) = self.prepare(true, false, threads_x) else { return };
-        if hang_chain_off() && HANG_CHAIN.iter().any(|h| p.name.contains(h)) {
+        if hang_chain(&p) {
             count(C::HangChain, 1);
             once!(pipeline = p.name, "translate: VICTORY_HANG_CHAIN_OFF: a dispatch of the hanging compute chain is left out");
             return;

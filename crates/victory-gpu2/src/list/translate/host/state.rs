@@ -17,6 +17,7 @@ impl Recorder {
                     let pipeline = self.t.pipeline;
                     self.t = Title { pipeline, topology: u32::MAX, ..Title::default() };
                     self.set = Set::default();
+                    self.ind.batching.close();
                 }
             }
             op::TOPOLOGY => self.t.topology = word(0) as u32,

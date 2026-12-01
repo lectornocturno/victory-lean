@@ -96,8 +96,23 @@ enum C {
     /// Dispatches of the hanging compute chain left out (`VICTORY_HANG_CHAIN_OFF`).
     HangChain,
     Failed,
+    /// Indirect executions run (C4; also in `Draws` / `Dispatches`), and of
+    /// them the indirect mesh dispatches (`DispatchMeshX`) asked for.
+    IndirectRan,
+    IndirectMeshX,
+    /// Indirect executions left out (all also in `Indirect`), by reason
+    /// (`host/indirect.rs`).
+    IndirectOff,
+    IndirectLayout,
+    IndirectNoClamp,
+    IndirectUnmirrored,
+    /// Passes that found no free chunk (their executions in `IndirectNoClamp`).
+    ArenaFull,
+    /// Clamp passes recorded, and jobs placed in them.
+    ClampPasses,
+    ClampJobs,
 }
-const COUNTERS: usize = C::Failed as usize + 1;
+const COUNTERS: usize = C::ClampJobs as usize + 1;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 fn count(c: C, n: u64) {
@@ -133,7 +148,7 @@ fn line() {
         target: "translate",
         "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} \
          unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
-         | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} hang-chain dispatches {} | readbacks sent alone {} (harvests asked for carried ranges {}) | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
+         | indirect ran {} (mesh-x asked {}) clamp passes {} jobs {} | indirect left out: off {} layout {} no-clamp {} (arena full {}) unmirrored {} | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} hang-chain dispatches {} | readbacks sent alone {} (harvests asked for carried ranges {}) | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {}",
         d(C::Recordings),
         d(C::Pieces),
         d(C::Draws),
@@ -155,6 +170,15 @@ fn line() {
         d(C::Written),
         d(C::WrittenBytes) as f64 / 1e6,
         d(C::TableUavs),
+        d(C::IndirectRan),
+        d(C::IndirectMeshX),
+        d(C::ClampPasses),
+        d(C::ClampJobs),
+        d(C::IndirectOff),
+        d(C::IndirectLayout),
+        d(C::IndirectNoClamp),
+        d(C::ArenaFull),
+        d(C::IndirectUnmirrored),
         d(C::Failed),
         c[C::Panics as usize],
         d(C::Outside),
@@ -340,6 +364,8 @@ pub(crate) struct Recorder {
     /// Every entry of the recording (released with it).
     entries: Vec<ReadbackIndex>,
     kept: Vec<Box<dyn std::any::Any + Send + Sync>>,
+    /// Indirect executions' clamps (C4, `host/indirect.rs`).
+    ind: indirect::Ind,
     /// Dispatch marks (2.8e, diagnostics): the recording's number and its
     /// dispatches so far.
     #[cfg(feature = "diagnostics")]
@@ -380,6 +406,7 @@ impl Recorder {
             piece: Vec::new(),
             entries: Vec::new(),
             kept: Vec::new(),
+            ind: indirect::Ind::default(),
             #[cfg(feature = "diagnostics")]
             marks: (recorded.number, 0),
             #[cfg(feature = "diagnostics")]
@@ -512,6 +539,8 @@ impl Recorder {
             }
         }
         self.pending = pending;
+        // Arguments the open clamp batch bounded may be written from here on.
+        self.ind.batching.work(self.ind.compute, self.ind.stores);
         if self.instr {
             use crate::memory::instr::{N, add};
             self.pending_how.clear();
@@ -661,6 +690,7 @@ impl Sink for Recorder {
             op::RESOLVE => self.resolve(w),
             op::BARRIER => self.barrier(w),
             op::BARRIER_GROUPS | op::SYNC => {
+                self.ind.batching.synced();
                 if let Some(l) = self.list() {
                     Self::uav_barrier(&l);
                 }
@@ -708,6 +738,8 @@ impl Sink for Recorder {
         // Textures back to their rest.
         let back = self.rest.end();
         self.barriers(&l, &back);
+        // The clamps' scratch buffer back to rest, their notes for the landing.
+        let clamps = self.indirect_end(&l);
         // SAFETY: our open list.
         let host = match unsafe { l.Close() } {
             Ok(()) => Some(Arc::new(HostList { list: o.list, allocator: Some(o.allocator) })),
@@ -731,7 +763,8 @@ impl Sink for Recorder {
             }
         };
         self.set = Set::default();
-        let landing = self.piece.drain(..).map(|i| Landing::Readback(i, HarvestEpoch(0))).collect();
+        let mut landing: Vec<Landing> = self.piece.drain(..).map(|i| Landing::Readback(i, HarvestEpoch(0))).collect();
+        landing.extend(clamps);
         super::PieceEnd { host, landing, written: Arc::new(written) }
     }
 

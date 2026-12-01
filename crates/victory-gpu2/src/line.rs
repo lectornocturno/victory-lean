@@ -223,6 +223,9 @@ pub enum Landing {
     Timestamp { address: u64, system: bool },
     /// A title fence takes a value (`Queue::Signal`, `SignalX`).
     FenceSet { fence: FenceRef, value: u64 },
+    /// A host list with indirect argument clamps has run: their card time
+    /// and notes are read (`indirect::land`, by the list's id there).
+    Clamps(u32),
 }
 
 /// Ticks per second of card timestamps: our card's work is on the CPU's

@@ -73,6 +73,9 @@ impl Recorder {
             return None;
         }
         let l = self.list()?;
+        // (For the clamp batch's end at this draw's commit.)
+        self.ind.compute = compute;
+        self.ind.stores = p.stages.iter().any(|s| s.translated().stores);
         // Title memory by address (the structure builder): off.
         if p.stages.iter().any(|s| s.root_srvs.iter().any(|&(slot, _)| slot == SLOT_MEMORY) || s.root_uavs.iter().any(|&(slot, _)| slot == SLOT_FAULTS)) {
             count(C::Memory, 1);

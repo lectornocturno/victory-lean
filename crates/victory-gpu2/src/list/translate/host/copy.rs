@@ -24,6 +24,8 @@ impl Recorder {
         match card.record_copy(&l, dst, src, len) {
             Ok(route) => {
                 use crate::memory::card::CopyRoute;
+                // Arguments the open clamp batch bounded may be copied over.
+                self.ind.batching.copied();
                 let index = match route {
                     // (Card: the copy told the spine and recorded its own
                     // readback; its entry covers the destination. Carried:

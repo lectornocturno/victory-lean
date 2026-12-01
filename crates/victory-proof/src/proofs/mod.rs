@@ -5,6 +5,7 @@ mod constants;
 mod copies;
 mod heaps;
 mod house;
+mod indirect;
 mod mirror;
 mod pipelines;
 mod ringcopy;
@@ -27,7 +28,7 @@ use crate::gpu::{Gpu, Program, R, transition};
 #[derive(Debug, Clone)]
 pub struct Options {
     /// Proof names (`mirror`, `constants`, `views`, `copies`, `spine`, `textures`, `heaps`, `pipelines`, `scatter`,
-    /// `compare`, `house`, `ringcopy`); empty: all but those that run only when named.
+    /// `compare`, `house`, `ringcopy`, `indirect`); empty: all but those that run only when named.
     pub only: Vec<String>,
     /// Mirror soak: rounds (a fresh mirror each round, like a process lifetime).
     pub soak_rounds: u32,
@@ -84,7 +85,7 @@ pub fn run(o: &Options) -> Vec<Report> {
         }
     };
     println!("device: {}", gpu.describe());
-    let all: [(&str, fn(&Gpu, &Options) -> Report); 13] = [
+    let all: [(&str, fn(&Gpu, &Options) -> Report); 14] = [
         ("views", views::run),
         ("constants", constants::run),
         ("copies", copies::run),
@@ -98,6 +99,7 @@ pub fn run(o: &Options) -> Vec<Report> {
         ("compare", compare::run),
         ("house", house::run),
         ("ringcopy", ringcopy::run),
+        ("indirect", indirect::run),
     ];
     let mut out = Vec::new();
     for (name, f) in all {

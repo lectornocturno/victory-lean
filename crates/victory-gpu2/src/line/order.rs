@@ -499,7 +499,7 @@ impl State {
                 Landing::Value { address, value, .. } => {
                     self.pending_values.insert(address, Pending { value, card });
                 }
-                Landing::Timestamp { .. } | Landing::Readback(..) | Landing::ReadbackOnce(..) | Landing::Harvested(_) => {}
+                Landing::Timestamp { .. } | Landing::Readback(..) | Landing::ReadbackOnce(..) | Landing::Harvested(_) | Landing::Clamps(_) => {}
             }
         }
     }

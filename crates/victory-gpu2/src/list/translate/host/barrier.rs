@@ -50,6 +50,8 @@ impl Recorder {
     // ------------------------------------------------------------ calls
 
     pub(super) fn barrier(&mut self, w: &[u64]) {
+        // The title waits: what dispatches wrote may be arguments now.
+        self.ind.batching.synced();
         let Some(l) = self.list() else { return };
         let n = w.first().copied().unwrap_or(0) as usize;
         let mut uav = false;

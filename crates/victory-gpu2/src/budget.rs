@@ -76,6 +76,7 @@
 //! | `TextureCardBytes` | gauge (total) | card bytes of host textures now (2.5) |
 //! | `TextureRemakes`, `TextureRefused` | total | filled textures made again after being let go, and refused for want of room, since the start (C2) |
 //! | `CardBudgetBytes`, `CardUsedBytes` | gauge (total) | the system's budget for this process in the card's own memory and our use of it, asked each second (`cardmem`, C2) |
+//! | `ClampNs`, `ClampDrainNs`, `ClampPasses`, `ClampRefused` | budget, info, budget, total | the indirect argument clamps (`indirect`, C4), at their list's landing: card time of the passes (also in `CardNs`), of their opening barriers (earlier work draining), the passes, and records a list's clamp budget emptied since the start |
 //! | `PerDrawObjects` | invariant | any host object or descriptor made while translating a draw (2.5-2.8) |
 //! | `DeferredSteps` | invariant | a CPU step moved from a draw to submission (2.8) |
 //! | `SubmitOtherNs` | invariant | submit-thread time that is not order, gates, stitch or send (2.3) |
@@ -302,9 +303,18 @@ pub enum Counter {
     /// each second: `cardmem`) (C2).
     CardBudgetBytes,
     CardUsedBytes,
+    /// Indirect argument clamps (C4): card time of the passes, from after
+    /// their opening barrier to the end of their closing one (also in
+    /// `CardNs`); the opening barriers (earlier work draining, in no budget);
+    /// the passes landed; and records a list's clamp budget emptied, since
+    /// the start.
+    ClampNs,
+    ClampDrainNs,
+    ClampPasses,
+    ClampRefused,
 }
 
-const COUNT: usize = Counter::CardUsedBytes as usize + 1;
+const COUNT: usize = Counter::ClampRefused as usize + 1;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -417,6 +427,10 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::TextureRefused, "texture_refused", Kind::Total, Unit::N),
     (Counter::CardBudgetBytes, "card_budget_mb", Kind::Total, Unit::Mb),
     (Counter::CardUsedBytes, "card_used_mb", Kind::Total, Unit::Mb),
+    (Counter::ClampNs, "clamp_ms", Kind::Budget, Unit::Ns),
+    (Counter::ClampDrainNs, "clamp_drain_ms", Kind::Info, Unit::Ns),
+    (Counter::ClampPasses, "clamp_passes", Kind::Budget, Unit::N),
+    (Counter::ClampRefused, "clamp_refused", Kind::Total, Unit::N),
 ];
 const _: () = {
     let mut i = 0;
