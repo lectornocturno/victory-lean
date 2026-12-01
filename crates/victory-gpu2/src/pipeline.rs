@@ -502,6 +502,11 @@ impl Held {
     pub fn made(&self) -> Option<Arc<PipelineInfo>> {
         make::made(&self.0)
     }
+    /// Made, refused, left out or given up on: no longer being made (C6:
+    /// a recording that missed it can be translated again).
+    pub fn settled(&self) -> bool {
+        make::settled(&self.0)
+    }
 }
 
 /// The host pipeline of `pipeline` if it is made; never waits or queues.

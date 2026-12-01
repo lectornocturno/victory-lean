@@ -208,6 +208,12 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Whether `p` is settled: made, refused, left out or given up on (no
+/// longer "being made").
+pub(crate) fn settled(p: &Pending) -> bool {
+    p.made.get().is_some() || p.left_out.is_some() || p.given_up.load(Ordering::Relaxed)
+}
+
 /// The host pipeline if it is made; never waits or queues.
 pub(crate) fn made(p: &Pending) -> Option<Arc<HostPipeline>> {
     p.made.get()?.clone()

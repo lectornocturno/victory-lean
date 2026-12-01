@@ -137,6 +137,10 @@ pub struct Recorded {
     pub held: record::Held,
     /// Filled once by a translation worker.
     pub translated: OnceLock<Translated>,
+    /// A second translation (C6), made once when the first left out draws
+    /// whose pipelines were still being made and the recording is submitted
+    /// again later (`translate::again`): submissions from then on run it.
+    pub again: OnceLock<Translated>,
     /// Its allocator's `AllocateUploadX` memory, held with the recording
     /// (given back once its allocator was reset and every recording made
     /// from it is gone: after the landing of every batch that sent them; 2.8c).
@@ -144,9 +148,9 @@ pub struct Recorded {
 }
 
 impl Recorded {
-    /// Its translation, once there.
+    /// Its translation, once there: the second one once it is made.
     pub fn translated(&self) -> Option<&Translated> {
-        self.translated.get()
+        self.again.get().or_else(|| self.translated.get())
     }
 }
 
@@ -169,6 +173,23 @@ pub struct Translated {
     /// heaps, host textures): held with the translation, which the line
     /// holds until the last batch that sent it has landed.
     pub kept: Kept,
+    /// Pipelines this translation left draws out for while they were still
+    /// being made (C6): taken by the worker, which may translate the
+    /// recording again once they have settled (`translate::again`).
+    pub waits: Waits,
+}
+
+/// Pipelines a translation waited for in vain (still being made).
+#[derive(Default)]
+pub struct Waits(#[cfg(windows)] pub Vec<crate::pipeline::Held>);
+
+impl std::fmt::Debug for Waits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(windows)]
+        return write!(f, "Waits({})", self.0.len());
+        #[cfg(not(windows))]
+        f.write_str("Waits")
+    }
 }
 
 /// Objects a translation's host lists name.
@@ -263,6 +284,7 @@ fn close(this: This) {
         calls: f.calls,
         held: std::mem::take(&mut f.held),
         translated: OnceLock::new(),
+        again: OnceLock::new(),
         uploads: f.uploads.clone(),
     });
     f.closed = Some(recorded.clone());

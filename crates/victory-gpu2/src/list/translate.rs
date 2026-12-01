@@ -81,9 +81,12 @@ fn start() {
                     }
                 };
                 settle();
-                let _ = next.translated.set(guarded(&next));
+                let mut t = guarded(&next);
+                again::note(&next, std::mem::take(&mut t.waits));
+                let _ = next.translated.set(t);
                 BUSY.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 crate::line::translated();
+                again::run();
             });
             if let Err(e) = spawned {
                 crate::failed(&format!("no translation worker: {e}"));
@@ -107,6 +110,112 @@ fn guarded(recorded: &Recorded) -> Translated {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cut(recorded, Box::new(NoHost)))).unwrap_or_default()
         }
     }
+}
+
+/// Recordings translated a second time (C6). A translation leaves out the
+/// draws whose pipeline is not made within the frame's budget. Most
+/// recordings are submitted once and re-recorded the next frame, so that
+/// costs one frame; but a recording the title keeps and submits again
+/// without re-recording it (the house's resubmitted list, recorded while
+/// pipelines were still being made) would lose those draws for good. So a
+/// translation that missed pipelines still being made is noted with them
+/// (weakly: a recording the title has re-recorded and the line has let go is
+/// forgotten), and once they have all settled (made, refused or given up)
+/// and the recording is still alive [`KEPT_FOR`] after its first
+/// translation, a translation worker translates it again, once; the line
+/// unfolds its later submissions from that one (`Recorded::translated`).
+/// Nothing of it runs on the submit thread or per draw.
+mod again {
+    use std::sync::{Arc, Mutex, Weak};
+    use std::time::{Duration, Instant};
+
+    use super::super::Recorded;
+
+    /// How long a recording must have lived after its first translation to
+    /// be taken as one the title keeps (several of the title's frames: a
+    /// recording of the frame is re-recorded within one or two).
+    const KEPT_FOR: Duration = Duration::from_secs(2);
+
+    #[cfg(windows)]
+    type Waits = Vec<crate::pipeline::Held>;
+    #[cfg(not(windows))]
+    type Waits = ();
+
+    struct Noted {
+        recorded: Weak<Recorded>,
+        waits: Waits,
+        at: Instant,
+    }
+
+    static NOTED: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
+
+    /// Second translations made, since the start (the translate line).
+    pub(crate) static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// `recorded`'s first translation left out draws of `waits` (pipelines
+    /// still being made).
+    pub(super) fn note(recorded: &Arc<Recorded>, waits: super::super::Waits) {
+        #[cfg(windows)]
+        {
+            if waits.0.is_empty() || recorded.again.get().is_some() {
+                return;
+            }
+            NOTED.lock().unwrap_or_else(|e| e.into_inner()).push(Noted {
+                recorded: Arc::downgrade(recorded),
+                waits: waits.0,
+                at: Instant::now(),
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = (recorded, waits);
+    }
+
+    /// Translates again every noted recording that is due (on a translation
+    /// worker, between recordings). Recordings let go are forgotten.
+    pub(super) fn run() {
+        let due: Vec<Arc<Recorded>> = {
+            let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+            if noted.is_empty() {
+                return;
+            }
+            let mut due = Vec::new();
+            noted.retain(|n| {
+                let Some(r) = n.recorded.upgrade() else {
+                    return false;
+                };
+                if r.translated.get().is_none() {
+                    return true;
+                }
+                #[cfg(windows)]
+                let settled = n.waits.iter().all(|h| h.settled());
+                #[cfg(not(windows))]
+                let settled = true;
+                if settled && n.at.elapsed() >= KEPT_FOR {
+                    due.push(r);
+                    return false;
+                }
+                true
+            });
+            due
+        };
+        for r in due {
+            let mut t = super::guarded(&r);
+            // (Once: what it missed this time stays missed.)
+            t.waits = Default::default();
+            if r.again.set(t).is_ok() {
+                MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(list = r.list, number = r.number, "translate: a recording kept and submitted again is translated again (its pipelines are made now)")
+                });
+            }
+        }
+    }
+}
+
+/// Second translations made since the start (the translate line).
+pub(crate) fn again_made() -> u64 {
+    again::MADE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Before the first translation: what the translator is told of the host is
@@ -302,7 +411,7 @@ mod tests {
     use super::*;
 
     fn recorded(f: Front) -> Recorded {
-        Recorded { list: 0, number: 1, kind: 0, words: f.words, calls: f.calls, held: Default::default(), translated: Default::default(), uploads: Default::default() }
+        Recorded { list: 0, number: 1, kind: 0, words: f.words, calls: f.calls, held: Default::default(), translated: Default::default(), again: Default::default(), uploads: Default::default() }
     }
 
     /// A sink that names one readback entry per piece and counts calls.

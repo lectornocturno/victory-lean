@@ -151,7 +151,7 @@ fn line() {
         target: "translate",
         "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} \
          unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
-         | indirect ran {} (mesh-x asked {}) clamp passes {} placed {} not run {} | indirect left out: off {} layout {} no-clamp {} (arena full {}) unmirrored {} | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} hang-chain dispatches {} | readbacks sent alone {} (harvests asked for carried ranges {}) | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {} | ambient stand-in (since the start): resolve {} radiance {} air {} not followed {}",
+         | indirect ran {} (mesh-x asked {}) clamp passes {} placed {} not run {} | indirect left out: off {} layout {} no-clamp {} (arena full {}) unmirrored {} | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} hang-chain dispatches {} | readbacks sent alone {} (harvests asked for carried ranges {}) | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {} | ambient stand-in (since the start): resolve {} radiance {} air {} not followed {} | translated again (since the start) {}",
         d(C::Recordings),
         d(C::Pieces),
         d(C::Draws),
@@ -200,6 +200,7 @@ fn line() {
         crate::ambient::COUNTS[1].load(Relaxed),
         crate::ambient::COUNTS[2].load(Relaxed),
         crate::ambient::COUNTS[3].load(Relaxed),
+        super::again_made(),
     );
 }
 
@@ -374,6 +375,9 @@ pub(crate) struct Recorder {
     kept: Vec<Box<dyn std::any::Any + Send + Sync>>,
     /// Indirect executions' clamps (C4, `host/indirect.rs`).
     ind: indirect::Ind,
+    /// Pipelines asked for and still being made (their draws left out): the
+    /// recording may be translated again once they settle (C6, `Waits`).
+    waits: Vec<crate::pipeline::Held>,
     /// Dispatch marks (2.8e, diagnostics): the recording's number and its
     /// dispatches so far.
     #[cfg(feature = "diagnostics")]
@@ -415,6 +419,7 @@ impl Recorder {
             entries: Vec::new(),
             kept: Vec::new(),
             ind: indirect::Ind::default(),
+            waits: Vec::new(),
             #[cfg(feature = "diagnostics")]
             marks: (recorded.number, 0),
             #[cfg(feature = "diagnostics")]
@@ -460,16 +465,21 @@ impl Recorder {
         }
     }
 
-    /// The host pipeline of held pipeline `index` (shortcut: asked once per
-    /// recording, a miss is kept for the recording's life; `Held::info` waits at most the frame's budget, never for
-    /// one given up on).
+    /// The host pipeline of held pipeline `index`, asked once per
+    /// translation (`Held::info` waits at most the frame's budget, never for
+    /// one given up on). A miss for a pipeline still being made is noted
+    /// (`waits`): the recording is translated again once it has settled, if
+    /// the title submits it again by then (C6, `translate::again`).
     fn info(&mut self, index: u64) -> Option<Arc<PipelineInfo>> {
         if let Some(i) = self.infos.get(&index) {
             return i.clone();
         }
-        let info = self.held.get(index).and_then(|h| h.info());
-        if let Some(i) = &info {
-            self.kept.push(Box::new(i.clone()));
+        let held = self.held.get(index);
+        let info = held.and_then(|h| h.info());
+        match (&info, held) {
+            (Some(i), _) => self.kept.push(Box::new(i.clone())),
+            (None, Some(h)) if !h.settled() => self.waits.push(h.clone()),
+            (None, _) => {}
         }
         self.infos.insert(index, info.clone());
         info
@@ -780,6 +790,7 @@ impl Sink for Recorder {
         let mut me = *self;
         me.finished = true;
         t.readbacks.0.append(&mut me.entries);
+        t.waits.0 = std::mem::take(&mut me.waits);
         // While the translation lives, its tiles' sync copies stay exact.
         me.kept.push(Box::new(Alive(std::mem::take(&mut me.told))));
         me.kept.extend(me.textures.drain().map(|(_, t)| Box::new(t) as Box<dyn std::any::Any + Send + Sync>));
