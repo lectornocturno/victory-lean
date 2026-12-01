@@ -156,6 +156,10 @@ fn new_arena() -> Option<usize> {
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
         return None;
     }
+    // (M3: as the old core, an arena is a title buffer to title memory by
+    // address: its pages are closed to stores, and a view into it brings the
+    // structures its uploads name. Arenas are never given back.)
+    super::address::buffer_made(base, base as u64, ARENA as u64);
     Some(base)
 }
 

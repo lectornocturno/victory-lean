@@ -354,7 +354,7 @@ impl Recorder {
         }
         for u in tr.host.user_data.iter().filter(|u| u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS)) {
             let a = match self.t.root(compute, u.slot) {
-                Root::Table(table) => crate::descriptor::buffer_view(table + u64::from(u.dword) * 4).map_or(0, |(a, _, _)| a),
+                Root::Table(table) => crate::descriptor::view_address(table + u64::from(u.dword) * 4),
                 _ => 0,
             };
             addresses.push(a);
@@ -406,9 +406,8 @@ impl Recorder {
             },
             RootType::Other(kind) if kind == USER_VIEW_ADDRESS || kind == USER_VIEW_ADDRESS + 1 => {
                 let address = match root {
-                    Root::Table(table) => {
-                        crate::descriptor::buffer_view(table + u64::from(u.dword) * 4).map_or(0, |(a, _, _)| a)
-                    }
+                    // (A structure's view too: old core `host_word`.)
+                    Root::Table(table) => crate::descriptor::view_address(table + u64::from(u.dword) * 4),
                     _ => 0,
                 };
                 if kind == USER_VIEW_ADDRESS { address as u32 } else { (address >> 32) as u32 }

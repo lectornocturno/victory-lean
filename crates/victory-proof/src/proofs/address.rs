@@ -189,7 +189,15 @@ fn body(gpu: &Gpu, r: &mut Report) -> R<()> {
             want.push(0);
         }
     }
-    assert_eq!(want.len(), N);
+    // And the last eight threads: other dwords of place 3 (the end of window 1).
+    for &j in &AT {
+        let a = address(title_page(3), j ^ 7);
+        pairs.extend([a as u32, (a >> 32) as u32]);
+        want.push(data(3)[(j ^ 7) as usize]);
+    }
+    if want.len() != N {
+        return Err(format!("{} cases for {N} threads", want.len()));
+    }
     let got = dispatch(gpu, &read, &pairs, directory, faults_va)?;
     let (bad, what) = compare(&got[..40], &want[..40]);
     r.check("reads through every window (4 GiB views, offsets near their end, a part window)", bad == 0, what);
@@ -197,8 +205,10 @@ fn body(gpu: &Gpu, r: &mut Report) -> R<()> {
         let (bad, what) = compare(&got[8 * k..8 * k + 8], &want[8 * k..8 * k + 8]);
         r.say(format!("  place {k} (mirror {:#x}): {} {what}", places[k], if bad == 0 { "ok" } else { "WRONG" }));
     }
-    let (bad, what) = compare(&got[40..], &want[40..]);
+    let (bad, what) = compare(&got[40..56], &want[40..56]);
     r.check("a page with no entry reads 0", bad == 0, what);
+    let (bad, what) = compare(&got[56..], &want[56..]);
+    r.check("other dwords of a page near 8 GiB", bad == 0, what);
     let faulted = noted();
     let want_faults = vec![title_page(0) + 1, EMPTY];
     r.check("the pages with no entry are noted, and only they", faulted == want_faults, format!("{faulted:#x?}"));

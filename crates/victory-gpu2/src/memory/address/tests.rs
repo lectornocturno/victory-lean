@@ -177,6 +177,12 @@ fn only_small_buffers_a_storing_program_writes_come_back() {
             Ask::Upload(big),
         ]
     );
+    // Declared again at every draw of the list (a piece's written ranges;
+    // duplicates merge), while the rest is made ready once.
+    let mut seen = HashSet::new();
+    let mut go = || plan(&[], &[small + 8], &[small + 8], Use::Builds { back: true }, |k, key| seen.insert((k, key)), |at| b.in_buffer(at, 1));
+    assert_eq!(go().len(), 4);
+    assert_eq!(go(), vec![Ask::Back(small, BACK)]);
     // A program that stores by address but not otherwise: nothing comes back.
     let asks = plan_of(&[], &[small + 8], &[small + 8], Use::Builds { back: false }, &b);
     assert!(!asks.iter().any(|a| matches!(a, Ask::Back(..))));

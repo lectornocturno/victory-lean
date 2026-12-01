@@ -225,14 +225,19 @@ pub(crate) fn plan(
     }
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
         let buffer = in_buffer(at);
+        // (A small buffer that comes back is declared at every draw, not once
+        // a list as the old core's `small`: written ranges are a piece's here,
+        // and a draw left out after its plan declares nothing. Duplicates
+        // merge.)
+        if builds
+            && written.contains(&at)
+            && let Some((start, len)) = buffer
+            && len <= BACK
+            && use_ == (Use::Builds { back: true })
+        {
+            asks.push(Ask::Back(start, len));
+        }
         if builds && written.contains(&at) && first(4, at >> 2) {
-            if let Some((start, len)) = buffer
-                && len <= BACK
-                && use_ == (Use::Builds { back: true })
-                && first(5, start >> 2)
-            {
-                asks.push(Ask::Back(start, len));
-            }
             asks.push(Ask::Open(at));
             if buffer.is_none() {
                 asks.push(Ask::Ready(at, BUILT));
@@ -453,9 +458,22 @@ pub(crate) mod host {
         windows: u32,
     }
 
+    impl Card {
+        /// Whether `[address, address + len)` touches the directory's own
+        /// memory (title memory to the mirror, but never a page by address:
+        /// a store there would rewrite entries on the card).
+        fn ours(&self, address: u64, len: u64) -> bool {
+            let d = self.entries as u64;
+            address < d + DIRECTORY_BYTES && d < address + len
+        }
+    }
+
     impl Mirror for Card {
         fn place(&mut self, address: u64, len: u64) -> Vec<Option<u64>> {
             let pages = len.div_ceil(PAGE) as usize;
+            if self.ours(address, len) {
+                return vec![None; pages];
+            }
             // Bound now if it is not (a page at a time past a refusal: no
             // room for all of it may leave room for some).
             if !crate::memory::make_resident(address, len) {
@@ -638,7 +656,10 @@ pub(crate) mod host {
                     }
                 }
                 Ask::Back(start, len) => {
-                    s.pages.ready(&mut card, &buffers, start, len);
+                    // Every page of it (old core `small`).
+                    for page in start / PAGE..(start + len).div_ceil(PAGE) {
+                        s.pages.map(&mut card, &buffers, page);
+                    }
                     back.push((start, len));
                     add(N::Back, 1);
                 }
@@ -654,6 +675,8 @@ pub(crate) mod host {
     /// `named_in_upload`): the first page of each.
     fn upload_named(at: u64) -> Vec<u64> {
         let Some((from, len)) = crate::memory::upload::block(at) else { return Vec::new() };
+        // At most the old core's arena (4 MiB): its blocks never ran past one.
+        let len = len.min(4 << 20);
         let mut bytes = vec![0u8; len as usize];
         crate::memory::read_title(from, &mut bytes);
         let words: Vec<u64> = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect();
