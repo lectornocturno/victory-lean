@@ -858,7 +858,179 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         /// `R`'s card memory (C2: `R` is reserved; one heap a step) and the
         /// slots bound so far.
         bound: std::sync::Mutex<(Vec<ID3D12Heap>, u32)>,
+        /// Merge mode's passes and buffers (`harvest::merge`), when the pass was made with them.
+        merge: Option<Merge>,
     }
+
+    /// Merge mode on a compare pass: the find, the merge and the ack, the find's marks (card memory, 8
+    /// bytes a block of `R`) and its out buffer, which is **PC memory** the shader stores into (a custom
+    /// heap, as the by-address faults buffer): the found pairs cross the bus once, as they are found, and
+    /// nothing is copied to staging. Each find has a piece of it ([`Pass::found_alloc`]) from its record
+    /// to its landing.
+    struct Merge {
+        find: scatter::Pipeline,
+        merge: scatter::Pipeline,
+        ack: scatter::Pipeline,
+        marks: ID3D12Resource,
+        found: ID3D12Resource,
+        found_ptr: usize,
+        found_bytes: u64,
+        room: std::sync::Mutex<super::super::harvest::Staging>,
+    }
+
+    /// The find (merge mode): a block whose mirror bytes differ from the base's is copied out as a pair
+    /// (the mirror's 256 bytes, then the base's) unless its mark holds this pair's hash already; the base
+    /// is not written. Root parameter 3: `R`, the compare's out buffer (not used), the marks, the find's
+    /// out buffer. `out0`: where this find's piece of the out buffer begins (its counter, zeroed by the
+    /// CPU when the list is recorded); `data`: where the pairs begin in the piece.
+    const FIND: &str = r#"
+#define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), DescriptorTable(UAV(u0)), DescriptorTable(UAV(u1, numDescriptors=4))"
+cbuffer Part : register(b0) { uint count; uint width; uint cap; uint data; uint out0; };
+ByteAddressBuffer entries : register(t0);
+RWByteAddressBuffer window : register(u0);
+RWByteAddressBuffer twin : register(u1);
+RWByteAddressBuffer spare : register(u2);
+RWByteAddressBuffer marks : register(u3);
+RWByteAddressBuffer found : register(u4);
+uint rotl(uint x, uint k) { return (x << k) | (x >> (32u - k)); }
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
+    uint e = gid.y * width + gid.x;
+    if (e >= count) return;
+    uint base = entries.Load(e * 16u);
+    uint slot = entries.Load(e * 16u + 4u);
+    uint span = entries.Load(e * 16u + 8u);
+    uint id = entries.Load(e * 16u + 12u);
+    uint block = tid.x;
+    if (block < (span & 0xFFFFu) || block >= (span >> 16)) return;
+    uint m = (base << 2) + (block << 8);
+    uint r = (slot << 16) + (block << 8);
+    uint4 v[16];
+    uint4 a[16];
+    uint4 acc = uint4(0u, 0u, 0u, 0u);
+    uint k;
+    for (k = 0u; k < 16u; k++) {
+        a[k] = twin.Load4(r + k * 16u);
+        v[k] = window.Load4(m + k * 16u);
+        acc |= v[k] ^ a[k];
+    }
+    if (!any(acc != uint4(0u, 0u, 0u, 0u))) return;
+    uint4 h = uint4(0x9E3779B1u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu);
+    uint4 g = uint4(0x165667B1u, 0xD3A2646Cu, 0xFD7046C5u, 0xB55A4F09u);
+    for (k = 0u; k < 16u; k++) {
+        h = (h ^ v[k]) * 0x01000193u;
+        h = (h << 13) | (h >> 19);
+        h = (h + a[k]) * 0x9E3779B1u;
+        h ^= h >> 15;
+        g = (g + v[k]) * 0xC2B2AE35u;
+        g ^= g >> 13;
+        g = (g ^ a[k]) * 0x27D4EB2Fu;
+        g = (g << 7) | (g >> 25);
+    }
+    uint h1 = (h.x * 0x85EBCA6Bu) ^ (rotl(h.y, 5u) * 0xC2B2AE35u) ^ (rotl(h.z, 11u) * 0x27D4EB2Fu) ^ (rotl(h.w, 17u) * 0x165667B1u);
+    h1 ^= h1 >> 16;
+    h1 *= 0x85EBCA6Bu;
+    h1 ^= h1 >> 13;
+    uint h2 = (g.x * 0x9E3779B1u) ^ (rotl(g.y, 9u) * 0x85EBCA6Bu) ^ (rotl(g.z, 19u) * 0xC2B2AE35u) ^ (rotl(g.w, 27u) * 0x27D4EB2Fu);
+    h2 ^= h2 >> 15;
+    h2 *= 0xC2B2AE35u;
+    h2 ^= h2 >> 16;
+    uint mk = ((slot << 8) + block) << 3;
+    if (marks.Load(mk) == h1 && marks.Load(mk + 4u) == h2) return;
+    uint n;
+    found.InterlockedAdd(out0, 1u, n);
+    if (n >= cap) return;
+    found.Store(out0 + 16u + n * 8u, id);
+    found.Store(out0 + 20u + n * 8u, block);
+    uint d = out0 + data + (n << 9);
+    for (k = 0u; k < 16u; k++) {
+        found.Store4(d + k * 16u, v[k]);
+        found.Store4(d + 256u + k * 16u, a[k]);
+    }
+    marks.Store(mk, h1);
+    marks.Store(mk + 4u, h2);
+}
+"#;
+
+    /// The merge (merge mode): one group a 4 KiB part (an entry: the part's byte in the ring, in its
+    /// mirror window, in `R`), a thread 64 bytes. Where a ring byte differs from the base's, the mirror
+    /// and the base take it; a dword that is equal is not touched. Root parameters: 1 the entries, 2 the
+    /// ring (root raw views at their card addresses), 3 the window, 4 `R`.
+    const MERGE: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), SRV(t1), DescriptorTable(UAV(u0)), DescriptorTable(UAV(u1))"
+cbuffer Part : register(b0) { uint count; uint width; };
+ByteAddressBuffer entries : register(t0);
+ByteAddressBuffer ring : register(t1);
+RWByteAddressBuffer window : register(u0);
+RWByteAddressBuffer twin : register(u1);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
+    uint e = gid.y * width + gid.x;
+    if (e >= count) return;
+    uint r = entries.Load(e * 16u) + (tid.x << 6);
+    uint m = entries.Load(e * 16u + 4u) + (tid.x << 6);
+    uint b = entries.Load(e * 16u + 8u) + (tid.x << 6);
+    uint4 rv[4];
+    uint4 bv[4];
+    uint4 acc = uint4(0u, 0u, 0u, 0u);
+    uint k;
+    for (k = 0u; k < 4u; k++) {
+        rv[k] = ring.Load4(r + k * 16u);
+        bv[k] = twin.Load4(b + k * 16u);
+        acc |= rv[k] ^ bv[k];
+    }
+    if (!any(acc != uint4(0u, 0u, 0u, 0u))) return;
+    for (k = 0u; k < 4u; k++) {
+        uint4 x = rv[k] ^ bv[k];
+        uint c;
+        for (c = 0u; c < 4u; c++) {
+            if (x[c] != 0u) {
+                uint nz = (((x[c] & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | x[c]) & 0x80808080u;
+                uint bytes = (nz >> 7) * 0xFFu;
+                uint at = k * 16u + c * 4u;
+                uint v = rv[k][c];
+                if (bytes != 0xFFFFFFFFu) {
+                    v = (window.Load(m + at) & ~bytes) | (v & bytes);
+                }
+                window.Store(m + at, v);
+                twin.Store(b + at, rv[k][c]);
+            }
+        }
+    }
+}
+"#;
+
+    /// The ack (merge mode): a record is three dwords (`harvest::merge::AckRecord`): the dword's index
+    /// in `R` with a byte mask, the landed bytes, the bytes the base held as the landing knew them. A
+    /// masked byte of `R` that still holds the old one takes the new one. One record a dword.
+    const ACK: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), DescriptorTable(UAV(u0))"
+cbuffer Part : register(b0) { uint count; uint width; };
+ByteAddressBuffer records : register(t0);
+RWByteAddressBuffer twin : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint i = id.y * width + id.x;
+    if (i >= count) return;
+    uint key = records.Load(i * 12u);
+    uint nw = records.Load(i * 12u + 4u);
+    uint od = records.Load(i * 12u + 8u);
+    uint at = (key & 0x0FFFFFFFu) << 2;
+    uint m = key >> 28;
+    uint bytes = (m & 1u) * 0x000000FFu + ((m >> 1) & 1u) * 0x0000FF00u
+               + ((m >> 2) & 1u) * 0x00FF0000u + ((m >> 3) & 1u) * 0xFF000000u;
+    uint b = twin.Load(at);
+    uint x = b ^ od;
+    uint nz = (((x & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | x) & 0x80808080u;
+    uint take = bytes & ~((nz >> 7) * 0xFFu);
+    if (take != 0u) {
+        twin.Store(at, (b & ~take) | (nw & take));
+    }
+}
+"#;
 
     // SAFETY: D3D12 objects are free-threaded.
     unsafe impl Send for Pass {}
@@ -916,7 +1088,11 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         /// compares and the sync lists use. An error leaves the caller with
         /// the whole-range readback and `scatter` as it was; nothing has
         /// been sent to the queue then.
-        pub fn new(card: &Card, scatter: &scatter::Pass, ref_bytes: u64, cap_max: u32) -> R<Pass> {
+        ///
+        /// `merge`: with merge mode's passes and buffers (`harvest::merge`), the find's out buffer of
+        /// that many bytes of PC memory. The compare's own out buffer on the card is then made for the
+        /// smallest cap only: every tile with a slot is a base tile, and no compare of today's kind runs.
+        pub fn new(card: &Card, scatter: &scatter::Pass, ref_bytes: u64, cap_max: u32, merge: Option<u64>) -> R<Pass> {
             let device = card.device().clone();
             let device = &device;
             let slots = (ref_bytes.min(1 << 30) / TILE) as u32;
@@ -925,7 +1101,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             }
             let windows = scatter.window_count();
             let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            let (table_bytes, found_bytes) = (u64::from(windows) * TABLE_BYTES, out_bytes(cap_max).next_multiple_of(TILE));
+            let (table_bytes, found_bytes) = (u64::from(windows) * TABLE_BYTES, out_bytes(if merge.is_some() { CAP_MIN } else { cap_max }).next_multiple_of(TILE));
             // `R` is reserved (C2): card memory goes under it a step at a
             // time as slots are handed out (`Slots::grow`); the first step
             // is bound below, before anything is sent.
@@ -1012,6 +1188,56 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
                 }
                 pipelines.push(made);
             }
+            // Merge mode's passes and buffers (they can fail: before the list is sent).
+            let merge = match merge {
+                None => None,
+                Some(bytes) => {
+                    let bytes = bytes.next_multiple_of(TILE);
+                    let marks_bytes = u64::from(slots) * u64::from(TILE_BLOCKS) * 8;
+                    let marks = card::committed_with(device, D3D12_HEAP_TYPE_DEFAULT, marks_bytes, uav, D3D12_RESOURCE_STATE_COMMON).map_err(|e| format!("the find's marks: {e}"))?;
+                    let heap = D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_CUSTOM,
+                        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                        ..Default::default()
+                    };
+                    let mut found_pc: Option<ID3D12Resource> = None;
+                    // SAFETY: a valid description; out pointer.
+                    unsafe {
+                        device.CreateCommittedResource(
+                            &heap,
+                            D3D12_HEAP_FLAG_NONE,
+                            &card::buffer_desc(bytes, uav, D3D12_TEXTURE_LAYOUT_ROW_MAJOR),
+                            D3D12_RESOURCE_STATE_COMMON,
+                            None,
+                            &mut found_pc,
+                        )
+                    }
+                    .map_err(|e| format!("the find's out buffer ({} MiB of PC memory): {e}", bytes >> 20))?;
+                    let found_pc = found_pc.ok_or("no out buffer for the find")?;
+                    let mut p = std::ptr::null_mut();
+                    // SAFETY: a CPU-visible buffer, mapped once for good.
+                    unsafe { found_pc.Map(0, None, Some(&mut p)) }.map_err(|e| format!("the find's out buffer cannot be mapped: {e}"))?;
+                    if p.is_null() {
+                        return Err("the find's out buffer mapped at null".into());
+                    }
+                    // SAFETY: valid descriptions; the slots are the heap's extra ones.
+                    unsafe {
+                        device.CreateUnorderedAccessView(&marks, None, Some(&raw_uav(marks_bytes)), scatter.extra_cpu(scatter::EXTRA_MARKS));
+                        device.CreateUnorderedAccessView(&found_pc, None, Some(&raw_uav(bytes)), scatter.extra_cpu(scatter::EXTRA_FOUND_PC));
+                    }
+                    Some(Merge {
+                        find: scatter::compile(device, FIND, "find")?,
+                        merge: scatter::compile(device, MERGE, "merge")?,
+                        ack: scatter::compile(device, ACK, "ack")?,
+                        marks,
+                        found: found_pc,
+                        found_ptr: p as usize,
+                        found_bytes: bytes,
+                        room: std::sync::Mutex::new(super::super::harvest::Staging::new(bytes)),
+                    })
+                }
+            };
             // Everything that can fail comes before the list is sent: an
             // error return after it would drop the list, its allocator and
             // the buffers it copies between while the queue may still hold
@@ -1038,7 +1264,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
                 Some(heap) => (vec![heap], slots.min(GROW_SLOTS)),
                 None => (Vec::new(), slots),
             });
-            Ok(Pass { mirror: card.mirror.clone(), twin, tables, found, init, _first: (alloc, list), pipelines, variant, slots, cap_max, windows, bound })
+            Ok(Pass { mirror: card.mirror.clone(), twin, tables, found, init, _first: (alloc, list), pipelines, variant, slots, cap_max, windows, bound, merge })
         }
 
         /// Binds card memory under slots `[from, to)` of `R` (one heap of
@@ -1106,9 +1332,195 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         /// Card memory the pass holds beside the mirror, in bytes: `R`, the
         /// slot tables, the out buffer (all three committed in the default
         /// heap for the life of the process).
+        ///
+        /// In merge mode the out buffer's figure is the card-side one (the smallest cap) plus the find's
+        /// marks; the find's own out buffer is PC memory ([`found_pc_bytes`](Self::found_pc_bytes)).
         pub fn card_bytes(&self) -> [u64; 3] {
             let bound = self.bound.lock().unwrap_or_else(|e| e.into_inner()).1;
-            [u64::from(bound) * TILE, u64::from(self.windows) * TABLE_BYTES, out_bytes(self.cap_max).next_multiple_of(TILE)]
+            let out = match &self.merge {
+                Some(_) => out_bytes(CAP_MIN).next_multiple_of(TILE) + u64::from(self.slots) * u64::from(TILE_BLOCKS) * 8,
+                None => out_bytes(self.cap_max).next_multiple_of(TILE),
+            };
+            [u64::from(bound) * TILE, u64::from(self.windows) * TABLE_BYTES, out]
+        }
+
+        /// Whether the pass was made with merge mode's passes.
+        pub fn merges(&self) -> bool {
+            self.merge.is_some()
+        }
+
+        /// PC memory the find's out buffer holds (0: no merge mode).
+        pub fn found_pc_bytes(&self) -> u64 {
+            self.merge.as_ref().map_or(0, |m| m.found_bytes)
+        }
+
+        /// A piece of the find's out buffer of `len` bytes, its counter zeroed (the CPU's store, before
+        /// the list that fills it is sent): its offset. None: no room now (or no merge mode).
+        pub fn found_alloc(&self, len: u64) -> Option<u64> {
+            let m = self.merge.as_ref()?;
+            let at = m.room.lock().unwrap_or_else(|e| e.into_inner()).alloc(len)?;
+            if !super::super::inside(at, len.max(HEADER), m.found_bytes) {
+                return None;
+            }
+            // SAFETY: inside the mapped buffer; the piece is this caller's alone until it is freed, and no
+            // list that writes it is on the card (its last user landed before it was freed).
+            unsafe { std::ptr::write_bytes((m.found_ptr + at as usize) as *mut u8, 0, HEADER as usize) };
+            Some(at)
+        }
+
+        /// Gives back a piece from [`found_alloc`](Self::found_alloc).
+        pub fn found_free(&self, at: u64, len: u64) {
+            if let Some(m) = &self.merge {
+                m.room.lock().unwrap_or_else(|e| e.into_inner()).free(at, len);
+            }
+        }
+
+        /// A find's piece of the out buffer, for its landing (the card wrote it before the fence).
+        pub fn found(&self, at: u64, len: u64) -> &[u8] {
+            match &self.merge {
+                Some(m) if super::super::inside(at, len, m.found_bytes) => {
+                    // SAFETY: inside the mapped buffer; the piece is the landing entry's until it is released.
+                    unsafe { std::slice::from_raw_parts((m.found_ptr + at as usize) as *const u8, len as usize) }
+                }
+                _ => &[],
+            }
+        }
+
+        /// Opens a find in a list: all earlier work, then the shader's reads of the mirror and `R` and
+        /// its stores into the marks and the out buffer.
+        pub fn find_before(&self, l: &ID3D12GraphicsCommandList) -> R<()> {
+            let m = self.merge.as_ref().ok_or("no merge mode on this pass")?;
+            let shader = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+            let stores = (D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+            card::barriers(l, &[(&self.mirror, shader, stores), (&self.twin, shader, stores), (&m.marks, shader, stores), (&m.found, shader, stores)])
+        }
+
+        /// Records `set`'s find (one dispatch a window, a barrier between two: they share the piece's
+        /// counter), its pairs into the piece of the out buffer at `out0`. As [`record`](Self::record)
+        /// otherwise; between [`find_before`](Self::find_before) and [`find_after`](Self::find_after).
+        pub fn record_find(&self, l: &ID3D12GraphicsCommandList, scatter: &scatter::Pass, entries: u64, set: &Set, out0: u64) -> R<()> {
+            let m = self.merge.as_ref().ok_or("no merge mode on this pass")?;
+            if !set.pairs || set.cap > self.cap_max || !entries.is_multiple_of(16) || !out0.is_multiple_of(16) || !super::super::inside(out0, set.out_len(), m.found_bytes) {
+                return Err(format!("a find with cap {} (most {}), entries or its out piece off 16 bytes, or a piece outside the out buffer", set.cap, self.cap_max));
+            }
+            for e in &set.entries {
+                let b = e.blocks();
+                if e.slot >= self.slots || b.end > TILE_BLOCKS || b.start >= b.end || u64::from(e.base) + TILE / 4 > WINDOW_TILES * TILE / 4 {
+                    return Err(format!("a find entry outside its buffers: {e:?}"));
+                }
+            }
+            if set.dispatches.iter().any(|d| d.window / scatter::WINDOW >= u64::from(self.windows) || !d.window.is_multiple_of(scatter::WINDOW)) {
+                return Err("a find dispatch for no window".into());
+            }
+            let mut first = true;
+            for d in &set.dispatches {
+                if d.count == 0 {
+                    continue;
+                }
+                if !std::mem::take(&mut first) {
+                    let again = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+                    let stores = (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+                    card::barrier(l, &m.found, again, stores)?;
+                }
+                let (x, y) = groups(d.count);
+                let constants = [d.count, x, set.cap, data_at(set.cap) as u32, out0 as u32];
+                let window = scatter.window_gpu(d.window);
+                // SAFETY: live objects; the constants are copied at record time; the entries lie in a buffer
+                // the caller keeps until the list ran.
+                unsafe {
+                    l.SetDescriptorHeaps(&[Some(scatter.heap().clone())]);
+                    l.SetComputeRootSignature(&m.find.root);
+                    l.SetPipelineState(&m.find.pso);
+                    l.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
+                    l.SetComputeRootShaderResourceView(1, entries + u64::from(d.first) * ENTRY_BYTES);
+                    l.SetComputeRootDescriptorTable(2, window);
+                    l.SetComputeRootDescriptorTable(3, scatter.extra_gpu(scatter::EXTRA_TWIN));
+                    l.Dispatch(x, y, 1);
+                }
+            }
+            Ok(())
+        }
+
+        /// Closes a find's dispatches: then copies out of the mirror (the caller's whole ranges; closed by
+        /// [`after_mirror`](Self::after_mirror)); `R`, the marks and the out buffer are done with.
+        pub fn find_after(&self, l: &ID3D12GraphicsCommandList) -> R<()> {
+            let m = self.merge.as_ref().ok_or("no merge mode on this pass")?;
+            let later = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL);
+            let common = (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COMMON);
+            card::barriers(
+                l,
+                &[
+                    (&self.mirror, (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY), (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE)),
+                    (&self.twin, later, common),
+                    (&m.marks, later, common),
+                    (&m.found, later, common),
+                ],
+            )
+        }
+
+        /// Closes the copies out of the mirror behind a find: then all later work.
+        pub fn after_mirror(&self, l: &ID3D12GraphicsCommandList) -> R<()> {
+            card::barrier(l, &self.mirror, (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL), (D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON))
+        }
+
+        /// Records a sync list's acks: `count` records read at card address `records` (a multiple of 4),
+        /// stored into `R` where it still holds what the landing knew. With `R` as the shader's (the sync
+        /// list's compute barrier); one record a dword.
+        pub fn record_acks(&self, l: &ID3D12GraphicsCommandList, scatter: &scatter::Pass, records: u64, count: u32) -> R<()> {
+            let m = self.merge.as_ref().ok_or("no merge mode on this pass")?;
+            if count == 0 {
+                return Ok(());
+            }
+            let (x, y) = scatter::groups(count);
+            let constants = [count, x * scatter::THREADS];
+            // SAFETY: live objects; the constants are copied at record time; the records lie in the ring
+            // until the list ran.
+            unsafe {
+                l.SetDescriptorHeaps(&[Some(scatter.heap().clone())]);
+                l.SetComputeRootSignature(&m.ack.root);
+                l.SetPipelineState(&m.ack.pso);
+                l.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(1, records);
+                l.SetComputeRootDescriptorTable(2, scatter.extra_gpu(scatter::EXTRA_TWIN));
+                l.Dispatch(x, y, 1);
+            }
+            Ok(())
+        }
+
+        /// A barrier on `R` between the acks and the merges of one list (they load and store the same
+        /// dwords).
+        pub fn between_acks_and_merges(&self, l: &ID3D12GraphicsCommandList) -> R<()> {
+            let again = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+            card::barrier(l, &self.twin, again, (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS))
+        }
+
+        /// Records a sync list's merge for one mirror window: `count` entries (one a 4 KiB part) read at
+        /// card address `entries`, the parts' bytes read from the ring at card address `ring` (its first
+        /// byte). With the mirror and `R` as the shader's.
+        pub fn record_merge(&self, l: &ID3D12GraphicsCommandList, scatter: &scatter::Pass, window: u64, entries: u64, ring: u64, count: u32) -> R<()> {
+            let m = self.merge.as_ref().ok_or("no merge mode on this pass")?;
+            if count == 0 {
+                return Ok(());
+            }
+            if window / scatter::WINDOW >= u64::from(self.windows) || !window.is_multiple_of(scatter::WINDOW) || !entries.is_multiple_of(16) {
+                return Err("a merge for no window, or entries off 16 bytes".into());
+            }
+            let (x, y) = groups(count);
+            let constants = [count, x];
+            let view = scatter.window_gpu(window);
+            // SAFETY: as `record_acks`.
+            unsafe {
+                l.SetDescriptorHeaps(&[Some(scatter.heap().clone())]);
+                l.SetComputeRootSignature(&m.merge.root);
+                l.SetPipelineState(&m.merge.pso);
+                l.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(1, entries);
+                l.SetComputeRootShaderResourceView(2, ring);
+                l.SetComputeRootDescriptorTable(3, view);
+                l.SetComputeRootDescriptorTable(4, scatter.extra_gpu(scatter::EXTRA_TWIN));
+                l.Dispatch(x, y, 1);
+            }
+            Ok(())
         }
 
         /// `R` (slot `s` at byte `s * 64 KiB`): the destination of the sync

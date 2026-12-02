@@ -57,6 +57,9 @@ pub(crate) enum From {
     Staging(u64),
     /// Title memory (neither side mirrored: a CPU copy, as the old core did).
     Title(u64),
+    /// Merge mode (`harvest::merge`): a find's piece of its out buffer in PC memory (the card's shader
+    /// stored the found pairs there).
+    Found(u64),
 }
 
 #[derive(Clone)]
@@ -187,6 +190,19 @@ pub(crate) fn staging_of(index: ReadbackIndex, alloc: impl FnOnce() -> Option<u6
     Some(at)
 }
 
+/// Merge mode: the piece of the find's out buffer of a find's entry, made at its record (`alloc`) and kept
+/// until the entry is released.
+pub(crate) fn found_of(index: ReadbackIndex, alloc: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    let mut t = table();
+    let e = t.copies.get_mut(index.0.checked_sub(FIXED)? as usize)?.as_mut()?;
+    if let Some(From::Found(at)) = e.from {
+        return Some(at);
+    }
+    let at = alloc()?;
+    e.from = Some(From::Found(at));
+    Some(at)
+}
+
 /// A copy entry for a title copy's destination `[dst, dst + len)`. It lives
 /// as long as the translation that made it ([`release`]): a list submitted
 /// again lands it again, from the same staging.
@@ -245,6 +261,13 @@ pub fn release(index: ReadbackIndex) {
     }
     // (The entry and its compare set, if it is one, go together.)
     let e = table().copies.get_mut((index.0 - FIXED) as usize).and_then(Option::take);
+    #[cfg(windows)]
+    if let Some(Entry { rb, from: Some(From::Found(at)), .. }) = e
+        && let Some(c) = super::card::card()
+    {
+        c.found_free(at, rb.len);
+        return;
+    }
     if let Some(Entry { rb, from: Some(From::Staging(at)), .. }) = e
         && let Some(c) = super::card::card()
     {
@@ -348,6 +371,12 @@ impl super::harvest::Store for TitleStore {
         }
         super::write_title_runs(base, block, runs);
     }
+
+    fn read(&mut self, at: u64, dst: &mut [u8]) -> bool {
+        // (Merge mode's landing: what the title holds now. No fetch: the landing holds the tile's shard,
+        // and a tile it lands on is not sealed. Memory that cannot be read fails the read.)
+        super::safe::read(at as usize, dst)
+    }
 }
 
 pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
@@ -365,9 +394,19 @@ pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
     crate::budget::add(crate::budget::Counter::LandItems, 1);
     let (dst, len) = (e.rb.address, e.rb.len);
     if let Some(set) = e.set.clone() {
-        // A harvest's compare: the blocks the card found, landed whole.
-        let (Some(From::Staging(at)), Some(c)) = (e.from, super::card::card()) else { return };
-        let l = super::narrow::land_set_with(super::spine(), &set, c.staging(at, len), after.0, TitleStore { through: after.0 });
+        // A harvest's compare: the blocks the card found, landed whole. (Merge mode: a find's pairs,
+        // read where the card's shader stored them.)
+        let Some(c) = super::card::card() else { return };
+        let out = match e.from {
+            Some(From::Staging(at)) => c.staging(at, len),
+            #[cfg(windows)]
+            Some(From::Found(at)) => c.found(at, len),
+            _ => return,
+        };
+        let l = super::narrow::land_set_with(super::spine(), &set, out, after.0, TitleStore { through: after.0 });
+        if set.pairs {
+            crate::budget::add(crate::budget::Counter::FoundPairBytes, l.taken * super::compare::PAIR);
+        }
         if l.no_sent + l.whole_undo != 0 {
             use super::instr::{N, add};
             add(N::RbWholeSkippedBytes, l.no_sent + l.whole_undo);
@@ -422,6 +461,7 @@ pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
             }
             l.stored
         }
+        Some(From::Found(_)) => return,
         Some(From::Title(src)) => {
             // (A sealed destination is fetched by the source's read below
             // only if they overlap: fetch it too, so the store is not refused.)

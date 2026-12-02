@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
 use super::compare;
-use super::harvest::{RefCopy, Ring, RingMemory, ScatterPiece, Staging, SyncCopy};
+use super::harvest::{AckPiece, RefCopy, Ring, RingMemory, ScatterPiece, Staging, SyncCopy};
 use super::scatter;
 use super::TILE;
 
@@ -48,6 +48,9 @@ fn readback_bytes() -> u64 {
 const LISTS: usize = 256;
 /// Timestamps a list.
 const STAMPS: usize = 4;
+/// Two more a list, behind all the others in the heap (merge mode: after a sync list's acks, after its
+/// merges).
+const MORE_STAMPS: usize = 2;
 
 pub type R<T> = Result<T, String>;
 
@@ -73,6 +76,8 @@ struct Slot {
     readback: bool,
     /// A readback list that begins with a compare (`instr::compare_ticks`).
     compare: bool,
+    /// A sync list with acks or merges (merge mode): its two more stamps are written.
+    merge: bool,
 }
 
 /// The card side. One per core ([`card`]).
@@ -121,6 +126,14 @@ pub struct Card {
 /// (ledger: `ref_bytes`; said at init).
 fn ref_bytes() -> u64 {
     let mb = std::env::var("VICTORY_REF_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024).clamp(64, 1024);
+    mb << 20
+}
+
+/// The find's out buffer in PC memory (merge mode): `VICTORY_FOUND_MB` (64 to 2048; default 256). Each
+/// find has a piece of it from its record to its landing (its cap's worth of pairs); a find that finds no
+/// room is carried, as one that finds no staging room.
+fn found_bytes() -> u64 {
+    let mb = std::env::var("VICTORY_FOUND_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256).clamp(64, 2048);
     mb << 20
 }
 
@@ -200,11 +213,24 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
     }
     // The card-side compare (2.8b step 7), behind its switch: the harvest
     // takes slots and the readback step compares only once the pass is there.
+    if Card::merge_asked() && !Card::compare_asked() {
+        tracing::error!("mirror: VICTORY_MERGE=1 needs VICTORY_COMPARE=1 (the base is the compare's reference): MERGE MODE IS OFF");
+    }
     if Card::compare_asked() {
-        let made = match c.scatter.get() {
+        let make = |merge: Option<u64>| match c.scatter.get() {
             Some((_, true)) => Err("VICTORY_SCATTER=root: the compare needs the windows' table views".to_string()),
-            Some((pass, false)) => compare::Pass::new(c, pass, ref_bytes(), cap_blocks()),
-            None => scatter::Pass::new(c).and_then(|p| compare::Pass::new(c, c.views.get_or_init(|| p), ref_bytes(), cap_blocks())),
+            Some((pass, false)) => compare::Pass::new(c, pass, ref_bytes(), cap_blocks(), merge),
+            None => scatter::Pass::new(c).and_then(|p| compare::Pass::new(c, c.views.get_or_init(|| p), ref_bytes(), cap_blocks(), merge)),
+        };
+        // Merge mode (`harvest::merge`), behind its switch: the compare pass with the find, the merge and
+        // the ack. If those cannot be made the compare is made as before, said loudly.
+        let made = if Card::merge_asked() {
+            make(Some(found_bytes())).or_else(|e| {
+                tracing::error!(error = e, "mirror: merge mode could not be made: FALLING BACK to today's path (VICTORY_MERGE has no effect)");
+                make(None)
+            })
+        } else {
+            make(None)
         };
         match made {
             Ok(pass) => {
@@ -227,11 +253,21 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
                     RING_BYTES >> 20,
                 );
                 tracing::info!(shader = compare::Pass::variants()[pass.variant()], "mirror: the compare's shader (VICTORY_COMPARE_SHADER)");
+                let merging = pass.merges().then(|| pass.found_pc_bytes());
                 if let Err(second) = c.compare.set(pass) {
                     // (Never dropped: the queue may still hold the list that set its tables.)
                     std::mem::forget(second);
                 }
                 super::spine().set_compare(u64::from(slots) * TILE, cap);
+                if let Some(pc) = merging.filter(|_| c.merges()) {
+                    super::spine().set_merge(true);
+                    tracing::warn!(
+                        target: "memory",
+                        "memory: VICTORY_MERGE: card tiles with a slot of the reference keep no \"last sent\": their dirty parts go up whole and are merged on the card against the slot (the base); card results are found as pairs (new, old), landed against title memory and acked to the base | the find's marks {} MiB of card memory (in the out buffer's figure above), its out buffer {} MiB of PC memory (VICTORY_FOUND_MB)",
+                        (u64::from(slots) * u64::from(compare::TILE_BLOCKS) * 8) >> 20,
+                        pc >> 20,
+                    );
+                }
                 tracing::warn!(slots, mib = u64::from(slots) * TILE >> 20, cap, "mirror: VICTORY_COMPARE: card results are found by a compare on the card (a reference of the card tiles; only changed blocks are read back)");
             }
             Err(e) => {
@@ -461,12 +497,12 @@ impl Card {
         // SAFETY: valid description; out pointer.
         unsafe {
             device.CreateQueryHeap(
-                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: (STAMPS * LISTS) as u32, NodeMask: 0 },
+                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: ((STAMPS + MORE_STAMPS) * LISTS) as u32, NodeMask: 0 },
                 &mut ts_heap,
             )
         }
         .map_err(err)?;
-        let ts_res = committed(device, D3D12_HEAP_TYPE_READBACK, (8 * STAMPS * LISTS) as u64, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let ts_res = committed(device, D3D12_HEAP_TYPE_READBACK, (8 * (STAMPS + MORE_STAMPS) * LISTS) as u64, D3D12_RESOURCE_STATE_COPY_DEST)?;
         let ts_ptr = map(&ts_res)?;
         // SAFETY: a queue.
         let ts_frequency = unsafe { queue.GetTimestampFrequency() }.map_err(err)?.max(1);
@@ -768,7 +804,7 @@ impl Card {
             unsafe { self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.map_err(err)?;
         // SAFETY: open after creation; closed until used.
         unsafe { list.Close() }.map_err(err)?;
-        slots.push(Slot { alloc, list, epoch, timed: false, readback: false, compare: false });
+        slots.push(Slot { alloc, list, epoch, timed: false, readback: false, compare: false, merge: false });
         Ok(slots.len() - 1)
     }
 
@@ -786,9 +822,26 @@ impl Card {
     /// `refs`: the copies into the compare's reference and its slot tables
     /// (ring → `R` / tables), recorded with the mirror's copies and so ahead
     /// of the dispatches, whose records find their tile's slot in the tables.
-    pub(crate) fn record_sync(&self, epoch: u64, copies: &[SyncCopy], pieces: &[ScatterPiece], refs: &[RefCopy]) -> R<Option<ID3D12GraphicsCommandList>> {
-        if copies.is_empty() && pieces.is_empty() && refs.is_empty() {
+    ///
+    /// Merge mode (`harvest::merge`): `acks` (one dispatch, into `R`) and `merges` (one dispatch a window,
+    /// each entry a 4 KiB part read from the ring) run behind the copies and ahead of the scatter records:
+    /// the acks, a barrier on `R`, the merges. Two more timestamps: after the acks, after the merges.
+    pub(crate) fn record_sync(
+        &self,
+        epoch: u64,
+        copies: &[SyncCopy],
+        pieces: &[ScatterPiece],
+        refs: &[RefCopy],
+        merges: &[ScatterPiece],
+        acks: Option<AckPiece>,
+    ) -> R<Option<ID3D12GraphicsCommandList>> {
+        if copies.is_empty() && pieces.is_empty() && refs.is_empty() && merges.is_empty() && acks.is_none() {
             return Ok(None);
+        }
+        let merging = !merges.is_empty() || acks.is_some();
+        if merging && !self.compare.get().is_some_and(|c| c.merges()) {
+            // (The harvest makes them only once merge mode is set.)
+            return Err("merges or acks with no merge pass".into());
         }
         let reference = match (refs.is_empty(), self.compare.get()) {
             (true, _) => None,
@@ -811,7 +864,7 @@ impl Card {
         // beside the mirror, in the same call, each with the access it goes
         // to. Copies into both, then the shader's reads and stores, then
         // all later work (the next compare's dispatches among it).
-        let beside = self.compare.get().filter(|_| !refs.is_empty() || !pieces.is_empty());
+        let beside = self.compare.get().filter(|_| !refs.is_empty() || !pieces.is_empty() || merging);
         type Access = (D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS);
         let group = |sync: (D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC), mirror: Access, tables: Access, twin: Access| -> R<()> {
             match beside {
@@ -847,6 +900,13 @@ impl Card {
                 unsafe { list.CopyBufferRegion(if c.table { cmp.tables() } else { cmp.reference() }, c.at, &self.ring_res, c.ring, c.len) };
             }
         }
+        // Merge mode: the acks and the merges need the windows' table views (the scatter pass's, or
+        // the pass made for the compare's views).
+        let pass = match (pass, merging) {
+            (None, true) => Some((self.window_pass().ok_or("merges with no window views")?, false)),
+            (Some((p, root)), _) => Some((p, *root)),
+            (None, false) => None,
+        };
         match pass {
             None => {
                 // The copies, then all later work (the mirror's: `after_copy`).
@@ -862,13 +922,44 @@ impl Card {
                 group((D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING), (COPY_ACCESS, STORES), (DEST, READS), (DEST, STORES))?;
                 // SAFETY: as above.
                 unsafe { list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i) as u32 + 2) };
+                if let (true, Some(cmp)) = (merging, self.compare.get()) {
+                    let more = (STAMPS * LISTS + MORE_STAMPS * i) as u32;
+                    // The acks first: the base is told what landed before the merges compare with it.
+                    if let Some(a) = acks {
+                        // (Guard: records read past the ring.)
+                        if !super::inside(a.ring, u64::from(a.count) * super::harvest::ACK_BYTES, RING_BYTES) {
+                            self.refused("ack piece", a.ring, u64::from(a.count) * super::harvest::ACK_BYTES);
+                        } else {
+                            cmp.record_acks(&list, pass, self.ring_address(a.ring), a.count)?;
+                            if !merges.is_empty() {
+                                cmp.between_acks_and_merges(&list)?;
+                            }
+                        }
+                    }
+                    // SAFETY: as above.
+                    unsafe { list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, more) };
+                    for m in merges {
+                        // (Guard: entries read past the ring, or a window past the mirror. The entries'
+                        // own ring offsets were checked by whoever made them: `merge::entry`.)
+                        if !super::inside(m.ring, u64::from(m.count) * 16, RING_BYTES) || m.window >= self.capacity {
+                            self.refused("merge piece", m.window, u64::from(m.count) * 16);
+                            continue;
+                        }
+                        cmp.record_merge(&list, pass, m.window, self.ring_address(m.ring), self.ring_address(0), m.count)?;
+                    }
+                    // SAFETY: as above.
+                    unsafe {
+                        list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, more + 1);
+                        list.ResolveQueryData(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, more, MORE_STAMPS as u32, &self.ts_res, (8 * (STAMPS * LISTS + MORE_STAMPS * i)) as u64);
+                    }
+                }
                 for p in pieces {
                     // (Guard: records read past the ring, or a window past the mirror.)
                     if !super::inside(p.ring, u64::from(p.count) * scatter::RECORD_BYTES, RING_BYTES) || p.window >= self.capacity {
                         self.refused("scatter piece", p.window, u64::from(p.count) * scatter::RECORD_BYTES);
                         continue;
                     }
-                    let target = if *root { scatter::Target::RootWindow(p.window) } else { scatter::Target::Window(p.window) };
+                    let target = if root { scatter::Target::RootWindow(p.window) } else { scatter::Target::Window(p.window) };
                     pass.record_to(&list, target, self.ring_address(p.ring), p.count);
                 }
                 // The stores, then all later work (the mirror's: `scatter::Pass::after`).
@@ -880,7 +971,11 @@ impl Card {
             self.stamp_end(&list, i);
             list.Close().map_err(err)?;
         }
-        self.slots.lock().unwrap_or_else(|e| e.into_inner())[i].timed = true;
+        {
+            let mut s = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            s[i].timed = true;
+            s[i].merge = merging;
+        }
         rec.done = true;
         Ok(Some(list))
     }
@@ -938,13 +1033,16 @@ impl Card {
                 // (Ring bytes taken before this harvest's own diff: they are
                 // closed with it and come back when it lands.)
                 let Some(ring_at) = self.ring.lock().unwrap_or_else(|e| e.into_inner()).alloc(wire.len() as u64) else { continue };
-                let Some(at) =
+                // (Merge mode: a find's pairs go straight into its piece of the out buffer in PC memory.)
+                let at = if set.pairs {
+                    super::readback::found_of(index, || self.compare.get().and_then(|c| c.found_alloc(e.len)))
+                } else {
                     super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(e.len))
-                else {
-                    continue;
                 };
+                let Some(at) = at else { continue };
                 // (Guard: staging past the staging buffer, entries past the ring.)
-                if !super::inside(at, e.len, self.rb_bytes) || !super::inside(ring_at, wire.len() as u64, RING_BYTES) || e.len != set.out_len() {
+                let room = if set.pairs { self.compare.get().map_or(0, |c| c.found_pc_bytes()) } else { self.rb_bytes };
+                if !super::inside(at, e.len, room) || !super::inside(ring_at, wire.len() as u64, RING_BYTES) || e.len != set.out_len() {
                     self.refused("compare staging", at, e.len);
                     continue;
                 }
@@ -985,6 +1083,20 @@ impl Card {
             unsafe { list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i + n) as u32) };
         };
         match (&compared, self.compare.get(), self.window_pass()) {
+            (Some((set, at, ring_at)), Some(cmp), Some(views)) if set.pairs => {
+                // Merge mode: the find (the shader stores the pairs into PC memory itself: nothing is
+                // copied out), [stamp] a barrier, [stamp] the whole ranges to staging, the closing barrier.
+                cmp.find_before(&list)?;
+                stamp(1);
+                cmp.record_find(&list, views, self.ring_address(*ring_at), set, *at)?;
+                cmp.find_after(&list)?;
+                stamp(2);
+                for (at, m, len) in plan {
+                    // SAFETY: ranges inside both buffers.
+                    unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, m, len) };
+                }
+                cmp.after_mirror(&list)?;
+            }
             (Some((set, at, ring_at)), Some(cmp), Some(views)) => {
                 // All earlier work, the counter zeroed, [stamp] the compares
                 // (one dispatch a window), a barrier, [stamp] the out buffer
@@ -1075,6 +1187,8 @@ impl Card {
         let mut ticks = [0u64; 5];
         // (the compares) in ticks.
         let mut compare_ticks = 0u64;
+        // (merge mode: the acks, the merges) in ticks.
+        let mut merge_ticks = [0u64; 2];
         for (i, s) in self.slots.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().enumerate() {
             if s.timed && s.epoch != 0 && s.epoch <= epoch {
                 let at = self.ts_ptr + 8 * STAMPS * i;
@@ -1089,13 +1203,28 @@ impl Card {
                     ticks[2] += copies;
                     ticks[3] += drain;
                 } else {
-                    for (sum, t) in ticks.iter_mut().zip(super::instr::list_ticks(stamps, s.readback)) {
+                    let mut t = super::instr::list_ticks(stamps, s.readback);
+                    if s.merge {
+                        // A sync list with acks or merges: from the barrier behind the copies, the acks
+                        // (to the first of its two more stamps), the merges (to the second), then the
+                        // scatter records.
+                        let at = self.ts_ptr + 8 * (STAMPS * LISTS + MORE_STAMPS * i);
+                        // SAFETY: mapped readback memory, 16 bytes a slot behind the lists' four stamps.
+                        let (a, b) = unsafe { (*(at as *const u64), *((at + 8) as *const u64)) };
+                        if t[4] != 0 && stamps[2] <= a && a <= b && b <= stamps[3] {
+                            merge_ticks[0] += a - stamps[2];
+                            merge_ticks[1] += b - a;
+                            t[4] = stamps[3] - b;
+                        }
+                    }
+                    for (sum, t) in ticks.iter_mut().zip(t) {
                         *sum += t;
                     }
                 }
                 s.timed = false;
                 s.readback = false;
                 s.compare = false;
+                s.merge = false;
             }
         }
         let ns = ticks.map(|t| t.saturating_mul(1_000_000_000) / self.ts_frequency);
@@ -1107,7 +1236,10 @@ impl Card {
         // `card_ms`: all of our own passes, and nothing else.
         let compare_ns = compare_ticks.saturating_mul(1_000_000_000) / self.ts_frequency;
         add(Counter::CompareNs, compare_ns);
-        add(Counter::CardNs, super::instr::own_card(&ns) + compare_ns);
+        let [ack_ns, merge_ns] = merge_ticks.map(|t| t.saturating_mul(1_000_000_000) / self.ts_frequency);
+        add(Counter::AckNs, ack_ns);
+        add(Counter::MergeNs, merge_ns);
+        add(Counter::CardNs, super::instr::own_card(&ns) + compare_ns + ack_ns + merge_ns);
     }
 
     /// A title buffer copy of `len` bytes, `src` → `dst` (title addresses),
@@ -1226,14 +1358,18 @@ impl Card {
     /// it comes back with the harvest's readback ([`CopyRoute::Carried`]).
     fn onto_mirror(&self, list: &ID3D12GraphicsCommandList, dst: u64, len: u64, copy: impl FnOnce()) -> R<CopyRoute> {
         let spine = super::spine();
-        let index = super::readback::written(dst, len).and_then(|index| {
+        // Merge mode (`harvest::merge`): no readback of its own. A whole entry lands against "last
+        // sent", which a base tile does not keep; the destination is one of the piece's written ranges,
+        // so the harvest's find brings the result (before the batch's signals: the landing's hold).
+        let merging = spine.merges();
+        let index = (!merging).then(|| super::readback::written(dst, len)).flatten().and_then(|index| {
             let room = super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(len));
             if room.is_none() {
                 super::readback::release(index);
             }
             room.map(|_| index)
         });
-        if index.is_none() {
+        if index.is_none() && !merging {
             use super::instr::{N, add};
             add(N::CopyCarried, 1);
             add(N::CopyCarriedBytes, len);
@@ -1455,6 +1591,28 @@ impl Card {
         unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, m, e.len) };
         after_copy(list, &self.mirror)?;
         Ok(())
+    }
+
+    /// Merge mode: a find's piece of the out buffer in PC memory, for its landing; and the piece given
+    /// back (`readback::release`).
+    pub(crate) fn found(&self, at: u64, len: u64) -> &[u8] {
+        self.compare.get().map_or(&[], |c| c.found(at, len))
+    }
+
+    pub(crate) fn found_free(&self, at: u64, len: u64) {
+        if let Some(c) = self.compare.get() {
+            c.found_free(at, len);
+        }
+    }
+
+    /// Whether `VICTORY_MERGE=1` asks for merge mode (`harvest::merge`; off by default).
+    pub fn merge_asked() -> bool {
+        std::env::var("VICTORY_MERGE").is_ok_and(|v| v.trim() == "1")
+    }
+
+    /// Whether merge mode runs.
+    pub fn merges(&self) -> bool {
+        self.compare.get().is_some_and(|c| c.merges())
     }
 
     /// Readback staging bytes (mapped), for the landing.

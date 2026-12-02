@@ -199,6 +199,9 @@ pub(crate) struct Plan {
     /// Merge mode ([`merge`]): base tiles' dirty parts, uploaded whole and merged on the card against the
     /// base (after the copies and the acks).
     pub merges: Vec<MergeCopy>,
+    /// Merge mode: the merges as the card reads them, one piece of the ring a 1 GiB mirror window: `count`
+    /// entries of [`merge::ENTRY_BYTES`], one a 4 KiB part ([`merge::entry`]).
+    pub merge_lists: Vec<ScatterPiece>,
     /// Merge mode: the acks of the landings since the tiles' last visits (ahead of the merges).
     pub acks: Option<AckPiece>,
     /// Merge mode: base tiles visited with something to send; card tiles visited on today's path because
@@ -2258,7 +2261,7 @@ impl Spine {
         let compare_on = self.compares();
         let merge_on = self.merges();
         let mut bufs = self.scatter_bufs.lock().unwrap_or_else(|e| e.into_inner());
-        let ScatterBufs { windows, active, long, acks: ack_records, ack_tiles, ack_reserved } = &mut *bufs;
+        let ScatterBufs { windows, active, long, acks: ack_records, ack_tiles, ack_reserved, merge_reserved } = &mut *bufs;
         // Every harvest starts with no record and no ring promise. A harvest
         // that panicked after committing records (the worker survives it)
         // would else leave them, and their promised ring room, to be sent
@@ -2281,6 +2284,7 @@ impl Spine {
             ack_records.clear();
             ack_tiles.clear();
             *ack_reserved = 0;
+            *merge_reserved = 0;
             ring.lock().unwrap_or_else(|e| e.into_inner()).drop_promises();
         }
         let mut alloc = |len: u64, plan: &mut Plan, room: &mut dyn FnMut() -> bool| -> Option<u64> {
@@ -2436,14 +2440,16 @@ impl Spine {
                         let need = ((ack_records.len() - from) as u64 * merge::ACK_BYTES).next_multiple_of(16);
                         let runs = part_runs(up);
                         let total: u64 = runs.iter().map(|(p0, p1)| (p1 - p0) * PAGE).sum();
+                        // (The merge's entries: one a part, placed when the harvest's are all known.)
+                        let entries = total / PAGE * merge::ENTRY_BYTES;
                         // Room first, never waited for (a landing needs this shard): the tile whole or
                         // not at all.
                         let at = {
                             let mut r = ring.lock().unwrap_or_else(|e| e.into_inner());
-                            if r.reserve(need) {
+                            if r.reserve(need + entries) {
                                 let at = r.alloc(total);
                                 if at.is_none() {
-                                    r.unreserve(need);
+                                    r.unreserve(need + entries);
                                 }
                                 at
                             } else {
@@ -2456,12 +2462,13 @@ impl Spine {
                             continue;
                         };
                         *ack_reserved += need;
+                        *merge_reserved += entries;
                         plan.bytes += total;
                         plan.merged += 1;
                         for (p0, p1) in runs {
                             let len = (p1 - p0) * PAGE;
                             rd.read((tile + p0 * PAGE) as usize, memory.bytes(at, len), checked.contains(&tile));
-                            plan.merges.push(MergeCopy { ring: at, mirror: mirror + p0 * PAGE, base: u64::from(slot) * TILE + p0 * PAGE, len });
+                            plan.merges.push(MergeCopy { ring: at, mirror: mirror + p0 * PAGE, base: u64::from(slot) * TILE + p0 * PAGE, len, title: tile });
                             at += len;
                         }
                         for a in ct.acks.iter_mut().filter(|a| a.epoch.is_none()) {
@@ -2767,6 +2774,51 @@ impl Spine {
             ack_records.clear();
             ack_tiles.clear();
         }
+        // Merge mode: the merges' entries, one piece of the ring a mirror window (their room was promised
+        // part by part; what tiles put back above had promised is taken back).
+        if !plan.merges.is_empty() || *merge_reserved != 0 {
+            let mut by: BTreeMap<u64, Vec<[u32; 4]>> = BTreeMap::new();
+            for c in &plan.merges {
+                for k in 0..c.len / PAGE {
+                    let (window, dword) = super::scatter::window_of(c.mirror + k * PAGE);
+                    by.entry(window).or_default().push(merge::entry(c.ring + k * PAGE, dword, c.base + k * PAGE));
+                }
+            }
+            let need: u64 = by.values().map(|e| e.len() as u64 * merge::ENTRY_BYTES).sum();
+            let promised = std::mem::take(merge_reserved);
+            debug_assert!(need <= promised, "more merge entries than promised");
+            let mut lost: Vec<u64> = Vec::new();
+            {
+                let mut r = ring.lock().unwrap_or_else(|e| e.into_inner());
+                r.unreserve(promised.saturating_sub(need));
+                for (window, entries) in &by {
+                    let bytes = entries.len() as u64 * merge::ENTRY_BYTES;
+                    match if promised >= need { r.place(bytes) } else { None } {
+                        Some(at) => {
+                            memory.bytes(at, bytes).copy_from_slice(merge::entry_bytes(entries));
+                            plan.merge_lists.push(ScatterPiece { window: *window, ring: at, count: entries.len() as u32 });
+                        }
+                        None => lost.push(*window),
+                    }
+                }
+            }
+            if !lost.is_empty() {
+                // No room for a window's promised entries after all: its parts do not go, and their tiles
+                // are forced. (Acks of theirs that ride this list still apply: an ack only moves a base
+                // that holds what the landing knew, and the forced upload follows it a harvest later.)
+                tracing::error!(windows = lost.len(), "harvest: no ring room for the promised merge entries; their tiles go up at the next harvest");
+                let mut gone = 0;
+                plan.merges.retain(|c| {
+                    let out = lost.contains(&super::scatter::window_of(c.mirror).0);
+                    if out {
+                        gone += c.len;
+                        put_back.push((c.title, WHOLE));
+                    }
+                    !out
+                });
+                plan.bytes -= gone;
+            }
+        }
         drop(bufs);
         crate::budget::add_since(crate::budget::Counter::HarvestReadNs, read_started);
         crate::budget::add(crate::budget::Counter::HarvestCardNs, card_ns);
@@ -3018,6 +3070,8 @@ struct ScatterBufs {
     acks: Vec<merge::AckRecord>,
     ack_tiles: Vec<(u64, u64)>,
     ack_reserved: u64,
+    /// Merge mode: ring bytes promised for the merges' entries.
+    merge_reserved: u64,
 }
 
 #[derive(Default)]
@@ -3917,15 +3971,25 @@ pub(crate) mod tests {
                     self.twin[at..at + 4].copy_from_slice(&ack_apply(base, (key >> 28) as u8, new, old).to_le_bytes());
                 }
             }
-            for c in &plan.merges {
-                assert!(c.len.is_multiple_of(PAGE) && c.mirror.is_multiple_of(PAGE) && c.base.is_multiple_of(PAGE) && c.ring.is_multiple_of(16));
-                for i in (0..c.len as usize).step_by(4) {
-                    let d = |b: &[u8], at: u64| u32::from_le_bytes(b[at as usize + i..at as usize + i + 4].try_into().unwrap());
-                    let (m, b) = merge_apply(d(ring, c.ring), d(&self.mirror, c.mirror), d(&self.twin, c.base));
-                    self.mirror[c.mirror as usize + i..c.mirror as usize + i + 4].copy_from_slice(&m.to_le_bytes());
-                    self.twin[c.base as usize + i..c.base as usize + i + 4].copy_from_slice(&b.to_le_bytes());
+            // (As the card reads them: one entry a 4 KiB part, a piece of the ring a window.)
+            let mut parts = 0;
+            for p in &plan.merge_lists {
+                assert!(p.window.is_multiple_of(super::super::scatter::WINDOW) && p.ring.is_multiple_of(16) && p.count != 0);
+                for k in 0..u64::from(p.count) {
+                    let e = &ring[(p.ring + merge::ENTRY_BYTES * k) as usize..][..merge::ENTRY_BYTES as usize];
+                    let d = |i: usize| u64::from(u32::from_le_bytes(e[i..i + 4].try_into().unwrap()));
+                    let (from, mirror, base) = (d(0), p.window + d(4), d(8));
+                    assert!(from.is_multiple_of(16) && mirror.is_multiple_of(PAGE) && base.is_multiple_of(PAGE));
+                    parts += 1;
+                    for i in (0..PAGE as usize).step_by(4) {
+                        let d = |b: &[u8], at: u64| u32::from_le_bytes(b[at as usize + i..at as usize + i + 4].try_into().unwrap());
+                        let (m, b) = merge_apply(d(ring, from), d(&self.mirror, mirror), d(&self.twin, base));
+                        self.mirror[mirror as usize + i..mirror as usize + i + 4].copy_from_slice(&m.to_le_bytes());
+                        self.twin[base as usize + i..base as usize + i + 4].copy_from_slice(&b.to_le_bytes());
+                    }
                 }
             }
+            assert_eq!(parts, plan.merges.iter().map(|c| c.len / PAGE).sum::<u64>(), "an entry for every part of the plan's merges");
             for (at, mask, data) in records_of(ring, plan) {
                 let Some(&slot) = self.tables.get(&(at / TILE)) else { continue };
                 if slot == compare::NO_SLOT {

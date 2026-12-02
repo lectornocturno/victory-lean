@@ -191,7 +191,7 @@ fn setup(gpu: &Gpu, r: &mut Report) -> R<Bed> {
         regions.push(Region { name, mirror, tiles, slot0, bare, t: m.clone(), m });
         slot0 += tiles as u32;
     }
-    let pass = compare::Pass::new(card, &scatter, u64::from(slot0) * TILE as u64, PROOF_CAP)?;
+    let pass = compare::Pass::new(card, &scatter, u64::from(slot0) * TILE as u64, PROOF_CAP, None)?;
     r.check(
         "setup: the compare pass is made (R, slot tables, out buffer, both shaders compiled)",
         pass.slots() >= slot0 && scatter.stores_reference(),

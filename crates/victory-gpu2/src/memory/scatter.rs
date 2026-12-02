@@ -168,7 +168,7 @@ pub fn as_bytes(records: &[Record]) -> &[u8] {
 #[cfg(windows)]
 pub use card_side::{Pass, Target};
 #[cfg(windows)]
-pub(in crate::memory) use card_side::{EXTRA_FOUND, EXTRA_TABLES, EXTRA_TWIN, Pipeline, compile};
+pub(in crate::memory) use card_side::{EXTRA_FOUND, EXTRA_FOUND_PC, EXTRA_MARKS, EXTRA_TABLES, EXTRA_TWIN, Pipeline, compile};
 
 #[cfg(windows)]
 mod card_side {
@@ -258,10 +258,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// Views beyond those, the compare pass's (`memory::compare`), in this
     /// order (the scatter's table is the first two, the compare's the last
     /// two): the slot tables, `R`, the compare's out buffer.
-    const EXTRA: u32 = 3;
+    /// (Merge mode adds two behind them: the find's marks and its out buffer in PC memory, so that a table
+    /// from `EXTRA_TWIN` on holds `R`, the compare's out buffer, the marks and the find's out buffer.)
+    const EXTRA: u32 = 5;
     pub(in crate::memory) const EXTRA_TABLES: u32 = 0;
     pub(in crate::memory) const EXTRA_TWIN: u32 = 1;
     pub(in crate::memory) const EXTRA_FOUND: u32 = 2;
+    pub(in crate::memory) const EXTRA_MARKS: u32 = 3;
+    pub(in crate::memory) const EXTRA_FOUND_PC: u32 = 4;
 
     /// Where a dispatch stores.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

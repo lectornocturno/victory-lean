@@ -56,6 +56,24 @@ pub(crate) struct MergeCopy {
     pub mirror: u64,
     pub base: u64,
     pub len: u64,
+    /// The title tile it is for.
+    pub title: u64,
+}
+
+/// Bytes of a merge entry.
+pub(crate) const ENTRY_BYTES: u64 = 16;
+
+/// What the merge's shader reads for one 4 KiB part: the part's byte in the ring, its byte in its mirror
+/// window (`dword`: its first dword's index there), its byte in `R`.
+pub(crate) fn entry(ring: u64, dword: u32, base: u64) -> [u32; 4] {
+    assert!(ring <= u64::from(u32::MAX) && base <= u64::from(u32::MAX) && ring.is_multiple_of(16), "a merge entry outside its fields: ring {ring:#x} base {base:#x}");
+    [ring as u32, dword << 2, base as u32, 0]
+}
+
+/// Entries as the bytes the shader reads (little-endian dwords).
+pub(crate) fn entry_bytes(entries: &[[u32; 4]]) -> &[u8] {
+    // SAFETY: arrays of four `u32`s with no padding; any bytes are valid `u8`s.
+    unsafe { std::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), std::mem::size_of_val(entries)) }
 }
 
 /// The ack records of a plan: `count` records of [`ACK_BYTES`] from ring byte `ring`.

@@ -1665,11 +1665,16 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                 crate::budget::add(crate::budget::Counter::SyncCopies, plan.copies.len() as u64);
                 crate::budget::add(crate::budget::Counter::ScatterRecords, plan.records());
                 crate::budget::add(crate::budget::Counter::ScatterWindows, plan.scatter.len() as u64);
+                // (Merge mode: `page_copy_mb` holds the merged parts too.)
+                crate::budget::add(crate::budget::Counter::MergeBytes, plan.merges.iter().map(|m| m.len).sum());
+                crate::budget::add(crate::budget::Counter::MergeTiles, plan.merged);
+                crate::budget::add(crate::budget::Counter::AckRecords, plan.acks.map_or(0, |a| u64::from(a.count)));
+                crate::budget::add(crate::budget::Counter::MergeNoSlotVisits, plan.noslot);
                 out.work.bytes += plan.bytes;
             };
             // Recording the sync list: `harvest_record_ms` (2.8f).
             let record_started = std::time::Instant::now();
-            let recorded = c.record_sync(epoch, &plan.copies, &plan.scatter, &plan.refs);
+            let recorded = c.record_sync(epoch, &plan.copies, &plan.scatter, &plan.refs, &plan.merge_lists, plan.acks);
             crate::budget::add_since(crate::budget::Counter::HarvestRecordNs, record_started);
             match recorded {
                 Ok(Some(list)) => {
