@@ -26,6 +26,11 @@ use victory_shader::emit::HeapFold;
 /// The title heap the fold is for (the house's census, digest 50).
 pub const TITLE_SLOTS: u32 = 1_245_184;
 /// The title's never-written stretches, `(first slot, slots)`: chunks 66-159 and 167-175.
+/// shortcut: (ledger, I1) the title wrote one view into hole A's first slot (0x21000) in one of
+/// D2's four runs; that view is not made and reads null (alarm 1, on the descriptor line). Not
+/// moved: hole A a chunk shorter put the seam between the moves (title 1,230,848) on a chunk edge
+/// the title's tables cross (alarm 2, 122-181 a run, digest 52). D2's seams (1,040,384 and
+/// 1,232,896) have had no crossing in five runs.
 pub const HOLES: [(u32, u32); 2] = [(0x21000, 192_512), (0x53800, 18_432)];
 /// The title hands out its tables by chunks of 64 KiB (2,048 slots); the pieces end on them.
 pub const CHUNK: u32 = 2048;

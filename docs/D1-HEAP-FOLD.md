@@ -36,6 +36,7 @@ draws and 350-410 dispatches a frame (M), among them the indirect-dispatch appen
 2. **One fixed, piecewise map** title slot -> host slot: identity below H; title slots [H, 1,245,184) (about 204k)
    go into hole A, then hole B. About 7k slots of the holes stay spare (I, exact at the probe). Both holes and H are
    on chunk boundaries, so no table crosses a piece (A: tables never cross a chunk; counted, see 5).
+   **Overturned (I1, digest 52, M):** tables do cross chunk edges. See "What the runs found" at the end.
 3. **Where it applies**, all at places that already compute the value, nothing made per draw:
    - table bases: the user word a table gives the shader (`bind.rs` `user_word`, `RootType::Table`) is the folded
      byte offset;
@@ -78,3 +79,18 @@ draws and 350-410 dispatches a frame (M), among them the indirect-dispatch appen
 
 Build option 1 first: it is exact at the house with no new state, and its guards say at once if the holes stop being
 free. Option 2 only if a guard fires in the city or on a desk drive. Neither copies descriptors per draw.
+
+## What the runs found (D2 and I1, 2026-12-01; M)
+
+- **Assumption A is wrong: the title's tables do cross chunk edges.** Built as designed, the fold has its seams at title
+  slot 1,040,384 (identity to hole A) and 1,232,896 (hole A to hole B). No table has been seen to cross either in five
+  house runs (D2's four, and I1's picture run on `main`). I1 started hole A a chunk later, which moved the second seam
+  to 1,230,848, the edge of chunk 601. In both runs, tables crossed it: 122 and 181 a run, from about 60 s, e.g. title
+  slots 1,230,843-1,230,859 (alarm 2). A crossing table's slots past the seam read other views.
+- So a seam is safe only where no table is seen to cross. That is a fact about where this title's tables fall, not a
+  rule. Any change to the layout (other holes, another heap size, another card, the city) needs alarm 2 watched.
+- **Hole A is not wholly free:** the title wrote a view into its first slot (0x21000) once, in one of D2's four runs
+  (alarm 1). The layout stays as built, and that slot reads null when it happens: a counted shortcut on the ledger.
+- Option 2 (chunks mapped as they come into use) has the same exposure: a table crossing from one title chunk into
+  the next would cross host chunks too. Its design must handle tables that cross chunks, by giving a crossing pair
+  neighbouring host chunks or another way.
