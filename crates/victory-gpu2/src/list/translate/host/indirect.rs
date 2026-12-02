@@ -55,18 +55,16 @@ impl Drop for Chunks {
     }
 }
 
-/// Which indirect executions run, by kind: `VICTORY_INDIRECT` `1`: all;
-/// `0`: none (as before C4); else a list of `draw` (draws and indexed
+/// Which indirect executions run, by kind: `VICTORY_INDIRECT` `1` or unset:
+/// all; `0`: none (as before C4); else a list of `draw` (draws and indexed
 /// draws), `mesh`, `dispatch`; the others are left out, counted `off`.
-/// shortcut: unset is `draw,mesh`: indirect dispatches are left out by
-/// default, because one of the title's programs run that way hangs the card
-/// at the house (digest 41: `c4-pic3`, a loop on its inputs, as the compute
-/// chain's; ledger, C4).
+/// (Indirect dispatches were left out by default from C4 to I1: they hung the
+/// card at the house; the cause was their tables past the host heap's cap,
+/// digest 49, gone with D2's fold, digest 51.)
 fn on(kind: u32) -> bool {
     static KINDS: OnceLock<[bool; 3]> = OnceLock::new();
     let k = KINDS.get_or_init(|| match std::env::var("VICTORY_INDIRECT").as_deref() {
-        Ok("1") => [true; 3],
-        Err(_) => [true, true, false],
+        Ok("1") | Err(_) => [true; 3],
         Ok(v) => ["draw", "mesh", "dispatch"].map(|n| v.split(',').any(|x| x.trim() == n)),
     });
     match kind {
