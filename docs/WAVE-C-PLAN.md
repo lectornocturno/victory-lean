@@ -206,6 +206,20 @@ its own at each draw) is forbidden by the mandate and is not taken.
 Also from this: the chain's hangs showed faults near address zero ("a zeroed view", digest 23-24); its tables may fall
 past the cap too (I, untested). No chain work until the fold is in.
 
+### D2: build the fixed fold (2026-12-01, approved by the PM; design `docs/D1-HEAP-FOLD.md` option 1, digest 50)
+
+The census found two never-written holes in the title's heap (210,944 slots) against ~204k slots to fold at the
+card's largest heap: a fixed fold fits, with ~7k slots spare (I). At the house 2,150-3,530 draws and 350-410
+dispatches a frame have tables past the cap today and run on null views.
+
+| # | Scope | Exit |
+|---|---|---|
+| **D2 The fixed fold** (one session, on `main`; 3 runs) | **First, before anything else: the card's real largest heap** (the probe as a search; a harness check, no game run). The spare is thin and rests on an inferred figure: if the holes do not cover what is past the real cap, stop and report. Then option 1 as designed: the piecewise map; table bases folded where a list binds them; the descriptor sync through the map; shader-computed indices folded in the translation; the three guards counted on the descriptor line (a write into a hole, a table crossing a piece, a computed index into a hole). Nothing made per draw. | Native tests (map, crossing, guards), mutations, the `heaps` harness proof with a folded heap, a card proof that a folded slot and a computed index read right, one fresh review. Run 1, indirect dispatches off: tables past the cap that read null 0, guards 0, cost recorded. Run 2, a run tree of this + `m3-address`, `VICTORY_INDIRECT=1`: the reset present before every append; whether the hang is gone. Run 3: a picture run of whichever configuration runs clean, against the old core with `picpair.py`. Merges if exact and its guards read 0 (rule 5); the hang's outcome does not hold the merge. |
+
+Later, not in D2: a census of the title's heap in the city (the title's use of its heap does not depend on the core,
+so a diagnostics build of the old core on a PM drive can take it) to learn whether the holes stay free there; option
+2 only if a guard fires.
+
 ### Stage 2: complete the frame (four to six sessions)
 
 Opens with a one-commit preparation by the C4 session, merged before the others start: the per-op arms of
