@@ -3993,3 +3993,46 @@ write-combine, write-back and readback in turn.
 
 **Costs beside card time (I):** the PC side is pinned PC memory (~2.3-2.4 GB at the house, more in the city) in the
 title's process, inside the run's memory fence. Atomics into PC tiles and the city's bind pattern are not tested.
+## 57. Session P2: the harvest, designed (2026-12-02). Step 4's 63 ms is byte work, not waiting; half of its runs are echoes of landings on shared view pages, half title stores into tiles the card does not write; design in `docs/HARVEST-DESIGN.md`
+
+Wave C row P2. Run plan: `/mnt/M.2/gta6/victory-lean/p2-harvest/runs-plan.md`; per-run numbers and tools beside it.
+M unless marked.
+
+**Instruments (diagnostics, not merged, rule 5):** branch `p2-harvest-instr` (opti, `910205a`): `VICTORY_P2_PROBE=1`
+splits step 4's card-tile visits by phase and classifies each changed run by where it came from (the landing marks
+the dwords it stores per address; a run is own / alias / fresh); the step-4 bench takes `STEP4_SHAPE` and carries a
+fused word-at-a-time prototype. Run tree `p2-harvest-run` (`a896a32`, + core-new). Build `lean-p2-probe` (release).
+
+**Runs:** 2 of about 2, none void, both heavy class (`land_blocks` 19.3k / 21.6k): `20261202-064732-p2-probe1`
+(probe on) and `20261202-065351-p2-ctl1` (probe off), headless house 300 s, the seven run-line switches plus
+`VICTORY_LAND_SPLIT=1 VICTORY_FRAME_TRACE=1`. Frame p50 112.5 / 111.6 (1b: 105; `main` now has N2's fold, and the
+landing split and trace were on).
+
+**Findings.**
+- Step 4's card tiles (control 66.7 ms a frame): shard takes with their waits 1.5 ms; the worker's card-lock waits
+  2.0 (1.6 behind a landing). The rest is byte work: diff against "last sent" 29.5 (42 MB at 1.4 GB/s), per-run apply
+  16.9, scatter records 8.8, stamps 2.8, read 1.3. Compare slots and first sends ~0 (every card tile has "last sent").
+- 1.22 M changed runs a frame (~2,400 per tile visited; ~230 at 2.8): 49 % on view pages shown at 2+ addresses, every
+  one a byte a landing stored through another address (0.59 M alias runs; 0.58 M landed runs, so not "at every other
+  address": landed runs by tile kind are not split); 48 % on view pages shown once, unmarked by any landing (title
+  stores into memory a writable view covers; unmarked writers bound at <= 0.16 MB of 3.66); private 3.5 %.
+- The step-4 bench at today's shape reproduces it natively: 54 µs a tile (diff 33.8, records 14.5, undo 5.7); a fused
+  word-at-a-time prototype: 19.7 µs.
+- Harvests 30 a frame: results-only (flush) 8.8, covered/order-only 9.8, both 10.8, an uncovered ask 0.6.
+- Landing 33.6 ms (21.6k blocks, 0.68 M store runs): slim take 13.4, card waits 5.4, decode 0.7, ~14 not split (I:
+  the pre-open under Wine).
+- Card 34 % busy (flat at 33-34 % across 36-111 ms frames, so not a card time); card memory 93 % of the budget.
+- (R; I that it matters) A card read through one address of a shared view page does not see a card write through
+  another until that write is found, landed and sent up again (later in the same batch, or one-two batches on). The
+  ledger's labels row has the route, not the stale read. To the PM.
+- Step 4 allocates per visit; under Wine that is HeapAlloc behind a shared lock, inside the diff and apply time (R).
+
+**Recommendation (HARVEST-DESIGN section 4, after one adversarial review):** H1 step 4 at memory speed, keeping
+today's `Undo` encoding (1 session, byte-identical, no exception; card tiles ~25-27 ms, frame ~111 -> ~70-75, I);
+then H2b readback-only passes for results-only asks (1 session, ~9 ms or more, I; also measures whether latency or
+throughput paces); then a page on H2 (overlapping harvests): its labels cannot run in the look stage without a new
+seal rule (the review's concrete lost store), so either labels behind the send stage (~5-8 ms) or the rule, the PM's
+call (~50 ms frame at best, I). H3 (one card tile per view page) census rides on H1's runs. H4 (diff on the card)
+needs a mandate exception, not asked; H5 (ticks) is a card-memory lever; reuse and the gap join ruled out.
+The review changed: H2's form and figure (40-45 -> ~50 at best), H1's figure (65-70 -> 70-75) and its undo, the order
+(H2b before H2), the source split's claims, and dropped a ~38 ms "card floor".
