@@ -3042,3 +3042,86 @@ frame (~137 calls and ~640 MB a harvest); views shown at addresses 14.3 GB, guar
 - Input for it (M): the worker's frame is ~27 harvests × (watch ~0.33 + views ~0.27-0.33 + step 4 ~0.57 + readback
   ~0.19 + join ~0.29) ms. Its parallel side (the subscribers, ~20 ms) is already as long as step 4. Overlapping
   harvests, or fewer of them, are the only levers on this list that touch every part.
+
+## 48. Session M3: memory by address, the old way (2026-12-01). The old core's rule is built on the new core and exact (native, mutations, review, card proof); at the house it changes nothing with indirect dispatches off; a 4 GiB raw view reads zeros on this stack, so windows are 512 MiB; the indirect-dispatch test is ready
+
+Wave C, row M3 (`WAVE-C-GATE.md` 2.4, 5). **Not merged (rule 5, in doubt): branch `m3-address` on opti, head
+`5b0f4e5`** (rule `dd8f4a2`, review fixes `924dcd8`, ledger and tests `d2cc734`, windows `5b0f4e5`). Builds
+`lean-m3-diag`, `lean-m3-rel` (run tree `/mnt/M.2/gta6/victory-lean/m3/run1-tree` = branch + the run-only core-new
+commit). M unless marked.
+
+**What is built (`N/memory/address.rs`, hooks in `bind.rs`, `descriptor/host.rs`, `resource.rs`, `upload.rs`).** The old
+core's rule (`G/memory.rs`, `G/draw.rs` `memory_ready`), with its copies replaced by the mirror:
+- The structure builder never runs (left out before its pipeline is asked, counted `builder`); the two named programs
+  stay left out by name (`no pipeline`). Both carried over (ledger).
+- Every other by-address user runs. At translation, what its root arguments name is made ready, in the old core's
+  order and once a list (`address::plan`, portable): constant pairs that are title addresses, the views whose
+  addresses it takes (a structure view's address from its description, as the old core; it was 0), one page of each
+  or, in a buffer, the page and the first page of each structure its upload memory names; a storing program's root
+  views (256 KiB outside buffers, 4 MiB from a written one).
+- A page's entry is its mirror tile: the window number and the offset in it. A page wholly inside a title buffer
+  brings the buffer's whole pages, closed to stores unless a storing program was given the buffer as a root unordered
+  view. Upload arenas are title buffers here, as in the old core.
+- Faults: a mapped buffer the card writes (the old core's), read once a frame on a translation worker; up to 128 pages a
+  frame and 2,048 in all get entries.
+- What comes back: only small title buffers (<= 256 KiB) a storing program writes, declared written at every draw
+  and read back by the readback list. Every other store by address stays on the card.
+- Directory: 16 MiB of our own write-watched memory, a mirror region, so the harvest brings its entries up before the
+  batch like any title memory. The run of views (a null view, one raw view per mirror window: 257 slots) is written into
+  every host view heap at its making, just below the null slot.
+- Mandate: nothing per draw is made, nothing at submission, nothing on the submit thread, no copy-back outside the
+  readback list. No item needed an exception.
+
+**Left out against the old core (ledger rows, branch):** packed structures (the old core's submission step; only ever
+the builder's); card-only stores land in the shared mirror and a later title write to the same 4 KiB part goes up whole
+over them (the old core merged dwords); open buffers known by their start; no 512-window cap for small buffers.
+
+**Exactness.**
+- Native: 21 new tests (entries, run, faults, upload structures, buffers, `plan` against the old `ready` case by case,
+  pages, open, refusals, caps, upload blocks).
+- Mutations: 28 of 29 caught (`m3/mut/run.py`). The two misses found in round 1 gave tests. The one left
+  ("open rewrites open entries") writes the same value, so no test can catch it.
+- One fresh review: no mandate issue. Taken:
+  - upload arenas were not buffers, so the upload scan never ran (old core: registered);
+  - a structure view's address was read as 0;
+  - small-buffer declarations were once a recording against per-piece written ranges;
+  - the directory's own memory could be a by-address page;
+  - the upload scan is capped at the old core's 4 MiB.
+  Named in the ledger rather than changed: the review's smaller differences.
+- Card proof `address` (new; a synthetic program loads and stores through `global_*`, translated as the title's;
+  the core's directory entries and run views on a reserved buffer of two windows and a part, tiles at both ends of
+  each): **PASS at 512 MiB windows, driver lines 0** (`p2/selftest/m3-address3.txt`). It covers:
+  - reads through every window and the part window;
+  - a page with no entry reads 0, and the pages with no entry are noted and only they;
+  - stores land on open pages and are dropped on a closed page and on a page with no entry;
+  - other pages are untouched.
+- **Found by the proof:** a raw view of exactly 4 GiB reads zeros on this stack (the first build's windows: every read
+  in a full window was 0, and the store landed nowhere). 4 GiB less a tile, 2 GiB and 1 GiB all pass (record).
+
+**The run** (one, release, `20261201-170648-m3-rel1`, s0-off1's eight switches, 300 s, house). Statement before it:
+with indirect dispatches off, nothing regresses. Built with the 4 GiB windows; the 512 MiB change does not touch what
+the house runs (no by-address reader ran).
+| | m3-rel1 | s0-off1 (main, same switches) |
+|---|---|---|
+| outcome | ran to time, no device loss, no fault lines | ran to time |
+| frame p50 (whole run) | 46 ms | 48 ms |
+| VRAM max | 11,451 MiB | 11,187 MiB |
+| translate: memory by address left out | 0 | ~6.7k / 10 s (all by-address users) |
+| translate: builder left out | 64-78k (cumulative over the run's lines) | – |
+| by address: reads / builds / faults / pages | 0 / 0 / 0 / 0 | – |
+- With indirect dispatches off, every by-address user at the house is the builder. The readers sit inside indirect
+  dispatches (G1), so the directory was never made in this run.
+- **Open:** three kernel Xid 31 lines (a card read fault, GCC client, PDE) at 300 s. That is when the harness killed
+  the game at its time limit; play itself had 0. None of today's other 13 house runs had one, except G1's crash
+  run. Not explained (I): a teardown race, or the 4 GiB views this build put in every heap (invalid by the proof, and
+  gone at 512 MiB). One run cannot tell, and the second run was not taken (the PM's cap). The next run of this branch
+  should show whether it repeats.
+
+**For the PM.**
+1. The old core's rule is in and exact on branch `m3-address`. It is not merged because of the shutdown Xid (rule 5,
+   in doubt). Your call: merge now, or after the indirect-dispatch run shows no Xid.
+2. Left out: the builder and two named programs (carried over); the four named differences above.
+3. **The indirect-dispatch test is ready.** On this branch the readers run with the rest of the indirect work, so the
+   one untested difference (gate 2.7) is closed. Run `lean-m3-rel` with `VICTORY_INDIRECT=1` added to s0-off1's
+   switches. The by-address segment of the translate line then shows reads, faults, made and pages for the first time.
+4. M4 (copies from unmirrored memory) can start on top of this branch, with your `c5-copies` decision.

@@ -161,6 +161,13 @@ session only if it still hangs).
   do not reach the 30 ms target (best ~44).** By the tripwire: one design session on fewer or overlapping harvests,
   the PM's call. Found on the way: the harvest stress fails on `main` with an oracle-or-defect kind (~0.1 % of runs),
   not looked into. S0's "hold on at P1's merge" needs its own commit, since P1 merges no code.
+- **M3 done 2026-12-01 (digest 48), 1 run; nothing merged (rule 5, in doubt): branch `m3-address` (opti, `5b0f4e5`,
+  on by default).** The old core's rule is built and exact (21 native tests; 28/29 mutations, the one left equivalent;
+  review; card proof `address` PASS). The builder and two named programs are left out (carried over). Every other
+  by-address user runs through a directory in the mirror, with faults once a frame, and only small named buffers come
+  back. A 4 GiB raw view reads zeros on this stack, so the windows are 512 MiB (257 heap slots). At the house with
+  indirect dispatches off nothing changes: p50 46 vs 48, by-address users left out 0, builder 64-78k. One open item:
+  Xid 31 at the kill at 300 s (play 0), unexplained. **Ready:** the PM's indirect-dispatch run, on `lean-m3-rel`.
 
 | # | Scope | Exit |
 |---|---|---|

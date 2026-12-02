@@ -17,6 +17,9 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 
 ## Memory by address (named by C5, digest 44; not yet a ledger row before)
 
+Session M3 (digest 48) built the old core's rule on branch `m3-address` (not merged). Its ledger replaces this row
+with the carried-over rows and the named differences when it merges.
+
 | Where | What stands in | Removed by |
 |---|---|---|
 | `N/list/translate/host/bind.rs` `prepare` (`SLOT_MEMORY`, `SLOT_FAULTS`) | Every draw and dispatch whose programs read title memory by address (the ray-tracing structure builder and the programs walking its structures) is left out, counted (`memory by address`: ~53k per 10 s at the house, 11-12k of them can store by address). C5 stopped here at the PM's condition: the stores go through run-time pointers, so they have no write set, and under the readback rule that is "everything might have changed" | the PM: (a) the old core's card-only structure pages, (b) programs logging the pages they store to, read back a harvest later, or (c) stays left out |
