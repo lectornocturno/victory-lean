@@ -3356,3 +3356,61 @@ it into hole A, which option 1's guards would show.
 **For the PM:** build option 1 (one session), with a city or desk-drive census as its first check; option 2 only if its
 guards fire. 1 run of 2 used.
 
+
+## 51. Session D2: the fixed fold (2026-12-01). The card's largest heap is 1,041,451 views and the holes take what lies past it (6,144 slots spare); the fold is built and exact; at the house no table reads null and the alarms read 0 with indirect dispatches off; with them on the reset is in place, the hang did not come in 300 s, and alarm 1 fired once in one of two runs; held on its branch (the PM's call)
+
+Wave C row D2, design `docs/D1-HEAP-FOLD.md` option 1. Branch `d2-fold` (not merged: the PM's hold, below); run tree
+`d2-run-m3` (the fold + `m3-address` + `h1-hang` + the one-line `core-new` default; runs only). Scratch:
+`/mnt/M.2/gta6/victory-lean/d2/`. M unless marked.
+
+**Step 1, the card's real largest heap (harness, no game run).** Proof `heaplimit` (`victory-proof`, run only when
+named): a binary search on shader-visible view heap creation between 1,000,000 and 2^21, then a translated shader reads
+the next-to-last slot and writes the last of a heap of that size. **1,041,451 views** (the design's inferred ~1,041,450),
+created again, one more refused, a second heap of that size beside the first created, the top slots read and written
+right, 0 driver lines. The identity piece ends on a chunk at 1,040,384; past it 204,800 slots (100 chunks) against the
+holes' 210,944 (103): **it fits, 6,144 spare** (the same with M3's 257 views below the null slot).
+
+**What is built** (`victory_shader::emit::HeapFold`, `N/descriptor/fold.rs`; on by default, `VICTORY_HEAP_FOLD=0` off):
+- The host view heap sized by the search (was two tries: 2^21 or 1,000,000). The fold is made once at device
+  creation, before any translation, and is in the shader cache's key.
+- The map: title slots below 1,040,384 keep their number; 1,040,384-1,232,895 go into hole A (0x21000-), the rest
+  into hole B (0x53800-). Title slots in a hole have no host slot; past the top none.
+- Table bases folded where a list binds them (`descriptor::table_word`, the user word `bind.rs` computes already); a
+  table starting in a hole or past the top binds at the null slot.
+- The descriptor sync through the map: the books stay by title slot, every host write (makes, key-cache copies,
+  typed nulls, texture views and their eviction, strides) goes to `HostHeap::host_slot`. The ambient stand-in too (a
+  miss the review found).
+- Heap indices shaders compute (root type `ResourceHeap`) folded in the translator (`lower.rs` `fold_computed`: a
+  compare and select per stretch and per hole); an index into a hole reads the **sink** (host slot 1,040,384: no title
+  slot's, null from the start), past the top the null slot.
+- Three alarms on the descriptor line (`fold ... alarms: hole_writes crossing_tables computed_into_hole`) and
+  `null_tables: draws dispatches` (tables with slots that read null; D1's `past_cap`): (1) a title view written into a
+  hole: not made, counted, an error line once; (2) a table whose slots cross a piece; (3) lanes whose computed index
+  fell into a hole: an atomic add in a branch, placed at the next instruction boundary, into a CPU-readable buffer
+  bound as root UAV `u251` (one parameter for all stages).
+- Nothing made or copied per draw; nothing on the submit thread (the table checks are arithmetic in `prepare`).
+- Limits (ledger): alarm 3 is not placed in pixel shaders that store nothing (it would cost them early depth testing;
+  their hole reads still read null); it can count lanes the console masked off; alarm 2 sees a table's declared
+  entries only. A second view heap as large as the title's would be misread by the shader fold (an error line; the
+  census and every run show one view heap).
+
+**Exactness.** Native: 7 map tests (every title slot outside the holes its own host slot below the null slot; pieces,
+tables, no fold when short), the translator test (folds and alarms emitted only for computed indices), the layout test
+(one alarm parameter); suites 373 (`victory-gpu2`), 228 (`victory-shader`), all pass. Mutations: native 15/15 caught,
+card 6/6 caught (table base not folded, host writes or strides not through the map, a hole write not counted or made,
+crossing not counted). Card proof `heaps`, new case `folded` (a title heap of 1,245,184 slots through the real sync):
+tables in each piece, a record copied as bytes into a moved slot, computed indices into each piece, into a hole (reads
+null, not the slot folded there) and past the top, strides at the host slot, and the three alarms (alarm 3 counts each
+lane once per site: 512 = 256 x 2) all pass, 0 driver lines (`d2-heaps4`). The proof's `house` 1 ms gate fails as in
+every earlier session's run (not this change). One fresh review: no fault in the map, the host writes or the emitted
+IR; five findings fixed (the ambient stand-in, early depth in pixel shaders, the root signature's 64 dwords, the sink
+below the host's own slots, a second heap's error line), the rest are the limits above.
+
+**Runs.** Two were wasted by my briefings and are not results: `d2-fold-run1` ran the old core (a plain-branch build
+defaults to `core-old`), and `d2-run3` was a release build (no captures). The PM approved the re-runs.
+
+| Run | Configuration | Result |
+|---|---|---|
+| `20261201-205250-d2-fold-run1b` | release, `d2-fold` + `core-new`, `s0-off1`'s switches, indirect dispatches off | 300 s clean. `null_tables` 0 / 0 on every line (D1: 2,150-3,530 draws, 350-410 dispatches a frame), alarms 0 / 0 / 0, left-out counts as `s0-off1`, no pipeline refused |
+| `20261201-210004-d2-run2` | diag run tree, H1 run 4's switches (`VICTORY_INDIRECT=1`, snapshot on) | No hang through 66 s / ~1,426 frames (every earlier run hung at 51-59 s, ~1,230-1,250 frames). The snapshot: 4,000 dispatches, all finished; `reset.py`: **all 566 recordings clean** (H1: 65 with the head reset reading the null slot). **Alarm 1 fired once** at ~68 s: the title wrote a view into slot 0x21000, hole A's first. Crashed at 70 s in H1's snapshot (`draw.rs` `h1_snap`, a title read of unmapped memory; diagnostics only, not the fold; H1's run 4 crash at 57 s was probably the same) |
+| `20261201-210546-d2-run3` | release run tree, `m3-ind1`'s switches (`VICTORY_INDIRECT=1`), no snapshot | **300 s, no hang**, no Xid, no crash; `null_tables` 0, alarms 0 / 0 / 0 all run. No captures (release) |
