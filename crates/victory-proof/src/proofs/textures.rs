@@ -579,9 +579,13 @@ fn small(gpu: &Gpu, s: &Sampler, r: &mut Report) -> R<()> {
     cycle(gpu, |_| Ok(()))?;
     r.check("small: the grown copy uploaded, the small one moved off", grown.uploaded() && texture::stand_in(&grown).is_none(), String::new());
     check_all(gpu, s, r, "small: the grown copy samples whole", &grown, &l, 0x91, None)?;
-    // Let go again with no slot showing it: whole, nothing under the key.
+    // Let go again with no slot showing it: whole, nothing under the key. Not before the harvest
+    // after its slots moved onto it (until then it is pinned: its count of slots is not true yet).
     let (gs, ss) = (grown.serial, small.serial);
     drop((grown, small));
+    texture::sweep_idle_now();
+    r.check("small: a copy whose slots just moved is not let go before the next harvest", texture::current(at as u64, &desc).is_some_and(|c| c.serial == gs), String::new());
+    cycle(gpu, |_| Ok(()))?;
     texture::sweep_idle_now();
     r.check(
         "small: a texture no slot shows goes whole",
