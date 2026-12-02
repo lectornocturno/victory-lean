@@ -44,6 +44,8 @@ and `CLAUDE.md`). Wave C adds four rules:
    - **What stops a session is the question, not the count:** the row's stop rule fires; the runs have stopped
      answering the row's question and the session is testing new ideas beyond it (a change of scope: to the PM); or,
      as a backstop, at about twice the expected runs with the question still open, it stops and reports what is known.
+   - **Withdrawing.** A session may withdraw its own not-yet-started run when an earlier result has made it
+     pointless. Never another session's run, and never to reorder the queue or make room.
 5. **Only finished work goes to `main`** (added 2026-12-01, the PM's rule). A session merges what met its exit and
    is on by default, plus tests and its docs. Anything exploratory, off by default, or diagnostic stays on its own
    branch pushed to `opti`; the digest names the branch and commit. If in doubt, it stays on the branch and the PM is
@@ -231,6 +233,23 @@ dispatches a frame have tables past the cap today and run on null views.
 Later, not in D2: a census of the title's heap in the city (the title's use of its heap does not depend on the core,
 so a diagnostics build of the old core on a PM drive can take it) to learn whether the holes stay free there; option
 2 only if a guard fires.
+
+### The first steady picture; consolidation (2026-12-01, approved by the PM; digest 51 on branch `d2-fold`)
+
+D2 built the fixed fold: it fits (the card's largest heap is 1,041,451 views; 6,144 slots spare), it is exact, no
+table reads null at the house, the append counters' reset is in place in all 566 recordings checked, and the
+indirect-dispatch hang did not come in two 300 s runs. With indirect dispatches on the new core shows a steady 3D
+house for the first time. Alarm 1 fired once in one run of four (a title view written into hole A's first slot,
+0x21000), so D2 held its merge. The picture exists only in a run tree of three unmerged branches.
+
+| # | Scope | Exit |
+|---|---|---|
+| **I1 Consolidate** (one session; expect about 3 runs) | Bring to `main`, in this order, each exact as its own session left it: (1) `d2-fold`, with hole A started one chunk later (the slot the title wrote, 0x21000, is then outside it; 4,096 slots spare; the three alarms stay); (2) `m3-address`; (3) indirect dispatches on by default (`VICTORY_INDIRECT`: draw, mesh, dispatch); (4) `c5-copies` (copies and the water read back); (5) `VICTORY_RESULTS_FIRST` on by default (S0, digest 46). Diagnostics stay on their branches (`h1-hang`, `s0-split`, `g1-knockout`, `p1-card-lanes`). The run line loses the switches that are now defaults. | Both cores build; native suites and the mutation sets of the merged work pass; the harvest stress with the hold on (digest 47 reported it failing on `main` with the hold off: say what it reads now). Runs on `main` + the core-new commit: a diag picture run (steady house, as D2's run 3b; alarms 0 / 0 / 0; `null_tables` 0; no hang), and a release run for the record (cost arriving, not judged). If alarm 1 fires again, the fold is not merged and the session reports where. |
+| **I2 The chain, and the PM's desk look** (one session, after I1; expect about 2 runs) | (1) One headless diag picture run of `main` with the compute chain on (`VICTORY_HANG_CHAIN_OFF` dropped): its old hang showed a zeroed view (digest 23-24), which tables past the cap would give (I). If it hangs: the chain stays off, reported, not investigated. If it runs: does the vegetation draw; the chain goes on in the run line. (2) A desk run of `main` for the PM to look at the house (the desktop's display variables; `--fresh frozen-house1`). | The chain's answer with the picture; the PM's word on the house, or the list of what is wrong, as input to the picture triage. |
+
+Then: a picture triage session (the differences against the old core, each with its cause: the ~107k draws per 10 s
+left out for want of a pipeline first; glass and interior glowing; patches on the rail; flatter light), the parity
+check, speed check 1b, and the pacing-thread design session.
 
 ### Stage 2: complete the frame (four to six sessions)
 
