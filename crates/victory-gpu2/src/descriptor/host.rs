@@ -77,6 +77,17 @@ pub(crate) fn probe_view_limit(device: &ID3D12Device) -> u32 {
 /// Shards of the kept objects.
 const KEPT: usize = 64;
 
+/// The CPU handles a title slot's view is written to (`HostHeap::ats`): its
+/// host slot's, and a fold's twin (N2). No allocation.
+struct Ats([D3D12_CPU_DESCRIPTOR_HANDLE; 2], usize);
+
+impl std::ops::Deref for Ats {
+    type Target = [D3D12_CPU_DESCRIPTOR_HANDLE];
+    fn deref(&self) -> &[D3D12_CPU_DESCRIPTOR_HANDLE] {
+        &self.0[..self.1]
+    }
+}
+
 pub(crate) struct HostHeap {
     pub heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -140,15 +151,19 @@ struct Writes<'a> {
 impl HostWrite for Writes<'_> {
     fn copy(&self, to: u32, from: u32) {
         if let Some(fast) = &self.host.fast {
-            fast.copy(self.device, self.host.at(to), from);
+            for &at in self.host.ats(to).iter() {
+                fast.copy(self.device, at, from);
+            }
         }
     }
     fn null(&self, to: u32, kind: round::NullKind) {
-        match &self.host.nulls {
-            // SAFETY: a slot of the null block (a CPU-side heap of ours, made
-            // once and never written again) to a slot of the host heap.
-            Some(nulls) => unsafe { self.device.CopyDescriptorsSimple(1, self.host.at(to), nulls.at(kind), nulls.kind) },
-            None => make::null_of(self.device, kind, self.host.at(to)),
+        for &at in self.host.ats(to).iter() {
+            match &self.host.nulls {
+                // SAFETY: a slot of the null block (a CPU-side heap of ours, made
+                // once and never written again) to a slot of the host heap.
+                Some(nulls) => unsafe { self.device.CopyDescriptorsSimple(1, at, nulls.at(kind), nulls.kind) },
+                None => make::null_of(self.device, kind, at),
+            }
         }
     }
     fn stride(&self, to: u32, word: u32) {
@@ -180,7 +195,9 @@ impl HostWrite for Writes<'_> {
         // serial leaves the registry with it; one made again has another).
         // Held until the slot keeps its serial.
         let Some(t) = crate::texture::by_serial(crate::resource::HostResource(mark.serial)) else { return false };
-        fast.copy(self.device, self.host.at(to), from);
+        for &at in self.host.ats(to).iter() {
+            fast.copy(self.device, at, from);
+        }
         t.touch();
         self.host.keep(to, Some(t), (mark.unordered, mark.dimension));
         true
@@ -272,7 +289,7 @@ impl HostHeap {
         // sink stay below the run (the sink is the slot at `identity_end`):
         // every title slot has its books here, and a host slot unless it lies
         // in a hole.
-        let fold = if sampler { None } else { super::fold::for_heap(title_count).filter(|f| base.is_some_and(|b| f.identity_end < b)) };
+        let fold = if sampler { None } else { super::fold::for_heap(title_count).filter(|f| base.is_some_and(|b| f.sink < b)) };
         let count = match base {
             _ if fold.is_some() => title_count,
             None => title_count.min(size),
@@ -397,6 +414,28 @@ impl HostHeap {
     fn at(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         debug_assert!(self.host_slot(index).is_some(), "title slot {index} has no host slot");
         self.cpu(self.host_slot(index).unwrap_or(self.fold.map_or(index, |f| f.null)))
+    }
+
+    /// The CPU handles title slot `index`'s view is written to: its host
+    /// slot's ([`HostHeap::at`]) and, folded, the twin behind a seam just
+    /// before it (N2: a table that reads past its piece's end reads on there).
+    /// Every write of a slot's view goes to each.
+    fn ats(&self, index: u32) -> Ats {
+        let mut a = Ats([self.at(index); 2], 1);
+        if let Some(t) = self.fold.and_then(|f| f.twin_of(index)) {
+            a.0[1] = self.cpu(t);
+            a.1 = 2;
+        }
+        a
+    }
+
+    /// The host slots of title slot `index`: its own and its twin (the
+    /// strides table; the test bed).
+    pub fn host_slots(&self, index: u32) -> [Option<u32>; 2] {
+        match &self.fold {
+            Some(f) => f.hosts(index),
+            None => [self.host_slot(index), None],
+        }
     }
 
     /// Whether a make of title slot `index` stops here for want of a host
@@ -565,7 +604,7 @@ impl Maker<'_> {
             && matches!(plan, Plan::Constant { as_raw: false, .. } | Plan::Buffer { .. } | Plan::Sampler(_) | Plan::ConsoleSampler(_))
             && let Some(fast) = &host.fast
             && let Some(table) = &host.book.table
-            && let Some((copied, made)) = fast.put(table, host.sampler, device, key, regions, stride, host.at(index), |to| {
+            && let Some((copied, made)) = fast.put(table, host.sampler, device, key, regions, stride, &host.ats(index), |to| {
                 let made = make::make(device, &plan, view.as_ref(), to);
                 // (A typed view off its element is a null of the plan's kind
                 // for as long as the mirror place holds: kept like a view.)
@@ -618,7 +657,7 @@ impl Maker<'_> {
             let write = |slot: Option<u32>, t: &super::texture::Kept| match (slot, fast) {
                 (Some(slot), Some(fast)) => super::texture::write(device, v, t, fast.at(slot)),
                 (Some(_), None) => false,
-                (None, _) => super::texture::write(device, v, t, host.at(index)),
+                (None, _) => host.ats(index).iter().fold(true, |ok, &at| super::texture::write(device, v, t, at) && ok),
             };
             // (No key cache heap: no table either, `Book::new`; so `Some(slot)` comes with `fast`.)
             match self.s.texture_view(index, key, keyed && fast.is_some(), stride, (unordered, dimension), null, got, write) {
@@ -627,7 +666,12 @@ impl Maker<'_> {
                 super::book::TextureMade::Null => Made::Texture,
             }
         } else {
-            make::make(device, &plan, view.as_ref(), host.at(index))
+            // (Each of the slot's host slots; the make is the same each time.)
+            let mut made = None;
+            for &at in host.ats(index).iter() {
+                made = Some(make::make(device, &plan, view.as_ref(), at));
+            }
+            made.expect("a slot has its own host slot")
         };
         // A host write that is not one of the typed nulls: unknown.
         host.show(index, round::UNKNOWN);
@@ -744,10 +788,12 @@ impl HostHeap {
             let Some(Shown { unordered, dimension, .. }) = shard.evict(index, gone) else { continue };
             drop(shard);
             self.keeping.remove(index);
-            if unordered {
-                make::null_uav(device, false, dimension, self.at(index));
-            } else {
-                make::null_texture(device, dimension, self.at(index));
+            for &at in self.ats(index).iter() {
+                if unordered {
+                    make::null_uav(device, false, dimension, at);
+                } else {
+                    make::null_texture(device, dimension, at);
+                }
             }
             // A host write that is not one of the sync's typed nulls (the
             // strides word is the texture view's): unknown, under the lock.
@@ -775,13 +821,14 @@ impl HostHeap {
     /// Writes title slot `index`'s strides word at its host slot (shaders
     /// read the table at the index they fold, and tables at their folded base).
     fn write_stride(&self, index: u32, word: u32) {
-        if let Some((_, _, data)) = &self.strides
-            && let Some(index) = self.host_slot(index)
-            && index < victory_shader::emit::SLOT_STRIDES_COUNT
-        {
-            // SAFETY: inside the mapping; shaders read it while we write (an
-            // aligned dword: either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+        let Some((_, _, data)) = &self.strides else { return };
+        // (At its twin too, N2: a table reading on into the twin reads its strides there.)
+        for index in self.host_slots(index).into_iter().flatten() {
+            if index < victory_shader::emit::SLOT_STRIDES_COUNT {
+                // SAFETY: inside the mapping; shaders read it while we write (an
+                // aligned dword: either value is one the slot had).
+                unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+            }
         }
     }
 }

@@ -32,8 +32,12 @@ pub const TITLE_SLOTS: u32 = 1_245_184;
 /// the title's tables cross (alarm 2, 122-181 a run, digest 52). D2's seams (1,040,384 and
 /// 1,232,896) have had no crossing in five runs.
 pub const HOLES: [(u32, u32); 2] = [(0x21000, 192_512), (0x53800, 18_432)];
-/// The title hands out its tables by chunks of 64 KiB (2,048 slots); the pieces end on them.
+/// The title hands out its tables by chunks of 64 KiB (2,048 slots); the identity piece ends on one.
 pub const CHUNK: u32 = 2048;
+/// Title slots past each seam kept twice (N2): the longest table the census saw is 258 slots
+/// (`n2-census`), so a table starting before a seam reads at most 257 past it. The title's tables
+/// do cross chunk edges (digest 52); with the twins a seam needs no edge they never cross.
+pub const TWIN: u32 = 257;
 
 static FOLD: OnceLock<Option<HeapFold>> = OnceLock::new();
 
@@ -47,14 +51,15 @@ fn wanted() -> bool {
 /// its own slots (the null slot). Once.
 pub(crate) fn init(views: u32, room: u32) -> Option<HeapFold> {
     *FOLD.get_or_init(|| {
-        let fold = if wanted() { HeapFold::new(TITLE_SLOTS, room, views - 1, HOLES, CHUNK) } else { None };
+        let fold = if wanted() { HeapFold::new(TITLE_SLOTS, room, views - 1, &HOLES, CHUNK, TWIN) } else { None };
         victory_shader::emit::set_view_heap_fold(fold);
         match &fold {
             Some(f) => tracing::info!(
                 views,
                 identity_end = f.identity_end,
                 moved = TITLE_SLOTS - f.identity_end,
-                spare = HOLES.iter().map(|h| h.1).sum::<u32>() - (TITLE_SLOTS - f.identity_end),
+                twin = f.twin,
+                spare = HOLES.iter().map(|h| h.1).sum::<u32>() - (TITLE_SLOTS - f.identity_end) - f.twin * f.moves.iter().filter(|m| m.len > 0).count().saturating_sub(1) as u32,
                 "view heap fold: title slots past the host's room move into the title's holes"
             ),
             None if wanted() => tracing::warn!(views, room, "view heap fold: the holes cannot take what lies past the host's room; no fold"),

@@ -1,18 +1,32 @@
-//! The fixed fold of a title view heap larger than the host's (session D2, `docs/D1-HEAP-FOLD.md`
-//! option 1): one piecewise map from title slot to host slot, fixed at device creation.
+//! The fixed fold of a title view heap larger than the host's (sessions D2 and N2,
+//! `docs/D1-HEAP-FOLD.md` option 1): one piecewise map from title slot to host slot, fixed at
+//! device creation.
 //!
-//! - Title slots below `identity_end` (a chunk boundary at or below the host's room) keep their
-//!   number.
+//! - Title slots below `identity_end` (at or below the host's room, less the first twin and the
+//!   sink) keep their number.
 //! - Title slots from `identity_end` to `top` (the title heap's end) move, in order, into the
-//!   title's never-written stretches (the holes), filling the first hole and then the next.
-//! - A title slot inside a hole has no host slot of its own (its host slot is a moved slot's): the
-//!   descriptor sync does not make it (counted), and a shader that computes an index into a hole
-//!   reads [`HeapFold::sink`], a host slot nothing is ever made in (null), which it counts.
+//!   title's never-used stretches (the holes), filling the first hole and then the next.
+//! - **Twins (N2):** the title's descriptor tables do cross chunk edges (digest 52), so a seam
+//!   between two pieces would split a table. Behind each piece that another follows, the host keeps
+//!   a second copy (the twin) of the first `twin` title slots past the seam: host slots
+//!   `identity_end..identity_end + twin` for the identity piece, and the `twin` host slots right
+//!   after a move's end for each move but the last. A table that starts in a piece and reaches at
+//!   most `twin` slots past its end reads on, contiguously, into the twin. The descriptor sync
+//!   writes such a slot twice (its own host slot and its twin); shaders' computed indices read its
+//!   own host slot.
+//! - A title slot inside a hole has no host slot of its own (its host slot is a moved slot's or a
+//!   twin's): the descriptor sync does not make it (counted), and a shader that computes an index
+//!   into a hole reads [`HeapFold::sink`], a host slot nothing is ever made in (null), which it
+//!   counts.
 //! - A title slot at or past `top` has none either: shaders read the null slot, as before.
 //!
 //! The translator folds the heap indices shaders compute ([`HeapFold::host`] as compares and
 //! selects); the host folds table bases where a list binds them and makes each title slot's view
-//! in its host slot. Two title slots outside the holes never share a host slot.
+//! in its host slot (and its twin). Two title slots outside the holes never share a host slot, and
+//! no twin is any title slot's own host slot.
+
+/// Holes and moves a fold has room for.
+pub const PIECES: usize = 4;
 
 /// One moved stretch: title slots `[from, from + len)` to host slots `[to, to + len)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -25,17 +39,19 @@ pub struct Move {
 /// See the module. Plain data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeapFold {
-    /// Title slots below keep their number; a multiple of the chunk.
+    /// Title slots below keep their number.
     pub identity_end: u32,
     /// The title heap's slots: at or past, no host slot.
     pub top: u32,
     /// The moved stretches, in title order; unused ones have `len` 0.
-    pub moves: [Move; 2],
-    /// The holes, `(start, len)` in title slots: never written by the title.
-    pub holes: [(u32, u32); 2],
-    /// The host slot a computed index into a hole reads: `identity_end`, the first host slot past
-    /// the identity piece (below the room), which no title slot maps to and nothing makes (null
-    /// from the start).
+    pub moves: [Move; PIECES],
+    /// The holes, `(start, len)` in title slots: never used by the title; unused ones `(0, 0)`.
+    pub holes: [(u32, u32); PIECES],
+    /// Title slots past each seam kept twice (0: none; a seam then splits any table across it).
+    pub twin: u32,
+    /// The host slot a computed index into a hole reads: `identity_end + twin`, the first host slot
+    /// past the identity piece's twin (below the room), which no title slot maps to and nothing
+    /// makes (null from the start).
     pub sink: u32,
     /// The host heap's null slot (its last).
     pub null: u32,
@@ -44,10 +60,11 @@ pub struct HeapFold {
 /// What a descriptor table's slots fold to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Table {
-    /// All its slots in one piece: its host base.
+    /// All its slots read right from its host base on (inside one piece, or reaching into the
+    /// twin behind it).
     Folded(u32),
-    /// Its first and last slot lie in different pieces (or its last has no host slot): the
-    /// first's host base, and the slots past the piece read the wrong views (counted).
+    /// It reaches past its piece's end and the twin behind it (or its last has no host slot):
+    /// the first's host base, and the slots past the twin read the wrong views (counted).
     Crosses(u32),
     /// Its first slot has no host slot: the table reads the null slot.
     Null,
@@ -56,38 +73,56 @@ pub enum Table {
 impl HeapFold {
     /// The fold of a title heap of `top` slots into a host heap whose title slots are
     /// `[0, room)` (the null slot `null` and anything of the host's own above them), with the
-    /// title's holes `holes` (`(start, len)`, chunk-aligned, below the identity piece, in title
-    /// order). None when no fold is needed (`top <= room`) or the holes cannot take what lies
-    /// past the identity piece.
-    pub fn new(top: u32, room: u32, null: u32, holes: [(u32, u32); 2], chunk: u32) -> Option<HeapFold> {
+    /// title's holes `holes` (`(start, len)`, below the identity piece, in title order, apart; at
+    /// most [`PIECES`]), twins of `twin` slots behind each seam, and the identity piece ending on
+    /// a multiple of `chunk`. None when no fold is needed (`top <= room`) or the holes cannot take
+    /// what lies past the identity piece (with the twins).
+    pub fn new(top: u32, room: u32, null: u32, holes: &[(u32, u32)], chunk: u32, twin: u32) -> Option<HeapFold> {
         let chunk = chunk.max(1);
-        if top <= room || room > null {
+        if top <= room || room > null || holes.len() > PIECES {
             return None;
         }
-        // (Below the room even when it lies on a chunk: the sink, the first host slot past the
-        // identity piece, must be none of the host's own slots above the room.)
-        let identity_end = room.saturating_sub(1) / chunk * chunk;
-        // Holes: in order, chunk-aligned, inside the identity piece, apart.
+        // The identity piece, its twin and the sink below the room (the sink must be none of the
+        // host's own slots above it).
+        let identity_end = room.checked_sub(twin + 1)? / chunk * chunk;
+        // Holes: in order, inside the identity piece, apart.
         let mut end = 0;
-        for &(start, len) in &holes {
+        let mut hs = [(0, 0); PIECES];
+        for (k, &(start, len)) in holes.iter().enumerate() {
             if len == 0 {
                 continue;
             }
-            if start < end || start % chunk != 0 || len % chunk != 0 || start.checked_add(len)? > identity_end {
+            if start < end || start.checked_add(len)? > identity_end {
                 return None;
             }
             end = start + len;
+            hs[k] = (start, len);
         }
         let mut left = top - identity_end;
         let mut from = identity_end;
-        let mut moves = [Move::default(); 2];
-        for (m, &(start, len)) in moves.iter_mut().zip(&holes) {
-            let n = left.min(len);
-            *m = Move { from, len: n, to: start };
+        // (Moves packed from the first: the used ones come first.)
+        let mut moves = [Move::default(); PIECES];
+        let mut k = 0;
+        for &(start, len) in &hs {
+            if left == 0 || len == 0 {
+                continue;
+            }
+            // The last piece needs no twin behind it; any other keeps `twin` slots of its hole.
+            let n = if left <= len { left } else { len.saturating_sub(twin) };
+            if n == 0 {
+                continue;
+            }
+            moves[k] = Move { from, len: n, to: start };
+            k += 1;
             from += n;
             left -= n;
         }
-        (left == 0).then_some(HeapFold { identity_end, top, moves, holes, sink: identity_end, null })
+        // A twin copies the first `twin` slots of the next piece only: each piece after a seam is
+        // at least that long, or runs to the top.
+        if moves[..k].iter().any(|m| m.len < twin && m.from + m.len < top) {
+            return None;
+        }
+        (left == 0).then_some(HeapFold { identity_end, top, moves, holes: hs, twin, sink: identity_end + twin, null })
     }
 
     /// The host slot of title slot `t`: None inside a hole and at or past the top.
@@ -99,6 +134,27 @@ impl HeapFold {
             return Some(t);
         }
         self.moves.iter().find(|m| t.wrapping_sub(m.from) < m.len).map(|m| m.to + (t - m.from))
+    }
+
+    /// The twin host slot of title slot `t`: the copy behind the piece before the seam `t` lies
+    /// just past (within `twin` slots). None for most slots.
+    pub fn twin_of(&self, t: u32) -> Option<u32> {
+        if self.twin == 0 || t >= self.top || self.in_hole(t) {
+            return None;
+        }
+        if t.wrapping_sub(self.identity_end) < self.twin {
+            return Some(t);
+        }
+        let used = self.moves.iter().filter(|m| m.len > 0).count();
+        self.moves[..used.saturating_sub(1)]
+            .iter()
+            .find(|m| t.wrapping_sub(m.from + m.len) < self.twin)
+            .map(|m| m.to + m.len + (t - (m.from + m.len)))
+    }
+
+    /// The host slots title slot `t`'s view is made in: its own, and its twin.
+    pub fn hosts(&self, t: u32) -> [Option<u32>; 2] {
+        [self.host(t), self.twin_of(t)]
     }
 
     /// Whether title slot `t` is inside a hole.
@@ -127,13 +183,32 @@ impl HeapFold {
         if t < self.identity_end {
             return Some(0);
         }
-        self.moves.iter().position(|m| t.wrapping_sub(m.from) < m.len).map(|n| n + 1)
+        self.moves.iter().position(|m| m.len > 0 && t.wrapping_sub(m.from) < m.len).map(|n| n + 1)
+    }
+
+    /// The title slot piece `p`'s slots end at, and whether a twin follows it.
+    fn piece_end(&self, p: usize) -> (u32, bool) {
+        let used = self.moves.iter().filter(|m| m.len > 0).count();
+        match p {
+            0 => (self.identity_end, used > 0),
+            _ => {
+                let m = self.moves[p - 1];
+                (m.from + m.len, p < used)
+            }
+        }
     }
 
     /// The fold of a table whose slots run from title slot `first` to `last` (inclusive).
     pub fn table(&self, first: u32, last: u32) -> Table {
         let Some(base) = self.host(first) else { return Table::Null };
-        if self.piece(first) == self.piece(last.max(first)) { Table::Folded(base) } else { Table::Crosses(base) }
+        let Some(p) = self.piece(first) else { return Table::Null };
+        let (end, twinned) = self.piece_end(p);
+        let last = last.max(first);
+        if last < end || (twinned && last - end < self.twin && last < self.top) {
+            Table::Folded(base)
+        } else {
+            Table::Crosses(base)
+        }
     }
 
     /// A word for a translation cache's key (0 is never returned).
@@ -155,6 +230,7 @@ impl HeapFold {
             eat(s);
             eat(l);
         }
+        eat(self.twin);
         eat(self.sink);
         eat(self.null);
         h.max(1)
@@ -200,109 +276,184 @@ mod tests {
     use super::*;
 
     const C: u32 = 2048;
-    /// The house's title heap (`docs/D1-HEAP-FOLD.md`): 608 chunks, holes at chunks 66-159 and
-    /// 167-175; the card's largest heap 1,041,451 views (D2's probe), whose last is the null slot:
-    /// title slots below it.
+    /// The house's title heap (`docs/D1-HEAP-FOLD.md`): 608 chunks; the card's largest heap
+    /// 1,041,451 views (D2's probe), whose last is the null slot: title slots below it.
     const TOP: u32 = 1_245_184;
-    const HOLES: [(u32, u32); 2] = [(0x21000, 192_512), (0x53800, 18_432)];
     const NULL: u32 = 1_041_450;
+    /// D2's holes (chunks 66-159 and 167-175), and N2's twin (the longest table seen, 258, less 1).
+    const D2: [(u32, u32); 2] = [(0x21000, 192_512), (0x53800, 18_432)];
+    const TWIN: u32 = 257;
 
-    fn house() -> HeapFold {
-        HeapFold::new(TOP, NULL, NULL, HOLES, C).expect("fits")
+    fn d2() -> HeapFold {
+        HeapFold::new(TOP, NULL, NULL, &D2, C, 0).expect("fits")
     }
 
-    #[test]
-    fn the_house_fits_with_three_chunks_spare() {
-        let f = house();
-        assert_eq!(f.identity_end, 1_040_384);
-        assert_eq!(f.moves[0], Move { from: 1_040_384, len: 192_512, to: 0x21000 });
-        assert_eq!(f.moves[1], Move { from: 1_232_896, len: 12_288, to: 0x53800 });
-        assert_eq!(HOLES[1].1 - f.moves[1].len, 3 * C, "spare");
-        assert_eq!(f.sink, 1_040_384);
+    fn twinned() -> HeapFold {
+        HeapFold::new(TOP, NULL, NULL, &D2, C, TWIN).expect("fits")
     }
 
-    #[test]
-    fn every_title_slot_outside_the_holes_has_its_own_host_slot_below_the_null_slot() {
-        let f = house();
-        let mut seen = vec![false; NULL as usize + 1];
+    /// Every title slot outside the holes has its own host slot below the room, none twice; no
+    /// twin is a title slot's own host slot; each twin is unique; the sink and null are neither.
+    fn check_unique(f: &HeapFold) {
+        let mut own = vec![false; NULL as usize + 1];
+        let mut twin = vec![false; NULL as usize + 1];
         for t in 0..TOP {
             match f.host(t) {
                 Some(h) => {
-                    assert!(h < f.identity_end, "slot {t} -> {h}: past the identity piece");
-                    assert!(!seen[h as usize], "host slot {h} twice (title {t})");
-                    seen[h as usize] = true;
+                    assert!(h < f.sink, "slot {t} -> {h}: at or past the sink");
+                    assert!(!own[h as usize], "host slot {h} twice (title {t})");
+                    own[h as usize] = true;
                     assert_eq!(f.shader(t), h);
                 }
                 None => {
                     assert!(f.in_hole(t), "title {t} lost");
                     assert_eq!(f.shader(t), f.sink);
+                    assert_eq!(f.twin_of(t), None);
                 }
             }
+            if let Some(h) = f.twin_of(t) {
+                assert!(!twin[h as usize], "twin slot {h} twice (title {t})");
+                twin[h as usize] = true;
+            }
         }
-        // The hole host slots not filled are the spare: never a title slot's.
-        let spare = (0..f.identity_end).filter(|&h| !seen[h as usize]).count() as u32;
-        assert_eq!(spare, 3 * C);
-        assert!(!seen[f.sink as usize] && !seen[f.null as usize]);
-    }
-
-    #[test]
-    fn indices_at_or_past_the_top_read_null() {
-        let f = house();
-        for t in [TOP, TOP + 1, u32::MAX] {
-            assert_eq!(f.host(t), None);
-            assert_eq!(f.shader(t), NULL);
+        for h in 0..=NULL as usize {
+            assert!(!(own[h] && twin[h]), "host slot {h} is a title slot's own and a twin");
+        }
+        for h in [f.sink, f.null] {
+            assert!(!own[h as usize] && !twin[h as usize], "sink or null slot {h} used");
         }
     }
 
     #[test]
-    fn pieces_and_tables() {
-        let f = house();
+    fn d2_s_layout_without_twins_is_as_before() {
+        let f = d2();
+        assert_eq!(f.identity_end, 1_040_384);
+        assert_eq!(f.moves[0], Move { from: 1_040_384, len: 192_512, to: 0x21000 });
+        assert_eq!(f.moves[1], Move { from: 1_232_896, len: 12_288, to: 0x53800 });
+        assert_eq!(f.moves[2].len, 0);
+        assert_eq!(f.sink, 1_040_384);
+        check_unique(&f);
+        assert_eq!(f.twin_of(1_040_384), None);
+    }
+
+    #[test]
+    fn twins_sit_behind_each_seam_and_no_slot_is_shared() {
+        let f = twinned();
+        assert_eq!(f.identity_end, 1_040_384);
+        assert_eq!(f.sink, 1_040_384 + TWIN);
+        assert_eq!(f.moves[0], Move { from: 1_040_384, len: 192_512 - TWIN, to: 0x21000 });
+        let s1 = 1_040_384 + 192_512 - TWIN;
+        assert_eq!(f.moves[1], Move { from: s1, len: TOP - s1, to: 0x53800 });
+        check_unique(&f);
+        // Identity seam: title slots just past it twice, the twin at their own number.
+        assert_eq!(f.hosts(1_040_384), [Some(0x21000), Some(1_040_384)]);
+        assert_eq!(f.hosts(1_040_384 + TWIN - 1), [Some(0x21000 + TWIN - 1), Some(1_040_384 + TWIN - 1)]);
+        assert_eq!(f.twin_of(1_040_384 + TWIN), None);
+        // The seam between the moves: the twin right after the first move's host end.
+        assert_eq!(f.hosts(s1), [Some(0x53800), Some(0x21000 + 192_512 - TWIN)]);
+        assert_eq!(f.twin_of(s1 + TWIN), None);
+        // No twin after the last piece, none before a seam.
+        assert_eq!(f.twin_of(TOP - 1), None);
+        assert_eq!(f.twin_of(1_040_383), None);
+    }
+
+    #[test]
+    fn tables_read_on_into_a_twin_and_cross_past_it() {
+        let f = twinned();
+        let s1 = f.moves[1].from;
         assert_eq!(f.table(0x58000, 0x58004), Table::Folded(0x58000));
-        // A ring table past the cap: in hole A.
-        assert_eq!(f.table(1_040_384 + 0x7c0, 1_040_384 + 0x7c4), Table::Folded(0x21000 + 0x7c0));
-        // Across the identity piece's end, and across the two moves.
-        assert_eq!(f.table(1_040_383, 1_040_385), Table::Crosses(1_040_383));
-        assert_eq!(f.table(1_232_895, 1_232_896), Table::Crosses(0x21000 + 192_511));
-        // Running off the top: crosses; starting in a hole or past the top: null.
-        assert_eq!(f.table(TOP - 1, TOP + 3), Table::Crosses(0x53800 + 12_287));
+        // Across the identity seam, within the twin: folded at its own base.
+        assert_eq!(f.table(1_040_383, 1_040_385), Table::Folded(1_040_383));
+        assert_eq!(f.table(1_040_383 - 30, 1_040_384 + TWIN - 1), Table::Folded(1_040_383 - 30));
+        assert_eq!(f.table(1_040_383, 1_040_384 + TWIN), Table::Crosses(1_040_383));
+        // Across the seam between the moves.
+        let h = f.host(s1 - 1).unwrap();
+        assert_eq!(f.table(s1 - 1, s1 + 10), Table::Folded(h));
+        assert_eq!(f.table(s1 - 1, s1 + TWIN - 1), Table::Folded(h));
+        assert_eq!(f.table(s1 - 1, s1 + TWIN), Table::Crosses(h));
+        // Reading host slots contiguously from the base gives each title slot's view: own or twin.
+        for (first, last) in [(1_040_300, 1_040_384 + 200), (s1 - 5, s1 + 250)] {
+            let Table::Folded(b) = f.table(first, last) else { panic!() };
+            for t in first..=last {
+                let h = b + (t - first);
+                assert!(f.hosts(t).contains(&Some(h)), "title {t}: host {h} is neither its slot nor its twin");
+            }
+        }
+        // Off the top, in a hole, past the top.
+        assert_eq!(f.table(TOP - 1, TOP + 3), Table::Crosses(f.host(TOP - 1).unwrap()));
         assert_eq!(f.table(0x21000, 0x21004), Table::Null);
         assert_eq!(f.table(TOP, TOP + 1), Table::Null);
     }
 
     #[test]
+    fn holes_need_no_chunk_and_more_than_two_work() {
+        // N2's shape: hole A starting off a chunk, a small hole between, hole B.
+        let holes = [(0x2140d, 0x4ffff - 0x2140d + 1 - 1000), (0x502ff, 737), (0x53717, 0x58000 - 0x53717)];
+        let f = HeapFold::new(TOP, NULL - 257, NULL, &holes, C, TWIN).expect("fits");
+        check_unique(&f);
+        let used = f.moves.iter().filter(|m| m.len > 0).count();
+        assert!(used >= 2);
+        // Every seam's slots twice.
+        for m in &f.moves[1..used] {
+            assert!(f.twin_of(m.from).is_some());
+        }
+    }
+
+    #[test]
+    fn indices_at_or_past_the_top_read_null() {
+        let f = twinned();
+        for t in [TOP, TOP + 1, u32::MAX] {
+            assert_eq!(f.host(t), None);
+            assert_eq!(f.twin_of(t), None);
+            assert_eq!(f.shader(t), NULL);
+        }
+    }
+
+    #[test]
     fn no_fold_when_it_fits_or_the_holes_are_short() {
-        assert_eq!(HeapFold::new(900_000, NULL, NULL, HOLES, C), None, "fits as it is");
+        assert_eq!(HeapFold::new(900_000, NULL, NULL, &D2, C, TWIN), None, "fits as it is");
         // At the portable 1,000,000 the holes are short (D1: 245,442 needed).
-        assert_eq!(HeapFold::new(TOP, 999_999, 999_999, HOLES, C), None);
-        // Holes not on chunks, out of order, or above the identity piece.
-        assert_eq!(HeapFold::new(TOP, NULL, NULL, [(0x21001, 192_512), (0x53800, 18_432)], C), None);
-        assert_eq!(HeapFold::new(TOP, NULL, NULL, [(0x53800, 18_432), (0x21000, 192_512)], C), None);
-        assert_eq!(HeapFold::new(TOP, NULL, NULL, [(0xfe000, 192_512), (0, 0)], C), None);
+        assert_eq!(HeapFold::new(TOP, 999_999, 999_999, &D2, C, TWIN), None);
+        // Holes out of order, overlapping, or above the identity piece.
+        assert_eq!(HeapFold::new(TOP, NULL, NULL, &[(0x53800, 18_432), (0x21000, 192_512)], C, TWIN), None);
+        assert_eq!(HeapFold::new(TOP, NULL, NULL, &[(0x21000, 192_512), (0x21000 + 192_511, 18_432)], C, TWIN), None);
+        assert_eq!(HeapFold::new(TOP, NULL, NULL, &[(0xfe000, 192_512)], C, TWIN), None);
+        // A piece after a seam shorter than the twin (its twin would run into the next piece).
+        // (A hole of 400 takes 143 slots and keeps 257 for the twin behind them.)
+        assert_eq!(HeapFold::new(TOP, NULL, NULL, &[(0x21000, 192_512), (0x50000, 400), (0x53800, 18_432)], C, TWIN), None);
+        // A hole too small for any slot and a twin is passed over.
+        assert!(HeapFold::new(TOP, NULL, NULL, &[(0x21000, 192_512), (0x50000, 200), (0x53800, 18_432)], C, TWIN).is_some());
+        // Twins cost room: the identity piece's twin and sink below the room (a twin of 1,065 keeps
+        // the identity piece's end; one longer takes a chunk off it), each later one in a hole.
+        assert_eq!(HeapFold::new(TOP, NULL, NULL, &D2, C, 1_065).map(|f| f.identity_end), Some(1_040_384));
+        assert_eq!(HeapFold::new(TOP, NULL, NULL, &D2, C, 1_066).map(|f| f.identity_end), Some(1_040_384 - C));
+        // Past what the holes hold with a chunk less and the twin: none.
+        assert_eq!(HeapFold::new(TOP, NULL, NULL, &D2, C, 8_000), None);
     }
 
     #[test]
     fn the_sink_stays_below_a_room_on_a_chunk() {
-        // A room on a chunk boundary (host slots of its own from there): the identity piece ends a
-        // chunk lower, so the sink is not the host's first own slot.
         let room = 1_040_384;
-        let f = HeapFold::new(TOP, room, NULL, HOLES, C).expect("fits with one chunk less");
+        let f = HeapFold::new(TOP, room, NULL, &D2, C, TWIN).expect("fits with one chunk less");
         assert!(f.sink < room);
         assert_eq!(f.identity_end, room - C);
     }
 
     #[test]
     fn the_host_s_own_slots_above_the_room_stay_out() {
-        // M3's 257 views below the null slot: the room is 257 less, the identity piece the same.
-        let f = HeapFold::new(TOP, NULL - 257, NULL, HOLES, C).expect("fits");
+        // M3's 257 views below the null slot: the room is 257 less; the twin and sink stay below it.
+        let room = NULL - 257;
+        let f = HeapFold::new(TOP, room, NULL, &D2, C, TWIN).expect("fits");
         assert_eq!(f.identity_end, 1_040_384);
-        assert!(f.identity_end < NULL - 257);
+        assert!(f.sink < room);
     }
 
     #[test]
     fn the_word_tells_folds_apart() {
-        let a = house();
-        let b = HeapFold::new(TOP - C, NULL, NULL, HOLES, C).unwrap();
+        let a = twinned();
+        let b = HeapFold::new(TOP - C, NULL, NULL, &D2, C, TWIN).unwrap();
         assert_ne!(a.word(), b.word());
+        assert_ne!(a.word(), d2().word(), "twin");
         for k in 0..2 {
             let mut c = a;
             c.moves[k].to += C;

@@ -70,12 +70,12 @@ impl Fast {
     }
 
     /// Makes the view of `key` once: `make` makes it in a slot of ours and
-    /// says whether it is a view to keep; if so it is copied to `to` (under
+    /// says whether it is a view to keep; if so it is copied to each of `to` (under
     /// the shard's lock) and kept for the key. `regions`: the regions epoch
     /// read before the mirror was looked up. What `make` gave (and whether
     /// `to` was written: only when it said to keep), or `None` when there
     /// was no slot (the caller makes the view in place).
-    pub fn put<R>(&self, table: &KeyTable, sampler: bool, device: &ID3D12Device, key: u64, regions: u64, stride: u32, to: D3D12_CPU_DESCRIPTOR_HANDLE, make: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> (bool, R)) -> Option<(bool, Option<R>)> {
+    pub fn put<R>(&self, table: &KeyTable, sampler: bool, device: &ID3D12Device, key: u64, regions: u64, stride: u32, to: &[D3D12_CPU_DESCRIPTOR_HANDLE], make: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> (bool, R)) -> Option<(bool, Option<R>)> {
         table.put_view(key, sampler, regions, stride, |slot, fresh| {
             let (keep, r) = if fresh {
                 let (keep, r) = make(self.at(slot));
@@ -85,8 +85,11 @@ impl Fast {
                 (true, None)
             };
             if keep {
-                // SAFETY: as in `copy`.
-                unsafe { device.CopyDescriptorsSimple(1, to, self.at(slot), self.kind) };
+                // (Each of the slot's host slots: its own and a fold's twin, N2.)
+                for &to in to {
+                    // SAFETY: as in `copy`.
+                    unsafe { device.CopyDescriptorsSimple(1, to, self.at(slot), self.kind) };
+                }
             }
             (keep, (keep, r))
         })
