@@ -3317,3 +3317,42 @@ descriptor work the mandate forbids (item 1, rule 3).
 3. Whether the hang goes with the reset fixed stays untested until one of those is built.
 4. Run 4 crashed at 57 s instead of hanging (Xid 31, no card stuck): one run, not explained.
 
+## 50. Session D1: the view heap, census and fold design (2026-12-01). The title's heap has two never-written holes (210,944 slots); a fixed fold fits at the card's largest heap; design in `docs/D1-HEAP-FOLD.md`; to the PM
+
+Wave C row D1 (H1's session continues). Branch `h1-hang` (opti `895ae3d`, not merged): the per-frame count of tables
+past the cap on the descriptor line (`past_cap: draws N dispatches N`, every build), and the heap census
+(`VICTORY_HEAP_CENSUS=1`, diagnostics; `N/descriptor/census.rs`: tables bound by slot and chunk at translation, and the
+title's 1,245,184 records scanned from title memory once a second). One run of two: `20261201-194119-d1-census1`
+(diag, `s0-off1`'s switches, indirect dispatches off so it lasts, 300 s, ran to time; Xid 31 only at the kill).
+Statement before it: a never-written stretch of ~245k slots = a fixed fold; none = a chunk map, sized from the live
+unions and the reuse gaps.
+
+**Offline first** (the card-stuck reports of 12 runs, `h1/tables.py`): 1,474 table bases, all at title slot 0x50000 or
+above, 28-70 % of a stuck report's tables past the cap.
+
+**The census (M, the house):**
+- Chunks 0-65 (slots 0-0x20c82) written and never in a bound table (135,921 slots): the shader-indexed region; the H1
+  program's computed indices (0x11, 0x6ce3-0x1b755) fall in it.
+- **Hole A, chunks 66-159 (0x21000-0x4ffff): never written, 192,512 slots. Hole B, chunks 167-175 (0x53800-0x57fff):
+  never written, 18,432 slots.** Chunks 160-166: a small table block used every frame.
+- The table ring: chunks 176-607 (0x58000-0x12ffff), 432 chunks, all written and bound. It turns in about 3 frames:
+  gaps between uses of a chunk 2 frames for 55 %, 1 for 8 %, 3-8 for 32 %, longer 5 %.
+- A frame (p50): 25-48k tables (4.5-8.5k past the cap), 115-150 chunks, 57-96k slots referenced; live unions 2 frames
+  114-192k slots, 4 frames 208-330k, 8 frames 371-555k.
+- **Past the cap a frame, on the descriptor line: 2,150-3,530 draws and 350-410 dispatches** (their tables read null).
+- Slots holding a view at a time ~756k; ever written 1,028,649; past the cap 245,382 (all of them).
+- The host takes 999,742 title slots; the card's heap at most ~1,041,450 views (I: `maxResourceHeapSize` 32 MiB less
+  vkd3d's reserve). At 1,000,000 a fold needs 245,442 slots and the holes have 210,944: short. At the card's most it
+  needs ~204k: it fits with ~7k spare (I).
+
+**The design (`docs/D1-HEAP-FOLD.md`, one page):** option 1, a fixed piecewise fold at the card's largest heap (table
+bases folded in the user word already computed at bind, the descriptor sync through the map, computed indices folded in
+the shader by a compare and select, guards counted for writes into the holes, tables across a piece and computed indices
+past the shader region), about one session. Option 2, title chunks mapped onto a host pool as they come into use, freed
+after the last naming list lands, two to three sessions, and it runs dry with more than ~2.9 frames in flight. Neither
+copies descriptors per draw. Risk: the census is one scene; the shader region ends inside chunk 65, so the city may grow
+it into hole A, which option 1's guards would show.
+
+**For the PM:** build option 1 (one session), with a city or desk-drive census as its first check; option 2 only if its
+guards fire. 1 run of 2 used.
+
