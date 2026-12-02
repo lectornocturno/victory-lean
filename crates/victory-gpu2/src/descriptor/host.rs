@@ -812,8 +812,12 @@ impl HostHeap {
     /// The strides table's word for title slot `index` (the test bed): at its
     /// host slot, where shaders read it.
     pub fn stride(&self, index: u32) -> Option<u32> {
+        self.stride_at(self.host_slot(index)?)
+    }
+
+    /// The strides table's word at host slot `index` (the test bed).
+    pub fn stride_at(&self, index: u32) -> Option<u32> {
         let (_, _, data) = self.strides.as_ref()?;
-        let index = self.host_slot(index)?;
         // SAFETY: inside the mapping.
         (index < victory_shader::emit::SLOT_STRIDES_COUNT).then(|| unsafe { (*data as *const u32).add(index as usize).read_volatile() })
     }

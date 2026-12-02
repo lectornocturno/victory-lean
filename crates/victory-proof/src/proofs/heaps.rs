@@ -1289,7 +1289,9 @@ fn folded(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
         r.check("folded: the fold is on", false, "off (VICTORY_HEAP_FOLD=0, or the host's heap is too small)");
         return Ok(());
     };
-    r.say(format!("record: folded: identity to {}, moves {:?}, holes {:?}, sink {}, null {}", f.identity_end, f.moves, f.holes, f.sink, f.null));
+    r.say(format!("record: folded: identity to {}, moves {:?}, holes {:?}, twin {}, sink {}, null {}", f.identity_end, f.moves, f.holes, f.twin, f.sink, f.null));
+    // N2: the seam between the first two moves (a twin behind each seam).
+    let seam = f.moves[1].from;
     let mem = watched(TITLE as usize * STEP as usize)?;
     let heap = harness::heap(0, TITLE, mem as u64).ok_or("folded heap not made")?;
     let at = |i: u32| heap + u64::from(i) * STEP;
@@ -1305,7 +1307,16 @@ fn folded(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
     r.check("folded: the host heap is folded", harness::host_slot(heap, 1_100_000) == f.host(1_100_000) && f.host(1_100_000).is_some(), format!("{:?}", harness::host_slot(heap, 1_100_000)));
 
     // Tables in each piece (identity, its last chunk, the first move, the second move), by API.
-    let tables = [(100_000u32, 0u64), (1_040_382, 4096), (1_100_000, 8192 + 16), (1_232_894, 3 * 65536), (1_240_000, 12_288)];
+    // N2: and tables across each seam whose second slot is read from the twin behind it.
+    let tables = [
+        (100_000u32, 0u64),
+        (1_040_382, 4096),
+        (1_100_000, 8192 + 16),
+        (1_232_894, 3 * 65536),
+        (1_240_000, 12_288),
+        (f.identity_end - 1, 24_576),
+        (seam - 1, 28_672),
+    ];
     for (k, &(t, off)) in tables.iter().enumerate() {
         place_data(t, off);
         place_out(t + 1, 200 + k as u32);
@@ -1387,11 +1398,32 @@ fn folded(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
 
     // Alarm 2 and null tables, as a list binding them counts them.
     let c0 = harness::fold_alarms()[1];
-    let (across, off_top, in_hole) = (harness::table_reads(at(f.identity_end - 1), 8), harness::table_reads(at(TITLE - 1), 8), harness::table_reads(at(0x30000), 8));
-    r.check("folded: a table across the identity piece's end crosses", across == (false, true), format!("{across:?}"));
+    // (A table's last entry at dword `8 n` reaches n slots past its first.)
+    let reach = |n: u32| n * 8;
+    let (within, across, seam_within, seam_across, off_top, in_hole) = (
+        harness::table_reads(at(f.identity_end - 1), reach(f.twin)),
+        harness::table_reads(at(f.identity_end - 1), reach(f.twin + 1)),
+        harness::table_reads(at(seam - 1), reach(f.twin)),
+        harness::table_reads(at(seam - 1), reach(f.twin + 1)),
+        harness::table_reads(at(TITLE - 1), 8),
+        harness::table_reads(at(0x30000), 8),
+    );
+    r.check("folded: a table across the identity piece's end, within its twin, does not cross", within == (false, false), format!("{within:?}"));
+    r.check("folded: a table past the identity piece's twin crosses", across == (false, true), format!("{across:?}"));
+    r.check("folded: a table across the seam between the moves, within its twin, does not cross", seam_within == (false, false), format!("{seam_within:?}"));
+    r.check("folded: a table past that seam's twin crosses", seam_across == (false, true), format!("{seam_across:?}"));
     r.check("folded: a table running off the top crosses", off_top == (false, true), format!("{off_top:?}"));
     r.check("folded: a table starting in a hole reads null", in_hole == (true, false), format!("{in_hole:?}"));
-    r.check("folded: alarm 2 counted both crossings", harness::fold_alarms()[1] - c0 == 2, format!("{}", harness::fold_alarms()[1] - c0));
+    r.check("folded: alarm 2 counted the three crossings", harness::fold_alarms()[1] - c0 == 3, format!("{}", harness::fold_alarms()[1] - c0));
+    // The twins' strides words: a slot past a seam has its word at its own host slot and its twin.
+    for t in [f.identity_end + 1, seam + 1] {
+        place_data(t, 0);
+    }
+    cycle_on(gpu, heap, |_| Ok(()))?;
+    for t in [f.identity_end + 1, seam + 1] {
+        let [own, twin] = harness::stride_slots(heap, t);
+        r.check(&format!("folded: title slot {t}'s strides word at its host slot and its twin"), own.is_some() && own == twin, format!("{own:?} {twin:?}"));
+    }
     r.check(
         "folded: a table in a hole binds at the null slot",
         victory_gpu2::descriptor::table_word(at(0x30000)) == Some(f.null * STEP as u32),

@@ -843,6 +843,13 @@ pub mod harness {
         h.host.get()?.as_ref()?.stride(index)
     }
 
+    /// N2: the strides table's words at title slot `index`'s host slot and at its twin.
+    pub fn stride_slots(start: u64, index: u32) -> [Option<u32>; 2] {
+        let Some(h) = heap::visible_heaps().into_iter().find(|h| h.start == start) else { return [None; 2] };
+        let Some(Some(host)) = h.host.get() else { return [None; 2] };
+        host.host_slots(index).map(|s| s.and_then(|s| host.stride_at(s)))
+    }
+
     /// D2: the view heap's fold (None: off or not needed).
     pub fn fold() -> Option<victory_shader::emit::HeapFold> {
         super::fold::fold()
