@@ -316,7 +316,7 @@ mod tests {
     #[test]
     fn the_fold_reaches_computed_indices_only() {
         use victory_shader::emit::{HeapFold, SLOT_HEAP_GUARD, set_view_heap_fold};
-        let f = HeapFold::new(1_245_184, 1_041_450, 1_041_450, [(0x21800, 190_464), (0x53800, 18_432)], 2048).unwrap();
+        let f = HeapFold::new(1_245_184, 1_041_450, 1_041_450, [(0x21000, 192_512), (0x53800, 18_432)], 2048).unwrap();
         use victory_shader::emit::take_fold_stats;
         set_view_heap_fold(Some(f));
         take_fold_stats();

@@ -3,8 +3,8 @@
 //!
 //! The title's shader-visible view heap has 1,245,184 slots; this card's largest host heap has
 //! 1,041,451 (D2's `heaplimit` proof), its last the null slot. The heap census (digest 50) found
-//! two stretches the title never writes (chunks 66-159 and 167-175 of 2,048 slots; hole A is
-//! taken from chunk 67, see [`HOLES`]); the title slots past the host's room move into them. Fixed at device creation:
+//! two stretches the title never writes (chunks 66-159 and 167-175 of 2,048 slots); the title
+//! slots past the host's room move into them. Fixed at device creation:
 //!
 //! - the translator folds the heap indices shaders compute (`set_view_heap_fold`);
 //! - the host heap of a title heap of exactly [`TITLE_SLOTS`] makes title slot `t`'s view in host
@@ -25,11 +25,8 @@ use victory_shader::emit::HeapFold;
 
 /// The title heap the fold is for (the house's census, digest 50).
 pub const TITLE_SLOTS: u32 = 1_245_184;
-/// The title's never-written stretches, `(first slot, slots)`: chunks 67-159 and 167-175. The
-/// census found chunk 66 never written too, but the title wrote a view into its first slot
-/// (0x21000) in one of D2's runs (alarm 1, digest 51), so hole A starts a chunk later (session I1;
-/// 4,096 slots spare at this card's largest heap).
-pub const HOLES: [(u32, u32); 2] = [(0x21800, 190_464), (0x53800, 18_432)];
+/// The title's never-written stretches, `(first slot, slots)`: chunks 66-159 and 167-175.
+pub const HOLES: [(u32, u32); 2] = [(0x21000, 192_512), (0x53800, 18_432)];
 /// The title hands out its tables by chunks of 64 KiB (2,048 slots); the pieces end on them.
 pub const CHUNK: u32 = 2048;
 
