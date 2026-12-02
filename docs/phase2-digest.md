@@ -3887,3 +3887,109 @@ nothing let go, six moments); late shots `n1/sheet-late.png`; pairs `n1/pic-*`.
    merged. Your call whether it waits for the review's room-full risk to be answered or is dropped.
 6. **Picture runs from now on.** Judge non-texture faults with the room switches on in diag picture runs
    (`VICTORY_TEXTURE_ROOM_MB=10240 VICTORY_TEXTURE_BUDGET_MB=0 VICTORY_TEXTURE_IDLE_S=100000`); never in speed runs.
+
+## 56. Session M2a: PC-memory tiles under the mirror (2026-12-02). It works: one reserved buffer takes tiles from PC-memory heaps beside card heaps, bound, rebound and soaked with 0 driver lines; the card reads PC tiles at ~27 GB/s (x16 card tiles streaming, x23 random), so the move's cost is the bytes the card reads from them a frame
+
+Wave C row M2a. Harness only, no game run. Harness case **`pcmem`** (`crates/victory-proof/src/proofs/pcmem.rs`, runs
+only when named: `scripts/p2/selftest.sh <run> --only pcmem [--soak-rounds N --soak-gib G --burst-calls C]`). Build
+`lean-m2a` (diag, `f33f8ff`). Real stack: Wine + vkd3d-proton (the selftest prefix's) + RTX 4070 Ti, tiled resources
+tier 4. Synthetic data only. Runs (`/mnt/M.2/gta6/victory-lean/p2/selftest/`): `m2a-pcmem1` (basics + cost),
+`m2a-soak1` (4 rounds x 3 GiB, bursts of 64 calls), `m2a-soak2` (30 x 4 GiB, bursts of 16), `m2a-soak3` (30 x 4 GiB,
+bursts of 128). **All PASS, driver lines 0 in all four.** M unless marked.
+
+**The answer: yes.** A reserved buffer's 64 KiB tiles can come from a heap in PC memory and from card heaps in the
+same buffer, on this stack, in every property asked. The form the earlier attempt broke on (tiles into heaps opened over
+the title's own memory, `OpenExistingHeapFromAddress`, on the software adapter) was not tested and is not this one.
+
+### Where each heap kind lives (the system's count, DXGI local / non-local, 256 MiB heap made and written)
+
+| Kind | Card memory | PC memory | CPU writes / reads into it |
+|---|---|---|---|
+| default (card) | +256 MiB | 0 | - |
+| custom, pool L0, write-combine | 0 | +256 MiB | 19.3 GB/s / 0.16 GB/s |
+| custom, pool L0, write-back | 0 | +256 MiB | 21.9-22.8 / 6.95 GB/s |
+| readback | 0 | +256 MiB | 19.5-23.2 / 6.67 GB/s |
+| **upload** | **+256 MiB** | 0 | 15.3 / 0.03 GB/s |
+
+- **An upload heap is card memory here**: vkd3d-proton puts it in card memory the CPU can write (ReBAR) on cards of
+  9 GB or more, up to 1/16 of the card (R, `resource.c` `vkd3d_memory_info_upload_hvv_memory_properties`), unless
+  `VKD3D_CONFIG=no_upload_hvv` (which game runs set, digest 21; the selftest prefix does not). Custom pool-L0 heaps
+  are PC memory either way (R: device-local types are filtered out when not asked for). **So the PC side must be a
+  custom pool-L0 heap (or readback), never an upload heap.** The same holds for anything else the core wants out of
+  card memory.
+- vkd3d-proton binds a tile to whatever memory the heap holds and does not check its kind (R, `command.c`
+  `UpdateTileMappings`); the driver accepted all four.
+
+### Basics, each kind (all four pass every check)
+
+A 64 GiB mirror with tiles in runs of 8: card / PC / card / PC, plus an alias.
+- CPU stores into the PC heap (through a buffer placed over it, mapped once and kept mapped) are read right by the
+  card through the mirror, by copy and by a shader view across the seams, including a view off the tile grid across
+  two card/PC seams. The alias reads the same bytes.
+- **CPU writes seen at the next submission:** 32 rounds, card work queued ahead each time, a 4 KiB run and lone dwords
+  changed per round. In half of the rounds the list was recorded before the CPU wrote, then submitted. Every round
+  read the new bytes, with no flush, no unmap and no copy.
+- **Card writes:** shader stores into PC tiles through the mirror are read right by the CPU (mapped pointer) and by a
+  copy. Plain stores only; atomics into PC tiles are not tested. Loose memory is not card-written (digest 46).
+- **Rebinding:** PC -> card tiles, card -> the same PC tiles (their bytes kept), to a second PC heap, to null (copies
+  out zeros, device stays) and back. All right.
+
+### Soak (like 2.1's r5)
+
+64 rounds, each a fresh 64 GiB mirror. Each round binds ~4 GiB in 2,048 regions of 1-64 tiles, 16 regions a call,
+calls alternating PC heaps (64 MiB each, stamped by CPU stores) and card heaps (stamped by copies), in bursts behind
+running card work. Then ~25 % of the regions (~500) are rebound to the other kind and stamped again. Every stamp is
+checked after its burst, after each rebind burst and at the end; shader probes run each burst. Rounds take
+write-combine, write-back and readback in turn.
+- **~260 GiB bound in all (~160 GiB of PC tiles, rebinds included) and ~32k region rebinds. Every stamp right, device never lost,
+  0 driver lines in four processes.**
+- 2.1's soaks never unmapped or rebound. This one does, so rebinding a mirror tile, card <-> PC, is now soaked too (a
+  harness bar, not the city).
+- Bind times: a burst of 16 calls took 22-41 ms. This includes making the heaps and is not split out.
+
+### Card-time cost (identical for the three PC kinds, in all four processes)
+
+| 128 MiB streamed (`sum`, 16-byte loads) / 2.1 M dependent random dword loads over 256 MiB | Streaming | Random |
+|---|---|---|
+| Card tiles | 0.307 ms (437 GB/s) | 0.481 ms |
+| **PC tiles** | **4.99 ms (26.9 GB/s), x16.2** | **11.04 ms, x22.9** |
+| Half card / half PC, 1 MiB runs | 2.49 ms, x8.1 | 5.44 ms, x11.3 |
+| **Fallback: a second buffer** (placed over the same PC heap) | 4.99 ms, x16.2 | 11.04 ms, x22.9 |
+
+- **The card reads PC memory at the PCIe link's speed (~27 GB/s): +35 ms for each GB it reads** (2.3 ms on card
+  tiles, 37.2 on PC tiles). Scattered reads cost about 23x.
+- A mixed buffer costs exactly in proportion to the share of the reads that land on PC tiles. Card tiles beside PC
+  tiles lose nothing.
+- **Tiles and a second buffer cost the same card time to the microsecond**, so card time does not choose the form.
+- The upload heap rows (card memory) read at card speed. In the upload kind's pass the card's own tiles also read at
+  half the speed of the other kinds' passes (0.63 against 0.31 ms streaming), in 4 of 4 processes. The cause was not
+  looked at; it has no bearing on the PC side. The ratios within a kind stand.
+- What it means for the frame (I): the cost is **(bytes the card reads from loose memory a frame) x ~35 ms/GB**, not
+  the 2.34 GB moved. 1 ms of card time buys ~29 MB a frame of streamed reads, less if they are scattered. **Nobody has
+  measured how much of loose memory the card reads a frame**: S0's split counted writes and compares, not reads. For
+  scale only, the old core's ~1.07 GB of in-place buffers moved to the card was worth ~2.9 ms (digest 17). By this
+  rate that is ~80 MB read a frame from them, but those were buffer objects, not loose memory.
+
+### Which form the loose-memory move can take (for the PM; the move waits for P2)
+
+1. **PC tiles under the one mirror (recommended).** `locate` keeps one buffer (`MirrorBuffer(0)`, `card.address`), and
+   every view, root view and copy stays as it is. The choice is per tile (64 KiB) at first bind, by the S0 split
+   (loose = no live title buffer over it). Heap kind: **custom, pool L0, write-back**. It reads at the same card speed
+   as write-combine, writes as fast, and CPU reads are 40x faster (6.9 against 0.16 GB/s), which matters if the
+   harvest or "last sent" reads those pages. Readback heaps are the same memory in vkd3d-proton; the custom heap is the
+   honest name. Never an upload heap (card memory).
+2. **Reversible per tile.** Rebinding works and is soaked. A loose tile the card turns out to read hard can go back to
+   card tiles: copy its bytes to a card heap tile, then rebind it, ordered on the queue. That is a way to meet the
+   gate's card-time stop rule without moving whole regions back. It is a rebind, which decision 1 avoided until now.
+   The harness now covers it; the city does not.
+3. **Fallback, a second buffer in PC memory beside the mirror.** It works too (the placed buffer above) and costs the
+   same card time. It is coarser (whole regions, 15 of them; `locate` must name two buffers) and gains nothing.
+   **Not needed.**
+4. **For P2 (I, not tested):** with loose pages in PC tiles, the harvest could write a dirty loose page straight into
+   its tile (CPU stores at ~22 GB/s, seen at the next submission, as proved). That page would skip the ring and the
+   sync copy. The hazard: a list already submitted may still read the old bytes. The proof covers only writes made
+   before the submission that reads them, so writing in place needs the same ordering the harvest has today.
+   This is the harvest design's question.
+
+**Costs beside card time (I):** the PC side is pinned PC memory (~2.3-2.4 GB at the house, more in the city) in the
+title's process, inside the run's memory fence. Atomics into PC tiles and the city's bind pattern are not tested.
