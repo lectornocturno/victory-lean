@@ -1536,6 +1536,10 @@ impl Spine {
             _ => {}
         }
         let pairs = blocks[0].1.len() as u64 == compare::PAIR;
+        // (The audit: a landing looked at the tile.)
+        if let Some(ct) = c.get_mut(&tile) {
+            ct.moved += 1;
+        }
         if let Some(ct) = c.get_mut(&tile).filter(|ct| ct.base || pairs) {
             // Merge mode: a find's pairs land on the base tile they were found on.
             let found = blocks.len() as u64 * compare::BLOCK;
@@ -1683,6 +1687,10 @@ impl Spine {
                 return;
             }
             _ => {}
+        }
+        // (The audit: a landing looked at the tile.)
+        if let Some(ct) = c.get_mut(&tile) {
+            ct.moved += 1;
         }
         if c.get(&tile).is_some_and(|ct| ct.base) {
             // Merge mode: a whole entry on a base tile (its slot was not ready for the harvest that read
@@ -2738,6 +2746,12 @@ impl Spine {
                     }
                 }
                 None => {}
+            }
+            // (The audit: something of the tile was sent.)
+            if (plan.copies.len() > copies_before || records_only)
+                && let Some(ct) = card.get_mut(&tile)
+            {
+                ct.moved += 1;
             }
             drop(card);
             if plan.copies.len() > copies_before || records_only {

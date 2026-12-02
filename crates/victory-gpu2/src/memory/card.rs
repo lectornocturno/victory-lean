@@ -254,13 +254,14 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
                     std::mem::forget(second);
                 }
                 super::spine().set_compare(u64::from(slots) * TILE, cap);
+                // The audit (`harvest::merge::Audit`), every Nth harvest: in merge mode, and on today's
+                // path (a card tile's slot of the reference in place of its base).
+                if let Some(n) = std::env::var("VICTORY_MERGE_AUDIT").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0) {
+                    super::spine().set_audit(n);
+                    tracing::warn!(target: "memory", "memory: VICTORY_MERGE_AUDIT={n}: every {n} harvests the mirror tile and base slot of up to {} tiles with nothing unlanded are copied back and compared with title memory (merge_audit_tiles, merge_audit_bad_bytes)", super::harvest::AUDIT_TILES);
+                }
                 if let Some(pairs) = merging.filter(|_| c.merges()) {
                     super::spine().set_merge(true);
-                    // The audit (`harvest::merge::Audit`), every Nth harvest.
-                    if let Some(n) = std::env::var("VICTORY_MERGE_AUDIT").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0) {
-                        super::spine().set_audit(n);
-                        tracing::warn!(target: "memory", "memory: VICTORY_MERGE_AUDIT={n}: every {n} harvests the mirror tile and base slot of up to {} tiles with nothing unlanded are copied back and compared with title memory (merge_audit_tiles, merge_audit_bad_bytes)", super::harvest::AUDIT_TILES);
-                    }
                     tracing::warn!(
                         target: "memory",
                         "memory: VICTORY_MERGE: card tiles with a slot of the reference keep no \"last sent\": their dirty parts go up whole and are merged on the card against the slot (the base); card results are found as pairs (new, old), landed against title memory and acked to the base | the find's marks {} MiB of card memory (in the out buffer's figure above); a find takes at most {pairs} pairs",
@@ -1044,7 +1045,7 @@ impl Card {
             }
         }
         let audit: Vec<super::harvest::AuditPick> = match self.compare.get() {
-            Some(c) if c.merges() => audit.iter().copied().filter(|p| super::inside(p.mirror, TILE, self.capacity) && c.inside(false, u64::from(p.slot) * TILE, TILE)).collect(),
+            Some(c) => audit.iter().copied().filter(|p| super::inside(p.mirror, TILE, self.capacity) && c.inside(false, u64::from(p.slot) * TILE, TILE)).collect(),
             _ => Vec::new(),
         };
         let audit_len = 2 * TILE * audit.len() as u64;

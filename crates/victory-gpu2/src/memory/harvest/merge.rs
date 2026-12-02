@@ -472,6 +472,11 @@ pub(super) fn land(tile: u64, ct: &mut CardTile, blocks: &[(u64, &[u8])], after:
 ///   generation still the same at the harvest after.
 /// Anything else is void (`audit_void`), not an error. A tile every find looks at is never audited: the
 /// audit covers the tiles the protocol has let come to rest.
+///
+/// **It runs on today's path too** (the compare on, merge mode off): a card tile that keeps "last sent" is
+/// picked the same way, and its slot of the reference stands where the base does (the reference follows
+/// every send of ours, so at rest it equals the mirror and title memory). That tells a fault of merge mode
+/// from one both paths share: a card write no declared range covers shows on both as mirror off the slot.
 #[derive(Default)]
 pub(super) struct Audit {
     /// Every this many harvests (0: off), and the harvest the next one is due at (an audit rides a
@@ -537,7 +542,7 @@ impl Spine {
     pub(crate) fn audit_pick(&self, epoch: u64, max: usize) -> Vec<AuditPick> {
         let (stamp, first) = {
             let mut a = self.audit.lock().unwrap_or_else(|e| e.into_inner());
-            if a.every == 0 || !self.merges() || epoch < a.due || !a.arrived.is_empty() || !a.suspects.is_empty() {
+            if a.every == 0 || !self.compares() || epoch < a.due || !a.arrived.is_empty() || !a.suspects.is_empty() {
                 return Vec::new();
             }
             a.count += 1;
@@ -551,7 +556,7 @@ impl Spine {
             let mut c = self.card.shard(shard, At::Gauges);
             let mut quiet: Vec<(u64, u64)> = c
                 .iter()
-                .filter(|(t, ct)| ct.base && ct.label != Label::Sealed && ct.place.live().is_some() && !ct.acks.iter().any(|a| a.epoch.is_none()) && !busy.contains(*t))
+                .filter(|(t, ct)| (ct.base || ct.sent.is_some()) && ct.label != Label::Sealed && ct.place.live().is_some() && !ct.acks.iter().any(|a| a.epoch.is_none()) && !busy.contains(*t))
                 .map(|(&t, ct)| (ct.audited, t))
                 .collect();
             quiet.sort_unstable();
@@ -604,7 +609,7 @@ impl Spine {
                 return false;
             }
             let c = self.card.lock(p.tile, At::Gauges);
-            c.get(&p.tile).is_some_and(|ct| ct.base && ct.moved == p.generation && ct.label != Label::Sealed && !ct.acks.iter().any(|a| a.epoch.is_none()))
+            c.get(&p.tile).is_some_and(|ct| (ct.base || ct.sent.is_some()) && ct.moved == p.generation && ct.label != Label::Sealed && !ct.acks.iter().any(|a| a.epoch.is_none()))
         };
         let (mut tiles, mut bad, mut void) = (0u64, 0u64, 0u64);
         let mut lines: Vec<String> = Vec::new();
@@ -1321,6 +1326,37 @@ pub(crate) mod tests {
         // Off unless set.
         let mut w = World::new(1, 64);
         assert!(w.audit_copies().is_empty());
+    }
+
+    /// The audit on today's path (the compare on, merge mode off): a card tile's slot of the reference in
+    /// place of the base. At rest it is clean; a card write no range declared shows as the mirror off the
+    /// slot, as in merge mode.
+    #[test]
+    fn the_audit_runs_on_todays_path_too() {
+        for undeclared in [false, true] {
+            let (s, mut os, ring, mut mem) = setup_mode(Mode { scatter: true, compare: true });
+            let mut card = FakeCard::new();
+            s.dir.add(BASE, TILE, RegionKind::Watched).unwrap();
+            s.dir.bind_mark(0, 1);
+            os.write(BASE, &[7; 64]);
+            s.card_writes(BASE, TILE);
+            s.set_audit(1);
+            let p = s.harvest(1, &mut os, &ring, &mut mem, || false);
+            card.apply(&mem, &p);
+            s.landed(1);
+            assert!(s.last_sent(BASE).is_some() && !s.merges());
+            if undeclared {
+                card.mirror[50] = 0xFF;
+            }
+            let picks = s.audit_pick(2, 8);
+            assert_eq!(picks.len(), 1, "a tile that keeps last sent is picked");
+            let copies = picks.into_iter().map(|pick| AuditCopy { pick, mirror: card.mirror[..TILE as usize].into(), base: card.twin[..TILE as usize].into() }).collect();
+            let p = s.harvest(2, &mut os, &ring, &mut mem, || false);
+            card.apply(&mem, &p);
+            s.audit_arrived(copies);
+            s.harvest(3, &mut os, &ring, &mut mem, || false);
+            assert_eq!(s.audit_counts(), (1, u64::from(undeclared), 0), "undeclared {undeclared}");
+        }
     }
 
     /// Review, A1: a title store Y read by a harvest before the landing; Y's merge moves the base; the card
