@@ -64,8 +64,11 @@ pub(crate) fn probe_view_limit(device: &ID3D12Device) -> u32 {
             lo
         };
         victory_shader::emit::set_view_heap_limit(views - 1);
-        // The title slots the host heap holds are those below the null slot.
-        super::fold::init(views, views - 1);
+        // The title slots the host heap holds are those below M3's run of
+        // by-address views, which sits just below the null slot (I1: the
+        // fold's room, so its identity piece and sink stay below the run).
+        let run = crate::memory::address::run(crate::memory::configured_capacity());
+        super::fold::init(views, views.saturating_sub(1 + run));
         tracing::info!(views, "host view heaps hold {views} views; view indices clamp to the null slot at the end");
         views
     })
@@ -265,10 +268,11 @@ impl HostHeap {
         // the identity piece's end, which lies below the run.
         let run = crate::memory::address::run(crate::memory::mirror_capacity());
         let base = (!sampler).then(|| size - 1 - run);
-        // The title heap the fold is for (D2), while its identity piece stays
-        // below the run: every title slot has its books here, and a host slot
-        // unless it lies in a hole.
-        let fold = if sampler { None } else { super::fold::for_heap(title_count).filter(|f| base.is_some_and(|b| f.identity_end <= b)) };
+        // The title heap the fold is for (D2), while its identity piece and
+        // sink stay below the run (the sink is the slot at `identity_end`):
+        // every title slot has its books here, and a host slot unless it lies
+        // in a hole.
+        let fold = if sampler { None } else { super::fold::for_heap(title_count).filter(|f| base.is_some_and(|b| f.identity_end < b)) };
         let count = match base {
             _ if fold.is_some() => title_count,
             None => title_count.min(size),

@@ -294,12 +294,19 @@ static SPINE: OnceLock<Spine> = OnceLock::new();
 /// `VICTORY_MIRROR_GIB`, default 128, at most 256: session 2.1).
 fn spine() -> &'static Spine {
     SPINE.get_or_init(|| {
-        let gib = std::env::var("VICTORY_MIRROR_GIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(128).clamp(1, 256);
         // Reads of title memory fail through the handler: it is there first.
         #[cfg(windows)]
         win::install();
-        Spine::new(gib << 30)
+        Spine::new(configured_capacity())
     })
+}
+
+/// The mirror's size the spine is (or will be) made with, without making it
+/// (the view heap probe at device creation needs M3's run length before the
+/// spine exists: I1).
+pub(crate) fn configured_capacity() -> u64 {
+    let gib = std::env::var("VICTORY_MIRROR_GIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(128).clamp(1, 256);
+    gib << 30
 }
 
 /// The spine if made (the fault handler: never makes it).

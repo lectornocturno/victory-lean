@@ -55,16 +55,24 @@ impl Drop for Chunks {
     }
 }
 
-/// Which indirect executions run, by kind: `VICTORY_INDIRECT` `1` or unset:
-/// all; `0`: none (as before C4); else a list of `draw` (draws and indexed
+/// Which indirect executions run, by kind: `VICTORY_INDIRECT` `1`: all;
+/// `0`: none (as before C4); else a list of `draw` (draws and indexed
 /// draws), `mesh`, `dispatch`; the others are left out, counted `off`.
+/// Unset: all while the view heap fold is on (I1), else draws and meshes.
 /// (Indirect dispatches were left out by default from C4 to I1: they hung the
 /// card at the house; the cause was their tables past the host heap's cap,
-/// digest 49, gone with D2's fold, digest 51.)
+/// digest 49, gone with D2's fold, digest 51. With the fold off,
+/// `VICTORY_HEAP_FOLD=0` or a card too small for it, the cap is back, and so
+/// is the hang.)
 fn on(kind: u32) -> bool {
     static KINDS: OnceLock<[bool; 3]> = OnceLock::new();
     let k = KINDS.get_or_init(|| match std::env::var("VICTORY_INDIRECT").as_deref() {
-        Ok("1") | Err(_) => [true; 3],
+        Ok("1") => [true; 3],
+        Err(_) if crate::descriptor::fold::fold().is_some() => [true; 3],
+        Err(_) => {
+            tracing::warn!("translate: indirect dispatches are left out: the view heap fold is off (tables past the host's cap hang them; VICTORY_INDIRECT=1 runs them anyway)");
+            [true, true, false]
+        }
         Ok(v) => ["draw", "mesh", "dispatch"].map(|n| v.split(',').any(|x| x.trim() == n)),
     });
     match kind {
