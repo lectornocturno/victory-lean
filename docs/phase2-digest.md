@@ -3357,7 +3357,7 @@ it into hole A, which option 1's guards would show.
 guards fire. 1 run of 2 used.
 
 
-## 51. Session D2: the fixed fold (2026-12-01). The card's largest heap is 1,041,451 views and the holes take what lies past it (6,144 slots spare); the fold is built and exact; at the house no table reads null and the alarms read 0 with indirect dispatches off; with them on the reset is in place, the hang did not come in 300 s, and alarm 1 fired once in one of two runs; held on its branch (the PM's call)
+## 51. Session D2: the fixed fold (2026-12-01). The card's largest heap is 1,041,451 views and the holes take what lies past it (6,144 slots spare); the fold is built and exact; at the house no table reads null and the alarms read 0 with indirect dispatches off; with them on the reset is in place, the hang did not come in two 300 s runs, and alarm 1 fired once in one of three runs; held on its branch (the PM's call)
 
 Wave C row D2, design `docs/D1-HEAP-FOLD.md` option 1. Branch `d2-fold` (not merged: the PM's hold, below); run tree
 `d2-run-m3` (the fold + `m3-address` + `h1-hang` + the one-line `core-new` default; runs only). Scratch:
