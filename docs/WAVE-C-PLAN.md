@@ -153,6 +153,14 @@ session only if it still hangs).
   - the mirror is 69 % loose (2.34 of 3.38 GB);
   - the worker's time is mostly buffer memory (step 4's card tiles 95 %).
   M2's PC side for loose memory is supported by that; the harness proof is next.
+- **P1 done 2026-12-01 (digest 47), 1 run, stop rule met; nothing merged (rule 5): branch `p1-card-lanes` (opti,
+  `064852b`, off).** Card tiles on lanes are exact (374 native forced on, 11/11 mutations, review, stress with no new
+  failure kind). But in the run the lanes waited 10.5 ms on locks: worker 52.3 against the control's 48.6. Even
+  without the waits, step 4 is bounded by the subscribers beside it (~20 ms a frame). The page-scan benchmark
+  predicts 0 to ~4.3 ms for write watching (I) and a loss for view guards (14.3 GB of views to walk). **Together they
+  do not reach the 30 ms target (best ~44).** By the tripwire: one design session on fewer or overlapping harvests,
+  the PM's call. Found on the way: the harvest stress fails on `main` with an oracle-or-defect kind (~0.1 % of runs),
+  not looked into. S0's "hold on at P1's merge" needs its own commit, since P1 merges no code.
 
 | # | Scope | Exit |
 |---|---|---|

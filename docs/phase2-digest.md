@@ -2937,3 +2937,108 @@ The counter is on branch **`s0-split`** (opti, `8da2ee5`; `2b1a7e3` + review fix
    classes are all buffer objects. Next is the harness proof for PC-memory tiles.
 3. Not measured: a same-setting, same-class pair (noise floor (a)), the city, and the hold with the chain or indirect
    dispatches on.
+
+## 47. Session P1: card tiles on lanes (2026-12-01). Exact, slower: the lanes' lock waits ate the gain (stop rule); the page scan predicts 0-4 ms; the two together do not reach the 30 ms target
+
+Row P1 of `WAVE-C-GATE.md` section 5, under the target and tripwire of `WAVE-C-PLAN.md` "After the gate". **Nothing
+merged to `main` but these docs** (rule 5): the lever is branch `p1-card-lanes` (opti, `064852b`, off by default). The
+benchmark's source `linux/helper/scanbench.c` is not committed: `cargo xtask policy` refuses any `.c` file (the helper's
+own `.c` files are in history from 249d88a); it sits at `/mnt/M.2/gta6/victory-lean/p1/scanbench.c` with its
+`build.sh` line, for the PM's word on the allowlist. M unless marked.
+
+**What was built** (`p1-card-lanes`):
+- Step 4's card-tile visit moved verbatim into `card_visit`, shared by the worker and the lanes (the off path is the
+  same code).
+- `VICTORY_CARD_LANES=1` (with `VICTORY_HARVEST_THREADS` > 2): every tile goes off the one lane cursor, ordered by
+  place in a shard group first so that neighbouring chunks fall in different shards (the review's convoy point). A
+  lane visits card tiles under the tile's shard into its own plan, scatter windows and put-backs; the worker merges
+  them after the join (records concatenated per window, reservations summed).
+- Counters: `harvest_lane_wait_ms`, `harvest_lane_card_ms`; for the scan estimate `harvest_watch_calls`,
+  `harvest_watch_mb`, `view_extent_mb`, `view_guarded`.
+
+**Exactness.**
+- Native: 374 pass at defaults and with card lanes forced into every test (`VICTORY_TEST_CARD_LANES=4` and `=8`).
+- New tests: card lanes against one thread (3, 4 and 8 threads, three seeds, all modes; plans' shape and counts, the
+  mirror, the compare's reference tile by tile, a helper lane must have visited card tiles); a full ring with card
+  lanes.
+- Mutations: 11 of 11 killed (merge and lane-visit faults).
+- Fresh review: no exactness bug. Points kept as known:
+  - slots go out first come, so once `R` is full, which tiles get the last slots depends on timing (coverage, not
+    correctness);
+  - reservations round per lane (bytes);
+  - with card lanes `harvest_card_ms` / `harvest_plain_ms` are CPU totals.
+- **Harvest stress** (optimized, debug assertions; `VICTORY_STRESS_KEEP_GOING=1` counts failures by kind, 25 rounds):
+  - card lanes (4 and 6 threads): 3 of 2,400 runs failed;
+  - default path (1, 2, 4 threads): 4 of 3,600 failed;
+  - every failure of **one kind that is already on `main`**: a card-owned byte where title and mirror agree and the
+    oracle expects another value. Untouched `main` (f9a1c0b) fails the stress in its first round with it.
+  - Not caused here; not looked into (outside the row). **For the PM: the harvest stress is not a clean gate on `main`
+    today.**
+- There is no line stress on `main` (digest 43).
+
+**Before the run, offline (R + M from `s0-off1`).** The subscribers (texture uploads, then the descriptor sync) run on
+a helper beside step 4, and the worker joins them after it. In `s0-off1` they take 19.9 ms a frame and the worker
+already waits 7.6 ms at that join. So a shorter step 4 turns largely into join wait. The gate's −5 to −9 ms (I) did
+not weigh this. Prediction written before run 1: worker −0 to −4 ms.
+
+**Run 1, `p1-lanes1`** (release `lean-p1-rel2`, LEAN3, house 300 s headless, fresh `frozen-house1`, `s0-off1`'s
+switches and captures, plus `VICTORY_CARD_LANES=1 VICTORY_HARVEST_THREADS=4`). Control: `s0-off1` (today's `main`,
+same switches). Both light, `land_blocks` 12.3k / 11.9k. Had to show: lane card ms > 0, step 4's wall well down, lane
+waits small. Medians t >= 120 s:
+
+| | `s0-off1` (control) | `p1-lanes1` |
+|---|---|---|
+| worker busy (load) | 48.6 (0.96) | **52.3** (0.98) |
+| step 4 wall (`harvest_read_ms`) | 15.5 | 14.1 |
+| card visits, CPU (of it on helper lanes) | 10.8 | 20.0 (13.3) |
+| plain visits, CPU | 4.5 | 16.2 |
+| lanes' lock waits / worker's card waits | – / 1.8 | **10.5** / 6.3 |
+| join / subscribers (`harvest_beside_ms`) | 7.6 / 19.9 | 11.7 / 21.6 |
+| `present_wait` / frame p50 / p90 / lag-1 | 18.6 / 50.2 / 73.9 / +0.32 | 19.9 / 53.6 / 70.0 / +0.51 |
+| landing's card hold | 17.2 | 19.0 |
+
+The run went to time, with no Xid, device loss or stuck waits, invariants 0, no stall or "second shard" line.
+
+**What it says.**
+- **The stop rule's signature (2.8g's):** the visits' CPU doubled and the lanes waited 10.5 ms on locks. The step-4
+  wall moved 1.4 ms, and the worker got 3.7 ms busier, as did the frame.
+- Plain visits on lanes pay too. Each takes its tile's shard to ask whether it is a card tile, and the lanes now meet
+  card visits and landings there.
+- The holder is not split by thread for lanes. I: the landing (19 ms of card hold a frame on the same tiles, digest
+  30) and the lanes themselves.
+- Not tuned (rule 3). Run 2 not made: the stop rule ends the lever.
+- **Even a perfect step 4 is bounded:** the step-4 window cannot end before the subscribers (~20 ms a frame), so any
+  step-4 lever buys at most what step 4 + record exceed them by. In `s0-off1` that margin is already negative on
+  average.
+
+**The page-scan benchmark** (`scanbench.exe`, Proton under Wine, one thread, no title; 270 harvests, ×27 a frame;
+quiet queue slot). It compares Wine's `GetWriteWatch` (reset) and the guards' helper `mprotect` + title faults through
+a vectored handler, today's calls, against uffd async write-protect plus `PAGEMAP_SCAN` (re-protect) through the
+helper. The written set was exact every harvest. Shapes from run 1's counters: 3,692 write-watch calls and 17.3 GB asked a
+frame (~137 calls and ~640 MB a harvest); views shown at addresses 14.3 GB, guarded pages 86.6k.
+
+| A frame (ms) | today | scan |
+|---|---|---|
+| Step 1, 1,280 MiB, 137 runs, 150 pages written a harvest | 4.8 | 4.8 (137 calls), 4.9-5.1 (one call) |
+| Step 1, 400 pages written a harvest | 5.7 | 5.6-5.7 |
+| Title's writes into watched memory (150 a harvest) | 1.34 | 1.22 |
+| Step 2, 24 pages a harvest: re-guard / scan of 256 MiB / of 1 GiB views | 0.5 | 0.96 / 3.6 |
+| Title's writes into guarded views (24 a harvest) | 1.55 | 0.24 |
+
+- **Step 1:** the scan costs as much as write watch, both by extent walked (~0.15-0.2 us a MiB). In the game, write
+  watch measures 9.1 ms against the bench's 4.8. I: Wine's calls slow with threads (digest 28), and the kernel scan
+  takes no Wine lock. **Predicted saving 0 to ~4.3 ms of worker (I)**, the upper end only if the scan keeps its
+  one-thread cost in the game.
+- **Step 2:** a scan walks the views' extent: 14.3 GB is ~49 ms a frame against today's 7-9. **Keep the guards.** The
+  title's own faults on guarded views would be ~6x cheaper by uffd, but only with a scan restricted to guarded runs
+  (not measured).
+
+**Against the target** (worker <= 30 ms at the house; `c5-rel1` 46.2, `s0-off1` 48.6):
+- the lever, measured: 0 (off) or +3.7 (on);
+- the scan, predicted: −0 to −4.3 (I);
+- together, at best ~44. **They do not reach 30.**
+- The plan's tripwire applies: next is one design session on fewer or overlapping harvests, the PM's decision. No
+  further lever started.
+- Input for it (M): the worker's frame is ~27 harvests × (watch ~0.33 + views ~0.27-0.33 + step 4 ~0.57 + readback
+  ~0.19 + join ~0.29) ms. Its parallel side (the subscribers, ~20 ms) is already as long as step 4. Overlapping
+  harvests, or fewer of them, are the only levers on this list that touch every part.
