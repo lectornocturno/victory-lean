@@ -112,6 +112,19 @@ pub fn layout(stages: &[(&HostShader, Visibility)], constants: Constants) -> Res
             out.params.push((Param::Srv { slot }, *visibility));
         }
         for &slot in &shader.root_uavs {
+            // D2's fold alarm buffer: one parameter for every stage (visible to all), so a
+            // pipeline whose stages all compute heap indices pays its two dwords once.
+            if slot == victory_shader::emit::SLOT_HEAP_GUARD {
+                let at = match out.params.iter().position(|p| p.0 == Param::Uav { slot }) {
+                    Some(at) => at,
+                    None => {
+                        out.params.push((Param::Uav { slot }, 0));
+                        out.params.len() - 1
+                    }
+                };
+                stage.uavs.push((slot, at as u32));
+                continue;
+            }
             stage.uavs.push((slot, out.params.len() as u32));
             out.params.push((Param::Uav { slot }, *visibility));
         }
@@ -256,6 +269,22 @@ mod tests {
         assert_eq!(l.params, vec![(Param::UserData { dwords: 4 }, 0), (Param::Cbv { slot: 6 }, 0), (Param::Srv { slot: 2 }, 0)]);
         assert_eq!(l.stages[0].cbvs, vec![(6, 1)]);
         assert!(layout(&[(&s, 0)], Constants::Raw).is_err());
+    }
+
+    /// D2: the fold's alarm buffer is one parameter visible to every stage, whichever stages use it.
+    #[test]
+    fn the_fold_alarm_is_one_parameter_for_all_stages() {
+        use victory_shader::emit::SLOT_HEAP_GUARD;
+        let vs = shader(2, &[], &[SLOT_STRIDES], &[SLOT_HEAP_GUARD]);
+        let ps = shader(2, &[], &[], &[4, SLOT_HEAP_GUARD]);
+        let l = layout(&[(&vs, 1), (&ps, 5)], Constants::Raw).unwrap();
+        let guards: Vec<_> = l.params.iter().enumerate().filter(|(_, p)| p.0 == Param::Uav { slot: SLOT_HEAP_GUARD }).collect();
+        assert_eq!(guards.len(), 1, "{:?}", l.params);
+        let (at, &(_, visibility)) = guards[0];
+        assert_eq!(visibility, 0, "visible to all stages");
+        assert_eq!(l.stages[0].uavs, vec![(SLOT_HEAP_GUARD, at as u32)]);
+        assert!(l.stages[1].uavs.contains(&(SLOT_HEAP_GUARD, at as u32)));
+        assert!(l.stages[1].uavs.contains(&(4, l.params.iter().position(|p| p.0 == Param::Uav { slot: 4 }).unwrap() as u32)));
     }
 
     #[test]

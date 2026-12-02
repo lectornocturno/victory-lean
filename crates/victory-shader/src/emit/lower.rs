@@ -301,6 +301,9 @@ struct Lower<'a> {
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// D2's hole alarms not placed yet: (the lane's "index in a hole" bit, the block it was
+    /// computed in), placed at the next instruction boundary ([`Lower::place_alarms`]).
+    alarms: Vec<(V, usize)>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -1124,14 +1127,15 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, what
 /// it writes for the console's own hardware, and whether constant buffers are
-/// raw views (`shader::RAW_CONSTANTS`).
-pub fn host_settings() -> [u32; 5] {
+/// raw views (`shader::RAW_CONSTANTS`), and the view heap's fold (D2, 0: none).
+pub fn host_settings() -> [u32; 6] {
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
         u32::from(super::shader::raw_constants()),
+        super::fold::view_heap_fold().map_or(0, |f| f.word()),
     ]
 }
 
@@ -1630,6 +1634,7 @@ impl<'a> Lower<'a> {
                 m
             },
             handles: HashMap::new(),
+            alarms: Vec::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -2368,9 +2373,11 @@ impl<'a> Lower<'a> {
                     for j in i + 1..end {
                         self.section_inst(b, j, i);
                     }
+                    self.place_alarms(true);
                     i = end;
                     continue;
                 }
+                self.place_alarms(true);
                 i += 1;
             }
             self.mask_ok = self.mask_data == MaskData::Console;
@@ -2380,6 +2387,8 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
         }
+        // (Alarms from outside the instructions: without a branch.)
+        self.place_alarms(false);
         self.fill_phis()?;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
@@ -7164,6 +7173,7 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
+                self.hole_alarm(src, index, sampler);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
@@ -7224,6 +7234,7 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
+                self.hole_alarm(src, phi, sampler);
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
             }
@@ -7243,6 +7254,7 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
+                self.hole_alarm(src, index, sampler);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
             }
@@ -7251,10 +7263,79 @@ impl<'a> Lower<'a> {
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
+                self.hole_alarm(src, index, sampler);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
             }
         }
+    }
+
+    /// D2's third alarm: a view heap index the program computed (a `ResourceHeap` leaf of `src`)
+    /// that fell into a title hole reads the fold's sink (null); each lane that does adds one to
+    /// dword 0 of the root UAV `u<SLOT_HEAP_GUARD>`, which the host reads on its descriptor line.
+    /// Only the bit is computed here (the caller may hold the current block): the add is placed
+    /// at the next instruction boundary ([`Lower::place_alarms`]).
+    fn hole_alarm(&mut self, src: &Source, index: V, sampler: bool) {
+        let Some(f) = super::fold::view_heap_fold() else { return };
+        let heap = |leaf: &&Source| {
+            let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else { return false };
+            self.scalar
+                .get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| p.root == RootType::ResourceHeap)
+        };
+        if sampler || !src.leaves().iter().any(heap) {
+            return;
+        }
+        // A pixel shader that stores nothing keeps early depth testing: no alarm there (its hole
+        // reads still read null). shortcut: alarm 3 does not see pixel shaders that do not store.
+        if self.s.pixel && !self.stores_memory() {
+            return;
+        }
+        let c = self.cur;
+        let sink = self.s.m.i32(f.sink);
+        let hit = self.s.m.cmp(c, pred::EQ, index, sink);
+        // (The handle in the entry block, made now: it dominates every placement.)
+        self.s.root_uav_handle(super::shader::SLOT_HEAP_GUARD);
+        self.alarms.push((hit, c));
+    }
+
+    /// Whether the program stores to memory or a resource (buffer, image, global or flat stores
+    /// and atomics; not LDS or scratch): its translation has UAV writes already.
+    fn stores_memory(&self) -> bool {
+        self.x.p.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| {
+            let n = i.name();
+            (n.contains("store") || n.contains("atomic")) && !n.starts_with("ds_") && !n.starts_with("scratch_")
+        })
+    }
+
+    /// Places the hole alarms computed since the last boundary. An alarm whose block is still the
+    /// current one (and `branch`): in a branch taken only by lanes that hit a hole (it never runs
+    /// while the fold holds), going on in a new block. One whose block has ended since (the
+    /// instruction branched after it read the descriptor): an add of 0 or 1 by every lane,
+    /// appended to the block where its bit was computed, which dominates nothing it changes.
+    fn place_alarms(&mut self, branch: bool) {
+        if self.alarms.is_empty() {
+            return;
+        }
+        let guard = self.s.root_uav_handle(super::shader::SLOT_HEAP_GUARD);
+        let i32t = self.s.t.i32;
+        let (zero, one, add) = (self.s.m.i32(0), self.s.m.i32(1), self.s.m.i32(0));
+        let iu = self.s.m.undef(i32t);
+        let alarms = std::mem::take(&mut self.alarms);
+        let here: Vec<V> = alarms.iter().filter(|a| branch && a.1 == self.cur).map(|a| a.0).collect();
+        for &(hit, block) in alarms.iter().filter(|a| !(branch && a.1 == self.cur)) {
+            super::fold::note(2);
+            let n = self.s.m.cast(block, Cast::ZExt, hit, i32t);
+            self.s.op(block, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[guard, add, zero, iu, iu, n]);
+        }
+        let Some((&first, rest)) = here.split_first() else { return };
+        let c = self.cur;
+        let any = rest.iter().fold(first, |a, &b| self.s.m.bin(c, Bin::Or, a, b));
+        let at = self.begin_guarded(Some(any));
+        super::fold::note(1);
+        self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[guard, add, zero, iu, iu, one]);
+        self.end_guarded(at, &[]);
     }
 
     /// The heap index to read descriptor `src` at, `index` being the title's:
@@ -7647,7 +7728,8 @@ impl<'a> Lower<'a> {
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+        let index = self.s.m.bin(c, Bin::LShr, at, shift);
+        Ok(self.fold_computed(a.param, index, sampler))
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -7687,7 +7769,44 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        Ok(self.fold_computed(a.param, index, sampler))
+    }
+
+    /// A view heap index the program computes (root type `ResourceHeap`) folded into the host's
+    /// heap (`fold::HeapFold::shader`, D2): a compare and a select per moved stretch and per hole,
+    /// and one for the top. Table indices are not folded here: the host folds a table's base
+    /// where the list binds it (the user word), so base plus entry is a host slot already.
+    fn fold_computed(&mut self, param: usize, index: V, sampler: bool) -> V {
+        let heap = self.x.native.layout.get(param).is_some_and(|p| p.root == RootType::ResourceHeap);
+        let Some(f) = super::fold::view_heap_fold().filter(|_| heap && !sampler) else {
+            return index;
+        };
+        let c = self.cur;
+        let mut out = index;
+        // (Unsigned `index - start < len`: one compare a stretch.)
+        let within = |l: &mut Self, start: u32, len: u32| {
+            let s = l.s.m.i32(start);
+            let d = l.s.m.bin(c, Bin::Sub, index, s);
+            let n = l.s.m.i32(len);
+            (l.s.m.cmp(c, pred::IULT, d, n), d)
+        };
+        for m in f.moves.iter().filter(|m| m.len > 0) {
+            let (inside, d) = within(self, m.from, m.len);
+            let to = self.s.m.i32(m.to);
+            let moved = self.s.m.bin(c, Bin::Add, d, to);
+            out = self.s.m.select(c, inside, moved, out);
+        }
+        for &(start, len) in f.holes.iter().filter(|h| h.1 > 0) {
+            let (inside, _) = within(self, start, len);
+            let sink = self.s.m.i32(f.sink);
+            out = self.s.m.select(c, inside, sink, out);
+        }
+        let top = self.s.m.i32(f.top);
+        let past = self.s.m.cmp(c, pred::IUGE, index, top);
+        let null = self.s.m.i32(f.null);
+        super::fold::note(0);
+        self.s.m.select(c, past, null, out)
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {

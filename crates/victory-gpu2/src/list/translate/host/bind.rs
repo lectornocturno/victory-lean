@@ -133,6 +133,20 @@ impl Recorder {
                 }
             }
         }
+        // Tables whose slots read null for want of a host slot, and tables
+        // crossing a piece of the view heap's fold (D2's second alarm):
+        // counted, once a draw (the ledger's heap-cap shortcut, D1's count).
+        let mut null = false;
+        for stage in &p.stages {
+            for group in &stage.translated().tables.groups {
+                let Root::Table(handle) = self.t.root(compute, group.slot) else { continue };
+                let last = group.entries.iter().map(|u| u.table_offset_dwords).max().unwrap_or(0);
+                null |= crate::descriptor::table_reads(*handle, last).0;
+            }
+        }
+        if null {
+            crate::descriptor::fold::null_table(compute);
+        }
         let key = (view_heap.as_raw() as usize, sampler_heap.as_raw() as usize);
         if self.set.heaps != Some(key) {
             // SAFETY: an open list and shader-visible heaps, kept below.
@@ -239,6 +253,23 @@ impl Recorder {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                // D2's third alarm: our own buffer, not title memory (no write set).
+                if slot == SLOT_HEAP_GUARD {
+                    let Some(gpu) = crate::descriptor::fold::guard_gpu() else {
+                        count(C::Unmirrored, 1);
+                        once!("translate: no view heap fold alarm buffer: the draw is left out");
+                        return None;
+                    };
+                    // SAFETY: an open list; the buffer lives for good.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootUnorderedAccessView(param, gpu);
+                        } else {
+                            l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                        }
+                    }
+                    continue;
+                }
                 let found = match self.t.root(compute, slot) {
                     Root::View(address) => {
                         let address = *address;
@@ -294,14 +325,12 @@ impl Recorder {
         let root = self.t.root(compute, u.slot);
         match u.root {
             RootType::Table => match root {
-                // The byte offset of its first descriptor in its heap.
-                Root::Table(handle) => crate::descriptor::heap_of(*handle).map_or_else(
-                    || {
-                        once!("translate: a descriptor table outside the heaps shaders read: it reads offset 0");
-                        0
-                    },
-                    |(start, _, _)| (handle - start) as u32,
-                ),
+                // The byte offset of its first descriptor in its host heap
+                // (D2: folded in the title's view heap).
+                Root::Table(handle) => crate::descriptor::table_word(*handle).unwrap_or_else(|| {
+                    once!("translate: a descriptor table outside the heaps shaders read: it reads offset 0");
+                    0
+                }),
                 _ => 0,
             },
             RootType::Constants => match root {

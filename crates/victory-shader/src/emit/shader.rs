@@ -29,6 +29,10 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// The root UAV `u<SLOT_HEAP_GUARD>` in [`ROOT_CBV_SPACE`] of a shader that computes view heap
+/// indices while the view heap is folded (`fold::HeapFold`, D2): dword 0 counts lanes whose index
+/// fell into a title hole (the fold's third alarm). The host binds a buffer of its own.
+pub const SLOT_HEAP_GUARD: u8 = 251;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format

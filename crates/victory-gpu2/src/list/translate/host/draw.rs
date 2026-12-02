@@ -195,8 +195,8 @@ impl Recorder {
 
     /// The ambient stand-in after a dispatch of `p`, a program of `role`
     /// (C6; the old core's `draw.rs` `ambient`). Its views are host views of
-    /// the title's own slots (the host heap keeps the title's slot order),
-    /// so nothing is made: the two slots are looked up and their textures'
+    /// the title's own slots (at their host slots: D2's fold), so nothing is
+    /// made: the two slots are looked up and their textures'
     /// descriptions checked, once per such dispatch at translation (three
     /// programs, a few dispatches a frame). Whether it recorded anything.
     pub(super) fn ambient(&self, l: &ID3D12GraphicsCommandList, p: &PipelineInfo, role: crate::ambient::Role) -> bool {
@@ -223,12 +223,14 @@ impl Recorder {
             let (heap, _) = crate::descriptor::host_heap(at.heap)?;
             // SAFETY: plain queries on a live heap and the device.
             let (start, count) = unsafe { (heap.GetGPUDescriptorHandleForHeapStart().ptr, heap.GetDesc().NumDescriptors) };
-            // (A title slot past the host's cap reads the null slot, the
-            // heap's last: no view of the image there.)
-            if at.index >= count.saturating_sub(1) {
+            // (A title slot with no host slot, past the host's cap or in a
+            // hole of the fold, reads the null slot, the heap's last: no view
+            // of the image there.)
+            let index = crate::descriptor::host_slot(at.heap, at.index)?;
+            if index >= count.saturating_sub(1) {
                 return None;
             }
-            Some((desc, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: start + u64::from(at.index) * u64::from(view_step(&self.device)) }))
+            Some((desc, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: start + u64::from(index) * u64::from(view_step(&self.device)) }))
         };
         let at = match role {
             Role::Resolve => LIGHT,
