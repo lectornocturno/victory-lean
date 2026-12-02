@@ -3414,3 +3414,39 @@ defaults to `core-old`), and `d2-run3` was a release build (no captures). The PM
 | `20261201-205250-d2-fold-run1b` | release, `d2-fold` + `core-new`, `s0-off1`'s switches, indirect dispatches off | 300 s clean. `null_tables` 0 / 0 on every line (D1: 2,150-3,530 draws, 350-410 dispatches a frame), alarms 0 / 0 / 0, left-out counts as `s0-off1`, no pipeline refused |
 | `20261201-210004-d2-run2` | diag run tree, H1 run 4's switches (`VICTORY_INDIRECT=1`, snapshot on) | No hang through 66 s / ~1,426 frames (every earlier run hung at 51-59 s, ~1,230-1,250 frames). The snapshot: 4,000 dispatches, all finished; `reset.py`: **all 566 recordings clean** (H1: 65 with the head reset reading the null slot). **Alarm 1 fired once** at ~68 s: the title wrote a view into slot 0x21000, hole A's first. Crashed at 70 s in H1's snapshot (`draw.rs` `h1_snap`, a title read of unmapped memory; diagnostics only, not the fold; H1's run 4 crash at 57 s was probably the same) |
 | `20261201-210546-d2-run3` | release run tree, `m3-ind1`'s switches (`VICTORY_INDIRECT=1`), no snapshot | **300 s, no hang**, no Xid, no crash; `null_tables` 0, alarms 0 / 0 / 0 all run. No captures (release) |
+| `20261201-211513-d2-run3b` | diag run tree (the same exe as run 2), run 3's switches, no snapshot, `c6-pic2`'s capture list | **300 s, no hang** (3,750 frames), no Xid, no crash; `null_tables` 0, alarms 0 / 0 / 0. 47 captures. Pictures below |
+
+**The picture** (`picpair.py` against the old core's `g1-base`, anchors 1320 / 1620, the first balcony frames;
+`/mnt/M.2/gta6/victory-lean/d2/pic3b-anchored/pairs.png`, `pairs.md`): with indirect dispatches on, the new core's house
+is **a steady 3D picture: no black/white swing** (luma 94-146 against the old core's 92-134; every earlier new-core
+picture run swung). Missing or wrong against the old core: the vegetation (the palms; the compute chain draws it, G1,
+and it is still off), the windows and interior glowing magenta/white, blocky patches and noise along the rail, brighter
+and flatter light. The camera's moments line up poorly after the first rows (the old core's captures end at 2580), so
+PSNR (8-15 dB) is a guide only. Translate line, per 10 s at the end: indirect dispatches run 836k, left out 0; left out
+for want of a pipeline ~107k (393k in one window after load) and the structure builder ~41k (memory by address, off).
+
+**Cost arriving** (not judged): run 1b against `s0-off1` (heavy landing against light, not a like-for-like pair):
+p50 54.3 / 50.2, p90 69.4 / 73.9, present_wait 20.8 / 18.6 ms, worker busy 52.1 / 48.6, heap sync 12.1 / 11.0 ms with
+138k / 85k slots a window (the folded tables' views are now made), card 92.8 / 92.3 % of the budget, textures 5.07 /
+5.03 GB. With indirect dispatches on (run 3b, diag, captures): p50 83 ms, present_wait 67 ms, card up to 93.5 %.
+
+**What it says.**
+1. The fold fits on this card with 6,144 slots spare and is exact: every folded read on the card right, both mutation
+   sets caught, the review's findings fixed.
+2. At the house the heap-cap shortcut's reach is gone: 0 tables read null (were 2,150-3,530 draws and 350-410
+   dispatches a frame).
+3. The missing reset of the append counters was the cap (H1's finding): with the fold all 566 snapshotted recordings
+   reset. The indirect-dispatch hang did not come in two 300 s runs and one 70 s run with indirect dispatches on;
+   every earlier run hung at 51-59 s. The cause named in digest 49 (tables past the cap read the null slot, the stuck
+   dispatch's included) is consistent with that (I: not proven by a fix-and-remove pair).
+4. Alarm 1 fired once in run 2 (slot 0x21000, hole A's first, at ~68 s) and not in runs 1b, 3 or 3b: the holes are
+   free only nearly. That slot's view is not made and reads null where it read right before the fold.
+
+**For the PM.** (1) Merge: held on `d2-fold` at the PM's word after run 2's alarm (rule 5's in-doubt case). (2) The
+hole: one write into hole A's first slot in one of four runs. Options: option 2 (`docs/D1-HEAP-FOLD.md`); or start
+hole A a chunk later, if the census in the city or a desk drive shows the shader-indexed region ends there (6,144
+spare slots cover one chunk of 2,048); either needs the census first. (3) The picture is the first steady 3D house
+on the new core; what is left visible is the chain's vegetation, glass and interior lighting, and patches on the rail.
+(4) With indirect dispatches on, ~107k draws a window wait for pipelines: not looked into. (5) Two of my runs were
+wasted by briefing errors (old core, then release without captures); rules added to my notes.
+
