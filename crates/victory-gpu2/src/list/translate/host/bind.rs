@@ -62,8 +62,8 @@ impl Recorder {
         self.pending.clear();
         self.pending_how.clear();
         self.pending_stages = (0, 0);
-        // The ray-tracing structure builder never runs (the old core's rule,
-        // M3; carried over: ledger). Asked before its host pipeline, which
+        // shortcut: (carried over) the ray-tracing structure builder never
+        // runs (the old core's rule, M3; ledger). Asked before its host pipeline, which
         // is never needed.
         if self.held.get(self.t.pipeline).is_some_and(|h| h.builder()) {
             count(C::Builder, 1);

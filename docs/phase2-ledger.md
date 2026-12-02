@@ -15,11 +15,25 @@ Paths: `N/` = `crates/victory-gpu2/src/`.
 | `N/memory/mod.rs` `fill_device` | Page pool slots 74/75 are 2.3's stand-ins (`N/standin.rs` registers them); a pool becomes a mirror region at its first view | 2.11 |
 | `N/lib.rs` | `#![allow(dead_code)]` for the scaffold's parts nothing calls yet | 2.12 |
 
-## Memory by address (named by C5, digest 44; not yet a ledger row before)
+## Memory by address (session M3: the old core's rule; digest 46)
 
-| Where | What stands in | Removed by |
+Carried over from the old core (its behaviour, kept on purpose; the PM's to change):
+
+| Where | Shortcut | Removed by |
 |---|---|---|
-| `N/list/translate/host/bind.rs` `prepare` (`SLOT_MEMORY`, `SLOT_FAULTS`) | Every draw and dispatch whose programs read title memory by address (the ray-tracing structure builder and the programs walking its structures) is left out, counted (`memory by address`: ~53k per 10 s at the house, 11-12k of them can store by address). C5 stopped here at the PM's condition: the stores go through run-time pointers, so they have no write set, and under the readback rule that is "everything might have changed" | the PM: (a) the old core's card-only structure pages, (b) programs logging the pages they store to, read back a harvest later, or (c) stays left out |
+| `N/list/translate/host/bind.rs` `prepare` (`Held::builder`) | (carried over) The ray-tracing structure builder (programs with a spilled user-data table) never runs: its dispatches, direct and indirect, are left out, counted `builder` on the translate line. Its stages run all or none (old core run 98: a stage on garbage stored over the title's objects) | the PM (ray tracing) |
+| `N/pipeline/make.rs` `left_out` | (carried over) The ray-resolve and probe-activation programs are left out by name (no host pipeline, counted `no pipeline`); the ambient stand-in covers their light | the PM (ray tracing) |
+| `N/memory/address.rs` (`FAULTS`, `FAULTS_ALL`, `MOST`, `Pages`) | (carried over) Faults: at most 128 pages a frame and 2,048 in all become entries (the rest read 0 for good); pages outside title buffers stop at 3 GiB; an entry is never changed or taken away (a remapped or freed range keeps pointing at its old mirror place, which stays bound); a page refused once is not asked again in that frame; an access to a page with no entry reads 0 or is dropped, and the fault helps only the next frame | the PM |
+| `N/descriptor/host.rs` `HostHeap::new` | (carried over: the old core took its dynamic slots from the title's the same way) The run of by-address views (33 slots) sits just below the null slot: title slots there read it, not the null slot. The title's highest seen is about 720,000 of 999,999 | 2.12 |
+
+Differences from the old core (not carried, each named):
+
+| Where | Shortcut | Removed by |
+|---|---|---|
+| `N/memory/address.rs` `plan` | Packed ("dehydrated") structures a storing program names are not made ready at submission (the old core's `land`): a CPU step at submission, which the mandate forbids, and only ever the builder's, which never runs | the PM, with the builder |
+| `N/memory/address.rs` `Pages::map` | Stores by address into pages outside the small named buffers stay on the card, as in the old core, but in the shared mirror (the old core: separate copies only by-address programs read): other views of that memory see them, and a title write to the same 4 KiB part later goes up whole over them (the old core merged only changed dwords). 0 storing programs at the house (old core); the directory's own memory is refused | the PM, if a storing program other than the builder is ever seen (counted `builds` on the by-address segment) |
+| `N/memory/address.rs` `Pages::open` | A buffer opened to stores is known by its start address, so it stays open across a release and a new buffer at the same place (old core: by its copy); and pages with small title buffers in them are ordinary pages under the 3 GiB cap (old core: up to 512 windows of their own) | the PM, with the row above |
+| `N/memory/address.rs` (header) | The faults buffer is a mapped buffer of ours the card writes (the old core's), read once a frame on a translation worker, not a readback list entry (the gate's sketch): no title memory is copied back | – (for the PM to confirm) |
 
 ## Settings of session C10 (results before signals)
 

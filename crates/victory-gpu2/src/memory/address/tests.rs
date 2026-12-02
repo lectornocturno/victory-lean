@@ -58,6 +58,7 @@ fn structures_named_in_upload_memory_are_their_first_pages_once() {
         a,
         a + 0x100, // the same page: once
         a + 4,     // not on 256 bytes
+        (6 << 32) + 0x40, // not on 256 bytes (on 16)
         1 << 37,   // past 2^37
         0xFFFF_FF00,
         (3 << 32) + 7 * PAGE,
@@ -120,6 +121,8 @@ fn a_reader_makes_ready_constant_addresses_and_one_page_of_each_view_it_takes() 
     );
     // A high dword of 0 or past 0x1F, or a low dword below 64 KiB: no address.
     assert!(plan_of(&[0x2345_6780, 0, 0x2345_6780, 0x20, 0xFFFF, 1], &[], &[], Use::Reads, &b).is_empty());
+    // The low dword's floor is 64 KiB, itself included.
+    assert_eq!(plan_of(&[0x1_0000, 1], &[], &[], Use::Reads, &b), vec![Ask::Ready(0x1_0001_0000, 1)]);
 }
 
 #[test]

@@ -48,6 +48,12 @@
 //! writes (the old core's), read on a translation worker once a frame.
 //! Nothing is made per draw; no step runs at submission.
 //!
+//! shortcut: (carried over) faults at most 128 a frame and 2,048 in all;
+//! pages outside title buffers at most 3 GiB; an entry is never changed or
+//! taken away (ledger, "Memory by address").
+//! shortcut: packed structures are not made ready; card-only stores land in
+//! the shared mirror; open buffers are known by their start (ledger).
+//!
 //! Left out against the old core (ledger rows): packed structures (made
 //! ready at submission, a step the mandate forbids, and only ever the
 //! builder's); stores by address into pages outside the small named buffers
