@@ -217,6 +217,9 @@ impl Drop for Resource {
         if self.desc.dimension == BUFFER {
             crate::memory::address::buffer_gone(std::ptr::from_ref(self) as usize, self.data() as u64);
         }
+        // (C5: a water read back of it no longer lands.)
+        #[cfg(windows)]
+        crate::texback::released(std::ptr::from_ref(self) as usize);
         if let Backing::Placed { heap, .. } = self.backing {
             heap_release(heap);
         }
@@ -275,6 +278,11 @@ fn hand_out_resource(
     let at = r.data() as u64;
     // (C6: written textures a view placed in their memory may read cast.)
     crate::cast::note(std::ptr::from_ref(&*r) as usize, at, &desc);
+    // (C5: water-kind textures, counted.)
+    crate::texture::desc::note_water(&desc, sizes::footprint(&desc).map_or(0, |i| i.size));
+    // (C5: a resource made over a water texture's memory: its read backs stop.)
+    #[cfg(windows)]
+    crate::texback::replaced(at, sizes::footprint(&desc).map_or(0, |i| i.size));
     #[cfg(not(windows))]
     let _ = (state, clear);
     if desc.dimension == BUFFER {

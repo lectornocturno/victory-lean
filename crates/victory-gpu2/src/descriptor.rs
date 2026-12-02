@@ -190,6 +190,16 @@ pub fn buffer_view(handle: u64) -> Option<(u64, u64, bool)> {
     }
 }
 
+/// C5: the resource object of the unordered access view in slot `handle`,
+/// if one is there (the water read back: translation's unordered entries).
+#[cfg(windows)]
+pub fn unordered_resource(handle: u64) -> Option<usize> {
+    match view(handle)? {
+        record::View::Unordered(r, _, _) if r != 0 => Some(r),
+        _ => None,
+    }
+}
+
 /// The heap shaders read that holds `handle`: its first record, its step
 /// (bytes per slot) and whether it is a sampler heap.
 pub fn heap_of(handle: u64) -> Option<(u64, u32, bool)> {

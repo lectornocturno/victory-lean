@@ -118,8 +118,25 @@ enum C {
     /// reasons a direct one would not run (no pipeline, no heap, the hang
     /// chain, ...: counted there too). Their records are still charged.
     IndirectNotRun,
+    /// C5: copies between a buffer's placed footprint and a texture made,
+    /// into the texture (up) and out of it (back); and left out (all also in
+    /// `BufferTextureCopies`) by reason.
+    BtUp,
+    BtBack,
+    BtUnaligned,
+    BtFormat,
+    BtUnmirrored,
+    BtResource,
+    BtOther,
+    /// C5: of `BtBack`, those staged into memory no mirror region covers;
+    /// left out: copies into a texture from such memory.
+    BtBackStaged,
+    BtUnmirroredUp,
+    /// C5: water-kind textures copied back at a piece's end, and left out.
+    WaterBack,
+    WaterOff,
 }
-const COUNTERS: usize = C::IndirectNotRun as usize + 1;
+const COUNTERS: usize = C::WaterOff as usize + 1;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 fn count(c: C, n: u64) {
@@ -155,7 +172,7 @@ fn line() {
     tracing::info!(
         target: "translate",
         "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} builder {} \
-         unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
+         unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} (unaligned {} format {} unmirrored {} unmirrored up {} resource {} other {}) | buffer-texture made: up {} back {} (staged {}) | water read backs {} (left out {}) | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
          | indirect ran {} (mesh-x asked {}) clamp passes {} placed {} not run {} | indirect left out: off {} layout {} no-clamp {} (arena full {}) unmirrored {} | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} hang-chain dispatches {} | readbacks sent alone {} (harvests asked for carried ranges {}) | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {} | ambient stand-in (since the start): resolve {} radiance {} air {} not followed {} | translated again (since the start) {} | by address (since the start): reads {} builds {} faults {} made {} refused {} back {} pages {}",
         d(C::Recordings),
         d(C::Pieces),
@@ -175,6 +192,17 @@ fn line() {
         d(C::NotTarget),
         d(C::NotUploaded),
         d(C::BufferTextureCopies),
+        d(C::BtUnaligned),
+        d(C::BtFormat),
+        d(C::BtUnmirrored),
+        d(C::BtUnmirroredUp),
+        d(C::BtResource),
+        d(C::BtOther),
+        d(C::BtUp),
+        d(C::BtBack),
+        d(C::BtBackStaged),
+        d(C::WaterBack),
+        d(C::WaterOff),
         d(C::TargetViews),
         d(C::Written),
         d(C::WrittenBytes) as f64 / 1e6,
@@ -227,6 +255,7 @@ mod draw;
 mod indirect;
 mod state;
 mod targets;
+mod water;
 
 // ---------------------------------------------------------------- the title's state
 
@@ -379,6 +408,10 @@ pub(crate) struct Recorder {
     /// the open piece): forced up whole if their readback never lands.
     told: Vec<(u64, u64)>,
     copied: Vec<(u64, u64)>,
+    /// C5: water-kind textures the piece's shaders write (resource objects).
+    water: Vec<usize>,
+    /// C5: unordered-view resources found not of a water kind (this recording).
+    not_water: std::collections::HashSet<usize>,
     /// The recording's translation was handed over ([`Sink::finish`]).
     finished: bool,
     /// Readback entries of the open piece, in recording order (landings).
@@ -432,6 +465,8 @@ impl Recorder {
             instr: crate::memory::instr::on(),
             told: Vec::new(),
             copied: Vec::new(),
+            water: Vec::new(),
+            not_water: std::collections::HashSet::new(),
             finished: false,
             piece: Vec::new(),
             entries: Vec::new(),
@@ -766,6 +801,9 @@ impl Sink for Recorder {
                 add(N::SetPieceBytes, by_set.iter().map(|w| w.1).sum());
             }
         }
+        // C5: the water textures the piece wrote, into staging, before the
+        // textures go back to rest.
+        self.water_back();
         let Some(o) = self.open.take() else {
             // Nothing was recorded: nothing written, nothing to read back
             // but the copies' own entries (CPU copies).

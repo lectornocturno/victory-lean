@@ -1212,6 +1212,19 @@ impl Card {
     /// carries it for as long as the staging is full (`narrow::read_back`):
     /// the result reaches title memory that much later, and is not lost.
     fn copy_on_card(&self, list: &ID3D12GraphicsCommandList, dst: u64, dm: u64, sm: u64, len: u64) -> R<CopyRoute> {
+        self.onto_mirror(list, dst, len, || {
+            // SAFETY: ranges inside the mirror (located).
+            unsafe { list.CopyBufferRegion(&self.mirror, dm, &self.mirror, sm, len) };
+        })
+    }
+
+    /// A card write into the mirror's `[dst, dst + len)` (title addresses)
+    /// that `copy` records between the mirror's copy barriers, taken as a
+    /// card-route title copy is ([`Self::copy_on_card`]): the range is told
+    /// card-written and read back right after the write by a written entry
+    /// of its own when there is one to be had ([`CopyRoute::Card`]), else
+    /// it comes back with the harvest's readback ([`CopyRoute::Carried`]).
+    fn onto_mirror(&self, list: &ID3D12GraphicsCommandList, dst: u64, len: u64, copy: impl FnOnce()) -> R<CopyRoute> {
         let spine = super::spine();
         let index = super::readback::written(dst, len).and_then(|index| {
             let room = super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(len));
@@ -1232,8 +1245,7 @@ impl Card {
         spine.card_writes(dst, len);
         let recorded = (|| {
             before_copy(list, &self.mirror)?;
-            // SAFETY: ranges inside the mirror (located).
-            unsafe { list.CopyBufferRegion(&self.mirror, dm, &self.mirror, sm, len) };
+            copy();
             after_copy(list, &self.mirror)?;
             match index {
                 Some(index) => self.record_readback(list, index),
@@ -1258,6 +1270,165 @@ impl Card {
             return Err(e);
         }
         Ok(index.map_or(CopyRoute::Carried, CopyRoute::Card))
+    }
+
+    /// C5: a copy from a texture into title buffer memory `[dst, dst + len)`
+    /// (the placed footprint's span), recorded by `copy` at its place in
+    /// `list` with the buffer to copy into and the footprint's offset there.
+    ///
+    /// - Mirrored (or bound now: its contents go up with this batch's
+    ///   harvest, ahead of the copy): into the mirror, then as a card-route
+    ///   title copy ([`Self::onto_mirror`]): told card-written, read back
+    ///   right after it, landed against "last sent", so bytes of the span the
+    ///   copy does not write (row ends) are not stored.
+    /// - Not mirrored and not bindable (memory no region covers: the title's
+    ///   CPU-side read-back buffers): into readback staging, landed as a
+    ///   title copy into unmirrored memory is ([`CopyRoute::Readback`], a copy
+    ///   entry stored whole at the batch's landing, as the old core did). Only
+    ///   when the bytes the copy writes are one run, `written` (title address,
+    ///   length): the staging holds those alone, so the landing stores no
+    ///   other byte. Its footprint is placed so that run falls on the staging
+    ///   the entry owns; the footprint's bytes before it are never written.
+    pub fn record_texture_into(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        dst: u64,
+        len: u64,
+        written: Option<(u64, u64)>,
+        align: u64,
+        copy: impl FnOnce(&ID3D12Resource, u64),
+    ) -> R<CopyRoute> {
+        let spine = super::spine();
+        let d = spine.dir.locate(dst, len).or_else(|| self.bind(dst, len).then(|| spine.dir.locate(dst, len)).flatten());
+        let Some((dm, _)) = d else {
+            let Some((w, wlen)) = written.filter(|&(w, n)| w >= dst && n != 0 && w + n <= dst + len) else {
+                return Err("the destination is not mirrored, and the copy writes rows with gaps".into());
+            };
+            let before = w - dst;
+            // The footprint's offset in staging must meet the host's
+            // placement (`align`); the entry's own staging is a 16-byte
+            // piece. A piece with room to slide is taken, and what is not the
+            // entry's is given back at once.
+            let at = {
+                let mut st = self.readback.lock().unwrap_or_else(|e| e.into_inner());
+                let whole = (wlen + align).next_multiple_of(16);
+                let a = st.alloc(whole).ok_or("readback staging full")?;
+                let own = wlen.next_multiple_of(16);
+                let Some(at) = crate::list::translate::footprint::staged_place(a, whole, own, before, align) else {
+                    st.free(a, whole);
+                    return Err("no staging place for the footprint".into());
+                };
+                if at > a {
+                    st.free(a, at - a);
+                }
+                if a + whole > at + own {
+                    st.free(at + own, a + whole - (at + own));
+                }
+                at
+            };
+            let free = || self.readback.lock().unwrap_or_else(|e| e.into_inner()).free(at, wlen);
+            if !super::inside(at - before, before + wlen, self.rb_bytes) {
+                free();
+                return Err("no staging place for the footprint".into());
+            }
+            copy(&self.rb_res, at - before);
+            return match super::readback::copy_entry(w, wlen, super::readback::From::Staging(at)) {
+                Some(i) => Ok(CopyRoute::Readback(i)),
+                None => {
+                    // (The copy into staging is recorded but nothing lands it.)
+                    free();
+                    Err("readback list full".into())
+                }
+            };
+        };
+        if !super::inside(dm, len, self.capacity) {
+            self.refused("texture copy into a buffer", dm, len);
+            return Err("a texture copy outside the mirror".into());
+        }
+        self.onto_mirror(list, dst, len, || copy(&self.mirror, dm))
+    }
+
+    /// C5: a water texture's read back (`texback`): every subresource of
+    /// `texture` (in the copy-source state) copied into readback staging at
+    /// its place in `list`, at the target's footprints from a base on 512
+    /// bytes; a copy entry lands it ([`super::readback::texture_entry`]).
+    pub(crate) fn record_texture_back(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        texture: &ID3D12Resource,
+        target: &std::sync::Arc<crate::texback::Target>,
+    ) -> R<super::ReadbackIndex> {
+        let own = target.total.next_multiple_of(16);
+        let at = {
+            let mut st = self.readback.lock().unwrap_or_else(|e| e.into_inner());
+            let whole = own + 512;
+            let a = st.alloc(whole).ok_or("readback staging full")?;
+            let Some(at) = crate::list::translate::footprint::staged_place(a, whole, own, 0, 512) else {
+                st.free(a, whole);
+                return Err("no staging place for the texture".into());
+            };
+            if at > a {
+                st.free(a, at - a);
+            }
+            if a + whole > at + own {
+                st.free(at + own, a + whole - (at + own));
+            }
+            at
+        };
+        if !super::inside(at, own, self.rb_bytes) {
+            self.readback.lock().unwrap_or_else(|e| e.into_inner()).free(at, own);
+            return Err("a texture read back outside the staging".into());
+        }
+        // The entry first: with none to be had, nothing is recorded into a
+        // staging piece given back (review of C5).
+        let Some(index) = super::readback::texture_entry(target.clone(), at, target.total) else {
+            self.readback.lock().unwrap_or_else(|e| e.into_inner()).free(at, own);
+            return Err("readback list full".into());
+        };
+        for (i, (fp, _)) in target.footprints.iter().enumerate() {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(&self.rb_res) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at + fp.Offset, Footprint: fp.Footprint } },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
+            };
+            // SAFETY: an open list; the texture kept with the translation; the
+            // footprints inside the staging piece (`total` spans them).
+            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+        Ok(index)
+    }
+
+    /// C5: a copy into a texture from title buffer memory `[src, src + len)`
+    /// (the placed footprint's span), recorded by `copy` at its place in
+    /// `list` with the mirror and the footprint's mirror offset, between the
+    /// mirror's copy barriers (earlier work, the sync list's page copies
+    /// among it, before it). The source is bound if it is not mirrored yet:
+    /// its contents go up with this batch's harvest, ahead of the copy.
+    pub fn record_texture_from(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        src: u64,
+        len: u64,
+        copy: impl FnOnce(&ID3D12Resource, u64),
+    ) -> R<()> {
+        let spine = super::spine();
+        let s = spine.dir.locate(src, len).or_else(|| self.bind(src, len).then(|| spine.dir.locate(src, len)).flatten());
+        let Some((sm, _)) = s else { return Err("the source is not mirrored and cannot be bound".into()) };
+        if !super::inside(sm, len, self.capacity) {
+            self.refused("buffer copy into a texture", sm, len);
+            return Err("a buffer copy outside the mirror".into());
+        }
+        before_copy(list, &self.mirror)?;
+        copy(&self.mirror, sm);
+        after_copy(list, &self.mirror)?;
+        Ok(())
     }
 
     /// Records the card-side part of a fixed or written readback entry (a

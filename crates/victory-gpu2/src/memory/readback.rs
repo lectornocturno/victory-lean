@@ -69,6 +69,10 @@ struct Entry {
     /// freed the slot could then remove the set of a new entry made in that
     /// slot in between (review of step 2).
     set: Option<std::sync::Arc<super::compare::Set>>,
+    /// C5: a water texture's read back ([`texture_entry`]): its staging holds
+    /// the texture's footprints, and its landing tiles them into title memory.
+    #[cfg(windows)]
+    tex: Option<std::sync::Arc<crate::texback::Target>>,
 }
 
 struct Table {
@@ -91,7 +95,7 @@ pub(crate) static STORED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn written_set(set: super::compare::Set) -> Option<ReadbackIndex> {
     let len = super::compare::out_bytes(set.cap);
     let address = set.ranges.first().map_or(0, |r| r.0);
-    put_copy(&mut table(), Entry { rb: Readback { address, len, kind: ReadbackKind::Written }, from: None, set: Some(std::sync::Arc::new(set)) })
+    put_copy(&mut table(), Entry { rb: Readback { address, len, kind: ReadbackKind::Written }, from: None, set: Some(std::sync::Arc::new(set)), #[cfg(windows)] tex: None })
 }
 
 /// The compare set of entry `index`, if it is one.
@@ -133,7 +137,7 @@ pub fn buffer(address: u64, len: u64) -> Option<ReadbackIndex> {
         tracing::warn!(len, "readback list: fixed entries used up");
         return None;
     }
-    t.fixed.push(Entry { rb: Readback { address, len, kind: ReadbackKind::Buffer }, from: None, set: None });
+    t.fixed.push(Entry { rb: Readback { address, len, kind: ReadbackKind::Buffer }, from: None, set: None, #[cfg(windows)] tex: None });
     Some(ReadbackIndex(t.fixed.len() as u16 - 1))
 }
 
@@ -163,7 +167,7 @@ pub(crate) fn fixed() -> Vec<Readback> {
 /// copy goes without an entry of its own. Nothing is sent whole for it.
 pub fn written(address: u64, len: u64) -> Option<ReadbackIndex> {
     let mut t = table();
-    put_copy(&mut t, Entry { rb: Readback { address, len, kind: ReadbackKind::Written }, from: None, set: None })
+    put_copy(&mut t, Entry { rb: Readback { address, len, kind: ReadbackKind::Written }, from: None, set: None, #[cfg(windows)] tex: None })
 }
 
 /// An entry's staging (fixed or written), made at its first card copy
@@ -188,7 +192,18 @@ pub(crate) fn staging_of(index: ReadbackIndex, alloc: impl FnOnce() -> Option<u6
 /// again lands it again, from the same staging.
 pub(crate) fn copy_entry(dst: u64, len: u64, from: From) -> Option<ReadbackIndex> {
     let mut t = table();
-    put_copy(&mut t, Entry { rb: Readback { address: dst, len, kind: ReadbackKind::CopyDest }, from: Some(from), set: None })
+    put_copy(&mut t, Entry { rb: Readback { address: dst, len, kind: ReadbackKind::CopyDest }, from: Some(from), set: None, #[cfg(windows)] tex: None })
+}
+
+/// C5: a copy entry for a water texture's read back: `staging` bytes at `at`
+/// of readback staging hold the target's footprints (copied by the piece's
+/// list), landed by tiling them into the texture's title memory
+/// (`texback::land`). It lives as long as the translation that made it.
+#[cfg(windows)]
+pub(crate) fn texture_entry(target: std::sync::Arc<crate::texback::Target>, at: u64, staging: u64) -> Option<ReadbackIndex> {
+    let mut t = table();
+    let address = target.address;
+    put_copy(&mut t, Entry { rb: Readback { address, len: staging, kind: ReadbackKind::CopyDest }, from: Some(From::Staging(at)), set: None, tex: Some(target) })
 }
 
 /// A free slot above the fixed entries for `e`; None if every one is live
@@ -371,6 +386,17 @@ pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
         add(Counter::CompareBlocksFound, l.taken);
         add(Counter::CompareBlocksOverflowed, l.left);
         add(Counter::CompareOverflows, u64::from(l.overflow));
+        return;
+    }
+    #[cfg(windows)]
+    if let Some(target) = e.tex.clone() {
+        let (Some(From::Staging(at)), Some(c)) = (e.from, super::card::card()) else { return };
+        let stored = crate::texback::land(&target, c.staging(at, len));
+        super::instr::landed_entry(len, stored);
+        BYTES.fetch_add(len, Ordering::Relaxed);
+        STORED.fetch_add(stored, Ordering::Relaxed);
+        crate::budget::add(crate::budget::Counter::ReadbackBytes, len);
+        crate::budget::add(crate::budget::Counter::ReadbackStoredBytes, stored);
         return;
     }
     let stored = match e.from {
