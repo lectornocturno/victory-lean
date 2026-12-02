@@ -4124,7 +4124,7 @@ loss; invariants 0. Medians over t >= 120 s unless marked.
 
 **Merged to `main` (rule 5):** exact, and the blank-slot count reads 0. On by default (no setting).
 
-## 59. Session MG: card writes kept by a merge on the card (2026-12-02). Built behind `VICTORY_MERGE=1`, off by default: the CPU comparison of card-writable tiles falls from 61-65 ms to 5 ms a frame and the worker from 100-106 to about 60; the audit reads 0 bytes off after one fix; the exit is not met in full (the worker is 59 against 50, 33.5 MB more card memory, and the one 600 s picture run lost textures after 400 s where `main` did not), so it is not merged: branch `memory-merge` on opti
+## 59. Session MG: card writes kept by a merge on the card (2026-12-02). **Merged, on by default wherever the compare runs (the PM's decision; `VICTORY_MERGE=0` turns it off):** the CPU comparison of card-writable tiles falls from 61-65 ms to 5 ms a frame and the worker from 100-106 to about 60; the audit reads 0 bytes off after one fix; the exit is not met in full (the worker is 59 against 50, 33.5 MB more card memory, and the one 600 s picture run lost textures after 400 s where `main` did not), and the PM merged it with those open (the last subsection)
 
 The brief is `docs/MEMORY-BUILD-BRIEF-MERGE.md`; the designs and the review it rests on are `docs/MEMORY-DESIGN-B.md`
 and `docs/MEMORY-DESIGN-REVIEW.md`, the facts `docs/MEMORY-FACTS.md` (all brought over from branch `memory-design`).
@@ -4368,7 +4368,8 @@ One pair on that build, release, 600 s, no audit: `20261202-145536-mg-asks-off`,
 - **The base on the card needed four things design B did not have** (an ack that compares, every byte acked, marks
   taken back, a find that copies a pair made equal again), two found by the review and one by the audit. The audit
   was worth building: its finding was 128 bytes in ten minutes and invisible to every test written before it.
-- **The exit is not met in full**, so the setting stays off and nothing is merged (brief section 7): the worker is
+- **The exit is not met in full** (as first left, the setting stayed off and the branch was pushed, brief section 7;
+  the PM then merged it with the setting on: the last subsection): the worker is
   59 against 50 (the subscribers' floor), card memory is 33.5 MB up (the marks), and the one long picture run with
   the setting on lost textures after 400 s where `main` did not (its mirror was 400 MiB larger; not shown to be the
   setting's, not shown not to be). The landing is better than today but not the 10-14 expected (not an exit item).
@@ -4387,5 +4388,33 @@ One pair on that build, release, 600 s, no audit: `20261202-145536-mg-asks-off`,
 - Why the mirror's size at a frame varies by several hundred MiB between runs (buffer views and root views into the
   pools), and whether the setting moves the odds of a large one (above). A 600 s diag picture run with the setting on
   and the counters would show whether the black objects come back.
-- The ledger's rows for merge mode (13). gamelab's digest does not parse the budget line yet: the numbers here are
+- The ledger's rows for merge mode (14, with the row for the default). gamelab's digest does not parse the budget line yet: the numbers here are
   from `mg/mgmed.py`.
+
+### Merged, on by default (the PM's decision, 2026-12-02)
+
+After the report and the review's measurement the PM said: merge to `main`, on as the default. The exit's misses go to
+`main` with it, named on the ledger: the worker at 59 ms against 50, 33.5 MB more card memory, and the late picture
+of one long run (above).
+
+- **The setting (R):** merge mode runs wherever the compare runs (`VICTORY_COMPARE=1`, itself still a switch the runs
+  pass); `VICTORY_MERGE=0` turns it off and gives the path before it ("last sent" and the CPU comparison), which stays
+  in the code for tiles with no slot anyway. The start-up line says which it is. `VICTORY_MERGE=1` without the compare
+  is still said loudly.
+- **Checked on the card with no merge switch set (M; sixth build's code plus the default, `p2/selftest/mg8-*`,
+  `mg9-*`, 0 driver lines in all):** `spine` passes with merge mode on (all 12 `merge_*` cases; with a 64 MiB
+  reference; with the audit), passes with `VICTORY_MERGE=0` (mode off) and with no compare (mode off). `scatter`
+  passes with either setting. The seven proofs a plain selftest runs make no card side and read the same with either.
+- **One house run on the default (M):** `20261202-153041-mg-default`, release, 300 s, the seven switches and nothing
+  else: ran to time, Xid 0, merge mode on by its start-up line, no fallback. It is also the first release run of the
+  find's fix: `harvest_card_ms` 4.9, `harvest_busy_ms` 59.2, `land_ms` 28.2 at 21.8k blocks a frame (today's path
+  28.3 at 20.8k), card passes 7.87 (find 3.59, merge 0.38, ack 0.11, results out 2.82, page copies 0.77, records
+  0.20), compare's card memory 1,016 MB, 0 blocks left by an overflow. As `mg-on3` within a run's spread; the find's
+  extra 8-byte load does not show.
+- **Found on the way, not from this work (M, with either setting; not checked on a build of `main`):** the `house`
+  proof fails its "own passes within 3 ms" check (median 201 ms with merge mode, 358 ms without; a diag build) and,
+  without merge mode only, its "every tile handed over is compared" check (721,317 of 723,022); the `heaps` proof
+  fails its descriptor-sync gate (3.46 ms against 1); the `address` proof prints three `record: FAIL` lines under a
+  PASS result. With the `compare` proof's 43 (above): for whoever owns those proofs.
+- **Runs of the whole session: 12** (9, the review's pair, this one); the brief expected about 4.
+
