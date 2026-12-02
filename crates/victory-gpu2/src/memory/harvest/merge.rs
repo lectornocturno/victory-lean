@@ -1158,6 +1158,27 @@ pub(crate) mod tests {
         w.settle("seal and fetch");
     }
 
+    /// A base tile whose last visit's batch has not landed is not sealed (its upload may not be on the card
+    /// when a fetch copies the mirror back): a forced tile, so that no title store keeps it "recent".
+    #[test]
+    fn a_base_tile_is_not_sealed_while_its_last_visit_has_not_landed() {
+        let mut w = World::new(1, 64);
+        let listed = |_: u64| false;
+        w.s.force(BASE, TILE, Src::Other);
+        let p = w.harvest();
+        assert!(!p.merges.is_empty());
+        w.sync(&p);
+        assert_eq!(w.s.label(&[(BASE, TILE)], &mut w.os, &listed), vec![(BASE, TILE)], "its visit has not landed: not sealed");
+        w.s.landed(w.epoch);
+        // (Past the labels' retry gate.)
+        for _ in 0..seal_retry() {
+            let p = w.harvest();
+            assert!(nothing(&p));
+            w.s.landed(w.epoch);
+        }
+        assert!(w.s.label(&[(BASE, TILE)], &mut w.os, &listed).is_empty(), "landed: sealed");
+    }
+
     fn seal_retry() -> u32 {
         40
     }
