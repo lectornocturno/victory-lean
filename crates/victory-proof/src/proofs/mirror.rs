@@ -371,14 +371,14 @@ fn copy_out_uav(gpu: &Gpu, out: &ID3D12Resource, n: usize) -> R<Vec<u32>> {
 }
 
 /// Card work to queue binds behind: `sum` over 128 MiB a few times (a few ms).
-struct Busy {
+pub(super) struct Busy {
     prog: Program,
     src: ID3D12Resource,
     out: ID3D12Resource,
 }
 
 impl Busy {
-    fn new(gpu: &Gpu) -> R<Busy> {
+    pub(super) fn new(gpu: &Gpu) -> R<Busy> {
         Ok(Busy {
             prog: gpu.program(&sum())?,
             src: gpu.card_buffer(128 << 20)?,
@@ -387,7 +387,7 @@ impl Busy {
     }
 
     /// Submits the busy list without waiting (views at slots 100, 101).
-    fn submit(&self, gpu: &Gpu) -> R<()> {
+    pub(super) fn submit(&self, gpu: &Gpu) -> R<()> {
         gpu.raw_srv(100, &self.src, 0, 128 << 20);
         gpu.raw_uav(101, &self.out, 0, 8 << 20);
         gpu.submit(|l| {

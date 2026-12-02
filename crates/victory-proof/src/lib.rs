@@ -17,6 +17,7 @@
 //! - `views`: buffer views off their element (raw not on 16, structured not on its stride).
 //! - `copies`: card-side buffer copies recorded at list position, in order with the dispatches that
 //!   read them.
+//! - `pcmem` (M2a, only when named): mirror tiles backed by heaps in PC memory beside card tiles.
 
 #[cfg(windows)]
 pub mod gpu;
