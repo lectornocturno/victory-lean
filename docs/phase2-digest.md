@@ -3557,3 +3557,78 @@ captures, the eight switches only.
 Runs in all: 3 (`i1-pic1`, `i1-rel1` on the shorter hole; `i1-pic2` on the final build). The release record is
 `i1-rel1`'s: same code except the hole and the fold's room, which changes no slot. A release run of the final build
 was not made: the PM asked for one picture run.
+
+## 53. Session I2: the chain, and the PM's desk look (2026-12-01). The compute chain runs 600 s clean on `main` and draws the vegetation, but with it on the title uses hole A (alarm 1: ~900k writes a run; alarm 3: ~2.3 M lanes): the census was taken with the chain off, and the fixed fold does not hold for the chain's own views
+
+Wave C row I2. No code changed. Run tree `/mnt/M.2/gta6/victory-lean/i2/runtree` (`main` 4abbdf2 + the run-only
+core-new commit, head 017300a; never pushed). Run plan, with each outcome written before the run:
+`/mnt/M.2/gta6/victory-lean/i2/runs-plan.md`. Pictures: `i2/vs-old`, `i2/vs-i1` (`picpair.py`). M unless marked.
+
+**Run 1, `20261201-223251-i2-chain1`** (diag `lean-i2-diag`, headless house, fresh `frozen-house1`, 600 s, I1's
+switches minus `VICTORY_HANG_CHAIN_OFF`, chain probe off; 600 s because chain hangs came at ~60-305 s before).
+
+| | `i2-chain1` (chain on) | `i1-pic2` (same code, chain off, 300 s) |
+|---|---|---|
+| Outcome | **600 s, no hang**, no card-stuck report, no Xid, no crash | 300 s, no hang |
+| `hang-chain dispatches` (last line) | **0** (the chain ran) | 3,240 |
+| Alarms: hole writes / crossing tables / computed into a hole (since the start) | **903,866 / 0 / 2,280,226** | 0 / 0 / 0 |
+| `null_tables` | 0 / 0 | 0 / 0 |
+| Left out per 10 s: no pipeline, builder, indirect | 88k, 32k, 0 | 113k, 36k, 0 |
+| Compute pipelines given up (making did not end in 20 s) | 4 | 4 |
+
+**The alarms.** Alarm 1 (a title view written into a hole) first at ~65 s, slot 135,181 (0x2100D, 13 slots into hole A),
+then about 1,500 a second to the end; alarm 3 (shader lanes whose computed heap index fell into a hole) from ~130 s,
+in steps, 2.28 M by the end. Same code as `i1-pic2`, where both read 0; the one difference is the chain. D1's census
+(`d1-census1`) ran with the chain off (and indirect dispatches off): its shader-indexed region ended at 0x20c82, and
+the chain's views lie just past it, in what the census saw as never written. So with the chain on, hole A is not a
+hole (M, one run pair). What it does: those views are not made, and the computed reads into the hole read the sink
+(null). The chain runs, in part on null views. Nothing else is touched: a hole write is never made, so it cannot
+overwrite the moved slots living there. Alarm 2 stays 0.
+
+**The picture** (`vs-i1`, anchors 1620 / 1620; `vs-old` against the old core's `g1-base`, anchors 1320 / 1620).
+- **The vegetation draws:** the islands' trees, the palms beside the house, the plants by the rail, the large tree
+  by the yard. With the chain off (`i1-pic2`) none of it is there (G1's finding stands).
+- But the island foliage is lilac / white, not green as on the old core (the yard's tree reads close to natural).
+  I: the chain's views that fell in the hole read null.
+- The rail and deck are darker than in `i1-pic2` (its pink-white glow on the rail is gone) and much darker than the
+  old core's sunlit wood.
+- Unchanged from I1: glass and window frames glow white / magenta; blocky blue-grey squares on the glass door and
+  the deck edges; the water grey-blue where the old core's is teal near the islands; one black frame at the cut
+  into gameplay (1440).
+
+**Cost arriving, not judged** (diag, captures, t >= 120 s): p50 ~111 ms, p90 ~125 ms, `present_wait` ~72 ms mean,
+harvest worker busy 90-104 ms a frame; card 11.6 of 12.3 GB peak; textures 4.8 GB on the card (109 % of the
+texture budget), refused ~1.9k per 10 s.
+
+**Decision taken (the PM's rule for a clean run):** the chain goes on in the run line; `VICTORY_HANG_CHAIN_OFF` leaves
+it. With the chain on, alarms 1 and 3 read above 0 by cause (the chain's views in hole A) until the fold is redone;
+alarm 2 must still read 0. The ledger row of `HANG_CHAIN` and the fold's `HOLES` row say so.
+
+**Run 2, `20261201-224825-i2-desk`** (release `lean-i2-rel`, desk, fresh `frozen-house1`, chain on, the run line
+above): the PM drove it for 4 min 35 s and asked for it to be stopped (interrupted cleanly; no device loss, Xid 0).
+**The PM's word on the house** (R, the PM's eyes):
+- black surfaces;
+- magenta / cyan surfaces;
+- foliage in the wrong colour;
+- character hair missing;
+- **tiles**: square blocks of N x N pixels on the screen that hold an earlier frame's picture and do not change, or
+  change only after many seconds. Less noticeable before play started, more noticeable while moving. (Not seen in
+  the headless captures, where the camera is near-still; the blue-grey squares on the glass in `i2-chain1` may be
+  the same thing, I.)
+
+**What is still wrong in the picture: the input to the picture triage** (the PM's and this session's together; no
+cause shown for any of them):
+
+| # | What | Seen by | Notes |
+|---|---|---|---|
+| 1 | Stale screen tiles: N x N blocks keep an earlier frame, worse while moving | PM (desk) | New; the most visible fault in motion. Headless: square patches on glass / deck edges (I: same) |
+| 2 | Black surfaces | PM | Deck and rail much darker than the old core's sunlit wood (captures) |
+| 3 | Magenta / cyan surfaces | PM, captures | Glass, window frames and interiors glow white / magenta since D2 |
+| 4 | Foliage colour wrong | PM, captures | Islands lilac / white. I: the chain's views in hole A read null (alarms 1 and 3) |
+| 5 | Character hair missing | PM | New |
+| 6 | Flatter, darker light; water grey-blue where the old core's is teal | captures | Memory by address gave the light its colour on the old core (G1) |
+| 7 | One black frame at the cut into gameplay | captures | Every run since D2 |
+| 8 | ~88-113k draws per 10 s left out with no pipeline yet; 4 compute pipelines given up (20 s) | counters | Any of 2-5 could be these |
+| 9 | The fold does not hold for the chain's views (alarm 1 ~900k, alarm 3 ~2.3 M a run) | counters | To the PM: option 2 (chunk map) or a census with the chain on |
+
+Runs: 2 of about 2 (`i2-chain1`, `i2-desk`). Cost arriving, not judged.
