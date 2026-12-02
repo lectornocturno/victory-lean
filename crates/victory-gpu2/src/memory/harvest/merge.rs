@@ -492,6 +492,13 @@ impl Spine {
         self.audit.lock().unwrap_or_else(|e| e.into_inner()).every = every;
     }
 
+    /// The audits of the card tile at title address `tile` so far: those that found nothing off, those
+    /// that found bytes off (void ones are in neither). None: no card tile there.
+    pub fn audit_of(&self, tile: u64) -> Option<(u32, u32)> {
+        let tile = tile / TILE * TILE;
+        self.card.lock(tile, At::Gauges).get(&tile).map(|ct| ct.audits)
+    }
+
     /// Tiles audited (not void), bytes off, audits void, so far.
     pub fn audit_counts(&self) -> (u64, u64, u64) {
         let a = self.audit.lock().unwrap_or_else(|e| e.into_inner());
@@ -574,12 +581,19 @@ impl Spine {
         };
         let (mut tiles, mut bad, mut void) = (0u64, 0u64, 0u64);
         let mut lines: Vec<String> = Vec::new();
+        // (Per tile, for whoever asks about one: audits that found nothing off, audits that found bytes off.)
+        let note = |tile: u64, off: bool| {
+            if let Some(ct) = self.card.lock(tile, At::Gauges).get_mut(&tile) {
+                if off { ct.audits.1 += 1 } else { ct.audits.0 += 1 }
+            }
+        };
         // Suspects of the harvest before: still clean and the same, so the title did not store around
         // the audit's read.
         for (p, mb, bt, said) in suspects {
             if still(&p) {
                 tiles += 1;
                 bad += mb + bt;
+                note(p.tile, true);
                 lines.push(said);
             } else {
                 void += 1;
@@ -597,6 +611,7 @@ impl Spine {
             let (mb, bt) = (off(&copy.mirror, &copy.base), off(&copy.base, &title));
             if mb + bt == 0 {
                 tiles += 1;
+                note(p.tile, false);
                 continue;
             }
             let first = (0..TILE as usize).find(|&i| copy.mirror[i] != copy.base[i] || copy.base[i] != title[i]).unwrap_or(0);
@@ -608,6 +623,7 @@ impl Spine {
                 // (Mirror against base needs no look at title memory: an error now.)
                 tiles += 1;
                 bad += mb;
+                note(p.tile, true);
                 lines.push(said);
             } else {
                 again.push((p, mb, bt, said));

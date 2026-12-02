@@ -3248,6 +3248,8 @@ struct CardTile {
     /// picked it.
     moved: u64,
     audited: u64,
+    /// Merge mode's audit: its audits that found nothing off, and those that found bytes off.
+    audits: (u32, u32),
 }
 
 /// Per 4 KiB part of a card tile, the harvest (the spine's count of them,

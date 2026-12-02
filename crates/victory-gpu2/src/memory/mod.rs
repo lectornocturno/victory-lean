@@ -2191,6 +2191,12 @@ pub fn labels_on() -> bool {
     })
 }
 
+/// Merge mode's audit (`VICTORY_MERGE_AUDIT`) of the card tile at `address`: its audits that found
+/// nothing off, and those that found bytes off (the proofs ask).
+pub fn audit_of(address: u64) -> Option<(u32, u32)> {
+    spine().audit_of(address)
+}
+
 /// Sealed card tiles now.
 pub fn sealed_tiles() -> u64 {
     harvest::SEALED.load(std::sync::atomic::Ordering::Relaxed)

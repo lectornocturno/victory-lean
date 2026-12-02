@@ -13,6 +13,10 @@
 //! a landing between a harvest's copy and its list, a block the card writes twice, a piece behind a
 //! later sync list, a find that overflows, a card-side copy into a base tile, a sealed tile and its
 //! fetch (with `VICTORY_SEAL=1`), and a tile with no slot (with `VICTORY_REF_MB=64`: 1,024 slots).
+//! With `VICTORY_MERGE_AUDIT=1` the audit runs at every harvest and `merge_audit` checks it on tiles
+//! of its own. The audit's lines about other tiles in that run are right and expected: `mixed_page`
+//! and `copy_order` write the mirror in lists whose ranges they never hand over, which is what the
+//! audit is there to find.
 //! `same_value_rewrite` is left out in merge mode: it lands a whole entry against "last sent", which a
 //! base tile does not keep (`harvest_readback` is the same case through the find).
 //!
@@ -124,7 +128,7 @@ pub fn run(gpu: &Gpu, _o: &Options) -> Report {
         }
     }
     if card.merges() {
-        let merges: [(&str, fn(&Gpu, &Program, &Card, &mut Report) -> R<()>); 9] = [
+        let merges: [(&str, fn(&Gpu, &Program, &Card, &mut Report) -> R<()>); 10] = [
             ("merge_store_in_flight", merge_store_in_flight),
             ("merge_old_value", merge_old_value),
             ("merge_landing_between", merge_landing_between),
@@ -134,6 +138,7 @@ pub fn run(gpu: &Gpu, _o: &Options) -> Report {
             ("merge_card_copy", merge_card_copy),
             ("merge_seal_fetch", merge_seal_fetch),
             ("merge_no_slot", merge_no_slot),
+            ("merge_audit", merge_audit),
         ];
         for (name, f) in merges {
             if let Err(e) = f(gpu, &prog, card, &mut r) {
@@ -1194,6 +1199,44 @@ fn merge_no_slot(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()
         "merge_no_slot: a tile with no slot keeps both sides' bytes on today's path",
         title_ok && bad == 0 && visits > 0,
         format!("title memory ok {title_ok}; mirror: {detail}; {visits} visits on today's path"),
+    );
+    Ok(())
+}
+
+/// The audit (`VICTORY_MERGE_AUDIT=1`) on tiles of its own: one at rest (audited, nothing off), one
+/// after a card result landed and was acked (the same), one with a card write nothing handed over (the
+/// mirror is off the base: reported), one the title stores to at every batch (never audited).
+fn merge_audit(gpu: &Gpu, _prog: &Program, card: &Card, r: &mut Report) -> R<()> {
+    if !std::env::var("VICTORY_MERGE_AUDIT").is_ok_and(|v| v.trim() == "1") {
+        r.say("info merge_audit: not run (VICTORY_MERGE_AUDIT is not 1)".to_string());
+        return Ok(());
+    }
+    // Four tiles of four allocations (each its own tile of the audit's walk), and a fifth whose range
+    // is handed at every batch so that every harvest records a readback list.
+    let (rest, landed_t, undeclared, busy, handed) = (base_tile(gpu, 0x61, 1)?, base_tile(gpu, 0x62, 1)?, base_tile(gpu, 0x63, 1)?, base_tile(gpu, 0x64, 1)?, base_tile(gpu, 0x65, 1)?);
+    card_stores(gpu, card, landed_t, 1, &[(77, &[0xAD17_0001])])?;
+    cycle_readbacks(gpu, |_| Ok(()))?;
+    // A card write whose range is never handed over.
+    let o = offset(undeclared, TILE)?;
+    let up = gpu.upload(&[0xBAD0_BAD0u32])?;
+    gpu.run(LIMIT, |l| {
+        // SAFETY: live resources, in range.
+        unsafe { l.CopyBufferRegion(card.mirror(), o + 400, &up, 0, 4) };
+        Ok(())
+    })?;
+    let of = |at: usize| victory_gpu2::memory::audit_of(at as u64).unwrap_or((0, 0));
+    let mut rounds = 0;
+    while rounds < 400 && (of(rest).0 == 0 || of(landed_t).0 == 0 || of(undeclared).1 == 0) {
+        poke(busy, 5, rounds);
+        narrow::handed([std::sync::Arc::new(vec![(handed as u64, TILE as u64)])]);
+        cycle_readbacks(gpu, |_| Ok(()))?;
+        rounds += 1;
+    }
+    let (a, b, c, d) = (of(rest), of(landed_t), of(undeclared), of(busy));
+    r.check(
+        "merge_audit: tiles at rest are audited with nothing off; an undeclared card write is reported; a tile the title keeps storing to is never audited",
+        a.0 > 0 && a.1 == 0 && b.0 > 0 && b.1 == 0 && c.1 > 0 && d == (0, 0),
+        format!("(audits clean, audits off): at rest {a:?}, landed and acked {b:?}, undeclared write {c:?}, stored to at every batch {d:?}; {rounds} batches"),
     );
     Ok(())
 }
