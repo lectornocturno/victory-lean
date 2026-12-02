@@ -869,8 +869,22 @@ fn poke(at: usize, i: u32, v: u32) {
     unsafe { ((at + 4 * i as usize) as *mut u32).write_volatile(v) };
 }
 
-/// A card-written tile of pattern `tag`, its base filled: its address.
+/// Card-written tiles of pattern `tag`, their bases filled, that the title has stored to since (so the
+/// labels leave them shared for the next 300 harvests: their card results come back through the find,
+/// not by a fetch): their address.
 fn base_tile(gpu: &Gpu, tag: u32, tiles: usize) -> R<usize> {
+    let at = card_only_tile(gpu, tag, tiles)?;
+    for k in 0..tiles {
+        // (A store of the value it holds: write watching sees it, nothing changes.)
+        let i = (k * TILE / 4) as u32 + 7;
+        poke(at, i, peek(at, i));
+    }
+    cycle(gpu, |_| Ok(()))?;
+    Ok(at)
+}
+
+/// Card-written tiles of pattern `tag`, their bases filled, that the title has not touched since.
+fn card_only_tile(gpu: &Gpu, tag: u32, tiles: usize) -> R<usize> {
     let at = watched(tiles * TILE)?;
     put(at, tag, 0, (tiles * TILE / 4) as u32);
     cycle(gpu, |_| Ok(()))?;
@@ -878,6 +892,14 @@ fn base_tile(gpu: &Gpu, tag: u32, tiles: usize) -> R<usize> {
     // The whole send: the list fills the tiles' slots (their bases).
     cycle(gpu, |_| Ok(()))?;
     Ok(at)
+}
+
+/// Runs `f` and says how many blocks the finds took and how many sealed tiles were fetched meanwhile (a
+/// case that is about the find must see blocks and no fetch).
+fn found_and_fetched<T>(f: impl FnOnce() -> R<T>) -> R<(T, u64, u64)> {
+    let (found, fetches) = (total(Counter::CompareBlocksFound), total(Counter::Fetches));
+    let out = f()?;
+    Ok((out, total(Counter::CompareBlocksFound) - found, total(Counter::Fetches) - fetches))
 }
 
 /// The card stores `values` at dwords `first..` of the tile at `at` (the mirror only), in a batch of
@@ -933,6 +955,7 @@ fn merge_old_value(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<
     let at = base_tile(gpu, 0x52, 1)?;
     let old = pattern(0x52, 40);
     let mut bad = Vec::new();
+    let (found0, fetches0) = (total(Counter::CompareBlocksFound), total(Counter::Fetches));
     for (round, ack_first) in [false, true, false, true].into_iter().enumerate() {
         let v = 0xD000_0000 | round as u32;
         card_stores(gpu, card, at, 1, &[(40, &[v])])?;
@@ -949,7 +972,8 @@ fn merge_old_value(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<
             bad.push(format!("round {round} (ack first {ack_first}): the next list read {:#x}, the title stored {old:#x}", got[0]));
         }
     }
-    r.check("merge_old_value: a store of the old value after the landing reaches the card", bad.is_empty(), bad.join("; "));
+    let (found, fetches) = (total(Counter::CompareBlocksFound) - found0, total(Counter::Fetches) - fetches0);
+    r.check("merge_old_value: a store of the old value after the landing reaches the card", bad.is_empty() && found == 4 && fetches == 0, format!("{} ({found} blocks found, {fetches} fetches)", bad.join("; ")));
     Ok(())
 }
 
@@ -959,6 +983,7 @@ fn merge_old_value(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<
 fn merge_landing_between(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()> {
     let at = base_tile(gpu, 0x53, 1)?;
     let old = pattern(0x53, 100);
+    let (found0, fetches0) = (total(Counter::CompareBlocksFound), total(Counter::Fetches));
     card_stores(gpu, card, at, 1, &[(100, &[0xE000_0001])])?;
     let found = send(gpu, |_| Ok(()))?;
     // The title dirties the part; the next harvest reads it (the dword still holds the old value).
@@ -977,8 +1002,8 @@ fn merge_landing_between(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report)
     late.land();
     r.check(
         "merge_landing_between: the list sent nothing over the card's dword, and brought the title's",
-        landed_value == 0xE000_0001 && got[0] == 0xE000_0001 && got[20] == 0x1212_1212,
-        format!("title {landed_value:#x}, the list read {:#x} and {:#x}", got[0], got[20]),
+        landed_value == 0xE000_0001 && got[0] == 0xE000_0001 && got[20] == 0x1212_1212 && total(Counter::CompareBlocksFound) - found0 == 1 && total(Counter::Fetches) == fetches0,
+        format!("title {landed_value:#x}, the list read {:#x} and {:#x}; {} blocks found, {} fetches", got[0], got[20], total(Counter::CompareBlocksFound) - found0, total(Counter::Fetches) - fetches0),
     );
     // The ack rides the next visit; then the old value differs from the base and goes up.
     cycle(gpu, |_| Ok(()))?;
@@ -993,6 +1018,7 @@ fn merge_landing_between(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report)
 fn merge_written_twice(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()> {
     let at = base_tile(gpu, 0x54, 1)?;
     let old = pattern(0x54, 200);
+    let (found0, fetches0) = (total(Counter::CompareBlocksFound), total(Counter::Fetches));
     card_stores(gpu, card, at, 1, &[(200, &[0xF000_0001])])?;
     let first = send(gpu, |_| Ok(()))?;
     // The card writes the dword again, and another of the same block.
@@ -1004,8 +1030,8 @@ fn merge_written_twice(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -
     let title = (peek(at, 200), peek(at, 210));
     r.check(
         "merge_written_twice: both results land (the second against what the first stored)",
-        after_first == 0xF000_0001 && title == (0xF000_0002, 0xF000_0003),
-        format!("after the first landing {after_first:#x}; then {:#x} {:#x}", title.0, title.1),
+        after_first == 0xF000_0001 && title == (0xF000_0002, 0xF000_0003) && total(Counter::CompareBlocksFound) - found0 == 2 && total(Counter::Fetches) == fetches0,
+        format!("after the first landing {after_first:#x}; then {:#x} {:#x}; {} blocks found, {} fetches", title.0, title.1, total(Counter::CompareBlocksFound) - found0, total(Counter::Fetches) - fetches0),
     );
     cycle(gpu, |_| Ok(()))?;
     poke(at, 200, old);
@@ -1020,11 +1046,17 @@ fn merge_behind_a_later_list(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Rep
     let at = base_tile(gpu, 0x55, 1)?;
     poke(at, 300, 0x3434_3434);
     cycle(gpu, |_| Ok(()))?;
-    card_stores(gpu, card, at, 1, &[(300, &[0xA5A5_0001])])?;
-    cycle_readbacks(gpu, |_| Ok(()))?;
+    let (_, found, fetches) = found_and_fetched(|| {
+        card_stores(gpu, card, at, 1, &[(300, &[0xA5A5_0001])])?;
+        cycle_readbacks(gpu, |_| Ok(()))
+    })?;
     let title = peek(at, 300);
     let got = card_reads(gpu, prog, card, at, 300, 1)?;
-    r.check("merge_behind_a_later_list: the card's later value lands over the title's earlier store", title == 0xA5A5_0001 && got == [0xA5A5_0001], format!("title {title:#x} mirror {:#x}", got[0]));
+    r.check(
+        "merge_behind_a_later_list: the card's later value lands over the title's earlier store",
+        title == 0xA5A5_0001 && got == [0xA5A5_0001] && found == 1 && fetches == 0,
+        format!("title {title:#x} mirror {:#x}; {found} blocks found, {fetches} fetches", got[0]),
+    );
     Ok(())
 }
 
@@ -1067,13 +1099,13 @@ fn merge_card_copy(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<
     })?;
     // (The translation adds every card-route copy's destination to its piece's written ranges.)
     narrow::handed([std::sync::Arc::new(vec![(dst + 4096, 8192)])]);
-    cycle_readbacks(gpu, |_| Ok(()))?;
+    let (_, found, fetches) = found_and_fetched(|| cycle_readbacks(gpu, |_| Ok(())))?;
     let bad = (1024..3072).filter(|&i| peek(at + TILE, i) != pattern(0x99, i)).count();
     let outside = peek(at + TILE, 1023) == pattern(0x57, DW + 1023) && peek(at + TILE, 3072) == pattern(0x57, DW + 3072);
     r.check(
         "merge_card_copy: the copy's destination reaches title memory through the find",
-        bad == 0 && outside && matches!(route, Some(CopyRoute::Carried)),
-        format!("{bad} of 2048 dwords wrong; outside untouched {outside}; route {route:?}"),
+        bad == 0 && outside && matches!(route, Some(CopyRoute::Carried)) && found == 32 && fetches == 0,
+        format!("{bad} of 2048 dwords wrong; outside untouched {outside}; route {route:?}; {found} blocks found (want 32), {fetches} fetches"),
     );
     let got = card_reads(gpu, prog, card, at + TILE, 1024, 4)?;
     r.check("merge_card_copy: and stays in the mirror", got == want(0x99, 1024, 4), format!("{got:x?}"));
@@ -1088,14 +1120,11 @@ fn merge_seal_fetch(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R
         r.say("info merge_seal_fetch: not run (VICTORY_SEAL is not 1)".to_string());
         return Ok(());
     }
-    let at = base_tile(gpu, 0x58, 1)?;
+    let at = card_only_tile(gpu, 0x58, 1)?;
     let old = pattern(0x58, 500);
     let sealed0 = victory_gpu2::memory::sealed_tiles();
-    // One card result lands (its store dirties the tile), then batches hand the tile's range and write
-    // nothing: the labels seal it once it has been left alone for long enough (300 harvests and a
-    // retry), with its ack gone and its last visit's batch landed.
-    card_stores(gpu, card, at, 1, &[(500, &[0x5EA1_0001])])?;
-    cycle_readbacks(gpu, |_| Ok(()))?;
+    // Batches hand the tile's range: the labels seal it at once (the title has not stored to it since
+    // its base was filled; a tile it stored to would wait 300 harvests).
     let mut rounds = 0;
     while victory_gpu2::memory::sealed_tiles() == sealed0 && rounds < 500 {
         narrow::handed([std::sync::Arc::new(vec![(at as u64, TILE as u64)])]);
@@ -1136,7 +1165,7 @@ fn merge_no_slot(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()
         return Ok(());
     }
     let tiles = (slots - used) as usize + 8;
-    let at = base_tile(gpu, 0x59, tiles)?;
+    let at = card_only_tile(gpu, 0x59, tiles)?;
     let Some((used, _, no_room)) = victory_gpu2::memory::compare_state() else { return Ok(()) };
     r.check("merge_no_slot: the reference is full and tiles went without a slot", used == slots && no_room > 0, format!("{used}/{slots} slots, {no_room} whole sends with no room"));
     // The last tile has no slot (slots go out in address order within a harvest).
@@ -1149,8 +1178,9 @@ fn merge_no_slot(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()
         unsafe { l.CopyBufferRegion(card.mirror(), o + 1024, &up, 0, 1024) };
         Ok(())
     })?;
-    narrow::handed([std::sync::Arc::new(vec![(t as u64, TILE as u64)])]);
+    // (The title's store first: the labels then leave the tile shared.)
     put(t, 0xBA, 0, 128);
+    narrow::handed([std::sync::Arc::new(vec![(t as u64, TILE as u64)])]);
     cycle_readbacks(gpu, |_| Ok(()))?;
     cycle(gpu, |_| Ok(()))?;
     let title_ok = (256..512).all(|i| peek(t, i) == pattern(0xCA, i)) && (0..128).all(|i| peek(t, i) == pattern(0xBA, i));

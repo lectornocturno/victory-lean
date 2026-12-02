@@ -1942,7 +1942,8 @@ fn readback_record(
     taken: &mut Taken,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList> {
     let s = spine();
-    let mut stage = CardStage { card: c, list: None };
+    // (Merge mode's audit: its tiles are picked before the step splits its ranges.)
+    let mut stage = CardStage { card: c, list: None, audit: s.audit_pick(epoch, harvest::AUDIT_TILES) };
     let before = out.len();
     let narrow::Step { carried, lost } = narrow::read_back(s, epoch, ranges, &mut stage, out, taken);
     if !carried.is_empty() {
@@ -2094,6 +2095,8 @@ struct CardStage<'a> {
     card: &'a card::Card,
     /// The readback list, once recorded.
     list: Option<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList>,
+    /// Merge mode's audit: the tiles this harvest's list copies back whole (`harvest::merge::Audit`).
+    audit: Vec<harvest::AuditPick>,
 }
 
 #[cfg(windows)]
@@ -2115,7 +2118,7 @@ impl narrow::Stage for CardStage<'_> {
     }
 
     fn record(&mut self, epoch: u64, entries: &[ReadbackIndex]) -> Result<Vec<narrow::Copied>, String> {
-        let (list, got) = self.card.record_readbacks(epoch, entries)?;
+        let (list, got) = self.card.record_readbacks(epoch, entries, &self.audit)?;
         self.list = list;
         Ok(got)
     }

@@ -290,6 +290,7 @@ pub(super) fn unsend(ct: &mut CardTile, epoch: u64) {
     if !ct.base {
         return;
     }
+    ct.moved += 1;
     if ct.place.filled_in(epoch) {
         ct.base = false;
         ct.acks.clear();
@@ -428,6 +429,204 @@ pub(super) fn land(tile: u64, ct: &mut CardTile, blocks: &[(u64, &[u8])], after:
         ct.acks.push(ack);
     }
     did
+}
+
+/// The audit (`VICTORY_MERGE_AUDIT=N`, off unless set): every Nth harvest the readback list also copies the
+/// mirror tile and the base slot of a few base tiles **with nothing unlanded** to PC memory, and the three
+/// copies are compared: the mirror's, the base's and title memory. Any byte off is a protocol error
+/// (`merge_audit_bad_bytes`; a line says where, at most 20 times).
+///
+/// **What "nothing unlanded" is, and how a false alarm is kept out.** A tile is picked ([`Spine::audit_pick`])
+/// only with no ack waiting for a visit and no written range over it handed or in flight. Its generation
+/// ([`CardTile::moved`]) is noted; it moves with every visit, fill, find over the tile, landing on it, forget,
+/// seal and fetch. The copies are checked ([`Spine::audit_check`]) at a later harvest, once that harvest
+/// knows its dirty tiles, and only if the generation has not moved, the tile is not dirty or forced, and no
+/// written range over it is handed or in flight: then no card write and no upload came between the copy and
+/// the check, and the title has not stored since the tile's last visit, whose list ran before the copy.
+/// - Mirror against base: checked then.
+/// - Base against title memory: a title store may fall between that harvest's write-watch reset and the
+///   audit's read, so a difference is only a suspect; it is an error if the tile is still clean and its
+///   generation still the same at the harvest after.
+/// Anything else is void (`audit_void`), not an error. A tile every find looks at is never audited: the
+/// audit covers the tiles the protocol has let come to rest.
+#[derive(Default)]
+pub(super) struct Audit {
+    /// Every this many harvests (0: off).
+    every: u64,
+    /// Audits picked so far (the stamp of [`CardTile::audited`]), and the shard the next one looks at.
+    count: u64,
+    shard: usize,
+    /// Copies that came back, to check at the next harvest; and those with a difference between base and
+    /// title memory seen once (bytes off mirror to base, base to title).
+    arrived: Vec<AuditCopy>,
+    suspects: Vec<(AuditPick, u64, u64, String)>,
+    /// Tiles audited (not void), bytes off, audits void.
+    pub tiles: u64,
+    pub bad: u64,
+    pub void: u64,
+    said: u32,
+}
+
+/// A base tile picked for an audit: its title address, its mirror offset, its slot, its generation then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AuditPick {
+    pub tile: u64,
+    pub mirror: u64,
+    pub slot: u32,
+    generation: u64,
+}
+
+/// A picked tile's mirror tile and base slot as the card held them when the audit's list ran.
+pub(crate) struct AuditCopy {
+    pub pick: AuditPick,
+    pub mirror: Box<[u8]>,
+    pub base: Box<[u8]>,
+}
+
+/// Tiles one audit copies at most (2 x 64 KiB of staging each).
+pub(crate) const AUDIT_TILES: usize = 32;
+
+impl Spine {
+    /// Turns merge mode's audit on: every `every` harvests (0: off).
+    pub fn set_audit(&self, every: u64) {
+        self.audit.lock().unwrap_or_else(|e| e.into_inner()).every = every;
+    }
+
+    /// Tiles audited (not void), bytes off, audits void, so far.
+    pub fn audit_counts(&self) -> (u64, u64, u64) {
+        let a = self.audit.lock().unwrap_or_else(|e| e.into_inner());
+        (a.tiles, a.bad, a.void)
+    }
+
+    /// The tiles harvest `epoch`'s readback list copies for the audit (at most `max`; none unless the
+    /// audit is on and due): base tiles of one shard, the least lately audited first, with no ack
+    /// waiting and no written range handed or in flight. Call it before the readback step splits its
+    /// ranges (a tile a find is about to look at then moves its generation, and its audit is void).
+    pub(crate) fn audit_pick(&self, epoch: u64, max: usize) -> Vec<AuditPick> {
+        let (stamp, first) = {
+            let mut a = self.audit.lock().unwrap_or_else(|e| e.into_inner());
+            if a.every == 0 || !self.merges() || !epoch.is_multiple_of(a.every) || !a.arrived.is_empty() || !a.suspects.is_empty() {
+                return Vec::new();
+            }
+            a.count += 1;
+            (a.count, a.shard + 1)
+        };
+        let busy = self.audit_busy();
+        // The next shard with a tile at rest (one shard a pick: one take).
+        let mut picks = Vec::new();
+        for k in 0..self.card.n() {
+            let shard = (first + k) % self.card.n();
+            let mut c = self.card.shard(shard, At::Gauges);
+            let mut quiet: Vec<(u64, u64)> = c
+                .iter()
+                .filter(|(t, ct)| ct.base && ct.label != Label::Sealed && ct.place.live().is_some() && !ct.acks.iter().any(|a| a.epoch.is_none()) && !busy.contains(*t))
+                .map(|(&t, ct)| (ct.audited, t))
+                .collect();
+            quiet.sort_unstable();
+            for (_, tile) in quiet.into_iter().take(max) {
+                let Some(mirror) = self.bound_mirror(tile) else { continue };
+                let Some(ct) = c.get_mut(&tile) else { continue };
+                let Some(slot) = ct.place.live() else { continue };
+                ct.audited = stamp;
+                picks.push(AuditPick { tile, mirror, slot, generation: ct.moved });
+            }
+            drop(c);
+            if !picks.is_empty() {
+                self.audit.lock().unwrap_or_else(|e| e.into_inner()).shard = shard;
+                break;
+            }
+        }
+        picks
+    }
+
+    /// Tiles with a written range handed over or in flight (its find not landed).
+    fn audit_busy(&self) -> std::collections::HashSet<u64> {
+        let mut b = self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).tiles();
+        // (The hand-over is the process's: the native tests' spines share it with other tests.)
+        #[cfg(not(test))]
+        b.extend(super::super::narrow::pending_tiles());
+        b
+    }
+
+    /// An audit's copies came back (its list ran: the card side, at the landing of its harvest).
+    pub(crate) fn audit_arrived(&self, copies: Vec<AuditCopy>) {
+        self.audit.lock().unwrap_or_else(|e| e.into_inner()).arrived.extend(copies);
+    }
+
+    /// The audit's check, in a harvest once its dirty tiles (`dirty`) are known, before any tile is
+    /// visited: see [`Audit`].
+    pub(super) fn audit_check(&self, dirty: &BTreeMap<u64, u16>, os: &mut impl Os) {
+        let (arrived, suspects) = {
+            let mut a = self.audit.lock().unwrap_or_else(|e| e.into_inner());
+            if a.arrived.is_empty() && a.suspects.is_empty() {
+                return;
+            }
+            (std::mem::take(&mut a.arrived), std::mem::take(&mut a.suspects))
+        };
+        let busy = &self.audit_busy();
+        // Whether the tile is as it was picked and nothing is on its way to it.
+        let still = |p: &AuditPick| {
+            if dirty.contains_key(&p.tile) || busy.contains(&p.tile) {
+                return false;
+            }
+            let c = self.card.lock(p.tile, At::Gauges);
+            c.get(&p.tile).is_some_and(|ct| ct.base && ct.moved == p.generation && ct.label != Label::Sealed && !ct.acks.iter().any(|a| a.epoch.is_none()))
+        };
+        let (mut tiles, mut bad, mut void) = (0u64, 0u64, 0u64);
+        let mut lines: Vec<String> = Vec::new();
+        // Suspects of the harvest before: still clean and the same, so the title did not store around
+        // the audit's read.
+        for (p, mb, bt, said) in suspects {
+            if still(&p) {
+                tiles += 1;
+                bad += mb + bt;
+                lines.push(said);
+            } else {
+                void += 1;
+            }
+        }
+        let mut again = Vec::new();
+        let mut title = vec![0u8; TILE as usize];
+        for copy in arrived {
+            let p = copy.pick;
+            if !still(&p) || !os.read(p.tile as usize, &mut title, true) {
+                void += 1;
+                continue;
+            }
+            let off = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x != y).count() as u64;
+            let (mb, bt) = (off(&copy.mirror, &copy.base), off(&copy.base, &title));
+            if mb + bt == 0 {
+                tiles += 1;
+                continue;
+            }
+            let first = (0..TILE as usize).find(|&i| copy.mirror[i] != copy.base[i] || copy.base[i] != title[i]).unwrap_or(0);
+            let said = format!(
+                "tile {:#x} (mirror {:#x}, slot {}): {mb} bytes off mirror to base, {bt} base to title memory; first at {first:#x}: mirror {:#04x} base {:#04x} title {:#04x}",
+                p.tile, p.mirror, p.slot, copy.mirror[first], copy.base[first], title[first]
+            );
+            if bt == 0 {
+                // (Mirror against base needs no look at title memory: an error now.)
+                tiles += 1;
+                bad += mb;
+                lines.push(said);
+            } else {
+                again.push((p, mb, bt, said));
+            }
+        }
+        let mut a = self.audit.lock().unwrap_or_else(|e| e.into_inner());
+        a.suspects.extend(again);
+        a.tiles += tiles;
+        a.bad += bad;
+        a.void += void;
+        crate::budget::add(crate::budget::Counter::MergeAuditTiles, tiles);
+        crate::budget::add(crate::budget::Counter::MergeAuditBadBytes, bad);
+        for said in lines {
+            if a.said < 20 {
+                a.said += 1;
+                tracing::error!(target: "memory", "memory: MERGE AUDIT: a tile with nothing unlanded is off: {said}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -974,6 +1173,96 @@ pub(crate) mod tests {
         assert_eq!(l.landing.stored, 0);
         assert!(w.s.is_forced(BASE) && !w.s.card.lock(BASE, At::Test).get(&BASE).is_some_and(|ct| ct.base));
         w.settle("unread");
+    }
+
+    impl World {
+        /// An audit's pick for the harvest to come and its copies, as that harvest's readback list makes
+        /// them (the card as it is now).
+        fn audit_copies(&mut self) -> Vec<AuditCopy> {
+            let picks = self.s.audit_pick(self.epoch + 1, 8);
+            picks
+                .into_iter()
+                .map(|pick| {
+                    let (m, r) = (pick.mirror as usize, (u64::from(pick.slot) * TILE) as usize);
+                    AuditCopy { pick, mirror: self.card.mirror[m..m + TILE as usize].into(), base: self.card.twin[r..r + TILE as usize].into() }
+                })
+                .collect()
+        }
+
+        /// The harvest whose list carried the audit, its copies back, and the harvest that checks them.
+        fn audit_round(&mut self, copies: Vec<AuditCopy>) {
+            let p = self.harvest();
+            self.sync(&p);
+            self.s.audit_arrived(copies);
+            let p = self.harvest();
+            self.sync(&p);
+        }
+    }
+
+    /// The audit: tiles at rest are compared, mirror, base and title memory, and are equal; a card write
+    /// nothing declared, and a base that is not what title memory holds, are found; a tile the title, a
+    /// find or a landing touched meanwhile is void, not an error.
+    #[test]
+    fn the_audit_finds_a_tile_at_rest_that_is_off_and_no_other() {
+        // At rest and right.
+        let mut w = World::new(2, 64);
+        w.s.set_audit(1);
+        let copies = w.audit_copies();
+        assert!(!copies.is_empty(), "base tiles at rest are picked");
+        w.audit_round(copies);
+        let (tiles, bad, void) = w.s.audit_counts();
+        assert!(tiles >= 1 && bad == 0 && void == 0, "{tiles} {bad} {void}");
+
+        // A card write no range declared: the mirror is off the base.
+        let mut w = World::new(1, 64);
+        w.s.set_audit(1);
+        w.card_write(BASE + 77, &[0xC1, 0xC2]);
+        let copies = w.audit_copies();
+        w.audit_round(copies);
+        assert_eq!(w.s.audit_counts(), (1, 2, 0), "two bytes off, mirror to base");
+
+        // Mirror and base agree and title memory holds something else (a lost upload): a suspect at the
+        // first check, an error at the next harvest, the tile still clean.
+        let mut w = World::new(1, 64);
+        w.s.set_audit(1);
+        let m = w.s.dir.mirror_of(BASE).unwrap() as usize;
+        w.card.mirror[m + 9] ^= 0x40;
+        w.card.twin[9] ^= 0x40;
+        assert_eq!(w.card.tables[&(m as u64 / TILE)], 0, "slot 0");
+        let copies = w.audit_copies();
+        w.audit_round(copies);
+        assert_eq!(w.s.audit_counts(), (0, 0, 0), "a suspect only");
+        let p = w.harvest();
+        w.sync(&p);
+        assert_eq!(w.s.audit_counts(), (1, 1, 0), "one byte off, base to title memory");
+
+        // The title stores to the tile between the copies and the check: void.
+        let mut w = World::new(1, 64);
+        w.s.set_audit(1);
+        let copies = w.audit_copies();
+        w.os.write(BASE + 5, &[0xEE]);
+        w.audit_round(copies);
+        assert_eq!(w.s.audit_counts(), (0, 0, 1), "the title's store is no error");
+
+        // A find over the tile, and a landing on it, between the pick and the check: void.
+        let mut w = World::new(1, 64);
+        w.s.set_audit(1);
+        let copies = w.audit_copies();
+        w.card_write(BASE + 300, &[0xC9]);
+        let back = w.find();
+        let p = w.harvest();
+        w.sync(&p);
+        w.land(&back);
+        w.s.audit_arrived(copies);
+        let p = w.harvest();
+        w.sync(&p);
+        let (tiles, bad, void) = w.s.audit_counts();
+        assert_eq!((tiles, bad), (0, 0), "a tile a find looked at is not audited (void {void})");
+        assert_eq!(void, 1);
+
+        // Off unless set.
+        let mut w = World::new(1, 64);
+        assert!(w.audit_copies().is_empty());
     }
 
     #[test]

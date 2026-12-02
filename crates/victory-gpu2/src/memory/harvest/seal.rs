@@ -259,6 +259,7 @@ impl Spine {
             }
         }
         ct.label = Label::Sealed;
+        ct.moved += 1;
         ct.sealed_bit = bit;
         add(N::Sealed, 1);
         true
@@ -514,6 +515,7 @@ impl Spine {
             p.fetched(page);
         }
         ct.label = Label::Shared;
+        ct.moved += 1;
         ct.fetched = v;
         if let Some(m) = ct.sealed_bit.take() {
             self.dir.set_sealed(m, false);

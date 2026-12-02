@@ -67,7 +67,7 @@ pub(crate) use slim::{Run, Store};
 mod cards;
 pub(crate) mod landsplit;
 mod merge;
-pub(crate) use merge::{ACK_BYTES, AckPiece, MergeCopy};
+pub(crate) use merge::{ACK_BYTES, AUDIT_TILES, AckPiece, AuditCopy, AuditPick, MergeCopy};
 #[cfg(test)]
 pub(crate) use merge::{ack_apply, merge_apply};
 use cards::{CardMap, Cards};
@@ -534,6 +534,8 @@ pub(crate) struct Spine {
     /// Merge mode, counted: bytes landings left as the title's; blocks found again before their ack.
     pub(crate) merge_kept: std::sync::atomic::AtomicU64,
     pub(crate) merge_refound: std::sync::atomic::AtomicU64,
+    /// Merge mode's audit ([`merge::Audit`], `VICTORY_MERGE_AUDIT`).
+    audit: Mutex<merge::Audit>,
 }
 
 /// The card lock's settings (2.8h). The small fixes are on by default (the
@@ -614,6 +616,7 @@ impl Spine {
             merge: std::sync::atomic::AtomicBool::new(false),
             merge_kept: std::sync::atomic::AtomicU64::new(0),
             merge_refound: std::sync::atomic::AtomicU64::new(0),
+            audit: Mutex::new(merge::Audit::default()),
             forced: Mutex::new(BTreeMap::new()),
             card: Cards::new(cards::from_env()),
             tracked: Mutex::new(HashMap::new()),
@@ -874,6 +877,10 @@ impl Spine {
                 .filter(|ct| ct.sent.is_some() || ct.base)
                 .and_then(|ct| ct.place.ready(epoch))
                 .and_then(|slot| self.bound_mirror(tile).map(|m| (slot, m)));
+            // (Merge mode's audit: a find is about to look at the tile.)
+            if let Some(ct) = c.tile(tile).get_mut(&tile) {
+                ct.moved += 1;
+            }
             match ready {
                 Some((slot, mirror)) => {
                     pieces.push(compare::Piece { tile, mirror, slot, from: (a - tile) as u32, to: (to - tile) as u32 });
@@ -1515,6 +1522,7 @@ impl Spine {
                 out.whole_undo += found;
                 return out;
             }
+            ct.moved += 1;
             let did = merge::land(tile, ct, blocks, after, store, &mut scratch.merge, &mut out);
             crate::budget::add(crate::budget::Counter::LandStoreRuns, did.runs);
             crate::budget::add(crate::budget::Counter::LandStoreCalls, did.calls);
@@ -2194,6 +2202,9 @@ impl Spine {
             b.extend(super::narrow::pending_tiles());
             b
         };
+        // Merge mode's audit: the copies that came back, checked against title memory now that this
+        // harvest's dirty tiles are known.
+        self.audit_check(&tiles, os);
         // Lanes (2.8g): more than two threads, and a platform that reads and
         // writes the ring from several threads.
         // SAFETY (both `shared` calls): the handle is used only inside this
@@ -2478,6 +2489,7 @@ impl Spine {
                             ack_tiles.push((tile, mirror));
                         }
                         ct.visited = epoch;
+                        ct.moved += 1;
                         records_only = true;
                     }
                 }
@@ -2687,6 +2699,7 @@ impl Spine {
                         ct.acks.clear();
                         ct.undo.clear();
                         ct.visited = epoch;
+                        ct.moved += 1;
                     } else {
                         ct.sent = Some(scratch.clone().into_boxed_slice());
                         ct.undo.retain(|u| u.epoch > landed_after);
@@ -3184,6 +3197,7 @@ fn forget_tile(dir: &Directory, s: &mut CardTile, gone: bool) -> bool {
     // (Merge mode: no base either; the tile goes up whole and its slot is filled again.)
     s.base = false;
     s.acks.clear();
+    s.moved += 1;
     had
 }
 
@@ -3229,6 +3243,11 @@ struct CardTile {
     acks: Vec<merge::Ack>,
     /// Merge mode: the harvest that last sent anything of it (its parts, its acks, its first fill).
     visited: u64,
+    /// Merge mode's audit: goes up whenever anything is done to the tile or about to be looked for on it
+    /// (a visit, a fill, a find over it, a landing, a forget, a seal, a fetch); and the audit that last
+    /// picked it.
+    moved: u64,
+    audited: u64,
 }
 
 /// Per 4 KiB part of a card tile, the harvest (the spine's count of them,

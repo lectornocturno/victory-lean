@@ -115,6 +115,9 @@ pub struct Card {
     /// The card-side compare when `VICTORY_COMPARE` asked for it and it
     /// could be made ([`init`]).
     compare: std::sync::OnceLock<compare::Pass>,
+    /// Merge mode's audits whose list is recorded and has not landed: the harvest, the staging piece
+    /// (mirror tile, then base slot, a picked tile after the other) and the tiles picked.
+    audits: Mutex<Vec<(u64, u64, Vec<super::harvest::AuditPick>)>>,
 }
 
 /// The size of the compare's reference: `VICTORY_REF_MB` (64 to 1024;
@@ -129,11 +132,11 @@ fn ref_bytes() -> u64 {
     mb << 20
 }
 
-/// The find's out buffer in PC memory (merge mode): `VICTORY_FOUND_MB` (64 to 2048; default 256). Each
+/// The find's out buffer in PC memory (merge mode): `VICTORY_FOUND_MB` (64 to 2048; default 512). Each
 /// find has a piece of it from its record to its landing (its cap's worth of pairs); a find that finds no
 /// room is carried, as one that finds no staging room.
 fn found_bytes() -> u64 {
-    let mb = std::env::var("VICTORY_FOUND_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256).clamp(64, 2048);
+    let mb = std::env::var("VICTORY_FOUND_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512).clamp(64, 2048);
     mb << 20
 }
 
@@ -261,6 +264,11 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
                 super::spine().set_compare(u64::from(slots) * TILE, cap);
                 if let Some(pc) = merging.filter(|_| c.merges()) {
                     super::spine().set_merge(true);
+                    // The audit (`harvest::merge::Audit`), every Nth harvest.
+                    if let Some(n) = std::env::var("VICTORY_MERGE_AUDIT").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0) {
+                        super::spine().set_audit(n);
+                        tracing::warn!(target: "memory", "memory: VICTORY_MERGE_AUDIT={n}: every {n} harvests the mirror tile and base slot of up to {} tiles with nothing unlanded are copied back and compared with title memory (merge_audit_tiles, merge_audit_bad_bytes)", super::harvest::AUDIT_TILES);
+                    }
                     tracing::warn!(
                         target: "memory",
                         "memory: VICTORY_MERGE: card tiles with a slot of the reference keep no \"last sent\": their dirty parts go up whole and are merged on the card against the slot (the base); card results are found as pairs (new, old), landed against title memory and acked to the base | the find's marks {} MiB of card memory (in the out buffer's figure above), its out buffer {} MiB of PC memory (VICTORY_FOUND_MB)",
@@ -531,6 +539,7 @@ impl Card {
             scatter: std::sync::OnceLock::new(),
             views: std::sync::OnceLock::new(),
             compare: std::sync::OnceLock::new(),
+            audits: Mutex::new(Vec::new()),
         })
     }
 
@@ -645,8 +654,17 @@ impl Card {
                 s.timed = false;
                 s.readback = false;
                 s.compare = false;
+                s.merge = false;
             }
         }
+        // (An audit whose list is never sent: its staging goes; its tiles are picked again in time.)
+        let mut a = self.audits.lock().unwrap_or_else(|e| e.into_inner());
+        a.retain(|(e, at, picks)| {
+            if *e == epoch {
+                self.readback.lock().unwrap_or_else(|e| e.into_inner()).free(*at, 2 * TILE * picks.len() as u64);
+            }
+            *e != epoch
+        });
     }
 
     /// Binds the mirror tiles of title range `[at, at + len)` that are not
@@ -1010,12 +1028,36 @@ impl Card {
     /// (`NoRoom`); one whose range is not one wholly bound piece of the
     /// mirror cannot be read back at all (`Lost`). `Err`: no list (the
     /// caller releases the entries, and their staging with them).
+    ///
+    /// `audit`: merge mode's audit (`harvest::merge::Audit`): the mirror tile and the base slot of each
+    /// picked tile are copied to staging by the same list, behind everything else in it, and handed to
+    /// the spine when the harvest lands ([`landed`](Self::landed)). No staging room: no audit this time.
     pub(crate) fn record_readbacks(
         &self,
         epoch: u64,
         entries: &[super::ReadbackIndex],
+        audit: &[super::harvest::AuditPick],
     ) -> R<(Option<ID3D12GraphicsCommandList>, Vec<super::narrow::Copied>)> {
         use super::narrow::Copied;
+        /// The audit's staging, given back unless its list is recorded.
+        struct Room<'a>(&'a Card, u64, u64, bool);
+        impl Drop for Room<'_> {
+            fn drop(&mut self) {
+                if !self.3 {
+                    self.0.readback.lock().unwrap_or_else(|e| e.into_inner()).free(self.1, self.2);
+                }
+            }
+        }
+        let audit: Vec<super::harvest::AuditPick> = match self.compare.get() {
+            Some(c) if c.merges() => audit.iter().copied().filter(|p| super::inside(p.mirror, TILE, self.capacity) && c.inside(false, u64::from(p.slot) * TILE, TILE)).collect(),
+            _ => Vec::new(),
+        };
+        let audit_len = 2 * TILE * audit.len() as u64;
+        let mut audit_room = if audit.is_empty() {
+            None
+        } else {
+            self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(audit_len).filter(|&at| super::inside(at, audit_len, self.rb_bytes)).map(|at| Room(self, at, audit_len, false))
+        };
         let mut plan = Vec::new();
         let mut got = vec![Copied::Lost; entries.len()];
         // The compare of this harvest, if an entry is its set: the set, its
@@ -1073,7 +1115,7 @@ impl Card {
             plan.push((at, m, e.len));
             got[k] = Copied::Yes;
         }
-        if plan.is_empty() && compared.is_none() {
+        if plan.is_empty() && compared.is_none() && audit_room.is_none() {
             return Ok((None, got));
         }
         let mut rec = self.open(epoch)?;
@@ -1081,6 +1123,21 @@ impl Card {
         let stamp = |n: usize| {
             // SAFETY: an open list; the heap holds the slot's stamps.
             unsafe { list.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, (STAMPS * i + n) as u32) };
+        };
+        // The audit's copies, where the mirror is a copy source: its tiles, then (between barriers of
+        // its own: `R` is at rest in every list here by then) their base slots.
+        let audit_copies = |list: &ID3D12GraphicsCommandList| -> R<()> {
+            let (Some(room), Some(cmp)) = (&audit_room, self.compare.get()) else { return Ok(()) };
+            for (k, p) in audit.iter().enumerate() {
+                // SAFETY: ranges inside both buffers (checked where the picks were taken in).
+                unsafe { list.CopyBufferRegion(&self.rb_res, room.1 + 2 * k as u64 * TILE, &self.mirror, p.mirror, TILE) };
+            }
+            before_copy(list, cmp.reference())?;
+            for (k, p) in audit.iter().enumerate() {
+                // SAFETY: as above; a slot inside `R`.
+                unsafe { list.CopyBufferRegion(&self.rb_res, room.1 + (2 * k as u64 + 1) * TILE, cmp.reference(), u64::from(p.slot) * TILE, TILE) };
+            }
+            after_copy(list, cmp.reference())
         };
         match (&compared, self.compare.get(), self.window_pass()) {
             (Some((set, at, ring_at)), Some(cmp), Some(views)) if set.pairs => {
@@ -1095,6 +1152,7 @@ impl Card {
                     // SAFETY: ranges inside both buffers.
                     unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, m, len) };
                 }
+                audit_copies(&list)?;
                 cmp.after_mirror(&list)?;
             }
             (Some((set, at, ring_at)), Some(cmp), Some(views)) => {
@@ -1118,6 +1176,7 @@ impl Card {
                     // SAFETY: ranges inside both buffers.
                     unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, m, len) };
                 }
+                audit_copies(&list)?;
                 cmp.after(&list)?;
             }
             _ => {
@@ -1127,6 +1186,7 @@ impl Card {
                     // SAFETY: ranges inside both buffers.
                     unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, m, len) };
                 }
+                audit_copies(&list)?;
                 after_copy(&list, &self.mirror)?;
                 stamp(2);
             }
@@ -1145,6 +1205,10 @@ impl Card {
             s[i].compare = compared.is_some();
         }
         rec.done = true;
+        if let Some(room) = audit_room.as_mut() {
+            room.3 = true;
+            self.audits.lock().unwrap_or_else(|e| e.into_inner()).push((epoch, room.1, audit));
+        }
         Ok((Some(list), got))
     }
 
@@ -1179,6 +1243,27 @@ impl Card {
         use crate::budget::{Counter, add};
         self.landed.fetch_max(epoch, Ordering::AcqRel);
         self.ring.lock().unwrap_or_else(|e| e.into_inner()).landed(epoch);
+        // Merge mode's audits whose list ran: their copies go to the spine, which checks them at its
+        // next harvest.
+        let arrived: Vec<(u64, u64, Vec<super::harvest::AuditPick>)> = {
+            let mut a = self.audits.lock().unwrap_or_else(|e| e.into_inner());
+            let (done, keep) = std::mem::take(&mut *a).into_iter().partition(|(e, _, _)| *e <= epoch);
+            *a = keep;
+            done
+        };
+        for (_, at, picks) in arrived {
+            let copies = picks
+                .iter()
+                .enumerate()
+                .map(|(k, &pick)| {
+                    let m = self.staging(at + 2 * k as u64 * TILE, TILE);
+                    let b = self.staging(at + (2 * k as u64 + 1) * TILE, TILE);
+                    super::harvest::AuditCopy { pick, mirror: m.into(), base: b.into() }
+                })
+                .collect();
+            super::spine().audit_arrived(copies);
+            self.readback.lock().unwrap_or_else(|e| e.into_inner()).free(at, 2 * TILE * picks.len() as u64);
+        }
         // (sync copies, sync drain, readback, readback drain, scatter) in ticks.
         // Only lists that were sent are read: a slot is timed once its list
         // is recorded, and un-timed when its harvest is abandoned (`unsent`)
