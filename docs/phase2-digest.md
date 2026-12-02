@@ -3125,3 +3125,25 @@ the house runs (no by-address reader ran).
    one untested difference (gate 2.7) is closed. Run `lean-m3-rel` with `VICTORY_INDIRECT=1` added to s0-off1's
    switches. The by-address segment of the translate line then shows reads, faults, made and pages for the first time.
 4. M4 (copies from unmirrored memory) can start on top of this branch, with your `c5-copies` decision.
+
+### The indirect-dispatch run (the PM's, after the close)
+
+`20261201-174933-m3-ind1`: `lean-m3-rel` (512 MiB windows), s0-off1's eight switches plus `VICTORY_INDIRECT=1`, 600 s,
+house. Statement before it: with the by-address readers running inside indirect dispatches, the indirect-dispatch
+hang is gone; if it still hangs, the readers were not its cause.
+- **It hung, as before.**
+  - Last frame at 51 s (frame 1,273).
+  - "Card stuck" at 54 s: completed 4,706, 25 waiting. Batch 4,707 holds title program `3b471c122be79b3e`, as in C4
+    and C10 (~53 s).
+  - Xid 109 (context switch timeout) at 63 s; two Xid 31 at 86 s, when the game died (exit 5). All during play.
+- **The readers ran before it.**
+  - `3b471c122be79b3e` first bound at 45.0 s.
+  - The by-address directory was made at 46.0 s, the first time a reader was prepared (256 windows).
+  - The first builder dispatch left out followed at 46.2 s.
+  - So readers were in the indirect work during the seconds before the hang. No translate line came after 41 s, so
+    their counts were never printed.
+- **What it says (M, one run): the by-address readers are not the hang's cause.** With this, every feed difference
+  the gate listed (2.7) has been ruled out by a run. By the plan, the next step is the PM's: the work-cap diagnostic
+  session (a total-work cap in the hanging program's translation, diagnostics only, so the dispatch ends and reports
+  the count it was fed and where it loaded it).
+- m3-rel1's shutdown Xid stays open: this run crashed, so it had no clean shutdown to compare.

@@ -168,6 +168,9 @@ session only if it still hangs).
   back. A 4 GiB raw view reads zeros on this stack, so the windows are 512 MiB (257 heap slots). At the house with
   indirect dispatches off nothing changes: p50 46 vs 48, by-address users left out 0, builder 64-78k. One open item:
   Xid 31 at the kill at 300 s (play 0), unexplained. **Ready:** the PM's indirect-dispatch run, on `lean-m3-rel`.
+- **The indirect-dispatch run, 2026-12-01 (`m3-ind1`, digest 48):** it still hangs at ~54 s in
+  `3b471c122be79b3e`, with the by-address readers running beside it. The readers are not the cause; every feed
+  difference of gate 2.7 is now ruled out. Next, the PM's call: the work-cap diagnostic session.
 
 | # | Scope | Exit |
 |---|---|---|
