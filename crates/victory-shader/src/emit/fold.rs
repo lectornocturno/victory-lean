@@ -200,11 +200,11 @@ mod tests {
     use super::*;
 
     const C: u32 = 2048;
-    /// The house's title heap (`docs/D1-HEAP-FOLD.md`): 608 chunks, holes at chunks 66-159 and
-    /// 167-175; the card's largest heap 1,041,451 views (D2's probe), whose last is the null slot:
+    /// The house's title heap (`docs/D1-HEAP-FOLD.md`): 608 chunks, holes at chunks 67-159 and
+    /// 167-175 (chunk 66 left out after a title write into 0x21000, digest 51); the card's largest heap 1,041,451 views (D2's probe), whose last is the null slot:
     /// title slots below it.
     const TOP: u32 = 1_245_184;
-    const HOLES: [(u32, u32); 2] = [(0x21000, 192_512), (0x53800, 18_432)];
+    const HOLES: [(u32, u32); 2] = [(0x21800, 190_464), (0x53800, 18_432)];
     const NULL: u32 = 1_041_450;
 
     fn house() -> HeapFold {
@@ -212,12 +212,12 @@ mod tests {
     }
 
     #[test]
-    fn the_house_fits_with_three_chunks_spare() {
+    fn the_house_fits_with_two_chunks_spare() {
         let f = house();
         assert_eq!(f.identity_end, 1_040_384);
-        assert_eq!(f.moves[0], Move { from: 1_040_384, len: 192_512, to: 0x21000 });
-        assert_eq!(f.moves[1], Move { from: 1_232_896, len: 12_288, to: 0x53800 });
-        assert_eq!(HOLES[1].1 - f.moves[1].len, 3 * C, "spare");
+        assert_eq!(f.moves[0], Move { from: 1_040_384, len: 190_464, to: 0x21800 });
+        assert_eq!(f.moves[1], Move { from: 1_230_848, len: 14_336, to: 0x53800 });
+        assert_eq!(HOLES[1].1 - f.moves[1].len, 2 * C, "spare");
         assert_eq!(f.sink, 1_040_384);
     }
 
@@ -241,7 +241,7 @@ mod tests {
         }
         // The hole host slots not filled are the spare: never a title slot's.
         let spare = (0..f.identity_end).filter(|&h| !seen[h as usize]).count() as u32;
-        assert_eq!(spare, 3 * C);
+        assert_eq!(spare, 2 * C);
         assert!(!seen[f.sink as usize] && !seen[f.null as usize]);
     }
 
@@ -259,13 +259,17 @@ mod tests {
         let f = house();
         assert_eq!(f.table(0x58000, 0x58004), Table::Folded(0x58000));
         // A ring table past the cap: in hole A.
-        assert_eq!(f.table(1_040_384 + 0x7c0, 1_040_384 + 0x7c4), Table::Folded(0x21000 + 0x7c0));
+        assert_eq!(f.table(1_040_384 + 0x7c0, 1_040_384 + 0x7c4), Table::Folded(0x21800 + 0x7c0));
         // Across the identity piece's end, and across the two moves.
         assert_eq!(f.table(1_040_383, 1_040_385), Table::Crosses(1_040_383));
-        assert_eq!(f.table(1_232_895, 1_232_896), Table::Crosses(0x21000 + 192_511));
+        assert_eq!(f.table(1_230_847, 1_230_848), Table::Crosses(0x21800 + 190_463));
         // Running off the top: crosses; starting in a hole or past the top: null.
-        assert_eq!(f.table(TOP - 1, TOP + 3), Table::Crosses(0x53800 + 12_287));
-        assert_eq!(f.table(0x21000, 0x21004), Table::Null);
+        assert_eq!(f.table(TOP - 1, TOP + 3), Table::Crosses(0x53800 + 14_335));
+        assert_eq!(f.table(0x21800, 0x21804), Table::Null);
+        // Chunk 66 (the slot the title wrote in D2's run 2) is its own again, below hole A.
+        assert_eq!(f.host(0x21000), Some(0x21000));
+        assert_eq!(f.table(0x21000, 0x21004), Table::Folded(0x21000));
+        assert_eq!(f.table(0x217fc, 0x21801), Table::Crosses(0x217fc));
         assert_eq!(f.table(TOP, TOP + 1), Table::Null);
     }
 
@@ -275,9 +279,9 @@ mod tests {
         // At the portable 1,000,000 the holes are short (D1: 245,442 needed).
         assert_eq!(HeapFold::new(TOP, 999_999, 999_999, HOLES, C), None);
         // Holes not on chunks, out of order, or above the identity piece.
-        assert_eq!(HeapFold::new(TOP, NULL, NULL, [(0x21001, 192_512), (0x53800, 18_432)], C), None);
-        assert_eq!(HeapFold::new(TOP, NULL, NULL, [(0x53800, 18_432), (0x21000, 192_512)], C), None);
-        assert_eq!(HeapFold::new(TOP, NULL, NULL, [(0xfe000, 192_512), (0, 0)], C), None);
+        assert_eq!(HeapFold::new(TOP, NULL, NULL, [(0x21801, 190_464), (0x53800, 18_432)], C), None);
+        assert_eq!(HeapFold::new(TOP, NULL, NULL, [(0x53800, 18_432), (0x21800, 190_464)], C), None);
+        assert_eq!(HeapFold::new(TOP, NULL, NULL, [(0xfe000, 190_464), (0, 0)], C), None);
     }
 
     #[test]
