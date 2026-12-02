@@ -404,6 +404,9 @@ pub fn land(index: ReadbackIndex, after: super::HarvestEpoch) {
             _ => return,
         };
         let l = super::narrow::land_set_with(super::spine(), &set, out, after.0, TitleStore { through: after.0 });
+        // (Merge mode: nothing was copied to staging; what crossed the bus is the pairs the find stored,
+        // their ids and the counter.)
+        let len = if set.pairs { super::compare::HEADER + l.taken * (super::compare::ID_BYTES + super::compare::PAIR) } else { len };
         if set.pairs {
             crate::budget::add(crate::budget::Counter::FoundPairBytes, l.taken * super::compare::PAIR);
         }

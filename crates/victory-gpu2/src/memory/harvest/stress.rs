@@ -339,6 +339,7 @@ impl World<'_> {
             if let Some(slot) = slot {
                 let r = slot as usize * t;
                 c.fake.twin[r..r + t].copy_from_slice(&bytes);
+                c.fake.clear_marks(slot);
             }
             (bytes, c.sent_through)
         };

@@ -880,16 +880,18 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 
     /// The find (merge mode): a block whose mirror bytes differ from the base's is copied out as a pair
     /// (the mirror's 256 bytes, then the base's) unless its mark holds this pair's hash already; the base
-    /// is not written. Root parameter 3: `R`, the compare's out buffer (not used), the marks, the find's
-    /// out buffer. `out0`: where this find's piece of the out buffer begins (its counter, zeroed by the
-    /// CPU when the list is recorded); `data`: where the pairs begin in the piece.
+    /// is not written. Root parameter 3: `R`, the compare's out buffer on the card (its first dword is the
+    /// find's counter: an interlocked add on PC memory cost ~7 ms of card time a frame at the house, run
+    /// mg-on1), the marks, the find's out buffer in PC memory. `out0`: where this find's piece of the out
+    /// buffer begins (the counter is copied to its head when the dispatches are done); `data`: where the
+    /// pairs begin in the piece.
     const FIND: &str = r#"
 #define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), DescriptorTable(UAV(u0)), DescriptorTable(UAV(u1, numDescriptors=4))"
 cbuffer Part : register(b0) { uint count; uint width; uint cap; uint data; uint out0; };
 ByteAddressBuffer entries : register(t0);
 RWByteAddressBuffer window : register(u0);
 RWByteAddressBuffer twin : register(u1);
-RWByteAddressBuffer spare : register(u2);
+RWByteAddressBuffer counter : register(u2);
 RWByteAddressBuffer marks : register(u3);
 RWByteAddressBuffer found : register(u4);
 uint rotl(uint x, uint k) { return (x << k) | (x >> (32u - k)); }
@@ -939,7 +941,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
     uint mk = ((slot << 8) + block) << 3;
     if (marks.Load(mk) == h1 && marks.Load(mk + 4u) == h2) return;
     uint n;
-    found.InterlockedAdd(out0, 1u, n);
+    counter.InterlockedAdd(0u, 1u, n);
     if (n >= cap) return;
     found.Store(out0 + 16u + n * 8u, id);
     found.Store(out0 + 20u + n * 8u, block);
@@ -1004,12 +1006,17 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 
     /// The ack (merge mode): a record is three dwords (`harvest::merge::AckRecord`): the dword's index
     /// in `R` with a byte mask, the landed bytes, the bytes the base held as the landing knew them. A
-    /// masked byte of `R` that still holds the old one takes the new one. One record a dword.
+    /// masked byte of `R` that still holds the old one takes the new one. One record a dword. The mark
+    /// of the record's block is cleared, applied or not (every record of a block stores the same zeros):
+    /// the pair it stood for has landed. Root parameter 2: `R`, the compare's out buffer (not used), the
+    /// marks.
     const ACK: &str = r#"
-#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), DescriptorTable(UAV(u0))"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), DescriptorTable(UAV(u0, numDescriptors=3))"
 cbuffer Part : register(b0) { uint count; uint width; };
 ByteAddressBuffer records : register(t0);
 RWByteAddressBuffer twin : register(u0);
+RWByteAddressBuffer spare : register(u1);
+RWByteAddressBuffer marks : register(u2);
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -1029,6 +1036,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (take != 0u) {
         twin.Store(at, (b & ~take) | (nw & take));
     }
+    uint mk = ((key & 0x0FFFFFFFu) >> 6) << 3;
+    marks.Store(mk, 0u);
+    marks.Store(mk + 4u, 0u);
 }
 "#;
 
@@ -1392,7 +1402,25 @@ void main(uint3 id : SV_DispatchThreadID) {
             let m = self.merge.as_ref().ok_or("no merge mode on this pass")?;
             let shader = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
             let stores = (D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
-            card::barriers(l, &[(&self.mirror, shader, stores), (&self.twin, shader, stores), (&m.marks, shader, stores), (&m.found, shader, stores)])
+            card::barriers(
+                l,
+                &[
+                    (&self.found, (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY), (D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST)),
+                    (&self.mirror, shader, stores),
+                    (&self.twin, shader, stores),
+                    (&m.marks, shader, stores),
+                    (&m.found, shader, stores),
+                ],
+            )?;
+            // The counter (the card-side out buffer's first dword) set to zero, as a compare's.
+            // SAFETY: inside both buffers.
+            unsafe { l.CopyBufferRegion(&self.found, 0, &self.init, TABLE_BYTES, HEADER) };
+            card::barrier(
+                l,
+                &self.found,
+                (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING),
+                (D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            )
         }
 
         /// Records `set`'s find (one dispatch a window, a barrier between two: they share the piece's
@@ -1420,7 +1448,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                 if !std::mem::take(&mut first) {
                     let again = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
                     let stores = (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
-                    card::barrier(l, &m.found, again, stores)?;
+                    card::barrier(l, &self.found, again, stores)?;
                 }
                 let (x, y) = groups(d.count);
                 let constants = [d.count, x, set.cap, data_at(set.cap) as u32, out0 as u32];
@@ -1441,21 +1469,56 @@ void main(uint3 id : SV_DispatchThreadID) {
             Ok(())
         }
 
-        /// Closes a find's dispatches: then copies out of the mirror (the caller's whole ranges; closed by
-        /// [`after_mirror`](Self::after_mirror)); `R`, the marks and the out buffer are done with.
-        pub fn find_after(&self, l: &ID3D12GraphicsCommandList) -> R<()> {
+        /// Closes a find's dispatches: its counter is copied to the head of its piece of the out buffer
+        /// (at `out0`); then copies out of the mirror (the caller's whole ranges; closed by
+        /// [`after_mirror`](Self::after_mirror)); `R`, the marks and the out buffers are done with.
+        pub fn find_after(&self, l: &ID3D12GraphicsCommandList, out0: u64) -> R<()> {
             let m = self.merge.as_ref().ok_or("no merge mode on this pass")?;
+            if !super::super::inside(out0, HEADER, m.found_bytes) {
+                return Err("a find's piece outside the out buffer".into());
+            }
             let later = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL);
             let common = (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COMMON);
+            let copies = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY);
             card::barriers(
                 l,
                 &[
-                    (&self.mirror, (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY), (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE)),
+                    (&self.mirror, copies, (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE)),
                     (&self.twin, later, common),
                     (&m.marks, later, common),
-                    (&m.found, later, common),
+                    (&self.found, copies, (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE)),
+                    (&m.found, copies, (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_DEST)),
+                ],
+            )?;
+            // SAFETY: inside both buffers (checked above).
+            unsafe { l.CopyBufferRegion(&m.found, out0, &self.found, 0, HEADER) };
+            let done = (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL);
+            card::barriers(
+                l,
+                &[
+                    (&self.found, done, (D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON)),
+                    (&m.found, done, (D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COMMON)),
                 ],
             )
+        }
+
+        /// Clears the marks of slots `slots` (a whole fill of each rides this list, or a fetch copies the
+        /// mirror into it: the base is set with no landing, so what the find copied out before says
+        /// nothing any more). Barriers of its own on the marks; nothing else of the list touches them at
+        /// that point. Nothing with no merge mode.
+        pub fn clear_marks(&self, l: &ID3D12GraphicsCommandList, slots: impl Iterator<Item = u32>) -> R<()> {
+            let Some(m) = self.merge.as_ref() else { return Ok(()) };
+            let mut slots = slots.filter(|&s| s < self.slots).peekable();
+            if slots.peek().is_none() {
+                return Ok(());
+            }
+            let bytes = u64::from(TILE_BLOCKS) * 8;
+            card::before_copy(l, &m.marks)?;
+            for slot in slots {
+                // SAFETY: inside both buffers (the init buffer's second 64 KiB is zeros; a slot's marks are 2 KiB).
+                unsafe { l.CopyBufferRegion(&m.marks, u64::from(slot) * bytes, &self.init, TABLE_BYTES, bytes) };
+            }
+            card::after_copy(l, &m.marks)
         }
 
         /// Closes the copies out of the mirror behind a find: then all later work.
@@ -1473,6 +1536,13 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
             let (x, y) = scatter::groups(count);
             let constants = [count, x * scatter::THREADS];
+            // (The marks are the shader's for this dispatch alone.)
+            card::barrier(
+                l,
+                &m.marks,
+                (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING),
+                (D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            )?;
             // SAFETY: live objects; the constants are copied at record time; the records lie in the ring
             // until the list ran.
             unsafe {
@@ -1484,7 +1554,12 @@ void main(uint3 id : SV_DispatchThreadID) {
                 l.SetComputeRootDescriptorTable(2, scatter.extra_gpu(scatter::EXTRA_TWIN));
                 l.Dispatch(x, y, 1);
             }
-            Ok(())
+            card::barrier(
+                l,
+                &m.marks,
+                (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL),
+                (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COMMON),
+            )
         }
 
         /// A barrier on `R` between the acks and the merges of one list (they load and store the same

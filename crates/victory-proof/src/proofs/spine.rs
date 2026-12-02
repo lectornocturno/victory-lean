@@ -128,12 +128,13 @@ pub fn run(gpu: &Gpu, _o: &Options) -> Report {
         }
     }
     if card.merges() {
-        let merges: [(&str, fn(&Gpu, &Program, &Card, &mut Report) -> R<()>); 10] = [
+        let merges: [(&str, fn(&Gpu, &Program, &Card, &mut Report) -> R<()>); 11] = [
             ("merge_store_in_flight", merge_store_in_flight),
             ("merge_old_value", merge_old_value),
             ("merge_landing_between", merge_landing_between),
             ("merge_written_twice", merge_written_twice),
             ("merge_behind_a_later_list", merge_behind_a_later_list),
+            ("merge_pair_again", merge_pair_again),
             ("merge_overflow", merge_overflow),
             ("merge_card_copy", merge_card_copy),
             ("merge_seal_fetch", merge_seal_fetch),
@@ -1237,6 +1238,38 @@ fn merge_audit(gpu: &Gpu, _prog: &Program, card: &Card, r: &mut Report) -> R<()>
         "merge_audit: tiles at rest are audited with nothing off; an undeclared card write is reported; a tile the title keeps storing to is never audited",
         a.0 > 0 && a.1 == 0 && b.0 > 0 && b.1 == 0 && c.1 > 0 && d == (0, 0),
         format!("(audits clean, audits off): at rest {a:?}, landed and acked {b:?}, undeclared write {c:?}, stored to at every batch {d:?}; {rounds} batches"),
+    );
+    Ok(())
+}
+
+/// A pair that comes again (review): the card sets a flag, it lands and is acked, the title clears it, the
+/// card sets it again. Mirror block and base block are then byte for byte what the find copied out the
+/// first time; the ack took the block's mark back, so it is found and lands every round.
+fn merge_pair_again(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()> {
+    const ROUNDS: u32 = 4;
+    let at = base_tile(gpu, 0x5A, 1)?;
+    let clear = pattern(0x5A, 600);
+    let (found0, fetches0) = (total(Counter::CompareBlocksFound), total(Counter::Fetches));
+    let mut bad = Vec::new();
+    for round in 0..ROUNDS {
+        card_stores(gpu, card, at, 1, &[(600, &[0xF1A6_F1A6])])?;
+        cycle_readbacks(gpu, |_| Ok(()))?;
+        if peek(at, 600) != 0xF1A6_F1A6 {
+            bad.push(format!("round {round}: the flag did not land ({:#x})", peek(at, 600)));
+        }
+        // The ack, then the title's clear.
+        cycle(gpu, |_| Ok(()))?;
+        poke(at, 600, clear);
+        let got = card_reads(gpu, prog, card, at, 600, 1)?;
+        if got != [clear] {
+            bad.push(format!("round {round}: the clear did not reach the card ({:#x})", got[0]));
+        }
+    }
+    let (found, fetches) = (total(Counter::CompareBlocksFound) - found0, total(Counter::Fetches) - fetches0);
+    r.check(
+        "merge_pair_again: the same pair is found and lands every time it comes again",
+        bad.is_empty() && found == u64::from(ROUNDS) && fetches == 0,
+        format!("{} ({found} blocks found, want {ROUNDS}; {fetches} fetches)", bad.join("; ")),
     );
     Ok(())
 }

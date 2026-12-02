@@ -132,11 +132,12 @@ fn ref_bytes() -> u64 {
     mb << 20
 }
 
-/// The find's out buffer in PC memory (merge mode): `VICTORY_FOUND_MB` (64 to 2048; default 512). Each
+/// The find's out buffer in PC memory (merge mode): `VICTORY_FOUND_MB` (64 to 2048; default 128: it is
+/// pinned PC memory, and the house's finds hold ~11 MB of pairs a frame). Each
 /// find has a piece of it from its record to its landing (its cap's worth of pairs); a find that finds no
 /// room is carried, as one that finds no staging room.
 fn found_bytes() -> u64 {
-    let mb = std::env::var("VICTORY_FOUND_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512).clamp(64, 2048);
+    let mb = std::env::var("VICTORY_FOUND_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(128).clamp(64, 2048);
     mb << 20
 }
 
@@ -894,6 +895,10 @@ impl Card {
         const DEST: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_COPY_DEST;
         const STORES: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
         const READS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        // Merge mode: a slot filled whole by this list is a base set with no landing: its marks go.
+        if let Some(cmp) = reference.filter(|c| c.merges()) {
+            cmp.clear_marks(&list, refs.iter().filter(|c| !c.table && c.len == TILE && c.at.is_multiple_of(TILE)).map(|c| (c.at / TILE) as u32))?;
+        }
         // All earlier work, then the copies (the mirror's: `before_copy`).
         group((D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY), (COMMON, COPY_ACCESS), (COMMON, DEST), (COMMON, DEST))?;
         // SAFETY: an open list; the heap holds the slot's stamps.
@@ -1146,7 +1151,7 @@ impl Card {
                 cmp.find_before(&list)?;
                 stamp(1);
                 cmp.record_find(&list, views, self.ring_address(*ring_at), set, *at)?;
-                cmp.find_after(&list)?;
+                cmp.find_after(&list, *at)?;
                 stamp(2);
                 for (at, m, len) in plan {
                     // SAFETY: ranges inside both buffers.
@@ -1861,6 +1866,8 @@ impl Card {
                 // SAFETY: a live slot of `R` (inside it) and the mirror tile.
                 unsafe { f.list.CopyBufferRegion(r, u64::from(slot) * TILE, &self.mirror, mirror, TILE) };
                 after_copy(&f.list, r)?;
+                // (Merge mode: the slot is the tile's base, set here with no landing: its marks go.)
+                pass.clear_marks(&f.list, std::iter::once(slot))?;
             }
             after_copy(&f.list, &self.mirror)?;
             // SAFETY: an open list of ours.

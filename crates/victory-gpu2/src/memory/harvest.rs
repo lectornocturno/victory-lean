@@ -712,7 +712,8 @@ impl Spine {
 
     /// Turns merge mode on for the harvests to come ([`merge`]): only with the compare on
     /// ([`set_compare`](Self::set_compare)), and only once whoever records the lists can record the merge,
-    /// the acks and the find (`card::init`). Never turned off again.
+    /// the acks and the find (`card::init`). The card side never turns it off again (tiles that are base
+    /// tiles keep no "last sent" to go back to).
     pub fn set_merge(&self, on: bool) {
         self.merge.store(on && self.compares(), std::sync::atomic::Ordering::Release);
     }
@@ -821,7 +822,11 @@ impl Spine {
             let mut c = self.card.shard(i, At::PutBack);
             let visited: Vec<u64> = c
                 .iter()
-                .filter(|(_, ct)| ct.place.filled_in(epoch) || ct.undo.iter().any(|u| u.epoch == epoch) || (ct.base && (ct.visited == epoch || ct.acks.iter().any(|a| a.epoch == Some(epoch)))))
+                // (Merge mode: a base tile this harvest or a later one visited. Which of them sent which
+                // part is not kept, so every one is forced: its parts go up again, whole, and the merge
+                // sends what differs. Review: `visited == epoch` alone missed a tile a later harvest
+                // visited on top.)
+                .filter(|(_, ct)| ct.place.filled_in(epoch) || ct.undo.iter().any(|u| u.epoch == epoch) || (ct.base && (ct.visited >= epoch || ct.acks.iter().any(|a| a.epoch == Some(epoch)))))
                 .map(|(&t, _)| t)
                 .collect();
             for &tile in &visited {
@@ -1657,9 +1662,11 @@ impl Spine {
         }
         if c.get(&tile).is_some_and(|ct| ct.base) {
             // Merge mode: a whole entry on a base tile (its slot was not ready for the harvest that read
-            // it back, or a copy destination that came under a card tile). There is no "last sent" to tell
-            // the card's bytes by: a written entry stores nothing (the find brings what the base does not
-            // hold), a copy destination everything (title memory then differs from the base and goes up).
+            // it back: filled by that harvest's own list; or a copy destination that came under a card
+            // tile). There is no "last sent" to tell the card's bytes by: a written entry stores nothing
+            // (its card results are lost, as with a whole send since on today's path: the fill sent title
+            // memory over them), a copy destination everything (title memory then differs from the base
+            // and goes up).
             match kind {
                 Landed::Written => out.no_sent += len as u64,
                 Landed::CopyDest => {
@@ -2447,7 +2454,7 @@ impl Spine {
                     let up = mask | merge::unsent_parts(&ct.acks);
                     if up != 0 {
                         let from = ack_records.len();
-                        merge::unsent_records(&ct.acks, slot, ack_records);
+                        merge::unsent_records(&ct.acks, ack_records);
                         let need = ((ack_records.len() - from) as u64 * merge::ACK_BYTES).next_multiple_of(16);
                         let runs = part_runs(up);
                         let total: u64 = runs.iter().map(|(p0, p1)| (p1 - p0) * PAGE).sum();
@@ -3976,6 +3983,10 @@ pub(crate) mod tests {
                     self.tables.insert(c.at / 4, u32::from_le_bytes(from.try_into().unwrap()));
                 } else {
                     self.twin[c.at as usize..(c.at + c.len) as usize].copy_from_slice(from);
+                    // (Merge mode: a whole fill of a slot clears its marks.)
+                    if c.len == TILE {
+                        self.clear_marks((c.at / TILE) as u32);
+                    }
                 }
             }
             // Merge mode: the acks (the base where it still holds what the landing knew), then the
@@ -3990,6 +4001,8 @@ pub(crate) mod tests {
                     assert!(key >> 28 != 0 && seen.insert(at), "an ack with no byte, or two for the dword at {at:#x} of the base");
                     let base = u32::from_le_bytes(self.twin[at..at + 4].try_into().unwrap());
                     self.twin[at..at + 4].copy_from_slice(&ack_apply(base, (key >> 28) as u8, new, old).to_le_bytes());
+                    // (The ack takes its block's mark back, applied or not.)
+                    self.marks.remove(&((at as u64 / TILE) as u32, (at as u64 % TILE / compare::BLOCK) as u32));
                 }
             }
             // (As the card reads them: one entry a 4 KiB part, a piece of the ring a window.)
@@ -4041,6 +4054,11 @@ pub(crate) mod tests {
                 (set, out)
             });
             Back { whole, set }
+        }
+
+        /// Merge mode: the marks of slot `slot` go (a whole fill of the slot, a fetch).
+        pub fn clear_marks(&mut self, slot: u32) {
+            self.marks.retain(|k, _| k.0 != slot);
         }
 
         /// Whether `R` holds the mirror's bytes of title tile `tile` (which

@@ -31,13 +31,23 @@
 //! **Why every differing byte is acked, stored or not.** A byte the landing leaves to the title still gets
 //! `base := new`: then the base equals the mirror there, the title's byte differs from the base and goes up
 //! with the forced tile, and it wins on the card whatever it holds by then (also the old value put back).
-//! And the pair a mark stands for always changes once its landing's acks ran (the ack moved the base, or
-//! found it moved), so a valid mark never hides a block nobody will look at again.
+//!
+//! **Marks live from a find to its landing's ack** (review: as first built they were never taken back, and a
+//! pair that came again, a flag the card sets and the title clears, was hidden for good). The ack clears the
+//! mark of every block it has a record for, applied or not, and every found byte is acked, so a pair is
+//! copied out again once its landing's acks ran. A whole fill of a slot and a fetch clear the slot's marks
+//! too: they set the base without a landing.
 //!
 //! **Old, as the landing knows it.** A block found again before an earlier landing's acks reached the card
-//! comes back with the base as it was. Acks the find did not see (not in a sync list yet, or in one at or
-//! after the find's harvest) are laid over `old` first, oldest first: title memory is compared with what the
-//! earlier landing left there.
+//! comes back with the base as it was. An ack the find did not see (not in a sync list yet, or in one at or
+//! after the find's harvest) is laid over `old`, oldest first, **where its premise still held when the find
+//! ran**: where the found `old` byte is the one the ack expects. There the ack will apply, the base will hold
+//! what the earlier landing stored, and title memory is compared with that. Where the found `old` differs
+//! from what the ack expects, a merge moved the base in between (a title store that a harvest read before
+//! the earlier landing), the ack will not apply, and the found `old` stands; title memory then counts as
+//! untouched by the title if it holds either the found `old` or what the earlier landing stored (review: as
+//! first built the ack was laid over unconditionally, and a card write after such a merge was taken for a
+//! title store and never landed).
 //!
 //! **A tile with no base slot** (`R` full) keeps today's path whole: "last sent", the CPU diff, records and
 //! the whole-range readback (counted `merge_noslot_visits`).
@@ -138,115 +148,69 @@ pub(crate) fn merge_apply(ring: u32, mirror: u32, base: u32) -> (u32, u32) {
 }
 
 /// What one landing took from the card on one tile: for every byte where a found block differed from the
-/// base, the card's byte (`new`) and the base's as the landing knew it (`old`).
+/// base, the card's byte (`new`) and the base's as the landing knew it (`old`). Kept as the records the card
+/// will read (made on the landing thread; the harvest worker only copies them into the ring).
 #[derive(Default)]
 pub(super) struct Ack {
     /// The harvest whose sync list carries it (none: the tile's next visit takes it).
     pub epoch: Option<u64>,
-    /// Run after run, ascending and apart: its offset in the tile and its length less one (two little-endian
-    /// `u16`s), then `new`, then `old`.
-    runs: Vec<u8>,
+    /// One a dword, ascending; the tile's slot is in the keys.
+    recs: Vec<AckRecord>,
+    /// The 4 KiB parts they touch.
+    parts: u16,
 }
 
 impl Ack {
-    /// Adds the run at tile offset `at` (after every run added before).
-    pub fn push(&mut self, at: usize, new: &[u8], old: &[u8]) {
-        debug_assert!(!new.is_empty() && new.len() == old.len() && at + new.len() <= TILE as usize);
-        self.runs.extend_from_slice(&(at as u16).to_le_bytes());
-        self.runs.extend_from_slice(&((new.len() - 1) as u16).to_le_bytes());
-        self.runs.extend_from_slice(new);
-        self.runs.extend_from_slice(old);
+    /// Adds the ack of dword `dword` of the tile (after every one added before): its bytes `mask`, in slot
+    /// `slot`.
+    #[inline]
+    fn add(&mut self, slot: u32, dword: u32, mask: u8, new: u32, old: u32) {
+        debug_assert!(dword < (TILE / 4) as u32 && (1..=15).contains(&mask) && slot < 1 << 14);
+        debug_assert!(self.recs.last().is_none_or(|r| r.index() < slot << 14 | dword), "ack records out of order");
+        self.recs.push(AckRecord { key: slot << 14 | dword | u32::from(mask) << 28, new, old });
+        self.parts |= 1 << (dword >> 10);
+    }
+
+    /// Adds the byte run at tile offset `at` (after every run added before; a run may share a dword with
+    /// the one before it). The tests' way in; the landing adds dwords.
+    #[cfg(test)]
+    pub fn push(&mut self, slot: u32, at: usize, new: &[u8], old: &[u8]) {
+        for i in 0..new.len() {
+            let (d, k) = (((at + i) / 4) as u32, (at + i) % 4);
+            let m = 0xFFu32 << (8 * k);
+            match self.recs.last_mut() {
+                Some(r) if r.index() == slot << 14 | d => {
+                    r.key |= 1 << (28 + k);
+                    r.new = r.new & !m | u32::from(new[i]) << (8 * k);
+                    r.old = r.old & !m | u32::from(old[i]) << (8 * k);
+                }
+                _ => self.add(slot, d, 1 << k, u32::from(new[i]) << (8 * k), u32::from(old[i]) << (8 * k)),
+            }
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.runs.is_empty()
-    }
-
-    /// The runs: offset in the tile, `new`, `old`.
-    pub fn runs(&self) -> impl Iterator<Item = (usize, &[u8], &[u8])> {
-        let mut rest = &self.runs[..];
-        std::iter::from_fn(move || {
-            if rest.is_empty() {
-                return None;
-            }
-            let at = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
-            let len = usize::from(u16::from_le_bytes([rest[2], rest[3]])) + 1;
-            let (new, old) = (&rest[4..4 + len], &rest[4 + len..4 + 2 * len]);
-            rest = &rest[4 + 2 * len..];
-            Some((at, new, old))
-        })
-    }
-
-    /// The 4 KiB parts its runs touch.
-    pub fn parts(&self) -> u16 {
-        let mut m = 0u16;
-        for (at, new, _) in self.runs() {
-            for p in at / PAGE as usize..=(at + new.len() - 1) / PAGE as usize {
-                m |= 1 << p;
-            }
-        }
-        m
-    }
-
-    /// Its records, one a dword, ascending; `first`: the dword index in `R` of the tile's slot.
-    fn records(&self, first: u32, out: &mut Vec<AckRecord>) {
-        // The record being gathered: (dword in the tile, mask, new, old).
-        let mut open: Option<(u32, u8, u32, u32)> = None;
-        let push = |out: &mut Vec<AckRecord>, (d, mask, new, old): (u32, u8, u32, u32)| {
-            out.push(AckRecord { key: (first + d) | u32::from(mask) << 28, new, old });
-        };
-        for (at, new, old) in self.runs() {
-            let mut i = 0;
-            while i < new.len() {
-                let byte = at + i;
-                let (d, k) = ((byte / 4) as u32, byte % 4);
-                if k == 0 && new.len() - i >= 4 {
-                    if let Some(o) = open.take() {
-                        push(out, o);
-                    }
-                    let n = u32::from_le_bytes([new[i], new[i + 1], new[i + 2], new[i + 3]]);
-                    let o = u32::from_le_bytes([old[i], old[i + 1], old[i + 2], old[i + 3]]);
-                    push(out, (d, 15, n, o));
-                    i += 4;
-                    continue;
-                }
-                if open.is_some_and(|o| o.0 != d)
-                    && let Some(o) = open.take()
-                {
-                    push(out, o);
-                }
-                let o = open.get_or_insert((d, 0, 0, 0));
-                o.1 |= 1 << k;
-                o.2 |= u32::from(new[i]) << (8 * k);
-                o.3 |= u32::from(old[i]) << (8 * k);
-                i += 1;
-            }
-        }
-        if let Some(o) = open {
-            push(out, o);
-        }
+        self.recs.is_empty()
     }
 }
 
 /// The parts the acks of a tile that no sync list carries yet touch (its next visit uploads them).
 pub(super) fn unsent_parts(acks: &[Ack]) -> u16 {
-    acks.iter().filter(|a| a.epoch.is_none()).fold(0, |m, a| m | a.parts())
+    acks.iter().filter(|a| a.epoch.is_none()).fold(0, |m, a| m | a.parts)
 }
 
-/// The records of a tile's acks that no sync list carries yet, for slot `slot`, added to `out`: one a dword
-/// (two acks over one byte: the earlier one's `old`, the later one's `new`, as the two in turn would leave
-/// it when the first applies).
-pub(super) fn unsent_records(acks: &[Ack], slot: u32, out: &mut Vec<AckRecord>) {
-    let first = slot << 14;
+/// The records of a tile's acks that no sync list carries yet, added to `out`: one a dword (two acks over
+/// one byte: the earlier one's `old`, the later one's `new`, as the two in turn would leave it when the
+/// first applies). One ack waiting, the usual case, is one copy.
+pub(super) fn unsent_records(acks: &[Ack], out: &mut Vec<AckRecord>) {
     let start = out.len();
     for a in acks.iter().filter(|a| a.epoch.is_none()) {
         if out.len() == start {
-            a.records(first, out);
+            out.extend_from_slice(&a.recs);
             continue;
         }
         // A second ack on the tile: merged into the first's records by dword.
-        let mut more = Vec::new();
-        a.records(first, &mut more);
+        let more = &a.recs;
         let had: Vec<AckRecord> = out.drain(start..).collect();
         let (mut i, mut j) = (0, 0);
         while i < had.len() || j < more.len() {
@@ -254,10 +218,20 @@ pub(super) fn unsent_records(acks: &[Ack], slot: u32, out: &mut Vec<AckRecord>) 
                 (Some(x), Some(y)) if x.index() == y.index() => {
                     let (mx, my) = (x.mask(), y.mask());
                     let (bx, by) = (super::super::scatter::byte_mask(mx), super::super::scatter::byte_mask(my));
+                    // A byte both have: the earlier one's `old` where the later one follows it (its `old`
+                    // is the earlier one's `new`); else the later one's own (its landing found the base
+                    // moved, and the earlier ack cannot apply).
+                    let mut chain = 0u32;
+                    for k in 0..4 {
+                        let m = 0xFFu32 << (8 * k);
+                        if bx & by & m != 0 && y.old & m == x.new & m {
+                            chain |= m;
+                        }
+                    }
                     out.push(AckRecord {
                         key: x.index() | u32::from(mx | my) << 28,
                         new: x.new & bx & !by | y.new & by,
-                        old: y.old & by & !bx | x.old & bx,
+                        old: y.old & by & !chain | x.old & (bx & !by | chain),
                     });
                     i += 1;
                     j += 1;
@@ -305,10 +279,13 @@ pub(super) fn unsend(ct: &mut CardTile, epoch: u64) {
 /// Buffers [`land`] reuses from tile to tile.
 #[derive(Default)]
 pub(super) struct Scratch {
+    /// The base's block as the landing knows it (the found `old`, with the acks to come that will apply).
     old: Vec<u8>,
     now: Vec<u8>,
+    /// Per byte an ack to come touches: what the latest one stored, what the first one expects of the base.
+    alt: Vec<u8>,
+    expect: Vec<u8>,
     stores: Vec<Run>,
-    acks: Vec<Run>,
 }
 
 /// What [`land`] did beside its stores.
@@ -361,32 +338,61 @@ pub(super) fn land(tile: u64, ct: &mut CardTile, blocks: &[(u64, &[u8])], after:
     // so no later one needs them.
     ct.acks.retain(|a| a.epoch.is_none_or(|e| e > after));
     let mut ack = Ack::default();
+    let Some(slot) = ct.place.live() else {
+        // (Never: a base tile's slot is filled.)
+        did.unread = true;
+        return did;
+    };
+    let first = slot << 14;
     {
-        let mut cursors: Vec<_> = ct.acks.iter().map(|a| a.runs().peekable()).collect();
+        let mut cursors: Vec<_> = ct.acks.iter().map(|a| a.recs.iter().peekable()).collect();
         sc.old.resize(b, 0);
         sc.now.resize(b, 0);
+        sc.alt.resize(b, 0);
+        sc.expect.resize(b, 0);
         for &(a, pair) in blocks {
             debug_assert!(pair.len() == 2 * b && a / TILE * TILE == tile && a % compare::BLOCK == 0);
             let (new, old) = pair.split_at(b);
             let off = (a - tile) as usize;
             sc.old.copy_from_slice(old);
-            // What the acks to come leave in the base (and what the landings before left in title memory),
-            // oldest first.
+            // The acks to come over this block, oldest first: per byte, what the first expects of the base
+            // and what the latest stored (bit `j` of `pending`: byte `j` has one).
+            let mut pending = [0u64; 4];
+            let dwords = first + (off / 4) as u32..first + ((off + b) / 4) as u32;
             for c in cursors.iter_mut() {
-                while let Some(&(at, n, _)) = c.peek() {
-                    if at + n.len() <= off {
-                        c.next();
-                        continue;
-                    }
-                    if at >= off + b {
+                while let Some(r) = c.peek() {
+                    if r.index() >= dwords.end {
                         break;
                     }
-                    let (f, t) = (at.max(off), (at + n.len()).min(off + b));
-                    sc.old[f - off..t - off].copy_from_slice(&n[f - at..t - at]);
-                    if at + n.len() > off + b {
-                        break;
+                    if r.index() >= dwords.start {
+                        for k in 0..4 {
+                            if r.mask() >> k & 1 == 1 {
+                                let j = ((r.index() - dwords.start) * 4) as usize + k;
+                                if pending[j / 64] >> (j % 64) & 1 == 0 {
+                                    pending[j / 64] |= 1 << (j % 64);
+                                    sc.expect[j] = (r.old >> (8 * k)) as u8;
+                                }
+                                sc.alt[j] = (r.new >> (8 * k)) as u8;
+                            }
+                        }
                     }
                     c.next();
+                }
+            }
+            // Where the base held what the first ack expects when the find ran, the acks will apply: the
+            // base as the landing knows it is what the latest one stored. Elsewhere a merge moved the base
+            // (bit `j` of `moved`): the found byte stands.
+            let mut moved = [0u64; 4];
+            for w in 0..4 {
+                let mut m = pending[w];
+                while m != 0 {
+                    let j = w * 64 + m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if sc.old[j] == sc.expect[j] {
+                        sc.old[j] = sc.alt[j];
+                    } else {
+                        moved[w] |= 1 << (j % 64);
+                    }
                 }
             }
             if new == &sc.old[..] {
@@ -398,7 +404,6 @@ pub(super) fn land(tile: u64, ct: &mut CardTile, blocks: &[(u64, &[u8])], after:
                 continue;
             }
             sc.stores.clear();
-            sc.acks.clear();
             for i in (0..b).step_by(8) {
                 let (n, o) = (word(new, i), word(&sc.old, i));
                 let d = nonzero_bytes(n ^ o);
@@ -406,16 +411,26 @@ pub(super) fn land(tile: u64, ct: &mut CardTile, blocks: &[(u64, &[u8])], after:
                     continue;
                 }
                 let t = word(&sc.now, i);
-                // The title's: it stored there since the base was last told.
-                let k = d & nonzero_bytes(t ^ o);
+                // Untouched by the title: title memory holds what the base holds; or, where a merge moved
+                // the base under an ack to come, what the landing before stored.
+                let mut same = !nonzero_bytes(t ^ o) & 0xFF;
+                let mv = (moved[i / 64] >> (i % 64)) as u32 & 0xFF;
+                if mv != 0 {
+                    same |= mv & !nonzero_bytes(t ^ word(&sc.alt, i));
+                }
+                // The title's: it stored there since.
+                let k = d & !same;
                 did.kept += u64::from((k & nonzero_bytes(t ^ n)).count_ones());
                 did.force |= k != 0;
-                bit_runs(d, i as u32, &mut sc.acks);
+                // Every differing byte is acked, stored or not: a record a dword.
+                let at = ((off + i) / 4) as u32;
+                if d & 0x0F != 0 {
+                    ack.add(slot, at, (d & 0x0F) as u8, n as u32, o as u32);
+                }
+                if d & 0xF0 != 0 {
+                    ack.add(slot, at + 1, (d >> 4) as u8, (n >> 32) as u32, (o >> 32) as u32);
+                }
                 bit_runs(d & !k, i as u32, &mut sc.stores);
-            }
-            for r in &sc.acks {
-                let (s, e) = (r.off as usize, (r.off + r.len) as usize);
-                ack.push(off + s, &new[s..e], &sc.old[s..e]);
             }
             if !sc.stores.is_empty() {
                 store.runs(a, new, &sc.stores);
@@ -451,8 +466,10 @@ pub(super) fn land(tile: u64, ct: &mut CardTile, blocks: &[(u64, &[u8])], after:
 /// audit covers the tiles the protocol has let come to rest.
 #[derive(Default)]
 pub(super) struct Audit {
-    /// Every this many harvests (0: off).
+    /// Every this many harvests (0: off), and the harvest the next one is due at (an audit rides a
+    /// readback list, so it goes with the first harvest from then on that has one and finds a tile at rest).
     every: u64,
+    due: u64,
     /// Audits picked so far (the stamp of [`CardTile::audited`]), and the shard the next one looks at.
     count: u64,
     shard: usize,
@@ -512,7 +529,7 @@ impl Spine {
     pub(crate) fn audit_pick(&self, epoch: u64, max: usize) -> Vec<AuditPick> {
         let (stamp, first) = {
             let mut a = self.audit.lock().unwrap_or_else(|e| e.into_inner());
-            if a.every == 0 || !self.merges() || !epoch.is_multiple_of(a.every) || !a.arrived.is_empty() || !a.suspects.is_empty() {
+            if a.every == 0 || !self.merges() || epoch < a.due || !a.arrived.is_empty() || !a.suspects.is_empty() {
                 return Vec::new();
             }
             a.count += 1;
@@ -539,7 +556,9 @@ impl Spine {
             }
             drop(c);
             if !picks.is_empty() {
-                self.audit.lock().unwrap_or_else(|e| e.into_inner()).shard = shard;
+                let mut a = self.audit.lock().unwrap_or_else(|e| e.into_inner());
+                a.shard = shard;
+                a.due = epoch + a.every;
                 break;
             }
         }
@@ -1096,6 +1115,7 @@ pub(crate) mod tests {
         let bytes = w.card.mirror[m as usize..(m + TILE) as usize].to_vec();
         let r = (u64::from(slot.expect("its slot")) * TILE) as usize;
         w.card.twin[r..r + TILE as usize].copy_from_slice(&bytes);
+        w.card.clear_marks(slot.unwrap());
         let mut stores: Vec<(u64, Vec<u8>)> = Vec::new();
         let f = w.s.fetch_apply(BASE, &bytes, v, &mut w.os, |a, b| stores.push((a, b.to_vec())));
         for (a, b) in stores {
@@ -1281,15 +1301,113 @@ pub(crate) mod tests {
         assert!(w.audit_copies().is_empty());
     }
 
+    /// Review, A1: a title store Y read by a harvest before the landing; Y's merge moves the base; the card
+    /// writes again after it. The second find reports (C2, Y), and the first landing's ack (which cannot
+    /// apply: the base is Y) must not be laid over that `old`: title memory holds Y, the base's byte, so the
+    /// card's later write lands.
+    #[test]
+    fn a_card_write_after_a_merge_that_moved_the_base_lands() {
+        let mut w = World::new(1, 64);
+        w.card_write(BASE + 32, &[0xC1]);
+        let first = w.find();
+        w.os.write(BASE + 32, &[0x55]);
+        let p = w.harvest();
+        assert_eq!(w.land(&first), 0, "the title stored there: kept");
+        w.sync(&p);
+        assert_eq!((w.mirror(BASE + 32, 1), w.base(BASE + 32, 1)), (vec![0x55], vec![0x55]));
+        // The next piece writes the byte, after the title's store reached the card.
+        w.card_write(BASE + 32, &[0xC2]);
+        let second = w.find();
+        let p = w.harvest();
+        w.sync(&p);
+        assert_eq!(w.land(&second), 1, "the card's later write lands over the title's earlier store");
+        w.settle("write after a moved base");
+        assert_eq!(w.title(BASE + 32, 1), [0xC2]);
+    }
+
+    /// Review, A2: as `an_ack_leaves_a_base_that_a_merge_moved`, and the card writes again after Y's merge.
+    /// Title memory holds what the first landing stored (C1), the found `old` is Y: neither is a title
+    /// store since, so the later write lands, and the card ends with it.
+    #[test]
+    fn a_card_write_after_a_moved_base_lands_over_the_landings_own_store() {
+        let mut w = World::new(1, 64);
+        let old = w.title(BASE + 32, 1);
+        w.card_write(BASE + 32, &[0xC1]);
+        let first = w.find();
+        w.os.write(BASE + 32, &[0x55]);
+        let p = w.harvest();
+        w.os.write(BASE + 32, &old);
+        assert_eq!(w.land(&first), 1);
+        w.sync(&p);
+        w.card_write(BASE + 32, &[0xC2]);
+        let second = w.find();
+        let p = w.harvest();
+        w.sync(&p);
+        assert_eq!(w.land(&second), 1, "title memory holds the first landing's store: the later write lands");
+        w.settle("write after a moved base, over the landing's store");
+        assert_eq!((w.title(BASE + 32, 1), w.mirror(BASE + 32, 1)), (vec![0xC2], vec![0xC2]));
+    }
+
+    /// Review, B: a pair that comes again. The card sets a flag, it lands and is acked, the title clears it,
+    /// the card sets it again: the same pair, byte for byte. The ack took the mark back, so it is found.
+    #[test]
+    fn a_pair_that_comes_again_is_found_again() {
+        let mut w = World::new(1, 64);
+        let clear = w.title(BASE + 40, 1);
+        for round in 0..3 {
+            w.card_write(BASE + 40, &[0xF1]);
+            let back = w.find();
+            let p = w.harvest();
+            w.sync(&p);
+            assert_eq!(w.land(&back), 1, "round {round}: the flag lands");
+            // The ack, then the title's clear.
+            let p = w.harvest();
+            w.sync(&p);
+            w.os.write(BASE + 40, &clear);
+            let p = w.harvest();
+            w.sync(&p);
+            assert_eq!(w.mirror(BASE + 40, 1), clear, "round {round}: the clear reached the card");
+        }
+        // The same after a fill of the slot (a resend) in place of the landing.
+        w.card_write(BASE + 40, &[0xF1]);
+        let lost = w.find();
+        w.s.resend(BASE, TILE, Src::Other);
+        let p = w.harvest();
+        w.sync(&p);
+        assert_eq!(w.land(&lost), 0, "given up with the resend");
+        w.card_write(BASE + 40, &[0xF1]);
+        let back = w.find();
+        let p = w.harvest();
+        w.sync(&p);
+        assert_eq!(w.land(&back), 1, "the same pair after a fill is found (the fill cleared the slot's marks)");
+        w.settle("a pair again");
+    }
+
+    /// Review, C: a harvest whose list is never sent, under a later one that visited the tile too. The
+    /// title bytes only the lost list carried go up again.
+    #[test]
+    fn an_unsent_harvest_under_a_later_visit_sends_its_parts_again() {
+        let mut w = World::new(1, 64);
+        w.os.write(BASE + 100, &[0xE1]);
+        let lost = w.harvest();
+        w.os.write(BASE + 9000, &[0xE2]);
+        let later = w.harvest();
+        w.s.sync_unsent(lost.epoch);
+        w.sync(&later);
+        w.settle("unsent under a later visit");
+        assert_eq!((w.mirror(BASE + 100, 1), w.mirror(BASE + 9000, 1)), (vec![0xE1], vec![0xE2]));
+    }
+
     #[test]
     fn two_acks_of_one_dword_become_one_record() {
         let (mut a, mut b) = (Ack::default(), Ack::default());
-        a.push(4, &[1, 2, 3], &[9, 9, 9]);
-        a.push(100, &[7], &[8]);
-        b.push(5, &[0x22, 0x33, 0x44], &[2, 3, 0x66]);
-        b.push(200, &[5, 5, 5, 5], &[6, 6, 6, 6]);
+        a.push(3, 4, &[1, 2, 3], &[9, 9, 9]);
+        a.push(3, 100, &[7], &[8]);
+        b.push(3, 5, &[0x22, 0x33, 0x44], &[2, 3, 0x66]);
+        b.push(3, 200, &[5, 5, 5, 5], &[6, 6, 6, 6]);
+        assert_eq!((a.parts, b.parts), (1, 1));
         let mut out = Vec::new();
-        unsent_records(&[a, b], 3, &mut out);
+        unsent_records(&[a, b], &mut out);
         let first = 3 << 14;
         assert_eq!(
             out,
@@ -1302,10 +1420,10 @@ pub(crate) mod tests {
         );
         // An ack some list carries already is not sent again.
         let mut c = Ack::default();
-        c.push(0, &[1], &[2]);
+        c.push(0, 0, &[1], &[2]);
         c.epoch = Some(5);
         let mut out = Vec::new();
-        unsent_records(&[c], 0, &mut out);
+        unsent_records(&[c], &mut out);
         assert!(out.is_empty());
         assert_eq!(ack_apply(0x0403_0201, 0b0110, 0xAABB_CCDD, 0xFF03_02FF), 0x04BB_CC01);
         assert_eq!(ack_apply(0x0403_0201, 0b0110, 0xAABB_CCDD, 0xFF03_77FF), 0x04BB_0201, "a byte the base moved on is left");
