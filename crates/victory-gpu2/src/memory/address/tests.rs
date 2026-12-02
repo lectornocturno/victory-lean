@@ -25,9 +25,12 @@ fn a_page_s_entry_is_its_window_and_the_offset_in_it() {
 
 #[test]
 fn the_run_is_a_null_view_and_one_view_a_window() {
-    assert_eq!(run(128 * G), 33);
-    assert_eq!(run(4 * G), 2);
-    assert_eq!(run(4 * G + 1), 3, "a part window is a window");
+    // (512 MiB windows: a 4 GiB view reads zeros on this stack.)
+    assert_eq!(WINDOW, 512 << 20);
+    assert_eq!(run(128 * G), 257);
+    assert_eq!(run(4 * G), 9);
+    assert_eq!(run(4 * G + 1), 10, "a part window is a window");
+    assert_eq!(run_in(4 * G, 4 * G), 2);
 }
 
 #[test]

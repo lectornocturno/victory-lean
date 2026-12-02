@@ -66,9 +66,10 @@ use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
 
 /// A directory page.
 pub(crate) const PAGE: u64 = 1 << 16;
-/// A window of the mirror one heap slot views (shader byte offsets are 32
-/// bits).
-pub(crate) const WINDOW: u64 = 1 << 32;
+/// A window of the mirror one heap slot views. Shader byte offsets are 32
+/// bits, but a raw view of 4 GiB reads zeros on this stack (card proof
+/// `address`, M3): 512 MiB, the host's usual limit of 2^27 elements.
+pub(crate) const WINDOW: u64 = 512 << 20;
 /// Bytes of the directory: two dwords a page.
 pub(crate) const DIRECTORY_BYTES: u64 = MEMORY_PAGES as u64 * 8;
 /// Bytes of the faults buffer.
@@ -97,18 +98,28 @@ pub(crate) enum Use {
 /// Slots of the run at the top of every host view heap: the null view and
 /// one view per window of a mirror of `capacity` bytes.
 pub(crate) fn run(capacity: u64) -> u32 {
-    1 + capacity.div_ceil(WINDOW) as u32
+    run_in(capacity, WINDOW)
+}
+
+/// [`run`] with windows of `window` bytes (the proof tries others).
+pub(crate) fn run_in(capacity: u64, window: u64) -> u32 {
+    1 + capacity.div_ceil(window) as u32
 }
 
 /// A directory entry (number, offset) for the page at mirror byte `mirror`;
 /// `closed`: stores by address are dropped there. None past `windows`.
 pub(crate) fn entry(mirror: u64, windows: u32, closed: bool) -> Option<[u32; 2]> {
-    let n = mirror / WINDOW;
+    entry_in(mirror, WINDOW, windows, closed)
+}
+
+/// [`entry`] with windows of `window` bytes.
+pub(crate) fn entry_in(mirror: u64, window: u64, windows: u32, closed: bool) -> Option<[u32; 2]> {
+    let n = mirror / window;
     if n >= u64::from(windows) {
         return None;
     }
     let number = (n as u32 + 1) | if closed { MEMORY_READ_ONLY } else { 0 };
-    Some([number, (mirror % WINDOW) as u32])
+    Some([number, (mirror % window) as u32])
 }
 
 /// Whether `page` can have an entry: not the first 4 GiB of addresses (the
@@ -701,14 +712,14 @@ pub(crate) mod host {
     /// no card side (the run stays null; by-address users are left out).
     pub(crate) fn write_run(device: &ID3D12Device, at: impl Fn(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE, base: u32) -> bool {
         let Some(card) = crate::memory::card::card() else { return false };
-        write_views(device, card.mirror(), crate::memory::mirror_capacity(), at, base);
+        write_views(device, card.mirror(), crate::memory::mirror_capacity(), WINDOW, at, base);
         true
     }
 
     /// The run's views of `mirror` (`capacity` bytes) from slot `base`: a
     /// null raw view, then a raw view of each window (the harness's proof
     /// makes the same ones).
-    pub fn write_views(device: &ID3D12Device, mirror: &ID3D12Resource, capacity: u64, at: impl Fn(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE, base: u32) {
+    pub fn write_views(device: &ID3D12Device, mirror: &ID3D12Resource, capacity: u64, window: u64, at: impl Fn(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE, base: u32) {
         let raw = |first: u64, bytes: u64| D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -726,9 +737,9 @@ pub(crate) mod host {
         // description makes a null view.
         unsafe {
             device.CreateUnorderedAccessView(None, None, Some(&raw(0, 4)), at(base));
-            for n in 0..run(capacity) - 1 {
-                let first = u64::from(n) * WINDOW;
-                let bytes = WINDOW.min(capacity - first);
+            for n in 0..run_in(capacity, window) - 1 {
+                let first = u64::from(n) * window;
+                let bytes = window.min(capacity - first);
                 device.CreateUnorderedAccessView(mirror, None, Some(&raw(first, bytes)), at(base + 1 + n));
             }
         }

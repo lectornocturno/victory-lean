@@ -1,17 +1,20 @@
 //! (M3) Title memory by address on the mirror: a translated program that loads and stores through
 //! raw 40-bit addresses (`program::by_address`) finds its pages through a directory whose entries
-//! are the new core's (`memory::by_address::entry`: the mirror's 4 GiB window and the offset in it),
+//! are the new core's (`memory::by_address::entry`: the mirror's window and the offset in it),
 //! reads them through the run of views the new core writes into every host view heap
 //! (`memory::by_address::write_views`), notes the pages it found empty in the faults buffer, and has
 //! its stores dropped on a closed page and on a page with no entry.
 //!
 //! The mirror here is a reserved buffer of two windows and a part of a third, with tiles bound at
-//! both ends of each window (byte offsets near 4 GiB in a view are what a shader's 32-bit offset
-//! reaches). Each case: what the program read or wrote, dword for dword.
+//! both ends of each window. The core's window size decides the proof; 4 GiB (a shader's 32-bit
+//! offset), 4 GiB less a tile, 2 and 1 GiB are tried for the record (M3: 4 GiB read zeros). Each case: what the program read or wrote, dword for dword.
 
 use victory_shader::RootType;
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
 use victory_gpu2::memory::by_address::{WINDOW, entry, run as run_len, write_views};
+
+/// Window sizes tried for the record (the core's, [`WINDOW`], decides the proof).
+const OTHERS: [u64; 4] = [4 << 30, (4 << 30) - (64 << 10), 2 << 30, 1 << 30];
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::{LIMIT, compare, copy_out, fill, pattern};
@@ -26,8 +29,14 @@ const N: usize = 64;
 
 pub fn run(gpu: &Gpu, _o: &super::Options) -> Report {
     let mut r = Report::new("address");
-    if let Err(e) = body(gpu, &mut r) {
+    if let Err(e) = body(gpu, &mut r, WINDOW, true) {
         r.check("ran", false, e);
+    }
+    for w in OTHERS {
+        r.say(format!("record: windows of {w:#x} bytes"));
+        if let Err(e) = body(gpu, &mut r, w, false) {
+            r.say(format!("record: did not run: {e}"));
+        }
     }
     r
 }
@@ -120,15 +129,24 @@ fn dispatch(gpu: &Gpu, prog: &Program, pairs: &[u32], directory: u64, faults: u6
     gpu.read(&rb, 0, N)
 }
 
-fn body(gpu: &Gpu, r: &mut Report) -> R<()> {
+/// A check that decides the proof (`decisive`: the core's window size) or a line for the record.
+fn check(r: &mut Report, decisive: bool, what: &str, ok: bool, detail: impl std::fmt::Display) {
+    if decisive {
+        r.check(what, ok, detail);
+    } else {
+        r.say(format!("record: {} {what}: {detail}", if ok { "ok  " } else { "FAIL" }));
+    }
+}
+
+fn body(gpu: &Gpu, r: &mut Report, window: u64, decisive: bool) -> R<()> {
     let read = gpu.program(&crate::program::by_address(false))?;
     let store = gpu.program(&crate::program::by_address(true))?;
 
     // The mirror: two windows and a part of a third; tiles at both ends of each.
-    let capacity = 2 * WINDOW + 4 * TILE;
-    let windows = run_len(capacity) - 1;
-    r.check("windows", windows == 3, format!("{windows} windows of {} GiB, run of {}", WINDOW >> 30, windows + 1));
-    let places = [TILE, WINDOW - TILE, WINDOW + 2 * TILE, 2 * WINDOW - TILE, 2 * WINDOW + TILE];
+    let capacity = 2 * window + 4 * TILE;
+    let windows = run_len(capacity, window) - 1;
+    check(r, decisive, "windows", windows == 3, format!("{windows} windows of {window:#x} bytes, run of {}", windows + 1));
+    let places = [TILE, window - TILE, window + 2 * TILE, 2 * window - TILE, 2 * window + TILE];
     let mirror = gpu.reserved(capacity)?;
     let heap = gpu.card_heap(places.len() as u64 * TILE)?;
     let binds: Vec<Bind> = places.iter().enumerate().map(|(i, &m)| Bind { at: (m / TILE) as u32, heap_tile: i as u32, count: 1 }).collect();
@@ -140,17 +158,17 @@ fn body(gpu: &Gpu, r: &mut Report) -> R<()> {
     }
 
     // The run, as the new core writes it into every host view heap.
-    write_views(&gpu.dev, &mirror, capacity, |i| gpu.view_cpu(i), BASE);
+    write_views(&gpu.dev, &mirror, capacity, window, |i| gpu.view_cpu(i), BASE);
 
     // The directory: place 1 closed, the rest open; EMPTY and the pages next to place 0 have none.
     let mut dir = vec![0u32; MEMORY_PAGES as usize * 2];
     for (k, &m) in places.iter().enumerate() {
-        let e = entry(m, windows, k == 1).ok_or("no entry")?;
+        let e = entry(m, window, windows, k == 1).ok_or("no entry")?;
         let p = title_page(k) as usize;
         dir[2 * p] = e[0];
         dir[2 * p + 1] = e[1];
     }
-    r.check("a closed entry", dir[2 * title_page(1) as usize] & MEMORY_READ_ONLY != 0, format!("{:#x}", dir[2 * title_page(1) as usize]));
+    check(r, decisive, "a closed entry", dir[2 * title_page(1) as usize] & MEMORY_READ_ONLY != 0, format!("{:#x}", dir[2 * title_page(1) as usize]));
     let directory = gpu.upload(&dir)?;
     // SAFETY: plain query.
     let directory = unsafe { directory.GetGPUVirtualAddress() };
@@ -200,18 +218,18 @@ fn body(gpu: &Gpu, r: &mut Report) -> R<()> {
     }
     let got = dispatch(gpu, &read, &pairs, directory, faults_va)?;
     let (bad, what) = compare(&got[..40], &want[..40]);
-    r.check("reads through every window (4 GiB views, offsets near their end, a part window)", bad == 0, what);
+    check(r, decisive, "reads through every window (offsets near their end, a part window)", bad == 0, what);
     for k in 0..places.len() {
         let (bad, what) = compare(&got[8 * k..8 * k + 8], &want[8 * k..8 * k + 8]);
         r.say(format!("  place {k} (mirror {:#x}): {} {what}", places[k], if bad == 0 { "ok" } else { "WRONG" }));
     }
     let (bad, what) = compare(&got[40..56], &want[40..56]);
-    r.check("a page with no entry reads 0", bad == 0, what);
+    check(r, decisive, "a page with no entry reads 0", bad == 0, what);
     let (bad, what) = compare(&got[56..], &want[56..]);
-    r.check("other dwords of a page near 8 GiB", bad == 0, what);
+    check(r, decisive, "other dwords of the page at the end of window 1", bad == 0, what);
     let faulted = noted();
     let want_faults = vec![title_page(0) + 1, EMPTY];
-    r.check("the pages with no entry are noted, and only they", faulted == want_faults, format!("{faulted:#x?}"));
+    check(r, decisive, "the pages with no entry are noted, and only they", faulted == want_faults, format!("{faulted:#x?}"));
 
     // Stores: places 2 and 4 open, place 1 closed, a page with no entry.
     clear_notes();
@@ -229,7 +247,7 @@ fn body(gpu: &Gpu, r: &mut Report) -> R<()> {
     let got = dispatch(gpu, &store, &pairs, directory, faults_va)?;
     let ran: Vec<u32> = (0..N as u32).map(|i| i + 0xA000).collect();
     let (bad, what) = compare(&got, &ran);
-    r.check("the store program ran", bad == 0, what);
+    check(r, decisive, "the store program ran", bad == 0, what);
     for (n, (k, open)) in [(2usize, true), (4, true), (1, false)].into_iter().enumerate() {
         let now = copy_out(gpu, &mirror, places[k], page_words as usize)?;
         let mut want = data(k);
@@ -239,14 +257,14 @@ fn body(gpu: &Gpu, r: &mut Report) -> R<()> {
             }
         }
         let (bad, what) = compare(&now, &want);
-        let name = if open { format!("stores land on open place {k} (window {})", places[k] / WINDOW) } else { format!("stores on closed place {k} are dropped") };
-        r.check(&name, bad == 0, what);
+        let name = if open { format!("stores land on open place {k} (window {})", places[k] / window) } else { format!("stores on closed place {k} are dropped") };
+        check(r, decisive, &name, bad == 0, what);
     }
     let faulted = noted();
-    r.check("stores to a page with no entry are dropped and noted", faulted == vec![EMPTY], format!("{faulted:#x?}"));
+    check(r, decisive, "stores to a page with no entry are dropped and noted", faulted == vec![EMPTY], format!("{faulted:#x?}"));
     // The page next to the stored ones is untouched.
     let next = copy_out(gpu, &mirror, places[0], page_words as usize)?;
     let (bad, what) = compare(&next, &data(0));
-    r.check("other pages untouched", bad == 0, what);
+    check(r, decisive, "other pages untouched", bad == 0, what);
     Ok(())
 }

@@ -2413,11 +2413,11 @@ pub(crate) fn bind_reference(from: u32, to: u32) -> u32 {
 /// and the run's views.
 pub mod by_address {
     pub const WINDOW: u64 = super::address::WINDOW;
-    pub fn entry(mirror: u64, windows: u32, closed: bool) -> Option<[u32; 2]> {
-        super::address::entry(mirror, windows, closed)
+    pub fn entry(mirror: u64, window: u64, windows: u32, closed: bool) -> Option<[u32; 2]> {
+        super::address::entry_in(mirror, window, windows, closed)
     }
-    pub fn run(capacity: u64) -> u32 {
-        super::address::run(capacity)
+    pub fn run(capacity: u64, window: u64) -> u32 {
+        super::address::run_in(capacity, window)
     }
     #[cfg(windows)]
     pub use super::address::host::write_views;
