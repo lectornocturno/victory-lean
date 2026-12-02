@@ -3712,3 +3712,174 @@ Recommended: option 3, and only if a city census says the pool outgrows the fixe
 3. Runs: 3 counted (census2, fold1, fold2) of about 3, plus one void (census1) and the card proof and mutations.
 4. My mistake: a compile check at 23:07 ran without the build lock, beside the last ~40 s of N1's `1b-new1` speed run
    (N1 kept the run and reports the clean blocks beside it).
+
+## 55. Session N1: speed check 1b, then the picture triage (2026-12-01/02, overnight)
+
+Wave C row N1. Run plan with each run's purpose written before it was queued, and the session journal:
+`/mnt/M.2/gta6/victory-lean/n1/runs-plan.md`, `journal.md`. M unless marked.
+
+### Part 1: speed check 1b. The new core on `main` (chain on) runs the house at ~105 ms against the old core's ~47; the harvest worker sets the frame
+
+**Builds.** `main`'s code is I2's run tree (docs only since 4abbdf2), so I2's builds were reused: `lean-i2-rel`
+(release, `main` + the run-only core-new commit, 017300a) and the frozen old-core binary `lean-sc1-old` (speed
+checks 1 and 1a). Four headless house runs, 300 s, fresh `frozen-house1`, LEAN3, queued together and alternated:
+`20261201-230307-1b-new1`, `-230816-1b-old1`, `-231358-1b-new2`, `-231907-1b-old2`. New core with the run line's
+seven switches (chain on: `COMPARE`, `NO_WATCHDOG`, `ROOT_VIEW_MB=1`, `SEAL`, `SHADER_LOOP_LIMIT=256`, `TRANSLATE`,
+`TEXTURE_VIEWS`); old core with none, as in 1a. All four ran to time, Xid 0, no device loss. Medians over t >= 120 s
+(`sc1/sc1.py`, `s0/s0.py`); card busy, VRAM and RSS from the digest (whole run).
+
+| House, per frame | 1b new 1 | 1b new 2 | 1b old 1 | 1b old 2 | 1a new (digest 33) | Budget (V2 s.4) |
+|---|---|---|---|---|---|---|
+| Frame p50 / p90 / p99 (ms) | **105.9** / 126.0 / 191 | **104.7** / 121.5 / 157 | **47.8** / 72.0 / 99.7 | **46.3** / 73.5 / 97.8 | 35.7 / 44.6 / 56 | < 33 in a city drive |
+| p50 by 60 s block (120-180 / 180-240 / 240-300) | 106.4 / 101.7 / 110.6 (*) | 105.4 / 106.2 / 100.1 | | | | |
+| Frames a second | 9.3 | 9.5 | 19.4 | 19.5 | 27.0 | |
+| `land_blocks` (class) | 20.0k (heavy) | 21.3k (heavy) | | | 9.5k (light) | |
+| Harvest worker busy (ms) | **105.4** | **101.3** | (submit thread worked 44.8) | (42.1) | 30.5 | |
+| of it: watch / views / step 4 (card tiles; plain) / readback / label / join | 10.1 / 8.8 / 67.6 (63.4; 2.7) / 6.5 / 4.3 / 4.3 | 9.9 / 8.8 / 66.5 (62.7; 2.5) / 6.4 / 4.2 / 4.3 | | | | |
+| Beside it: the subscribers (texture uploads, descriptor sync) | 19.9 | 19.0 | | | | |
+| Landing (ms) / results held a frame | 26.0 / 136 | 29.4 / 119 | | | 12.2 / 0 | |
+| Title waits: `present_wait` / beyond card completion (`title_wait_ms`) | 67.4 / 0.00 | 71.1 / 0.00 | at presents 8.2 | 7.6 | 9.3 / 0.00 | <= 3: met |
+| Submit thread (ms) | 1.57 | 1.55 | 44.8 | 42.1 | 1.26 | <= 5: met |
+| Card busy (digest) / our card work `card_ms` | 33 % / 10.9 | 34 % / 10.4 | 92 % / passes 5.6 + copy-back 13.9 CPU | 93 % / 5.2 + 13.3 | 33 % / 5.25 | <= 3: **not met, 3.5x** |
+| of it: compare MB / ms; readback MB; page copies MB | 495 / 5.2; 37.5; 49.0 | 491 / 5.1; 38.7; 45.8 | | | 278 / 3.0; 28.8; 53 | |
+| Heap sync slots / ms; harvests | 149k / 10.9; 31 | 114k / 9.7; 30 | | | 66.6k / 5.7; 27 | |
+| Card memory: ours / the system's budget | 10.20 / 11.21 GB (91 %) | 10.03 / 11.10 GB (90 %) | | | | under, margin thin |
+| Textures on the card | 5.07 GB | 5.06 GB | | | 3.63 GB (views off) | |
+| VRAM max (digest) / RSS max | 11.08 GB / 17.2 GB | 11.03 / 16.4 | 10.86 / 30.7 | 10.84 / 30.0 | | |
+
+(*) Run 1's last block overlapped a 16-core compile of another session (N2's report: ~35-50 s before its end, no
+build lock). That block reads ~5-9 ms slower than the first two; the run is kept, run 2 is clean and agrees within
+1.2 ms. Host pipelines were still being made to t ~182 s in both new runs (3,416 made, 565 loaded from the library);
+block 1 against block 2 shows no visible cost of it.
+
+Invariants at the end of both new runs: per-draw objects, deferred steps, submit other, copy-back bytes, sync points,
+missing calls, stuck waits, scatter and compare fallbacks all 0; `find_passes` 116-120k (the compare, on by switch,
+as since 2.8b); first-touch fetches ~1,000 a run.
+
+**What paces the frame: the harvest worker** (M; sure). Its busy time a frame (101-105 ms) equals the frame
+(105-106 ms); the card is busy a third of the time (33-34 %); our card memory is at 90-91 % of the system's budget,
+under it, and nothing waits on card memory (the texture policy refuses filled textures instead: part 2). The title's
+wait sits in `present_wait` (67-71 ms), which is the line waiting on harvests; `title_wait_ms` beyond card completion
+is 0. Inside the worker, **step 4's card tiles are 63 ms of the 105** (60 %), and they grew with the memory the card
+writes:
+
+| Release, house | Frame p50 | Step 4 card tiles | Compare MB a frame | Worker busy |
+|---|---|---|---|---|
+| `s0-off1` (indirect dispatches off, no fold) | 50.2 | 10.8 | 278 | 48.6 |
+| `i1-rel1` (+ fold, indirect dispatches, by address, copies, hold; chain off) | 80.0 | 35.5 | 373 | 82.1 |
+| **1b** (+ the chain) | **105** | **63** | **491-495** | **101-105** |
+
+Not split by these runs (I): how much of step 4's card-tile time is visiting tiles and how much is waiting on the
+landing's card lock (26-29 ms of landing a frame on the same tiles; digest 30-31, P1's lock waits). The old core
+(card 92-93 % busy, submit thread 42-45 ms) paces on its submit thread and the card, as in speed checks 1 and 1a.
+
+**Caveats, stated with the numbers.**
+- Not a parity frame (Wave C rule 1): the picture still differs (part 2), so this is "cost arriving", not a result.
+- The chain runs partly on blank views: its views in hole A are not made (fold alarms 1 and 3, digest 53) until N2.
+  Its card work and its written memory may grow when they are.
+- Both new runs fell in the heavy landing class (20-21k blocks); 1a's were light (9-10k). No light pair exists for
+  1b; the classes are content (digest 32), and the 1a -> 1b gap (35.7 -> 105) is far beyond the class effect.
+- Since 1a the frame carries: textures on (C1/C8), indirect draws and dispatches, memory by address, the copies, the
+  hold, the fold (its 6,144 spare slots; heap sync 66k -> 114-149k slots), and the chain.
+
+**For the PM (part 1).** The like-for-like frame is ~105 ms against the old core's ~47 (2.2x slower), where 1a's
+partial frame was 35.7 (faster). The limit is the PC side, not the card: the pacing thread's harvests, and inside
+them the card tiles, which scale with what the card writes. This is the input the plan names for the pacing-thread
+design session (fewer or overlapping harvests); no lever was tried (no tuning).
+
+### Part 2: the picture triage. Two texture-memory mechanisms cause most of what is wrong; no small exact fix exists for them; nothing merged
+
+**Method.** Each difference was found by comparing what the two cores do before guessing: the new core's counters
+against the old core's lines; diagnostics-only instruments on the new core (branch `n1-triage`, opti `fb82e23`, run
+tree `a247a46`: no-pipeline draws by reason, cast views shown on their own texture, typed views off their element);
+and knock-outs on the old core that give it one new-core rule at a time (branch `n1-knockout` = `g1-knockout` +
+`dfe5c74` `views` + `b108566` `alias`). Pictures by `tools/picpair.py` and a four-column sheet
+(`n1/tools/sheet.py`), each core anchored at its first frame after its black cut (old 1140 / 1080, new 1500 /
+1560). Reference: `20261201-232417-t2-old300`, the old core (`lean-g1`, knock-outs off) over 300 s with I2's capture
+list, so the new core's later shots have partners. All runs headless house 300 s, fresh `frozen-house1`, LEAN3,
+diag; every run's purpose was written before it was queued (`n1/runs-plan.md`).
+
+| Run | Build / setting | Statement (before) | Result |
+|---|---|---|---|
+| `232930-t3-room` | `main` (`lean-i2-diag`) + `TEXTURE_ROOM_MB=10240 TEXTURE_BUDGET_MB=9216` | the faults come from filled textures refused or evicted for room | refused 0; **black deck, magenta-white glass, square blocks, silhouette gone** |
+| `234525-t4-instr` | `main` + instruments (`lean-n1-diag`) | name the no-pipeline draws, cast misses, typed views left null | below; also the "before" picture of `main`'s code |
+| `235054-t5-keep` | `main` + room, no budget, idle 100,000 s | the late pink-white surfaces are slots left null by textures let go | evicted 0, null 0; **late pink-white gone** |
+| `235637-t6-oldviews` | old core, `views`: off-place buffer views on the shared copy (the new core's rule) | the missing beard comes from those views | beard present: ruled out |
+| `001202-t7-oldalias` | old core, `alias`: no copy for non-castable placed views (as the new core) | those views make a visible difference | none visible (19-21 dB, as run to run): ruled out |
+| `002009-t8-oldslow` | old core, captures every frame 900-2400 (frames ~95-101 ms in t 40-180 s) | the title drops the beard when frames are slow | beard present: ruled out |
+| `004824-t9-root16` | `main` + t5's line, `ROOT_VIEW_MB=16` (run line: 1) | foliage colour or beard come from root views bound only 1 MiB into the mirror | **worse**: island foliage largely gone, character dark with broken shapes (reads reaching past their buffer) |
+| `005935-t10-rootbuf` | branch `n1-root-buffer` (`e9b640e`): a root SRV inside a title buffer reaches the buffer's end (the old core's rule), t5's line | the beard / foliage come from root SRVs cut at 1 MiB inside their buffer | character whole, **beard still missing, foliage still lilac**: ruled out |
+| `002728-n2-fold1` (N2's run) | N2's redone fold, room switches; fold alarms 0 / 0 / 0 | – | foliage still lilac, beard missing: the foliage is not hole A |
+
+**The differences, worst first** (digest 53's list, with the PM's desk items):
+
+| # | What | Cause (evidence) | Kind | Fixed? | Size of what is left |
+|---|---|---|---|---|---|
+| 1 | Stale square tiles (desk) / blue-grey 64-px squares on glass and deck (headless) | Filled textures refused at the room: their slots stay empty (null) (t3: gone with room; old core refuses none). Desk tiles: I, the same squares | texture room | no | card memory (below) |
+| 2 | Black / dark surfaces: deck, rail, walls | as 1 (t3: sunlit wood) | texture room | no | as 1 |
+| 3 | Magenta / white glowing glass, frames, interiors | as 1 (t3: gone) | texture room | no | as 1 |
+| 6 | Flatter light, character in silhouette; water grey-blue | as 1 (t3: lit character, teal water by eye) | texture room | no | as 1 |
+| 10 | (new) Pink-white rail and furniture in later shots, with room | Textures let go (budget or idle) leave their slots null; nothing makes them again because the title never rewrites those views (t5: gone with nothing let go; ledger `evict_textures`). The old core re-makes at the draw that reads the slot (per draw: forbidden) | texture residency | no | a design: below |
+| 5 | Beard and hair missing | **Not found.** Ruled out (M): texture room and eviction (t3, t5), off-place buffer views (t6), the five cast views (t7), slow frames (t8), root SRVs cut inside their buffer (t10), the fold (n2-fold1), and by G1's knock-outs (beard present with the chain, by-address, twins or uploads left out on the old core); not a pipeline left out (same set as the old core); the title binds nearly the same shaders on both cores (2,361 vs 2,413) | fault (new core), cause open | no | needs a draw-level comparison (the face draws on both cores); 1 session to build, the PM's call |
+| 4 | Foliage lilac / white | **Not found.** Not hole A (`t5-keep` and N2's `n2-fold1`: alarms 0 / 0 / 0, foliage lilac); not root SRVs cut at 1 MiB (t10); not the old core's off-place views or cast copies (t6, t7: green on the old core with them out). G1: the chain draws the vegetation, so its colour is in the chain's inputs or outputs | fault (new core), cause open | no | as 5: a draw-level comparison of the chain's dispatches and the foliage draws |
+| 7 | One black frame at the cut into gameplay | The title's: the old core has it too (frame 1080, luma 0) | none | – | – |
+| 8 | ~88-113k draws per 10 s left out with no pipeline | The old core's four named leave-outs (t4, per 10 s): ray-tracing hit shading without BVH 86-89k, the four given-up compute pipelines ~440 (same hashes on both cores), the one compute shader that does not translate ~87 (old core too), ray activation ~87; the old core drops ~970-1,010 a frame by the same rules | none (ray tracing is off on both) | – | – |
+| 11 | (found) 5 R9G9B9E5 views (1920x1080, 960x540, 720x408, 192x108, 2048x2048) shown on their own texture (title memory) | Their written R32_UINT texture is not castable (I: a render target); the old core copies it before each read; the new core left those copies out (ledger, C6) | missing work | no (invisible: t7) | castable render targets + a render-target write in the device probe: ~0.5 session |
+| 12 | (found) Typed float3 views at a mirror place off 12 left null (~17 a second); raw views off 16 read wide loads from the boundary below (~670 slots a frame) | The mirror keeps addresses modulo 64 KiB; the old core gives them copies of their own | fault | no (invisible at the house: t6) | design (a mirror alias shifted by one tile, or the translator splitting wide loads: the PM's choice in the ledger) |
+
+**Texture memory, the cause of items 1, 2, 3, 6 and 10.** Two mechanisms, both measured:
+- **Room** (items 1-3, 6). On `main` filled textures sit at the 2 GiB floor (`filled_mb` 2,048) and 1-6k are refused
+  per 10 s: what the mirror (3.4 GB, 69 % loose), the compare (0.58 GB) and written textures (2.8 GB) leave of 95 %
+  of the system's budget. With room (t3) the house settles at 5.2-5.3 GB of filled textures; the old core holds
+  ~3.2 GB filled (5.1 GB of textures, 1.9 written). Short: ~1.2 GB to match the old core, ~3.2 GB to hold t3's set
+  (I, from the two runs). Where it can come from (M, digest 46 and C10): loose memory leaving the card (M2's PC
+  side, 2.34 GB); the written textures held only by unordered-view slots (857 textures, 1.6 GB, the PM kept them
+  made, C10); the compare's reference (0.58 GB).
+- **Residency** (item 10). A filled texture let go writes its slots null, and a slot the title never rewrites
+  stays null for good. With nothing let go (t5) the filled set grew 4.8 -> 6.4 GB in 300 s at the house, so "never
+  let go" does not fit either: the core needs a way to know a let-go texture is wanted again, which the old core
+  learns per draw. Option (I, ~1 session): let go to a small copy (the C8 smaller-copy path, a mip tail of a few
+  KB), never to null, and grow it again when the title re-creates the view or a list names it. Option (I, 2-3
+  sessions): a card-side use bit per heap slot written by the translated texture reads, read once a frame.
+
+**Root views (t9, t10).** The run line's `VICTORY_ROOT_VIEW_MB=1` cuts root SRVs at 1 MiB; the code's default (16)
+lets them reach past their buffer and breaks the character (t9). Branch **`n1-root-buffer`** (opti, `e9b640e`; run
+tree `b9fa8ca` with the core-new commit) binds a root SRV inside a title buffer to the buffer's end, the old core's
+rule (native 401 pass, new test, 3 of 3 mutations caught; one fresh review: no bug in the new `Buffers::reach`; two
+risks: once the mirror's room is full a whole-buffer extent can leave the draw out and retry per draw, and the extent
+can be smaller than the old cap, suggested `max(reach, cap)`). It changes nothing visible at the house (t10). **Not
+merged (rule 5)**: no visible gain, and the review's first risk would need its own answer. For the PM: keep the run
+line's 1 MiB; the code default of 16 MiB is harmful (t9).
+
+**What was fixed tonight: nothing visible.** No cause found is small and exact: the two texture mechanisms are card memory
+and a residency design; the cast and off-place view items are exact but invisible at the house and each needs a
+probe or a design; the beard is open. The instruments and knock-outs stay on their branches (rule 5).
+
+**Before-and-after sheet:** `/mnt/M.2/gta6/victory-lean/n1/before-after.png` (old core | `main` | room | room and
+nothing let go, six moments); late shots `n1/sheet-late.png`; pairs `n1/pic-*`.
+
+**Runs:** 13 of about 14, none void: 1b x4 (part 1); `t2-old300`, `t3-room`, `t4-instr`, `t5-keep`, `t6-oldviews`,
+`t7-oldalias`, `t8-oldslow`, `t9-root16`, `t10-rootbuf`; plus N2's `n2-fold1`, read here. Builds: `lean-n1-diag`
+(instruments), `lean-n1-ko`, `lean-n1-ko2` (old-core knock-outs), `lean-n1-root` (the root-view branch).
+
+### For the PM (N1)
+
+1. **The pacing thread (part 1).** The like-for-like frame is ~105 ms against the old core's ~47, set by the harvest
+   worker; its card-tile step grows with what the card writes (11 -> 35 -> 63 ms as indirect dispatches, then the
+   chain, came in). Recommendation: start the pacing-thread design session (fewer or overlapping harvests) now, with
+   these numbers; the card (33 % busy) and card memory are not the limit.
+2. **Texture card memory (items 1-3, 6).** The four worst picture faults are filled textures refused for room.
+   Recommendation: take M2 (loose memory, 2.34 GB, to a PC side) first, the largest measured source; then look at the
+   1.6 GB of written textures held only by unordered-view slots (your C10 decision kept them made). ~1.2 GB matches the
+   old core's filled set, ~3.2 GB holds t3's (I).
+3. **Texture residency (item 10).** A let-go texture's slot stays null for good. Recommendation: one session to let
+   go to a small copy (a mip tail) instead of null, grown back when the title re-creates the view or a list names it
+   (I, ~1 session); the card-side use bit (2-3 sessions) only if that leaves faults.
+4. **Beard / hair and foliage (items 4, 5): cause not found**, with twelve candidates ruled out between them. The next
+   step is a tool, not another guess: a draw-level comparison of the face draws and the chain's dispatches on both
+   cores (~1 session to build). Recommendation: after 2 and 3, since their faults hide everything else on `main`.
+5. **Root views.** Keep the run line's `VICTORY_ROOT_VIEW_MB=1`; the code default (16) breaks the character (t9).
+   `n1-root-buffer` (the old core's whole-buffer rule) is exact for what it covers but invisible at the house; not
+   merged. Your call whether it waits for the review's room-full risk to be answered or is dropped.
+6. **Picture runs from now on.** Judge non-texture faults with the room switches on in diag picture runs
+   (`VICTORY_TEXTURE_ROOM_MB=10240 VICTORY_TEXTURE_BUDGET_MB=0 VICTORY_TEXTURE_IDLE_S=100000`); never in speed runs.
