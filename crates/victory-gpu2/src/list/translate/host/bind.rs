@@ -62,6 +62,14 @@ impl Recorder {
         self.pending.clear();
         self.pending_how.clear();
         self.pending_stages = (0, 0);
+        // shortcut: (carried over) the ray-tracing structure builder never
+        // runs (the old core's rule, M3; ledger). Asked before its host pipeline, which
+        // is never needed.
+        if self.held.get(self.t.pipeline).is_some_and(|h| h.builder()) {
+            count(C::Builder, 1);
+            once!("translate: a dispatch of the ray-tracing structure builder is left out (it never runs, as in the old core)");
+            return None;
+        }
         let Some(p) = self.info(self.t.pipeline) else {
             count(C::NoPipeline, 1);
             once!("translate: a draw or dispatch without a host pipeline is left out (counted)");
@@ -76,16 +84,10 @@ impl Recorder {
         // (For the clamp batch's end at this draw's commit.)
         self.ind.compute = compute;
         self.ind.stores = p.stages.iter().any(|s| s.translated().stores);
-        // Title memory by address (the structure builder): off. shortcut: left
-        // out, counted (ledger: its stores have no write set, the PM's, digest 44).
-        if p.stages.iter().any(|s| s.root_srvs.iter().any(|&(slot, _)| slot == SLOT_MEMORY) || s.root_uavs.iter().any(|&(slot, _)| slot == SLOT_FAULTS)) {
-            count(C::Memory, 1);
-            once!(pipeline = p.name, "translate: a shader that reads title memory by address is left out (the structure builder is off)");
-            return None;
-        }
         // Heaps first: a root signature that indexes heaps directly is set
         // after them.
         let mut view_heap = None;
+        let mut view_start = None;
         let mut sampler_heap = None;
         let mut strides = None;
         let mut missing = false;
@@ -100,6 +102,7 @@ impl Recorder {
                 Some((heap, _)) if sampler => sampler_heap = Some(heap),
                 Some((heap, s)) => {
                     view_heap = Some(heap);
+                    view_start = Some(start);
                     strides = s;
                 }
                 // Not made yet (2.6 makes it at its first sync): shaders
@@ -177,6 +180,21 @@ impl Recorder {
         for stage in &p.stages {
             let tr = stage.translated();
             let stores = tr.stores;
+            // Title memory by address (M3, the old core's rule,
+            // `memory::address`): what its root arguments name is made ready
+            // now; it binds the directory, the faults and the run's slot.
+            let memory = if stage.root_srvs.iter().any(|&(slot, _)| slot == SLOT_MEMORY) || stage.root_uavs.iter().any(|&(slot, _)| slot == SLOT_FAULTS) {
+                let base = view_start.and_then(|v| crate::descriptor::memory_base(v as usize));
+                let Some(ready) = base.and_then(|base| self.memory_ready(compute, tr).map(|r| (r, base))) else {
+                    count(C::Memory, 1);
+                    once!(pipeline = p.name, "translate: a shader that reads title memory by address has no directory or no run in its heap: it is left out (counted)");
+                    return None;
+                };
+                Some(ready)
+            } else {
+                None
+            };
+            self.memory_base = memory.map_or(0, |m| m.1);
             if stores && self.instr {
                 self.pending_stages.0 += 1;
                 self.pending_stages.1 += u64::from(tr.writes.unknown);
@@ -229,6 +247,8 @@ impl Recorder {
             for &(slot, param) in &stage.root_srvs {
                 let gpu = if slot == SLOT_STRIDES || slot == SLOT_TABLE_STRIDES {
                     strides
+                } else if slot == SLOT_MEMORY {
+                    memory.map(|m| m.0.directory)
                 } else {
                     match self.t.root(compute, slot) {
                         Root::View(address) => {
@@ -266,6 +286,20 @@ impl Recorder {
                             l.SetComputeRootUnorderedAccessView(param, gpu);
                         } else {
                             l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                        }
+                    }
+                    continue;
+                }
+                if slot == SLOT_FAULTS {
+                    // Ours: where shaders note the pages they found empty
+                    // (not title memory: nothing to declare).
+                    let Some(m) = memory else { return None };
+                    // SAFETY: an open list; the buffer lives as long as the process.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootUnorderedAccessView(param, m.0.faults);
+                        } else {
+                            l.SetGraphicsRootUnorderedAccessView(param, m.0.faults);
                         }
                     }
                     continue;
@@ -319,6 +353,57 @@ impl Recorder {
         Some((l, p))
     }
 
+    /// For a stage that reads title memory by address (old core `draw.rs`
+    /// `memory_ready`): what it is, what its root arguments name made ready
+    /// (`memory::address::plan`), and the small title buffers whose stores
+    /// come back declared written. None if there is no directory.
+    fn memory_ready(&mut self, compute: bool, tr: &crate::pipeline::Translated) -> Option<crate::memory::address::Ready> {
+        use crate::memory::address::{self, Use};
+        use victory_shader::ResourceType;
+        // Only through a store by address: what it stores through views is
+        // declared with them. (The builder never comes here.)
+        let use_ = if tr.stores && tr.stores_by_address { Use::Builds { back: tr.stores } } else { Use::Reads };
+        // (What it may write: its root views of unordered access.)
+        let written: Vec<u64> = tr
+            .used
+            .iter()
+            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
+            .filter_map(|u| match self.t.root(compute, u.slot) {
+                Root::View(a) => Some(*a),
+                _ => None,
+            })
+            .collect();
+        let (mut addresses, mut constants) = (Vec::new(), Vec::new());
+        for root in &self.t.roots[usize::from(compute)] {
+            match root {
+                // (Of a program that only walks structures, the structures'
+                // views below: its root views are constants and tables.)
+                Root::View(a) if use_ != Use::Reads => addresses.push(*a),
+                Root::Constants(values) => constants.extend_from_slice(values),
+                _ => {}
+            }
+        }
+        for u in tr.host.user_data.iter().filter(|u| u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS)) {
+            let a = match self.t.root(compute, u.slot) {
+                Root::Table(table) => crate::descriptor::view_address(table + u64::from(u.dword) * 4),
+                _ => 0,
+            };
+            addresses.push(a);
+        }
+        let named = &mut self.named;
+        let asks = address::plan(&constants, &addresses, &written, use_, |kind, key| named.insert((kind, key)), |at| address::in_buffer(at, 1));
+        let mut back = Vec::new();
+        let ready = address::ready(&asks, use_, &mut back)?;
+        for (start, len) in back {
+            // Declared as any root view a program writes: read back by the
+            // next harvest (only what the mirror holds).
+            if let Some(r) = crate::memory::locate_clipped(start, len) {
+                self.writes(start, r.len, false, true);
+            }
+        }
+        Some(ready)
+    }
+
     /// A user-data dword (`draw.rs` `user_value` and `host_word`).
     pub(super) fn user_word(&self, compute: bool, u: &victory_shader::emit::UserData, threads_x: Option<u32>) -> u32 {
         use victory_shader::emit::{USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
@@ -338,7 +423,7 @@ impl Recorder {
                 _ => 0,
             },
             RootType::Other(kind) if kind == USER_DISPATCH_THREADS_X => threads_x.unwrap_or(0),
-            RootType::Other(kind) if kind == USER_MEMORY_BASE => 0,
+            RootType::Other(kind) if kind == USER_MEMORY_BASE => self.memory_base,
             RootType::Other(kind) if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 => match root {
                 Root::View(a) if kind == USER_ROOT_ADDRESS => *a as u32,
                 Root::View(a) => (*a >> 32) as u32,
@@ -350,9 +435,8 @@ impl Recorder {
             },
             RootType::Other(kind) if kind == USER_VIEW_ADDRESS || kind == USER_VIEW_ADDRESS + 1 => {
                 let address = match root {
-                    Root::Table(table) => {
-                        crate::descriptor::buffer_view(table + u64::from(u.dword) * 4).map_or(0, |(a, _, _)| a)
-                    }
+                    // (A structure's view too: old core `host_word`.)
+                    Root::Table(table) => crate::descriptor::view_address(table + u64::from(u.dword) * 4),
                     _ => 0,
                 };
                 if kind == USER_VIEW_ADDRESS { address as u32 } else { (address >> 32) as u32 }

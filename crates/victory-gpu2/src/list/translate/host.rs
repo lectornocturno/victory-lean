@@ -20,8 +20,9 @@
 //! - a draw or dispatch whose pipeline is not made (still being made past the
 //!   frame's budget, refused, or given up on: `pipeline::Held::info` waits
 //!   at most the frame's budget and not at all for a pipeline given up on);
-//! - one that reads title memory by address (`SLOT_MEMORY`: the structure
-//!   builder, off) or a root view that is not mirrored;
+//! - a dispatch of the ray-tracing structure builder (never run, the old
+//!   core's rule: `memory::address`), one that reads title memory by address
+//!   with no directory or run, or a root view that is not mirrored;
 //! - indexed rectangle lists drawn without the pipeline's rectangle stage
 //!   (direct ones are expanded at translation: [`Recorder::rectangles`]),
 //!   rectangles whose vertices the card writes (refused loudly), and quads
@@ -71,7 +72,10 @@ enum C {
     NoPipeline,
     WrongKind,
     NoHeap,
+    /// By-address users left out: with no directory or run (M3), and the
+    /// structure builder's dispatches (never run, the old core's rule).
     Memory,
+    Builder,
     Unmirrored,
     Indirect,
     Rects,
@@ -147,11 +151,12 @@ fn line() {
     drop(last);
     let d = |k: C| c[k as usize] - before[k as usize];
     let v = checks::counts();
+    let a = crate::memory::address::counts();
     tracing::info!(
         target: "translate",
-        "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} \
+        "translate: recordings {} pieces {} draws {} dispatches {} rects expanded {} | left out: no pipeline {} wrong kind {} no heap {} memory by address {} builder {} \
          unmirrored {} indirect {} rects {} (card-written {}) quads {} not-a-target {} not-uploaded {} buffer-texture copies {} | target views made {} | written ranges {} ({:.1} MB) table UAVs {} \
-         | indirect ran {} (mesh-x asked {}) clamp passes {} placed {} not run {} | indirect left out: off {} layout {} no-clamp {} (arena full {}) unmirrored {} | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} hang-chain dispatches {} | readbacks sent alone {} (harvests asked for carried ranges {}) | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {} | ambient stand-in (since the start): resolve {} radiance {} air {} not followed {} | translated again (since the start) {}",
+         | indirect ran {} (mesh-x asked {}) clamp passes {} placed {} not run {} | indirect left out: off {} layout {} no-clamp {} (arena full {}) unmirrored {} | failed lists {} panics {} | guards: outside {} fallback-heap draws {} unknown-topology draws {} hang-chain dispatches {} | readbacks sent alone {} (harvests asked for carried ranges {}) | protocol: release-before-landing {} out-of-order {} threads {} unread-written {} shared-staging {} | ambient stand-in (since the start): resolve {} radiance {} air {} not followed {} | translated again (since the start) {} | by address (since the start): reads {} builds {} faults {} made {} refused {} back {} pages {}",
         d(C::Recordings),
         d(C::Pieces),
         d(C::Draws),
@@ -161,6 +166,7 @@ fn line() {
         d(C::WrongKind),
         d(C::NoHeap),
         d(C::Memory),
+        d(C::Builder),
         d(C::Unmirrored),
         d(C::Indirect),
         d(C::Rects),
@@ -201,6 +207,13 @@ fn line() {
         crate::ambient::COUNTS[2].load(Relaxed),
         crate::ambient::COUNTS[3].load(Relaxed),
         super::again_made(),
+        a[0],
+        a[1],
+        a[2],
+        a[3],
+        a[4],
+        a[5],
+        a[6],
     );
 }
 
@@ -375,6 +388,11 @@ pub(crate) struct Recorder {
     kept: Vec<Box<dyn std::any::Any + Send + Sync>>,
     /// Indirect executions' clamps (C4, `host/indirect.rs`).
     ind: indirect::Ind,
+    /// Title memory by address (M3): what this recording made ready, once
+    /// each (kind, page or address: the old core's `first_use`), and the
+    /// run's slot for the stage being bound.
+    named: std::collections::HashSet<(u8, u64)>,
+    memory_base: u32,
     /// Pipelines asked for and still being made (their draws left out): the
     /// recording may be translated again once they settle (C6, `Waits`).
     waits: Vec<crate::pipeline::Held>,
@@ -419,6 +437,8 @@ impl Recorder {
             entries: Vec::new(),
             kept: Vec::new(),
             ind: indirect::Ind::default(),
+            named: Default::default(),
+            memory_base: 0,
             waits: Vec::new(),
             #[cfg(feature = "diagnostics")]
             marks: (recorded.number, 0),

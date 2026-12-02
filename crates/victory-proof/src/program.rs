@@ -257,6 +257,33 @@ pub fn heap_copy() -> NativeProgram {
     }
 }
 
+/// Title memory by address (M3): thread `i` reads a 40-bit title address from dwords `2i, 2i+1` of
+/// the buffer and loads the dword there by address (`global_load_dword`, through the directory:
+/// `emit::SLOT_MEMORY`), storing it at byte `4i` of the UAV; with `store`, it stores `i + 0xA000`
+/// there by address instead (`global_store_dword`).
+pub fn by_address(store: bool) -> NativeProgram {
+    let mut w = prologue();
+    w.extend([
+        sop2(S_LSHL_B32, 4, 1, int(6)),     // s4 = group * 64
+        vop2(V_ADD_NC_U32, 1, 4, 0),        // v1 = s4 + v0 (global thread)
+        vop2(V_LSHLREV_B32, 2, int(3), 1), // v2 = v1 * 8
+        vop2(V_LSHLREV_B32, 6, int(2), 1), // v6 = v1 * 4
+    ]);
+    w.extend(mubuf(LOAD_DWORDX2, 4, Addr::Offen(2), 8, 0)); // v[4:5] = the address
+    if store {
+        w.push(v_mov(7, 0xFF)); // v7 = literal
+        w.push(0xA000);
+        w.push(vop2(V_ADD_NC_U32, 7, v(1), 7)); // v7 = i + 0xA000
+        w.extend(global(GLOBAL_STORE_DWORD, 0, 4, 7)); // [v4:v5] = v7
+        w.extend(mubuf(STORE_DWORD, 7, Addr::Offen(6), 12, 0));
+    } else {
+        w.extend(global(GLOBAL_LOAD_DWORD, 3, 4, 0)); // v3 = [v4:v5]
+        w.extend(mubuf(STORE_DWORD, 3, Addr::Offen(6), 12, 0));
+    }
+    w.push(S_ENDPGM);
+    native((ResourceType::Srv, 0), GROUP, &w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +338,17 @@ mod tests {
         assert!(!table.root_uavs.contains(&SLOT_HEAP_GUARD));
         assert!(folded.dxil.len() > plain.dxil.len());
         assert!(folded.user_data.iter().any(|u| u.root == RootType::ResourceHeap) || folded.user_data.iter().all(|u| u.root == RootType::Table));
+    }
+
+    /// The by-address programs go through the directory, the faults and the run's slot.
+    #[test]
+    fn by_address_programs_read_and_store_through_the_directory() {
+        use victory_shader::emit::{SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        for store in [false, true] {
+            let s = translate(&by_address(store)).unwrap_or_else(|e| panic!("store {store}: {e}"));
+            assert!(s.root_srvs.contains(&SLOT_MEMORY), "store {store}: {:?}", s.root_srvs);
+            assert!(s.root_uavs.contains(&SLOT_FAULTS), "store {store}: {:?}", s.root_uavs);
+            assert!(s.user_data.iter().any(|u| u.root == RootType::Other(USER_MEMORY_BASE)), "store {store}: {:?}", s.user_data);
+        }
     }
 }

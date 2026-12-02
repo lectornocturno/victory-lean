@@ -155,6 +155,27 @@ pub(crate) fn host_slot(heap: usize, index: u32) -> Option<u32> {
     h.host.get()?.as_ref()?.host_slot(index)
 }
 
+/// The address a shader finds in the descriptor at `handle` (old core
+/// `descriptor::host::view_address`): where a buffer view starts, or the
+/// ray-tracing structure of a structure's view (no resource: its
+/// description holds the address). 0 for anything else.
+#[cfg(windows)]
+pub fn view_address(handle: u64) -> u64 {
+    const STRUCTURE: u32 = 11;
+    match view(handle) {
+        Some(record::View::Shader(_, Some(desc))) if desc[1] == STRUCTURE => u64::from(desc[4]) | u64::from(desc[5]) << 32,
+        _ => buffer_view(handle).map_or(0, |(a, _, _)| a),
+    }
+}
+
+/// The first slot of the run of title memory by address in the host heap
+/// behind title heap `heap` (M3, `memory::address`), if it has one.
+#[cfg(windows)]
+pub fn memory_base(heap: usize) -> Option<u32> {
+    let h = heap::visible_heaps().into_iter().find(|h| h.start as usize == heap)?;
+    h.host.get()?.as_ref()?.memory_base
+}
+
 /// The title memory the buffer or constant view in slot `handle` shows:
 /// (address, bytes), and whether it is an unordered access view. None for
 /// anything else (2.8: the ranges a list writes through UAVs in tables, and

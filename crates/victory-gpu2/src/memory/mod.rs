@@ -62,6 +62,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+pub(crate) mod address;
 #[cfg(windows)]
 pub mod card;
 mod directory;
@@ -2404,6 +2405,22 @@ pub(crate) fn bind_reference(from: u32, to: u32) -> u32 {
         let _ = from;
         to
     }
+}
+
+/// Title memory by address (M3) for the harness's proof: the directory's
+/// entry of a page at mirror byte `mirror` ([`address::entry`]), the window
+/// one heap slot views, the run's length for a mirror of `capacity` bytes,
+/// and the run's views.
+pub mod by_address {
+    pub const WINDOW: u64 = super::address::WINDOW;
+    pub fn entry(mirror: u64, window: u64, windows: u32, closed: bool) -> Option<[u32; 2]> {
+        super::address::entry_in(mirror, window, windows, closed)
+    }
+    pub fn run(capacity: u64, window: u64) -> u32 {
+        super::address::run_in(capacity, window)
+    }
+    #[cfg(windows)]
+    pub use super::address::host::write_views;
 }
 
 /// Binds the mirror tiles of `[address, address + len)` (once, never

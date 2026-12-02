@@ -213,6 +213,10 @@ impl Drop for Resource {
         crate::descriptor::forget(std::ptr::from_ref(self) as usize);
         // (C6: a castable view's written texture is no longer there.)
         crate::cast::forget(std::ptr::from_ref(self) as usize, self.data() as u64, &self.desc);
+        #[cfg(windows)]
+        if self.desc.dimension == BUFFER {
+            crate::memory::address::buffer_gone(std::ptr::from_ref(self) as usize, self.data() as u64);
+        }
         if let Backing::Placed { heap, .. } = self.backing {
             heap_release(heap);
         }
@@ -275,6 +279,9 @@ fn hand_out_resource(
     let _ = (state, clear);
     if desc.dimension == BUFFER {
         crate::memory::bind_soon(at, desc.width);
+        // (M3: title memory by address knows the title's buffers.)
+        #[cfg(windows)]
+        crate::memory::address::buffer_made(std::ptr::from_ref(&*r) as usize, at, desc.width);
     }
     object::hand_out(K_RESOURCE, r, iid, &RESOURCE_IIDS, out)
 }

@@ -111,6 +111,9 @@ pub(crate) struct HostHeap {
     fast: Option<super::fast::Fast>,
     /// The typed null block ([`Nulls`]); none: nulls are made in place.
     nulls: Option<Nulls>,
+    /// View heaps: the first slot of the run of title memory by address
+    /// (`USER_MEMORY_BASE`), if its views are made.
+    pub memory_base: Option<u32>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the strides mapping is written
@@ -252,16 +255,24 @@ impl HostHeap {
         } else {
             (D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, probe_view_limit(device))
         };
-        // The title heap the fold is for: every title slot has its books
-        // here, and a host slot unless it lies in a hole.
-        let fold = if sampler { None } else { super::fold::for_heap(title_count) };
-        // The last view slot is the null slot shaders clamp to.
-        let count = if fold.is_some() {
-            title_count
-        } else if sampler {
-            title_count.min(size)
-        } else {
-            title_count.min(size - 1)
+        // The last view slot is the null slot shaders clamp to; below it the
+        // run of title memory by address (M3: a null view, then a view of
+        // each window of the mirror; `memory::address`). shortcut: (carried
+        // over from the old core, whose dynamic slots came out of the
+        // title's the same way) where the heap is not folded, title slots at
+        // the run read it, not the null slot; the title's highest seen is
+        // about 720,000. Folded, no title slot has a host slot at or past
+        // the identity piece's end, which lies below the run.
+        let run = crate::memory::address::run(crate::memory::mirror_capacity());
+        let base = (!sampler).then(|| size - 1 - run);
+        // The title heap the fold is for (D2), while its identity piece stays
+        // below the run: every title slot has its books here, and a host slot
+        // unless it lies in a hole.
+        let fold = if sampler { None } else { super::fold::for_heap(title_count).filter(|f| base.is_some_and(|b| f.identity_end <= b)) };
+        let count = match base {
+            _ if fold.is_some() => title_count,
+            None => title_count.min(size),
+            Some(base) => title_count.min(base),
         };
         // shortcut: (carried over from the old core) title slots past the
         // host's cap read the null slot, where the heap is not folded.
@@ -309,6 +320,7 @@ impl HostHeap {
             upload_wait: Mutex::new(Default::default()),
             fast,
             nulls: Nulls::new(device, sampler),
+            memory_base: None,
         };
         let started = std::time::Instant::now();
         match h.fill_null(device, kind, size) {
@@ -317,6 +329,12 @@ impl HostHeap {
                 h.book.show_all(round::shown(if sampler { round::NullKind::Sampler } else { round::NullKind::VIEW }, 0));
             }
             Err(e) => tracing::warn!(error = %e, "host descriptor heap not made null"),
+        }
+        let mut h = h;
+        if let Some(base) = base
+            && crate::memory::address::write_run(device, |i| h.cpu(i), base)
+        {
+            h.memory_base = Some(base);
         }
         tracing::info!(size, count, sampler, ms = started.elapsed().as_millis() as u64, "host descriptor heap");
         Some(h)

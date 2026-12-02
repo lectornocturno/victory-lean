@@ -394,6 +394,11 @@ impl Gpu {
         h
     }
 
+    /// The shader-visible heap's slot `slot` (views written there directly).
+    pub fn view_cpu(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.at(&self.views, slot)
+    }
+
     /// Where a view for `slot` is written now.
     fn cpu(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         self.at(if self.copied.get() { &self.stage } else { &self.views }, slot)

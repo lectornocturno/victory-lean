@@ -1,5 +1,6 @@
 //! The four mechanism proofs and what they share.
 
+mod address;
 mod compare;
 mod constants;
 mod copies;
@@ -29,7 +30,7 @@ use crate::gpu::{Gpu, Program, R, transition};
 #[derive(Debug, Clone)]
 pub struct Options {
     /// Proof names (`mirror`, `constants`, `views`, `copies`, `spine`, `textures`, `heaps`, `pipelines`, `scatter`,
-    /// `compare`, `house`, `ringcopy`, `indirect`); empty: all but those that run only when named.
+    /// `compare`, `house`, `ringcopy`, `indirect`, `address`); empty: all but those that run only when named.
     pub only: Vec<String>,
     /// Mirror soak: rounds (a fresh mirror each round, like a process lifetime).
     pub soak_rounds: u32,
@@ -86,7 +87,7 @@ pub fn run(o: &Options) -> Vec<Report> {
         }
     };
     println!("device: {}", gpu.describe());
-    let all: [(&str, fn(&Gpu, &Options) -> Report); 15] = [
+    let all: [(&str, fn(&Gpu, &Options) -> Report); 16] = [
         ("views", views::run),
         ("constants", constants::run),
         ("copies", copies::run),
@@ -102,6 +103,7 @@ pub fn run(o: &Options) -> Vec<Report> {
         ("ringcopy", ringcopy::run),
         ("indirect", indirect::run),
         ("heaplimit", heaplimit::run),
+        ("address", address::run),
     ];
     let mut out = Vec::new();
     for (name, f) in all {
