@@ -4123,3 +4123,230 @@ loss; invariants 0. Medians over t >= 120 s unless marked.
   nothing), so a texture shown only by persistent slots stays small when room returns (ledger).
 
 **Merged to `main` (rule 5):** exact, and the blank-slot count reads 0. On by default (no setting).
+
+## 59. Session MG: card writes kept by a merge on the card (2026-12-02). Built behind `VICTORY_MERGE=1`, off by default: the CPU comparison of card-writable tiles falls from 61-65 ms to 5 ms a frame and the worker from 100-106 to about 60; the audit reads 0 bytes off after one fix; the exit is not met in full (the worker is 59 against 50, 33.5 MB more card memory, and the picture is judged only to 300 s), so it is not merged: branch `memory-merge` on opti
+
+The brief is `docs/MEMORY-BUILD-BRIEF-MERGE.md`; the designs and the review it rests on are `docs/MEMORY-DESIGN-B.md`
+and `docs/MEMORY-DESIGN-REVIEW.md`, the facts `docs/MEMORY-FACTS.md` (all brought over from branch `memory-design`).
+Labels: **M** measured, **R** read from code, **I** inferred. Runs: `/mnt/M.2/gta6/victory-linux/runs/`; scratch
+`/mnt/M.2/gta6/victory-lean/mg/` (scripts `mgmed.py`, `mutate.py`; picture sheets `pic1/`, `pic2/`).
+
+### What was built (R)
+
+With the setting on, a card tile that has a slot of the compare's reference keeps no "last sent". Its slot is its
+**base**: the bytes title memory held when we last looked.
+
+- **Upload and merge.** The tile's dirty 4 KiB parts are read once, straight into the ring, whole. A card pass in the
+  sync list stores, per byte, only where the uploaded byte differs from the base (to the mirror and to the base). No
+  CPU diff, no undo log, no masked records for these tiles.
+- **Find.** The compare's pass, where it runs today, with a new shader: a 256-byte block whose mirror bytes differ from
+  the base's is copied out as a pair (new, old); the base is not written. A per-block mark (a 64-bit hash of the pair,
+  8 bytes a block on the card; 0 for an equal pair) keeps a pair from being copied again while neither side has
+  changed, and brings a block back once more when its two sides have become equal again (the audit's fix, below).
+- **Landing.** Per byte where new differs from old: where title memory still holds old, new is stored; where the title
+  stored meanwhile, its byte stays and the tile is forced up again.
+- **Ack.** Every differing byte, stored or not, becomes an ack record; the records ride the next sync list that visits
+  the tile, ahead of its merges.
+- **A tile with no slot** (the reference full) keeps today's path whole, beside the others (counted).
+- **The audit** (`VICTORY_MERGE_AUDIT=N`): every N harvests, 32 tiles at rest have their mirror tile and base slot
+  copied back and compared with each other and with title memory.
+
+Code: `N/memory/harvest/merge.rs` (new: protocol notes, ack log, landing, audit, native tests), `N/memory/harvest.rs`
+(step 4's arm for base tiles, first fill, put-back paths, landing branch), `N/memory/compare.rs` (find, merge and ack
+shaders, marks), `N/memory/card.rs` (the two lists, timestamps for the merge and the ack), `harvest/seal.rs` (seal rule
+and fetch for base tiles), `crates/victory-proof/src/proofs/spine.rs` (12 card cases `merge_*`).
+
+### Where the protocol departs from design B, and why (found while building and by the review)
+
+1. **The ack compares** (design B's stored without a look). A harvest can read a part while it holds a title store Y;
+   the title then puts the old value back; the landing sees the old value and stores the card's C. Y's merge runs first
+   on the card and sets mirror and base to Y. A plain ack would then set the base to C, the following upload (title
+   memory holds C) would find nothing to send, and the mirror would keep Y for good. So an ack stores only where the
+   base still holds what the landing knew, and the visit that takes a tile's acks also uploads the parts they touch.
+   Native case `an_ack_leaves_a_base_that_a_merge_moved`.
+2. **Every differing byte is acked**, also one left to the title (design B: only stored bytes). Then the base equals
+   the mirror there, the title's byte differs from the base and goes up with the forced tile, and it wins on the card
+   whatever it holds by then, the old value put back included.
+3. **Marks are taken back by the ack** (and by a whole fill of a slot, and by a fetch). As first built they were never
+   cleared; the review showed a flag the card sets and the title clears is hidden for good the second time (the same
+   pair, byte for byte). Card case `merge_pair_again`.
+4. **An ack to come is laid over `old` only where its premise held when the find ran.** A block found again before an
+   earlier landing's ack reached the card comes back with the old base; the earlier ack's bytes are laid over it only
+   where the found byte is the one the ack expects. Where a merge moved the base in between, the found byte stands, and
+   title memory counts as untouched if it holds either that byte or what the earlier landing stored. The review found
+   that the unconditional overlay took a card write after such a merge for a title store and never landed it (two
+   native cases).
+5. **The find's output goes to the card's out buffer and is copied to staging, sized by what the last finds found on
+   its tiles.** Tried first: the shader storing its pairs straight into PC memory (no copy, exactly the found bytes
+   crossing the bus). It worked and cost ~0.35 us of card time a block: the find went from 5.1 to 12.7 ms a frame (M,
+   `mg-on1`). Moving its counter to card memory did not help (M, `mg-on2`, `mg-audit600`): the cost is the stores.
+6. **Ack records are made on the landing thread** as the dwords the card reads; the worker only copies them. Made on the
+   worker (first build) they kept its merge work at 10.8 ms a frame (1.0 M records a frame); now 5.2-5.6 (M).
+
+Kept from the brief as written: when the find runs, the hold of results before signals, the seals, per-tile short lock
+holds (the tile's shard, as today), no "quiet tiles found once a frame".
+
+### What the audit found, and the fix (M)
+
+- `mg-audit600` (the second build, 600 s, audit every 30 harvests): 67,988 tile audits, **128 bytes off in 12 findings**
+  on two tiles within 53 s of each other, all of one shape: the mirror holds 0xff where the base and title memory hold
+  0x00, at offsets that change from audit to audit.
+- To tell a fault of merge mode from one both paths share, the audit was made to run on today's path too (a tile's
+  slot of the reference in place of its base): `mg-auditoff600`, 50,581 tile audits, **0 bytes off**. So it is merge
+  mode's.
+- **Cause (R, then reproduced natively and on the card):** the base lags title memory by the acks on their way. The
+  card writes a value (found, landed, its ack not yet on the card), then writes the old value back. Mirror and base are
+  equal again, so the find sees nothing; when the ack arrives the base takes the first value and the mirror differs
+  from it, with no find due to look. Title memory keeps the first value. Today's compare does not have this: it sets
+  its reference to the mirror on the card, at once.
+- **Fix:** the find copies a block whenever its pair is not the one last copied out for it, also when the two sides
+  are equal again (the mark of an equal pair is 0; an equal block is copied only while a copy of it is still marked).
+  That costs one 8-byte load a compared block. The second write then comes back with its own batch's find and lands
+  against the ack to come. Native case `a_card_write_that_puts_the_old_value_back_before_the_ack_lands`, card case
+  `merge_put_back`.
+- `mg-audit600e` (the fixed build, diag, 600 s): 50,128 tile audits, **0 bytes off**; ran to time, Xid 0, no device
+  loss.
+
+### Tests
+
+- **Native** (`cargo test -p victory-gpu2 --lib`: 438 pass, 4 ignored as on `main`): 27 cases in `harvest/merge.rs`,
+  one a sequence of the brief and of the review, the audit's finding and the audit's own cases, and random rounds (one thread, every order the
+  line allows of title stores, card pieces, harvests whose lists reach the card late, and late landings; 3,000 rounds
+  pass). The native card (`FakeCard`) runs the same ack, merge and find rules as the shaders, from the bytes the card
+  reads.
+- **The harvest stress** (`harvest/stress.rs`), with a merge-mode half added (some seeds with fewer slots than card
+  tiles), optimized with debug assertions, 25 rounds (1,800 runs a half), run twice (before and after the find's fix): **merge
+  mode 0 failures in 3,600 runs; today's path 1 in 3,600**, and three more of the same kind in a full-suite run on a
+  loaded machine that was cut short (merge mode none there either).
+  **The gate, as the brief asks it to be stated:** merge mode shows none of the failure that today's path shows at
+  the rate known from `main` (a card-owned byte where title and mirror agree and the oracle expects another value;
+  not explained here either).
+- **Mutations:** 32 on the merge code and its native card. 30 killed by a named test. Two survive and are equivalent in practice: a seal
+  refused while an ack waits (the visit-not-landed rule covers every case the tests can make), and a mark that leaves
+  out the base's side (a base moves only with an ack or a merge, and both clear or follow the mark). Three survivors
+  of the first round were real gaps in the tests (the audit's dirty check, a seal while a visit has not landed, the
+  put-back case): a test each, killed since. Script `mg/mutate.py`.
+- **One fresh-eyes review** (read-only, given the code and the brief, not my conclusions). Exactness: three findings,
+  all fixed with a case each (the unconditional overlay; marks never taken back; an abandoned harvest under a later
+  visit). The audit's schedule could miss every harvest (it needed an exact multiple and a readback list): fixed.
+  Four comments that said more than the code did: corrected. Shaders against the native rules, ring and staging
+  bookkeeping, lock order, audit false alarms: nothing found.
+- **Card proofs** (`scripts/p2/selftest.sh ... --only spine`, real stack; outputs `p2/selftest/mg*-*.txt`): merge off
+  passes as before; merge on passes with 12 new cases (`merge_store_in_flight`, `merge_old_value`,
+  `merge_landing_between`, `merge_written_twice`, `merge_behind_a_later_list`, `merge_pair_again`, `merge_put_back`,
+  `merge_overflow`, `merge_card_copy`, `merge_seal_fetch`, `merge_no_slot` with a 64 MiB reference, `merge_audit`),
+  each checked to go through the find (block counts exact, no fetch) where that is the point; 0 driver lines in every
+  run. The shaders ran right the first time on the card; the first round's two failures were the proof's own (its
+  tiles were sealed at once, so results came by a fetch).
+- **Found on the way, not from this work:** the `compare` proof fails 43 checks on a plain `main` build too
+  (`mg3-compare-main`): it drives a pass of its own and writes reference slots nothing binds since the reference
+  became a grow-as-needed buffer (C2). For whoever owns that proof.
+
+### The runs (9; the brief expected about 4)
+
+All headless house, fresh `frozen-house1`, LEAN3, the seven switches, 300 s unless marked; every one ran to time, Xid 0,
+no device loss. Why 9: the first pair measured a build whose find stored into PC memory (slow) and whose worker still
+made the ack records; the second build's speed run fell in another content class (44.5k blocks a frame, unexplained,
+not paired); the audit needed a control on today's path and a rerun on the fixed build.
+
+| Run | Build | What | Read |
+|---|---|---|---|
+| `20261202-123931-mg-on1` | first build, release | merge on | worker's merge work 10.8, find 12.7 ms: two things to fix |
+| `20261202-124510-mg-off1` | same | merge off | **the reference** (20.8k blocks a frame) |
+| `20261202-130139-mg-on2` | second build (review fixes, records made at the landing), release | merge on | 44.5k blocks a frame: another class, not paired; worker's merge work 5.6 even so |
+| `20261202-130648-mg-audit600` | same | merge on, audit, 600 s | 128 bytes off (above) |
+| `20261202-131722-mg-pic-on` | same, diag | the picture, merge on | below |
+| `20261202-132304-mg-pic-main` | `main` + run-only commit, diag | the same-day picture of `main` | |
+| `20261202-132845-mg-auditoff600` | third build, release | merge **off**, audit, 600 s | 0 bytes off |
+| `20261202-134124-mg-on3` | fourth build (find's output on the card, copy sized), release | merge on | **the measured run** (19.4k blocks a frame: the reference's class) |
+| `20261202-134837-mg-audit600e` | fifth build (the find's fix), diag | merge on, audit, 600 s | 0 bytes off; the picture after 400 s: below |
+
+(`mg-on3` shared the machine for about a minute with a compile check and a low-priority test job of mine: a small
+disturbance, in the direction of making it slower.)
+
+### The numbers (M; medians over t >= 120 s; `mg/mgmed.py`)
+
+| The memory layer's own numbers | Today (`mg-off1`; the brief's figure) | Merge on (`mg-on3`) | Exit | Met |
+|---|---|---|---|---|
+| CPU time on tiles the card may write (`harvest_card_ms`) | 65.2 (61) | **4.5** | <= 5 | yes |
+| The sync worker, serial (`harvest_busy_ms`) | 105.7 (101) | **59.3** | <= 50 | **no** |
+| Storing card results (`land_ms`) | 28.3 (27) | **24.5** | no worse; 10-14 expected | yes; the 10-14 not |
+| The layer's card passes | 7.74: compare 5.12, results out 1.66, page copies 0.78, records 0.18 | **7.96**: find 3.53, merge 0.37, ack 0.10, results out 3.02, page copies 0.75, records (tiles with no base: none here) 0.19 | <= 9, each part | yes |
+| Card memory the layer holds | mirror 3.62 GB bound, compare 0.983, ring 0.26 | mirror 3.94 (it grows with the frames rendered, not with the setting: below), compare 1.016, ring 0.26: **+33.5 MB**, the find's marks | no more | **no** (+0.03 GB) |
+| Process memory (the run's anonymous memory) | 6.18 GB | 5.42 GB: **-0.76 GB** | "last sent" freed | yes |
+| Audit | 0 bytes in 50.6k tile audits (today's path) | 128 bytes in 68.0k before the fix; **0 bytes in 50.1k** after it | 0 bytes off | yes, after the fix |
+| Card hang, device loss | none (600 s, today's path with the audit) | none in either 600 s run | none | yes |
+| Picture | - | as the same-day `main` run by eye (`mg/pic1/pairs.png`: same geometry, textures and light at 9 paired moments; the known lilac foliage in both). **After 400 s not judged: below** | as `main` | to 300 s yes; 600 s **open** |
+
+Beside the table (M, not exit items): title threads' waits on the layer's locks 102 -> 11 ms a frame
+(`title_card_wait_ms`); bytes uploaded for the merge 45 MB a frame (`merge_mb`); 0.87 M ack records a frame; 5 bytes
+a frame left to the title (`merge_kept_bytes`); 38 blocks a frame found again before their ack (`merge_refound`);
+blocks left by an overflow 2 a frame (742 on today's path). The frame is not a result of this work and is not given.
+
+**The worker's 59 ms, split** (the brief's stop rule asks for it above 65; it is given anyway, the exit being
+missed): write watch 11.3, view guards 7.8, step 4's reads 8.4 (base tiles 4.5, plain tiles 3.0), **waiting for the
+subscribers 17.7**, the readback step 6.7 (labels 4.0 of it), recording 0.7, the rest ~6.7. The subscribers (the
+descriptor sync and texture uploads, beside step 4) take 25.2 ms (`harvest_beside_ms`; 20.1 on today's path), and the
+step-4 window cannot end before them: 8.4 + 17.7 is their 25. So the 61 ms of comparison is gone, and 13 ms of it came
+back as waiting. This is the review's A3 ("worker <= 60, not 50"), now measured. Under about 59 the worker needs the
+subscribers shorter or started earlier, and the scoped write watch and guards: the later slices.
+
+**The landing** is 24.5 ms for 19.4k blocks in 252 tiles: per block the work is small (twice the blocks cost +4 ms in
+`mg-on2`); the rest is per tile, about 0.1 ms each, which is the opening of the tile's pages before the stores (I: 250
+opens a frame). The 10-14 ms the designs expected assumed landing through a view of our own, which is not in this
+slice.
+
+**Results out is 7 times what is found** (70 MB a frame copied to staging for 9.9 MB of pairs): a find is sized by
+what the last finds found on its tiles, and a tile is compared in about five harvests for each one in which the card
+wrote it, so it is counted in each. It never under-sizes for that (2 blocks a frame overflow), and the layer's passes
+are inside the exit with it, but it is not "sized to the count". The fix is to size by the set, keyed by its ranges
+(the same pieces hand the same ranges every frame), with the per-tile sum as the fallback: about -2.4 ms of card time
+(I). Not built: the run count was past twice the expected.
+
+**The picture after 400 s, and the mirror's growth (M, then I).** The fixed build's 600 s run shows the house as the
+300 s pairs do until about 350 s (`mg/pic2/pairs.png`), and at 540 s and 590 s the same view has black objects
+(umbrella, towels, chairs, a window, the dish) and two pale squares (`mg/pic2/late2.jpg`). It is the texture room,
+not bytes: the card's use reaches its budget at about 400 s (11.02 of 11.07 GB), from then on no texture is remade
+(`texture_remakes` stands at 23,395) and every filled one is refused (`texture_refused` 44k at 361 s, 219k at 595 s);
+the audit reads 0 bytes off through it. All three 600 s runs print "texture room used up" once, today's path too;
+there the card ends at 10.37 GB and textures are still being remade (44k refused, 30k remade). What fills the card is
+the mirror: its bound memory grows with the frames rendered and has no ceiling (+0.5 to +0.7 GB between frame 2,000
+and frame 6,000 in the three 600 s runs, slowing, not stopping), and a run with the setting on renders more frames in
+the same seconds. The setting binds no mirror memory itself (R: binding is asked by the title's resources and by card
+copies). At an equal count of frames the mirror is the same within the spread between runs at 3,000 frames
+(3.28-3.58 GB off, 3.42-3.66 on, nine runs); at 6,000 it is 3.61 off in the one run that got there and 3.91 and 4.05
+on, that off run being 0.3 low from its start: one run of today's path does not settle whether a part of it is the
+setting's (I: it is not). The marks' 33.5 MB is about a twentieth of the difference in the card's use. **Not measured:** the picture of `main` at the same count of frames
+(`main` does not reach it in 600 s), so "as `main`" is judged to 300 s only. I did not spend a twelfth run on it: a
+600 s run of `main` ends well under the budget and would not be like for like. What it means for whoever makes the
+frame faster: the house fills the card sooner, and the mirror's growth is the next ceiling (T3's residency work is on
+the texture side of the same room).
+
+### What it says
+
+- **The bet both designs and the review share holds (M):** the CPU never diffs, title parts go up whole, and the card
+  keeps its own bytes. The comparison is 4.5 ms where it was 61-65, with the card's passes unchanged in sum, and the
+  protocol is exact in every sequence tried natively, on the card and in 600 s at the house with the audit on
+  (0 bytes off in 50.1k tile audits).
+- **The base on the card needed four things design B did not have** (an ack that compares, every byte acked, marks
+  taken back, a find that copies a pair made equal again), two found by the review and one by the audit. The audit
+  was worth building: its finding was 128 bytes in ten minutes and invisible to every test written before it.
+- **The exit is not met in full**, so the setting stays off and nothing is merged (brief section 7): the worker is
+  59 against 50 (the subscribers' floor), card memory is 33.5 MB up (the marks), and the picture is judged equal to
+  `main` only to 300 s. The landing is better than today but not the 10-14 expected (not an exit item).
+
+### Left open, named
+
+- The find's copy sized by the set (above). The marks' 33.5 MB (8 bytes a block of the reference; a 4-byte mark
+  would halve it at a chance of a hidden block a 2^-32 a find, not taken).
+- The reference is 83 % full at the house (13.6k of 16,384 slots); tiles without a slot keep today's path (proved
+  natively and on the card with a 64 MiB reference, never met at the house). The city will have them.
+- The known gap, the old core's: a title store of the value the base holds, made while a card write to that byte is in
+  flight (ledger).
+- One speed run (`mg-on2`) landed 44.5k blocks a frame with twice the stored bytes, from its first gameplay second,
+  where every other run of the day landed 19-22k: a content class not seen before (the house runs' two known classes
+  are ~8k and ~17-21k). The same build's audit run was in the usual class. Not explained.
+- The picture after 400 s with the setting on against `main` at the same count of frames (above), and the mirror's
+  growth without a ceiling.
+- The ledger's rows for merge mode (13). gamelab's digest does not parse the budget line yet: the numbers here are
+  from `mg/mgmed.py`.
