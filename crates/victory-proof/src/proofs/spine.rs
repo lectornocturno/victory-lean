@@ -128,13 +128,14 @@ pub fn run(gpu: &Gpu, _o: &Options) -> Report {
         }
     }
     if card.merges() {
-        let merges: [(&str, fn(&Gpu, &Program, &Card, &mut Report) -> R<()>); 11] = [
+        let merges: [(&str, fn(&Gpu, &Program, &Card, &mut Report) -> R<()>); 12] = [
             ("merge_store_in_flight", merge_store_in_flight),
             ("merge_old_value", merge_old_value),
             ("merge_landing_between", merge_landing_between),
             ("merge_written_twice", merge_written_twice),
             ("merge_behind_a_later_list", merge_behind_a_later_list),
             ("merge_pair_again", merge_pair_again),
+            ("merge_put_back", merge_put_back),
             ("merge_overflow", merge_overflow),
             ("merge_card_copy", merge_card_copy),
             ("merge_seal_fetch", merge_seal_fetch),
@@ -1270,6 +1271,33 @@ fn merge_pair_again(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R
         "merge_pair_again: the same pair is found and lands every time it comes again",
         bad.is_empty() && found == u64::from(ROUNDS) && fetches == 0,
         format!("{} ({found} blocks found, want {ROUNDS}; {fetches} fetches)", bad.join("; ")),
+    );
+    Ok(())
+}
+
+/// The card writes a value, and writes the old value back before the first write's ack has reached the
+/// card (found by the audit in a house run): mirror and base are equal again while title memory holds the
+/// first value. The second write's find copies the equal pair, and it lands.
+fn merge_put_back(gpu: &Gpu, prog: &Program, card: &Card, r: &mut Report) -> R<()> {
+    let at = base_tile(gpu, 0x5B, 1)?;
+    let old = pattern(0x5B, 700);
+    let (found0, fetches0) = (total(Counter::CompareBlocksFound), total(Counter::Fetches));
+    card_stores(gpu, card, at, 1, &[(700, &[0xABCD_0001])])?;
+    let first = send(gpu, |_| Ok(()))?;
+    // The card puts the old value back (its range handed over, as any piece's).
+    card_stores(gpu, card, at, 1, &[(700, &[old])])?;
+    first.land();
+    let after_first = peek(at, 700);
+    // The second write's find runs before the first landing's ack (which rides this harvest's own list).
+    cycle_readbacks(gpu, |_| Ok(()))?;
+    let after_second = peek(at, 700);
+    cycle(gpu, |_| Ok(()))?;
+    let got = card_reads(gpu, prog, card, at, 700, 1)?;
+    let (found, fetches) = (total(Counter::CompareBlocksFound) - found0, total(Counter::Fetches) - fetches0);
+    r.check(
+        "merge_put_back: a card write that puts the old value back before the ack lands too",
+        after_first == 0xABCD_0001 && after_second == old && got == [old] && found == 2 && fetches == 0,
+        format!("title after the first landing {after_first:#x}, after the second {after_second:#x} (the old value {old:#x}); the next list read {:#x}; {found} blocks found (want 2), {fetches} fetches", got[0]),
     );
     Ok(())
 }

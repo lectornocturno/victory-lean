@@ -616,11 +616,12 @@ pub(crate) fn model_mark(new: &[u8], old: &[u8]) -> u64 {
     h | 1
 }
 
-/// What the find's shader does (merge mode), on the CPU: a block whose
-/// mirror bytes differ from the base's takes a place in the out buffer
-/// unless its mark says this very pair was copied out before; below the cap
-/// its pair is written and the mark set. The base is not written. `marks`:
-/// by (slot, block).
+/// What the find's shader does (merge mode), on the CPU: a block whose pair
+/// (mirror bytes, base bytes) is not the one its mark stands for takes a
+/// place in the out buffer; below the cap its pair is written and the mark
+/// set. An equal pair's mark is 0, so an equal block is copied only while a
+/// copy of a differing pair is still marked. The base is not written.
+/// `marks`: by (slot, block); none stands for 0.
 #[cfg(test)]
 pub(crate) fn model_find(set: &Set, mirror: &[u8], twin: &[u8], marks: &mut std::collections::HashMap<(u32, u32), u64>) -> Vec<u8> {
     assert!(set.pairs);
@@ -634,11 +635,10 @@ pub(crate) fn model_find(set: &Set, mirror: &[u8], twin: &[u8], marks: &mut std:
                 let m = (d.window + u64::from(e.base) * 4 + u64::from(block) * BLOCK) as usize;
                 let r = (u64::from(e.slot) * TILE + u64::from(block) * BLOCK) as usize;
                 let (new, old) = (&mirror[m..m + b], &twin[r..r + b]);
-                if new == old {
-                    continue;
-                }
-                let mark = model_mark(new, old);
-                if marks.get(&(e.slot, block)) == Some(&mark) {
+                // The pair's mark as it is now (0: the two sides equal), against the pair last copied out
+                // (none: 0).
+                let mark = if new == old { 0 } else { model_mark(new, old) };
+                if marks.get(&(e.slot, block)).copied().unwrap_or(0) == mark {
                     continue;
                 }
                 let k = u64::from(n);
@@ -890,9 +890,13 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         marks: ID3D12Resource,
     }
 
-    /// The find (merge mode): a block whose mirror bytes differ from the base's is copied out as a pair
-    /// (the mirror's 256 bytes, then the base's) unless its mark holds this pair's hash already; the base
-    /// is not written. Root parameter 3: `R`, the out buffer (the compare's: counter, ids, then the pairs
+    /// The find (merge mode): a block is copied out as a pair (the mirror's 256 bytes, then the base's)
+    /// whenever the pair is not the one last copied out for it. Its mark holds that pair's hash, or 0 for
+    /// "the two sides equal" (and after an ack, a fill or a fetch). So a block that differs is copied once
+    /// while neither side changes; and a block whose two sides are **equal again while a copy of it is
+    /// still to land** is copied too: the card wrote back the value the base still holds (the ack of the
+    /// write before is on its way), and without this copy that second write would never be seen (found by
+    /// the audit: run mg-audit600). The base is not written. Root parameter 3: `R`, the out buffer (the compare's: counter, ids, then the pairs
     /// from `data`, 512 bytes each), the marks.
     const FIND: &str = r#"
 #define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), DescriptorTable(UAV(u0)), DescriptorTable(UAV(u1, numDescriptors=3))"
@@ -925,29 +929,40 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         v[k] = window.Load4(m + k * 16u);
         acc |= v[k] ^ a[k];
     }
-    if (!any(acc != uint4(0u, 0u, 0u, 0u))) return;
-    uint4 h = uint4(0x9E3779B1u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu);
-    uint4 g = uint4(0x165667B1u, 0xD3A2646Cu, 0xFD7046C5u, 0xB55A4F09u);
-    for (k = 0u; k < 16u; k++) {
-        h = (h ^ v[k]) * 0x01000193u;
-        h = (h << 13) | (h >> 19);
-        h = (h + a[k]) * 0x9E3779B1u;
-        h ^= h >> 15;
-        g = (g + v[k]) * 0xC2B2AE35u;
-        g ^= g >> 13;
-        g = (g ^ a[k]) * 0x27D4EB2Fu;
-        g = (g << 7) | (g >> 25);
-    }
-    uint h1 = (h.x * 0x85EBCA6Bu) ^ (rotl(h.y, 5u) * 0xC2B2AE35u) ^ (rotl(h.z, 11u) * 0x27D4EB2Fu) ^ (rotl(h.w, 17u) * 0x165667B1u);
-    h1 ^= h1 >> 16;
-    h1 *= 0x85EBCA6Bu;
-    h1 ^= h1 >> 13;
-    uint h2 = (g.x * 0x9E3779B1u) ^ (rotl(g.y, 9u) * 0x85EBCA6Bu) ^ (rotl(g.z, 19u) * 0xC2B2AE35u) ^ (rotl(g.w, 27u) * 0x27D4EB2Fu);
-    h2 ^= h2 >> 15;
-    h2 *= 0xC2B2AE35u;
-    h2 ^= h2 >> 16;
+    bool differs = any(acc != uint4(0u, 0u, 0u, 0u));
     uint mk = ((slot << 8) + block) << 3;
-    if (marks.Load(mk) == h1 && marks.Load(mk + 4u) == h2) return;
+    uint m1 = marks.Load(mk);
+    uint m2 = marks.Load(mk + 4u);
+    // An equal pair with no mark: nothing was copied out that says otherwise (nearly every block).
+    if (!differs && m1 == 0u && m2 == 0u) return;
+    // The mark of the pair as it is now: its hash (never 0), or 0 for an equal pair.
+    uint h1 = 0u;
+    uint h2 = 0u;
+    if (differs) {
+        uint4 h = uint4(0x9E3779B1u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu);
+        uint4 g = uint4(0x165667B1u, 0xD3A2646Cu, 0xFD7046C5u, 0xB55A4F09u);
+        for (k = 0u; k < 16u; k++) {
+            h = (h ^ v[k]) * 0x01000193u;
+            h = (h << 13) | (h >> 19);
+            h = (h + a[k]) * 0x9E3779B1u;
+            h ^= h >> 15;
+            g = (g + v[k]) * 0xC2B2AE35u;
+            g ^= g >> 13;
+            g = (g ^ a[k]) * 0x27D4EB2Fu;
+            g = (g << 7) | (g >> 25);
+        }
+        h1 = (h.x * 0x85EBCA6Bu) ^ (rotl(h.y, 5u) * 0xC2B2AE35u) ^ (rotl(h.z, 11u) * 0x27D4EB2Fu) ^ (rotl(h.w, 17u) * 0x165667B1u);
+        h1 ^= h1 >> 16;
+        h1 *= 0x85EBCA6Bu;
+        h1 ^= h1 >> 13;
+        h1 |= 1u;
+        h2 = (g.x * 0x9E3779B1u) ^ (rotl(g.y, 9u) * 0x85EBCA6Bu) ^ (rotl(g.z, 19u) * 0xC2B2AE35u) ^ (rotl(g.w, 27u) * 0x27D4EB2Fu);
+        h2 ^= h2 >> 15;
+        h2 *= 0xC2B2AE35u;
+        h2 ^= h2 >> 16;
+    }
+    // The pair last copied out: nothing new.
+    if (m1 == h1 && m2 == h2) return;
     uint n;
     found.InterlockedAdd(0u, 1u, n);
     if (n >= cap) return;

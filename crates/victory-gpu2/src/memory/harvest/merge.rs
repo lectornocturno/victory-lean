@@ -32,6 +32,15 @@
 //! `base := new`: then the base equals the mirror there, the title's byte differs from the base and goes up
 //! with the forced tile, and it wins on the card whatever it holds by then (also the old value put back).
 //!
+//! **The find copies a block whenever its pair is not the one last copied out**, also when the two sides are
+//! equal again (found by the audit, run `mg-audit600`: 128 bytes in 68k tile audits). The base lags title
+//! memory by the acks on their way, so a card write that puts back the value the base still holds makes
+//! mirror and base equal while title memory holds the landed value of the write before: no difference to
+//! find, and once the ack arrives a difference nobody looks for. Today's compare does not have this (it sets
+//! its reference to the mirror on the card, at once). So the mark of an equal pair is 0, and an equal block
+//! whose mark is not 0 (a copy of it is still to land) is copied out; its landing, with the ack to come laid
+//! over `old`, stores the value the card put back.
+//!
 //! **Marks live from a find to its landing's ack** (review: as first built they were never taken back, and a
 //! pair that came again, a flag the card sets and the title clears, was hidden for good). The ack clears the
 //! mark of every block it has a record for, applied or not, and every found byte is acked, so a pair is
@@ -1438,6 +1447,45 @@ pub(crate) mod tests {
         assert_eq!(w.land(&second), 1, "title memory holds the first landing's store: the later write lands");
         w.settle("write after a moved base, over the landing's store");
         assert_eq!((w.title(BASE + 32, 1), w.mirror(BASE + 32, 1)), (vec![0xC2], vec![0xC2]));
+    }
+
+    /// Found by the audit (run mg-audit600): the card writes a value, and writes the old value back before
+    /// the first write's ack has reached the card. Mirror and base are equal again, title memory holds the
+    /// first value. The find copies the equal pair (the block's mark says a copy is still to land), and its
+    /// landing, with the ack to come laid over `old`, stores the value the card put back.
+    #[test]
+    fn a_card_write_that_puts_the_old_value_back_before_the_ack_lands() {
+        for ack_sent in [false, true] {
+            let mut w = World::new(1, 64);
+            let old = w.title(BASE + 77, 2);
+            w.card_write(BASE + 77, &[0xAB, 0xCD]);
+            let first = w.find();
+            let p = w.harvest();
+            w.sync(&p);
+            // The card puts the old bytes back: mirror equals base again.
+            w.card_write(BASE + 77, &old);
+            assert_eq!(w.land(&first), 2);
+            assert_eq!(w.title(BASE + 77, 2), [0xAB, 0xCD]);
+            // The second write's own find: an equal pair, copied because the first copy is still marked.
+            let second = w.find();
+            let n = second.0.set.as_ref().map(|(set, out)| compare::decode(set, out, |_, _| {}).unwrap().count).unwrap();
+            assert_eq!(n, 1, "the equal pair is copied out");
+            let p = w.harvest();
+            if ack_sent {
+                w.sync(&p);
+            }
+            assert_eq!(w.land(&second), 2, "the value the card put back lands (ack sent {ack_sent})");
+            assert_eq!(w.title(BASE + 77, 2), old);
+            if !ack_sent {
+                w.sync(&p);
+            }
+            // Copied once: the mark of an equal pair is 0, and the block is at rest again.
+            let third = w.find();
+            let n = third.0.set.as_ref().map_or(0, |(set, out)| compare::decode(set, out, |_, _| {}).unwrap().count);
+            w.land(&third);
+            w.settle("old value put back");
+            assert_eq!((w.title(BASE + 77, 2), w.mirror(BASE + 77, 2), w.base(BASE + 77, 2)), (old.clone(), old.clone(), old), "ack sent {ack_sent} ({n} found by the third find)");
+        }
     }
 
     /// Review, B: a pair that comes again. The card sets a flag, it lands and is acked, the title clears it,
