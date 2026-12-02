@@ -11,8 +11,8 @@
 //!   where the uploaded byte differs from the base, it is stored to the mirror and to the base. A byte the
 //!   title did not change is not touched, whatever the card wrote there. No "last sent", no diff, no undo log.
 //! - **Find** (the compare, in the readback list, where it runs today): a 256-byte block whose mirror bytes
-//!   differ from the base's is copied out as a pair, new then old (`compare::Set::pairs`). The base is not
-//!   written. A per-block mark (a hash of the pair) keeps a pair that was copied out from being copied again
+//!   differ from the base's is copied out as a pair, new then old (`compare::Set::pairs`), into the compare's
+//!   out buffer, which the list copies to staging. The base is not written. A per-block mark (a hash of the pair) keeps a pair that was copied out from being copied again
 //!   while neither side has changed.
 //! - **Landing** ([`land`]): for each byte of a found block where new differs from old: where title memory
 //!   still holds old, new is stored; where the title stored meanwhile, the title's byte stays and the tile is
@@ -49,11 +49,19 @@
 //! first built the ack was laid over unconditionally, and a card write after such a merge was taken for a
 //! title store and never landed).
 //!
-//! **A tile with no base slot** (`R` full) keeps today's path whole: "last sent", the CPU diff, records and
-//! the whole-range readback (counted `merge_noslot_visits`).
+//! shortcut: **a tile with no base slot** (`R` full) keeps today's path whole: "last sent", the CPU diff,
+//! records and the whole-range readback (counted `merge_noslot_visits`; ledger).
 //!
-//! **The known gap** (the old core's, same window): a title store of the value the base holds, made while a
-//! card write to that byte is in flight, is not seen, and the landing stores the card's value over it.
+//! shortcut: **the known gap** (the old core's, same window; ledger): a title store of the value the base
+//! holds, made while a card write to that byte is in flight, is not seen, and the landing stores the card's
+//! value over it.
+//!
+//! shortcut (ledger, each named where it is made): a byte left to the title forces its whole tile, not its
+//! part; title memory that cannot be read at a landing gives the tile's card results up (a resend); a mark
+//! is a 64-bit hash of its pair (a different pair with the same hash stays hidden until the block's mark is
+//! next cleared); a card-route title copy has no readback of its own in merge mode (`Card::onto_mirror`);
+//! a find's out buffer is sized by what the last finds found on its tiles (`Spine::compare_set`), and one that
+//! overflows is carried as a compare's is.
 
 use super::slim::nonzero_bytes;
 use super::*;
@@ -1035,28 +1043,42 @@ pub(crate) mod tests {
         assert_eq!(w.s.last_sent(without).unwrap(), w.title(without, TILE as usize));
     }
 
-    /// Sequence 7: a find that overflows. Blocks past the cap are not taken and not marked; the ranges
-    /// are compared again and the rest is found then, the blocks already taken left out.
+    /// Sequence 7: a find that overflows. A find's out buffer is sized by what the last finds found on its
+    /// tiles (256 blocks with nothing known). Blocks past the cap are not taken and not marked; the ranges
+    /// are compared again, with a cap of at least what the card counted, and the rest is found then, the
+    /// blocks already taken left out. After the landing the tiles' counts size the next find.
     #[test]
     fn an_overflowing_find_leaves_the_rest_for_the_next_one() {
-        let mut w = World::new(1, 64);
-        let n = u64::from(compare::CAP_MIN) + 36;
+        let mut w = World::new(2, 64);
+        let n = 256 + 44u64;
         for k in 0..n {
             w.card_write(BASE + k * compare::BLOCK + 8, &[0xD0 | (k % 16) as u8]);
         }
         let first = w.find();
         let d = |b: &(Back, u64)| b.0.set.as_ref().map(|(set, out)| compare::decode(set, out, |_, _| {}).unwrap()).unwrap();
-        assert!(d(&first).overflow() && d(&first).taken == compare::CAP_MIN, "{:?}", d(&first));
+        let cap = |b: &(Back, u64)| b.0.set.as_ref().unwrap().0.cap;
+        assert!(d(&first).overflow() && d(&first).taken == 256 && cap(&first) == 256, "{:?}", d(&first));
+        // (As `narrow::land_set` at an overflow: the ranges are carried and the cap rule told the count.)
+        w.s.compare_owes(d(&first).count);
         let p = w.harvest();
         w.sync(&p);
         // The carried ranges, compared again before the first landing: only what was left.
         let second = w.find();
-        assert_eq!((d(&second).count, d(&second).overflow()), (36, false));
+        assert_eq!((d(&second).count, d(&second).overflow(), cap(&second)), (44, false, 300));
         assert_eq!(w.land(&first) + w.land(&second), n);
         w.settle("overflow");
         for k in 0..n {
             assert_eq!(w.title(BASE + k * compare::BLOCK + 8, 1), [0xD0 | (k % 16) as u8], "block {k}");
         }
+        // The same writes again: the find is sized by the last counts (256 on the first tile, 44 found
+        // last on the second), half as much again and 256, and takes all at once.
+        for k in 0..n {
+            w.card_write(BASE + k * compare::BLOCK + 8, &[0x10 | (k % 16) as u8]);
+        }
+        let third = w.find();
+        assert_eq!((d(&third).count, d(&third).overflow(), cap(&third)), (300, false, 512), "sized by the tiles' last finds (and at most the blocks compared)");
+        w.land(&third);
+        w.settle("sized");
     }
 
     /// Sequence 8: a card-side title copy into a tile with a base is a card write like any other: found

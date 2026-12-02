@@ -778,10 +778,33 @@ impl Spine {
     /// every time).
     pub fn compare_set(&self, pieces: &[compare::Piece], ranges: Vec<(u64, u64)>) -> compare::Set {
         let turn = self.compare_turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut set = compare::Set::rotated(pieces, ranges, turn, |blocks| self.compare_cap(blocks));
-        // (Merge mode: every tile with a ready slot is a base tile, and the compare is a find.)
-        set.pairs = self.merges();
+        if !self.merges() {
+            return compare::Set::rotated(pieces, ranges, turn, |blocks| self.compare_cap(blocks));
+        }
+        // Merge mode: every tile with a ready slot is a base tile, and the compare is a find. Its out
+        // buffer (what the list copies to staging) is sized by what the last finds found on these tiles.
+        let (expect, most) = (self.expected_found(pieces), (self.caps.lock().unwrap_or_else(|e| e.into_inner()).max() / 2).max(compare::CAP_MIN));
+        let mut set = compare::Set::rotated(pieces, ranges, turn, |blocks| self.caps.lock().unwrap_or_else(|e| e.into_inner()).cap_sized(blocks, expect, most));
+        set.pairs = true;
         set
+    }
+
+    /// Merge mode: the blocks the last find over each tile of `pieces` found there (a tile once).
+    ///
+    /// shortcut: a tile's last count stands until a find finds blocks on it again, so a tile compared in
+    /// several harvests for one in which the card wrote it is counted in each (the copy is larger than
+    /// what is found, never smaller for it); a tile the card writes more than last time can overflow the
+    /// find, whose ranges are then carried as ever (ledger: merge mode).
+    fn expected_found(&self, pieces: &[compare::Piece]) -> u64 {
+        let mut c = self.card.cursor(At::CompareSplit);
+        let (mut sum, mut last) = (0u64, u64::MAX);
+        for p in pieces {
+            if p.tile != last {
+                last = p.tile;
+                sum += c.tile(p.tile).get(&p.tile).map_or(0, |ct| u64::from(ct.found_last));
+            }
+        }
+        sum
     }
 
     /// A compare that found `count` blocks overflowed and its ranges are
@@ -1528,6 +1551,7 @@ impl Spine {
                 return out;
             }
             ct.moved += 1;
+            ct.found_last = blocks.len().min(usize::from(u16::MAX)) as u16;
             let did = merge::land(tile, ct, blocks, after, store, &mut scratch.merge, &mut out);
             crate::budget::add(crate::budget::Counter::LandStoreRuns, did.runs);
             crate::budget::add(crate::budget::Counter::LandStoreCalls, did.calls);
@@ -3257,6 +3281,8 @@ struct CardTile {
     audited: u64,
     /// Merge mode's audit: its audits that found nothing off, and those that found bytes off.
     audits: (u32, u32),
+    /// Merge mode: the blocks the last find that found any here found (the next find's size).
+    found_last: u16,
 }
 
 /// Per 4 KiB part of a card tile, the harvest (the spine's count of them,

@@ -132,15 +132,6 @@ fn ref_bytes() -> u64 {
     mb << 20
 }
 
-/// The find's out buffer in PC memory (merge mode): `VICTORY_FOUND_MB` (64 to 2048; default 128: it is
-/// pinned PC memory, and the house's finds hold ~11 MB of pairs a frame). Each
-/// find has a piece of it from its record to its landing (its cap's worth of pairs); a find that finds no
-/// room is carried, as one that finds no staging room.
-fn found_bytes() -> u64 {
-    let mb = std::env::var("VICTORY_FOUND_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(128).clamp(64, 2048);
-    mb << 20
-}
-
 /// The most found blocks a compare's out buffer holds (the cap's ceiling,
 /// `compare::Caps`): `VICTORY_COMPARE_CAP_BLOCKS` (64 to 1,048,576; default
 /// 131,072: an out buffer of 34.6 MB of card memory, so a burst of 32 MiB
@@ -221,7 +212,7 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
         tracing::error!("mirror: VICTORY_MERGE=1 needs VICTORY_COMPARE=1 (the base is the compare's reference): MERGE MODE IS OFF");
     }
     if Card::compare_asked() {
-        let make = |merge: Option<u64>| match c.scatter.get() {
+        let make = |merge: bool| match c.scatter.get() {
             Some((_, true)) => Err("VICTORY_SCATTER=root: the compare needs the windows' table views".to_string()),
             Some((pass, false)) => compare::Pass::new(c, pass, ref_bytes(), cap_blocks(), merge),
             None => scatter::Pass::new(c).and_then(|p| compare::Pass::new(c, c.views.get_or_init(|| p), ref_bytes(), cap_blocks(), merge)),
@@ -229,12 +220,12 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
         // Merge mode (`harvest::merge`), behind its switch: the compare pass with the find, the merge and
         // the ack. If those cannot be made the compare is made as before, said loudly.
         let made = if Card::merge_asked() {
-            make(Some(found_bytes())).or_else(|e| {
+            make(true).or_else(|e| {
                 tracing::error!(error = e, "mirror: merge mode could not be made: FALLING BACK to today's path (VICTORY_MERGE has no effect)");
-                make(None)
+                make(false)
             })
         } else {
-            make(None)
+            make(false)
         };
         match made {
             Ok(pass) => {
@@ -257,13 +248,13 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
                     RING_BYTES >> 20,
                 );
                 tracing::info!(shader = compare::Pass::variants()[pass.variant()], "mirror: the compare's shader (VICTORY_COMPARE_SHADER)");
-                let merging = pass.merges().then(|| pass.found_pc_bytes());
+                let merging = pass.merges().then(|| pass.pair_cap_max());
                 if let Err(second) = c.compare.set(pass) {
                     // (Never dropped: the queue may still hold the list that set its tables.)
                     std::mem::forget(second);
                 }
                 super::spine().set_compare(u64::from(slots) * TILE, cap);
-                if let Some(pc) = merging.filter(|_| c.merges()) {
+                if let Some(pairs) = merging.filter(|_| c.merges()) {
                     super::spine().set_merge(true);
                     // The audit (`harvest::merge::Audit`), every Nth harvest.
                     if let Some(n) = std::env::var("VICTORY_MERGE_AUDIT").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0) {
@@ -272,9 +263,8 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
                     }
                     tracing::warn!(
                         target: "memory",
-                        "memory: VICTORY_MERGE: card tiles with a slot of the reference keep no \"last sent\": their dirty parts go up whole and are merged on the card against the slot (the base); card results are found as pairs (new, old), landed against title memory and acked to the base | the find's marks {} MiB of card memory (in the out buffer's figure above), its out buffer {} MiB of PC memory (VICTORY_FOUND_MB)",
+                        "memory: VICTORY_MERGE: card tiles with a slot of the reference keep no \"last sent\": their dirty parts go up whole and are merged on the card against the slot (the base); card results are found as pairs (new, old), landed against title memory and acked to the base | the find's marks {} MiB of card memory (in the out buffer's figure above); a find takes at most {pairs} pairs",
                         (u64::from(slots) * u64::from(compare::TILE_BLOCKS) * 8) >> 20,
-                        pc >> 20,
                     );
                 }
                 tracing::warn!(slots, mib = u64::from(slots) * TILE >> 20, cap, "mirror: VICTORY_COMPARE: card results are found by a compare on the card (a reference of the card tiles; only changed blocks are read back)");
@@ -1080,16 +1070,13 @@ impl Card {
                 // (Ring bytes taken before this harvest's own diff: they are
                 // closed with it and come back when it lands.)
                 let Some(ring_at) = self.ring.lock().unwrap_or_else(|e| e.into_inner()).alloc(wire.len() as u64) else { continue };
-                // (Merge mode: a find's pairs go straight into its piece of the out buffer in PC memory.)
-                let at = if set.pairs {
-                    super::readback::found_of(index, || self.compare.get().and_then(|c| c.found_alloc(e.len)))
-                } else {
+                let Some(at) =
                     super::readback::staging_of(index, || self.readback.lock().unwrap_or_else(|e| e.into_inner()).alloc(e.len))
+                else {
+                    continue;
                 };
-                let Some(at) = at else { continue };
                 // (Guard: staging past the staging buffer, entries past the ring.)
-                let room = if set.pairs { self.compare.get().map_or(0, |c| c.found_pc_bytes()) } else { self.rb_bytes };
-                if !super::inside(at, e.len, room) || !super::inside(ring_at, wire.len() as u64, RING_BYTES) || e.len != set.out_len() {
+                if !super::inside(at, e.len, self.rb_bytes) || !super::inside(ring_at, wire.len() as u64, RING_BYTES) || e.len != set.out_len() {
                     self.refused("compare staging", at, e.len);
                     continue;
                 }
@@ -1146,19 +1133,20 @@ impl Card {
         };
         match (&compared, self.compare.get(), self.window_pass()) {
             (Some((set, at, ring_at)), Some(cmp), Some(views)) if set.pairs => {
-                // Merge mode: the find (the shader stores the pairs into PC memory itself: nothing is
-                // copied out), [stamp] a barrier, [stamp] the whole ranges to staging, the closing barrier.
+                // Merge mode: the find, as a compare: [stamp] its dispatches, a barrier, [stamp] its out
+                // buffer (the cap's worth of pairs) and the whole ranges to staging, the closing barrier.
                 cmp.find_before(&list)?;
                 stamp(1);
-                cmp.record_find(&list, views, self.ring_address(*ring_at), set, *at)?;
-                cmp.find_after(&list, *at)?;
+                cmp.record_find(&list, views, self.ring_address(*ring_at), set)?;
+                cmp.find_after(&list)?;
                 stamp(2);
+                cmp.copy_out_len(&list, &self.rb_res, *at, set.out_len());
                 for (at, m, len) in plan {
                     // SAFETY: ranges inside both buffers.
                     unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, m, len) };
                 }
                 audit_copies(&list)?;
-                cmp.after_mirror(&list)?;
+                cmp.after(&list)?;
             }
             (Some((set, at, ring_at)), Some(cmp), Some(views)) => {
                 // All earlier work, the counter zeroed, [stamp] the compares
@@ -1681,18 +1669,6 @@ impl Card {
         unsafe { list.CopyBufferRegion(&self.rb_res, at, &self.mirror, m, e.len) };
         after_copy(list, &self.mirror)?;
         Ok(())
-    }
-
-    /// Merge mode: a find's piece of the out buffer in PC memory, for its landing; and the piece given
-    /// back (`readback::release`).
-    pub(crate) fn found(&self, at: u64, len: u64) -> &[u8] {
-        self.compare.get().map_or(&[], |c| c.found(at, len))
-    }
-
-    pub(crate) fn found_free(&self, at: u64, len: u64) {
-        if let Some(c) = self.compare.get() {
-            c.found_free(at, len);
-        }
     }
 
     /// Whether `VICTORY_MERGE=1` asks for merge mode (`harvest::merge`; off by default).
