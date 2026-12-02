@@ -312,7 +312,7 @@ pub enum Counter {
     ClampDrainNs,
     ClampPasses,
     ClampRefused,
-    /// C10, results before signals (`VICTORY_RESULTS_FIRST=1`): signals
+    /// C10, results before signals (on by default; `VICTORY_RESULTS_FIRST=0` off): signals
     /// (fence sets, values, timestamps) held until the results before them
     /// landed, and the time from their card finish to their landing, summed
     /// (the title's extra wait, at most: also in `title_wait_ms` where the

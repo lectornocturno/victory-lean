@@ -335,13 +335,14 @@ fn serve() {
     }
 }
 
-/// `VICTORY_RESULTS_FIRST=1` (C10): a batch's fence sets, values and
-/// timestamps are held until the card results of every batch handed over
-/// before them have landed in title memory ([`Hold`]). Off: they land with
-/// their batch (the old path).
+/// Results before signals (C10; on by default since I1, `VICTORY_RESULTS_FIRST=0`
+/// off): a batch's fence sets, values and timestamps are held until the card
+/// results of every batch handed over before them have landed in title memory
+/// ([`Hold`]). Off: they land with their batch (the old path, which loses a
+/// title store made between "done" and the results' landing, digest 43).
 pub(crate) fn results_first() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("VICTORY_RESULTS_FIRST").is_ok_and(|v| v.trim() == "1"))
+    *V.get_or_init(|| std::env::var("VICTORY_RESULTS_FIRST").map_or(true, |v| v.trim() != "0"))
 }
 
 /// What the title sees as "done": held by [`Hold`] when results come first.

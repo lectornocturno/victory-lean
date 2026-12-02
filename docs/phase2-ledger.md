@@ -48,7 +48,7 @@ Differences from the old core (not carried, each named):
 
 | Where | What stands in | Removed by |
 |---|---|---|
-| `N/line/landing.rs` `results_first`, `Hold`; `N/memory/narrow.rs` `Results` | `VICTORY_RESULTS_FIRST=1` (off by default) holds a batch's fence sets, values and timestamps until the card results of every batch handed over before them have landed in title memory. Off, the old path tells the title "done" one readback early, and a title store in that window is lost (digest 43: native test, all 8 cases). Not on by default: the runs left both hangs and a large wait (digest 43) | the PM: on by default (exactness) once its cost is decided (S0, digest 46: +4.6 ms p50 in the like-for-like release pair, inside the noise floor; +5 harvests, +7 ms worker; on recommended); or the readback brought into the batch's own landing (a design change) |
+| `N/line/landing.rs` `results_first`, `Hold`; `N/memory/narrow.rs` `Results` | On by default since I1 (the PM's decision after S0, digest 46: +4.6 ms p50 like-for-like, inside the noise floor). `VICTORY_RESULTS_FIRST=0` keeps the old path, which tells the title "done" one readback early and loses a title store made in that window (digest 43). Left: the hold's cost (+5 harvests, +7 ms worker a frame) | the readback brought into the batch's own landing (a design change, the design gate) |
 
 ## Shortcuts of session C4 (indirect draws)
 
