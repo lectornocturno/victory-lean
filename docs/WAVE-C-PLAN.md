@@ -31,7 +31,19 @@ and `CLAUDE.md`). Wave C adds four rules:
    the old core's on the same run; no thrash (re-makes near 0 once the scene has settled).
 3. **Fix causes, not numbers.** A session builds what its row names. Anything it finds that is larger than a setting
    is named with its measured cause and goes to the design gate or the PM.
-4. **Every row has a run budget, a stop rule and a fallback.** Runs: one hypothesis each, stated before the run.
+4. **Every row has an expected number of runs, a stop rule and a fallback** (reworded 2026-12-01, the PM's rules;
+   run counts written earlier in this plan as "at most N" or "Runs: N" read as "expect about N").
+   - **Queueing.** Queue what you already know you need: a run may be queued as soon as its purpose and configuration
+     are settled and do not depend on a result that is not in yet; independent runs (an on/off pair, a control, the
+     same test on both cores) go on together. A run that depends on an earlier result waits until that run is back
+     and read. No runs "just in case": each run's purpose is written before it is queued. Results are read and
+     written up in the order the runs were made.
+   - **Counts.** The expected number is a planning figure, not a permission. A run lost to a mistake or to the
+     machinery is noted as void and rerun; it does not count and needs no permission. If the work needs more runs
+     than expected, the session carries on and says why in its report.
+   - **What stops a session is the question, not the count:** the row's stop rule fires; the runs have stopped
+     answering the row's question and the session is testing new ideas beyond it (a change of scope: to the PM); or,
+     as a backstop, at about twice the expected runs with the question still open, it stops and reports what is known.
 5. **Only finished work goes to `main`** (added 2026-12-01, the PM's rule). A session merges what met its exit and
    is on by default, plus tests and its docs. Anything exploratory, off by default, or diagnostic stays on its own
    branch pushed to `opti`; the digest names the branch and commit. If in doubt, it stays on the branch and the PM is
