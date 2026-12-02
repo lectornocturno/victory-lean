@@ -804,6 +804,37 @@ pub mod harness {
         h.host.get()?.as_ref()?.stride(index)
     }
 
+    /// D2: the view heap's fold (None: off or not needed).
+    pub fn fold() -> Option<victory_shader::emit::HeapFold> {
+        super::fold::fold()
+    }
+
+    /// D2: the fold's alarms since the start: title views written into a
+    /// hole, tables crossing a piece, lanes whose computed index fell into a
+    /// hole (read from the alarm buffer).
+    pub fn fold_alarms() -> [u64; 3] {
+        super::fold::alarms()
+    }
+
+    /// D2: the card address of the alarm buffer shaders count computed
+    /// indices into a hole in (bound as `u<SLOT_HEAP_GUARD>`).
+    pub fn fold_guard() -> Option<u64> {
+        super::fold::guard_gpu()
+    }
+
+    /// D2: what a table at `handle` with its last entry at dword
+    /// `last_dword` reads, as a list binding it counts it (`bind.rs`): (any
+    /// slot null for want of a host slot, crossing a piece of the fold).
+    pub fn table_reads(handle: u64, last_dword: u32) -> (bool, bool) {
+        super::table_reads(handle, last_dword)
+    }
+
+    /// D2: the host slot of title slot `index` of the heap at `start`.
+    pub fn host_slot(start: u64, index: u32) -> Option<u32> {
+        let h = heap::visible_heaps().into_iter().find(|h| h.start == start)?;
+        h.host.get()?.as_ref()?.host_slot(index)
+    }
+
     /// The key a slot was last made from (0: null).
     pub fn made(start: u64, index: u32) -> Option<u64> {
         let h = heap::visible_heaps().into_iter().find(|h| h.start == start)?;

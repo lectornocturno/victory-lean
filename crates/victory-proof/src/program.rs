@@ -215,6 +215,48 @@ pub fn constants(kind: ResourceType) -> NativeProgram {
     native((kind, 0), 1, &w)
 }
 
+/// Copy from a buffer the program picks from the view heap at an index it reads from memory (D2: a
+/// heap index the program computes, root type `ResourceHeap`): the table at `s0` (entry 0 at byte 0
+/// a buffer whose dword 0 is the picked buffer's byte offset in the heap, entry 1 at byte 32 the
+/// raw UAV), the view heap at `s1`, the group id in `s2`. Thread `i` stores dword `i` of the picked
+/// buffer at byte `4i`.
+pub fn heap_copy() -> NativeProgram {
+    let param = |root, user_data| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot: 0 };
+    let range = |kind, table_offset_dwords| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 0,
+        slot: 0,
+    };
+    let mut w = vec![s_mov(20, 0), s_mov(21, ZERO)];
+    w.extend(s_load_x4(16, 20, 0)); // s[16:19] = table entry 0 (the index buffer)
+    w.extend(s_load_x4(12, 20, 32)); // s[12:15] = table entry 1 (the UAV)
+    w.extend(s_buffer_load(1, 5, 16, 0)); // s5 = the byte offset in the heap
+    w.extend([s_mov(6, 1), s_mov(7, ZERO)]);
+    w.extend(s_load_x4_so(8, 6, 5)); // s[8:11] = heap[s5]
+    w.extend([
+        sop2(S_LSHL_B32, 4, 2, int(6)),     // s4 = group * 64
+        vop2(V_ADD_NC_U32, 1, 4, 0),        // v1 = s4 + v0
+        vop2(V_LSHLREV_B32, 2, int(2), 1), // v2 = v1 * 4
+    ]);
+    w.extend(mubuf(LOAD_DWORD, 3, Addr::Offen(2), 8, 0));
+    w.extend(mubuf(STORE_DWORD, 3, Addr::Offen(2), 12, 0));
+    w.push(S_ENDPGM);
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 32,
+        layout: vec![param(RootType::Table, 0), param(RootType::ResourceHeap, 1)],
+        used: vec![range(ResourceType::Srv, 0), range(ResourceType::Uav, 8)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 2 << 1 | 1 << 7, threads: [GROUP, 1, 1] }),
+        code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,9 +274,31 @@ mod tests {
             ("sum dwords", sum_dwords()),
             ("constants srv", constants(ResourceType::Srv)),
             ("constants cbv", constants(ResourceType::Cbv)),
+            ("heap copy", heap_copy()),
         ] {
             let s = translate(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(s.user_data.iter().all(|u| u.root == RootType::Table), "{name}: {:?}", s.user_data);
+            if name != "heap copy" {
+                assert!(s.user_data.iter().all(|u| u.root == RootType::Table), "{name}: {:?}", s.user_data);
+            }
         }
+    }
+
+    /// D2: a program that picks a view from the heap at a computed index is translated with the
+    /// fold's compares and the hole alarm (root UAV `SLOT_HEAP_GUARD`) while a fold is set, and
+    /// without them when none is; a program that reads tables only never gets the alarm.
+    #[test]
+    fn the_fold_reaches_computed_indices_only() {
+        use victory_shader::emit::{HeapFold, SLOT_HEAP_GUARD, set_view_heap_fold};
+        let f = HeapFold::new(1_245_184, 1_041_450, 1_041_450, [(0x21000, 192_512), (0x53800, 18_432)], 2048).unwrap();
+        set_view_heap_fold(Some(f));
+        let folded = translate(&heap_copy()).expect("translates folded");
+        let table = translate(&copy(Read::Raw)).expect("copy translates folded");
+        set_view_heap_fold(None);
+        let plain = translate(&heap_copy()).expect("translates");
+        assert!(folded.root_uavs.contains(&SLOT_HEAP_GUARD), "{:?}", folded.root_uavs);
+        assert!(!plain.root_uavs.contains(&SLOT_HEAP_GUARD));
+        assert!(!table.root_uavs.contains(&SLOT_HEAP_GUARD));
+        assert!(folded.dxil.len() > plain.dxil.len());
+        assert!(folded.user_data.iter().any(|u| u.root == RootType::ResourceHeap) || folded.user_data.iter().all(|u| u.root == RootType::Table));
     }
 }

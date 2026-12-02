@@ -62,7 +62,7 @@ pub fn run(gpu: &Gpu, o: &Options) -> Report {
         }
     };
     // (The two cases of session 2.8b come last: nothing they do can stand in front of the others.)
-    let tests: [(&str, fn(&Gpu, &Bed, &Options, &mut Report) -> R<()>); 10] = [
+    let tests: [(&str, fn(&Gpu, &Bed, &Options, &mut Report) -> R<()>); 11] = [
         ("watch", watch),
         ("api_views", api_views),
         ("byte_copies", byte_copies),
@@ -74,6 +74,8 @@ pub fn run(gpu: &Gpu, o: &Options) -> Report {
         // (The pre-rounds' own cases: after every case that was there before.)
         ("pre_rounds", pre_rounds),
         ("house_pre", house_pre),
+        // (D2: a title heap of the title's own size, folded into the card's largest.)
+        ("folded", folded),
     ];
     for (name, f) in tests {
         if let Err(e) = f(gpu, &bed, o, &mut r) {
@@ -1209,5 +1211,173 @@ fn pre_rounds(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
     let (bad, what) = compare(&got[0], &data_at(at(12), N));
     r.check("pre_rounds: copied and then written by API: the API's view", bad == 0, what);
     r.say(format!("pre_rounds: over the case: {}", pre_said(&pre0, &harness::pre(), 1.0)));
+    Ok(())
+}
+
+// ---- D2: the folded heap ----
+
+/// The title heap the fold is for (`victory-gpu2` `descriptor::fold::TITLE_SLOTS`).
+const TITLE: u32 = 1_245_184;
+
+/// One batch with the host heap of the title heap at `heap` bound (as [`cycle`]).
+fn cycle_on(gpu: &Gpu, heap: u64, f: impl FnOnce(&ID3D12GraphicsCommandList) -> R<()>) -> R<()> {
+    let e = request_harvest();
+    let start = Instant::now();
+    while !harvested(e) {
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err("harvest not done in 10 s".into());
+        }
+        std::thread::yield_now();
+    }
+    let h = take_harvest(e).ok_or("harvest not handed over")?;
+    gpu.execute(&h.work.host);
+    let host = harness::host(heap);
+    gpu.run(LIMIT, |l| {
+        if let Some((heap, _)) = &host {
+            // SAFETY: a live heap.
+            unsafe { l.SetDescriptorHeaps(&[Some(heap.clone())]) };
+        }
+        f(l)
+    })?;
+    landed(e);
+    Ok(())
+}
+
+/// A dispatch of `prog` with its table at the title handle `table`, the user words as a list
+/// binding it computes them (`descriptor::table_word`: the folded base), and our own root views
+/// (the strides table, the fold's alarm buffer) bound.
+fn dispatch_folded(l: &ID3D12GraphicsCommandList, prog: &Program, heap: u64, table: u64, groups: u32) -> R<()> {
+    use victory_shader::emit::{SLOT_HEAP_GUARD, SLOT_STRIDES, SLOT_TABLE_STRIDES};
+    use victory_shader::native::RootType;
+    let word = victory_gpu2::descriptor::table_word(table).ok_or("table outside the heaps")?;
+    let mut ud = vec![0u32; prog.shader.user_data_dwords().max(1) as usize];
+    for u in &prog.shader.user_data {
+        ud[u.index as usize] = if u.root == RootType::Table { word } else { 0 };
+    }
+    let strides = harness::host(heap).and_then(|h| h.1);
+    // SAFETY: live objects; the constants are copied at record time.
+    unsafe {
+        l.SetComputeRootSignature(&prog.root);
+        l.SetPipelineState(&prog.pso);
+        l.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+        // Root views after the user data, SRVs then UAVs (the harness's root signature).
+        let mut param = 1;
+        for &slot in &prog.shader.root_srvs {
+            let gpu = if slot == SLOT_STRIDES || slot == SLOT_TABLE_STRIDES { strides.ok_or("no strides table")? } else { return Err(format!("root SRV {slot}")) };
+            l.SetComputeRootShaderResourceView(param, gpu);
+            param += 1;
+        }
+        for &slot in &prog.shader.root_uavs {
+            let gpu = if slot == SLOT_HEAP_GUARD { harness::fold_guard().ok_or("no alarm buffer")? } else { return Err(format!("root UAV {slot}")) };
+            l.SetComputeRootUnorderedAccessView(param, gpu);
+            param += 1;
+        }
+        l.Dispatch(groups, 1, 1);
+    }
+    Ok(())
+}
+
+/// D2: a title heap of the title's size (1,245,184 slots), folded into the card's largest host heap.
+/// Views made by API and by byte copies in each piece of the fold read right through tables at their
+/// folded bases and through indices a program computes; an index into a hole reads null (not the
+/// view of the slot folded there) and is counted; an index past the top reads null; a view written
+/// into a hole is not made and is counted; tables crossing a piece and tables starting in a hole are
+/// told apart.
+fn folded(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
+    let Some(f) = harness::fold() else {
+        r.check("folded: the fold is on", false, "off (VICTORY_HEAP_FOLD=0, or the host's heap is too small)");
+        return Ok(());
+    };
+    r.say(format!("record: folded: identity to {}, moves {:?}, holes {:?}, sink {}, null {}", f.identity_end, f.moves, f.holes, f.sink, f.null));
+    let mem = watched(TITLE as usize * STEP as usize)?;
+    let heap = harness::heap(0, TITLE, mem as u64).ok_or("folded heap not made")?;
+    let at = |i: u32| heap + u64::from(i) * STEP;
+    let idx = watched(64 << 10)?;
+    let prog = gpu.program(&crate::program::heap_copy())?;
+    let place_data = |t: u32, off: u64| harness::placed_buffer(at(t), false, bed.data as u64, DATA as u64, raw_srv(off / 4, N));
+    let place_out = |t: u32, k: u32| harness::placed_buffer(at(t), true, bed.out as u64, OUT as u64, raw_uav(u64::from(k * N), N));
+    cycle_on(gpu, heap, |_| Ok(()))?;
+    r.check("folded: the host heap is folded", harness::host_slot(heap, 1_100_000) == f.host(1_100_000) && f.host(1_100_000).is_some(), format!("{:?}", harness::host_slot(heap, 1_100_000)));
+
+    // Tables in each piece (identity, its last chunk, the first move, the second move), by API.
+    let tables = [(100_000u32, 0u64), (1_040_382, 4096), (1_100_000, 8192 + 16), (1_232_894, 3 * 65536), (1_240_000, 12_288)];
+    for (k, &(t, off)) in tables.iter().enumerate() {
+        place_data(t, off);
+        place_out(t + 1, 200 + k as u32);
+    }
+    // A record copied as bytes into the first move.
+    // SAFETY: two slots of the folded heap (memory the test made).
+    unsafe { std::ptr::copy_nonoverlapping(at(100_000) as *const u8, at(1_150_000) as *mut u8, STEP as usize) };
+    place_out(1_150_001, 210);
+    cycle_on(gpu, heap, |l| {
+        for &(t, _) in &tables {
+            dispatch_folded(l, &bed.copy, heap, at(t), N.div_ceil(GROUP))?;
+        }
+        dispatch_folded(l, &bed.copy, heap, at(1_150_000), N.div_ceil(GROUP))
+    })?;
+    for (k, &(t, off)) in tables.iter().enumerate() {
+        let got = out_block(gpu, bed, 200 + k as u32, N)?;
+        let (bad, what) = compare(&got, &data_at(off, N));
+        r.check(&format!("folded: a table at title slot {t} (host {:?}) reads its view", f.host(t)), bad == 0, what);
+        r.check(&format!("folded: the table at {t} is counted as neither null nor crossing"), harness::table_reads(at(t), 8) == (false, false), format!("{:?}", harness::table_reads(at(t), 8)));
+    }
+    let (bad, what) = compare(&out_block(gpu, bed, 210, N)?, &data_at(0, N));
+    r.check("folded: a record copied as bytes into a moved slot reads its source's view", bad == 0, what);
+    let (s0, s1) = (harness::stride(heap, 100_000), harness::stride(heap, 1_100_000));
+    r.check("folded: a moved slot's strides word is at its host slot", s1.is_some() && s1 == s0, format!("{s0:?} {s1:?}"));
+
+    // Computed indices: the program reads the heap at the byte offset in its index buffer.
+    let decoy = f.moves[0].from + (0x30000 - f.moves[0].to); // the title slot folded onto host slot 0x30000
+    place_data(decoy, 20_480);
+    let cases: [(&str, u32, Option<u64>); 6] = [
+        ("identity", 100_000, Some(0)),
+        ("first move", 1_100_000, Some(8192 + 16)),
+        ("second move", 1_240_000, Some(12_288)),
+        ("the slot folded onto 0x30000", decoy, Some(20_480)),
+        ("a hole (0x30000: reads null, not the slot folded there)", 0x30000, None),
+        ("past the top", TITLE + 5, None),
+    ];
+    for (j, &(_, t, _)) in cases.iter().enumerate() {
+        // SAFETY: memory the test made, 256 bytes a case.
+        unsafe { ((idx + 256 * j) as *mut u32).write_volatile(t.wrapping_mul(32)) };
+        let table = 1_200_000 + 2 * j as u32;
+        harness::placed_buffer(at(table), false, idx as u64, 64 << 10, raw_srv(64 * j as u64, 64));
+        place_out(table + 1, 220 + j as u32);
+    }
+    let before = harness::fold_alarms();
+    cycle_on(gpu, heap, |l| {
+        for j in 0..cases.len() as u32 {
+            dispatch_folded(l, &prog, heap, at(1_200_000 + 2 * j), N.div_ceil(GROUP))?;
+        }
+        Ok(())
+    })?;
+    let after = harness::fold_alarms();
+    for (j, &(name, _, want)) in cases.iter().enumerate() {
+        let got = out_block(gpu, bed, 220 + j as u32, N)?;
+        let want = want.map_or_else(|| vec![0; N as usize], |off| data_at(off, N));
+        let (bad, what) = compare(&got, &want);
+        r.check(&format!("folded: a computed index into {name}"), bad == 0, what);
+    }
+    r.check("folded: alarm 3 counts the lanes whose index fell into a hole, and only those", after[2] - before[2] == u64::from(N), format!("{}", after[2] - before[2]));
+
+    // Alarm 1: a view written into a hole is not made (the slot folded there keeps its view).
+    let a0 = harness::fold_alarms()[0];
+    place_data(0x30000, 0);
+    cycle_on(gpu, heap, |l| dispatch_folded(l, &prog, heap, at(1_200_000 + 2 * 3), N.div_ceil(GROUP)))?;
+    let (bad, what) = compare(&out_block(gpu, bed, 223, N)?, &data_at(20_480, N));
+    r.check("folded: alarm 1 counts a view written into a hole", harness::fold_alarms()[0] > a0, format!("{}", harness::fold_alarms()[0] - a0));
+    r.check("folded: the hole's view is not made over the slot folded there", bad == 0 && harness::made(heap, 0x30000) == Some(0), what);
+
+    // Alarm 2 and null tables, as a list binding them counts them.
+    let c0 = harness::fold_alarms()[1];
+    r.check("folded: a table across the identity piece's end crosses", harness::table_reads(at(f.identity_end - 1), 8) == (false, true), format!("{:?}", harness::table_reads(at(f.identity_end - 1), 8)));
+    r.check("folded: a table running off the top crosses", harness::table_reads(at(TITLE - 1), 8) == (false, true), format!("{:?}", harness::table_reads(at(TITLE - 1), 8)));
+    r.check("folded: a table starting in a hole reads null", harness::table_reads(at(0x30000), 8) == (true, false), format!("{:?}", harness::table_reads(at(0x30000), 8)));
+    r.check("folded: alarm 2 counted both crossings", harness::fold_alarms()[1] - c0 == 2, format!("{}", harness::fold_alarms()[1] - c0));
+    r.check(
+        "folded: a table in a hole binds at the null slot",
+        victory_gpu2::descriptor::table_word(at(0x30000)) == Some(f.null * STEP as u32),
+        format!("{:?}", victory_gpu2::descriptor::table_word(at(0x30000))),
+    );
     Ok(())
 }

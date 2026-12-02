@@ -29,6 +29,11 @@ pub const fn s_load_x4(dst: u32, base: u32, offset: u32) -> [u32; 2] {
     [0xF400_0000 | 2 << 18 | dst << 6 | (base / 2), 0xFA00_0000 | offset]
 }
 
+/// `s_load_dwordx4 s[dst:dst+3], s[base:base+1], s<soffset>` (the byte offset in an SGPR).
+pub const fn s_load_x4_so(dst: u32, base: u32, soffset: u32) -> [u32; 2] {
+    [0xF400_0000 | 2 << 18 | dst << 6 | (base / 2), soffset << 25]
+}
+
 /// `s_buffer_load_dword{,x2,x4}` (`dwords` 1, 2 or 4) from the descriptor at `s[rsrc:rsrc+3]`,
 /// at a constant byte offset.
 pub const fn s_buffer_load(dwords: u32, dst: u32, rsrc: u32, offset: u32) -> [u32; 2] {
