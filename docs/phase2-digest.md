@@ -3147,3 +3147,122 @@ hang is gone; if it still hangs, the readers were not its cause.
   session (a total-work cap in the hanging program's translation, diagnostics only, so the dispatch ends and reports
   the count it was fed and where it loaded it).
 - m3-rel1's shutdown Xid stays open: this run crashed, so it had no clean shutdown to compare.
+
+## 49. Session H1: the indirect-dispatch hang, read instead of guessed (2026-12-01). The hanging program has no loops (the loop-count theory does not apply); everything it reads is the same on both cores and title = card, except one thing: the title's own reset of its append counters is missing on the new core at the head of 21 of 97 recordings. That difference does not by itself stall the card; to the PM
+
+Wave C, row H1. Branch `h1-hang` (from `m3-address` `5b0f4e5`). Scratch and disassemblies:
+`/mnt/M.2/gta6/victory-lean/h1/` (`dis/`, and the two throwaway tools `h1dis.rs`, `h1tr.rs`, never committed). M unless
+marked.
+
+**Offline findings, before any run (the PM stopped the session here once, then gave the go for the snapshot).**
+- **The hanging program has no loops.** `3b471c122be79b3e` (C4, M3) and `fc5e66f8f873d3bb` (C10) are the same code:
+  wave64, 64 threads a group, 2,031 IR instructions, and not one branch goes backwards. No group barrier, no call or
+  indirect jump, no wait, no wave operation; scratch is set up and never used. Today's translation (this card's settings:
+  32-lane waves) through dxil-spirv has 0 loop merges, 0 control barriers, 0 subgroup operations. Both cores run the same
+  translation (`victory_shader::emit::translate`, keyed alike).
+- **Its work is bounded by its group count alone:** ~2,000 instructions and 16 texture gathers a lane. The indirect
+  clamp (`N/indirect.rs`, the old core's, ported) holds a dispatch to 2^20 groups and a host list to 2^27 lanes of cost.
+  At that ceiling the dispatch is tens of milliseconds of card work, not seconds (I, from rates).
+- **So nothing the program is fed as a count can make it run for ever.** The per-loop limit and nested loops (the row's
+  premise) do not apply, and neither does the loop-count theory carried since digest 36: a dispatch that never ends here
+  is stuck on something (a read that never completes, I), not doing too much.
+- **The program before it**, `9146291b38ea9ce1`, is 14 instructions: it writes the record (0, 1, 1, 0), "no groups", at
+  index `root constant x thread` into its UAV (table register u8). `3b471c122be79b3e` adds to that same register (u8) with
+  an atomic and writes four-dword records into u9: it fills indirect-dispatch records for later work.
+- **What the program reads** (from its disassembly; table = user data 4, constants = user data 5-6, heap = user data 7):
+  1. Root constants: dword 0 (an index base for its writes, masked to 26 bits); dword 1 (the heap index of buffer A).
+  2. Table dword 0, SRV t16 (buffer): 8 bytes at 0x44.
+  3. Table dword 8, SRV t77 (buffer): scalar reads 0x00-0xf8 (dword 0 = base of the per-group records in A, dword 1 = a
+     second base in A, plus constants at 0x0c-0xe8).
+  4. Table dword 16, SRV t78: a 2D texture, the 16 gathers (with level), two static samplers (literals in the code).
+  5. Table dword 24, UAV u9 (typed buffer): stored, four dwords a thread.
+  6. Table dword 32, UAV u8 (raw buffer): atomic add.
+  7. Heap entry A (index = root constant 1): per group a 24-byte record at `t77[0] + 24 x group`, and 48-byte entries
+     at `t77[4] + ...` and at offsets the record computes.
+  8. Heap entry B (index = A's record dword 0 & 0xffffff, per group): dword 0 & 0x1ffff = the thread count for the
+     group (lanes past it end at once), 16 bytes a thread at 0x08 and 0x0c.
+  9. Its own indirect record (the three group counts), read by the card after the clamp.
+- **Probably a different fault from the compute chain's** (I): the chain's twelve programs hang at random times (196-305 s
+  and more); this one at the same moment in every build (~51-58 s), in a program that cannot loop. The device-fault
+  records vkd3d logs (`VKD3D_CONFIG=fault`) do **not** tell them apart: C4, C10 and M3's indirect hangs report a read at
+  `...58d249000` / `...58d7ff000` (also the shutdown fault of ~40 old-core runs in November: it marks the kill), but
+  run 1 below reported a read at 0x40000, like the chain hangs' 0x20000 / 0x60000. The faulting instruction address
+  differs each run and cannot be mapped to a program from the log.
+- Every indirect-dispatch hang so far ran with texture views on (C4 pic2/pic3, C10 ind1, M3 ind1); no run has had
+  indirect dispatches on and texture views off.
+
+**Run 1 (`20261201-181748-h1-tex0`, the PM's): textures cleared.** Stated before it: `lean-m3-rel` with `m3-ind1`'s
+switches less `VICTORY_TEXTURE_VIEWS` (every texture slot null, so the program's 16 gathers read no texture memory);
+clean past ~120 s = the fault is in a texture it reads; a hang at the same moment = textures cleared.
+- **Hung at the same moment:** last frame 1,249 at ~48 s, card stuck at ~51 s (completed 4,873, 72 waiting), Xid 109 at
+  61 s, the game dead at 83 s (exit 5). vkd3d's fault record: a read at 0x40000.
+- **Textures are cleared**: the snapshot covers the program's buffers, views and indirect record.
+- `3b471c122be79b3e` and `fc5e66f8f873d3bb` were first bound at ~42 s (frame 1,210), so the hang came ~40 frames
+  later, right after the scripted Enter at 48 s (I).
+- In a release build the card-stuck report cannot name the program: the first unfinished batch (4,874) holds 13
+  recordings and dozens of programs, and `3b471c122be79b3e` is listed two batches later. The program's identity rests
+  on C4's and C10's marked runs (dispatches serialized and marked), which named `3b471c122be79b3e` /
+  `fc5e66f8f873d3bb`. The snapshot's stamps name the stuck dispatch without marks.
+
+**The snapshot (the PM's option 1).** `VICTORY_H1_SNAP=1` (diagnostics builds, both cores; `N/list/h1snap.rs`,
+`N/list/translate/host/draw.rs` `h1_snap`, `G/h1snap.rs`, `G/draw.rs` `h1_snap`; branch `h1-hang`, opti `791dcd1`, not
+merged, rule 5). At every dispatch of `3b471c122be79b3e` / `fc5e66f8f873d3bb`: the root constants, the five table views
+and heap entries A and B0-B3 (the core's own lookups: address and size), the title's bytes of each range at translation,
+and the card's copy of the same ranges copied in the list right before the dispatch (new core: the mirror; old core: the
+host copy, `shadow::peek`) into a readback ring, with stamps before and after the dispatch (each dispatch stamps its own
+serial). A slot stamped before and not after is the dispatch the card is stuck in, named without marks. Compared by
+`/mnt/M.2/gta6/victory-lean/h1/compare.py`. One fresh review before the runs; its four serious findings fixed (the
+script read offsets as decimal and cut view sizes off, the writer could quit at start, the ring could fill before the
+hang). Card work added: two global barriers and a few copies at these dispatches only.
+
+**Run 2 (`20261201-184241-h1-snap-new`, new core, `m3-ind1`'s switches + the snapshot).** Stated before it: a stuck
+slot of the program confirms it and holds its inputs; all slots finished = the card stops elsewhere (stop); no hang =
+the barriers hide an ordering race. **Hung at ~59 s** (frame 1,230, Xid 109 then 31, exit 5 at 86 s), the snapshot's
+barriers did not hide it. **Serial 180 is stuck: `fc5e66f8f873d3bb`, frame 1,229, indirect record (434, 1, 1).** 230
+dispatches were snapshotted in 9 frames (~22 a frame); 178 finished before it.
+- **Every input the program reads matches between title and card:** the record, t16, t77, heap entry A and its two record
+  areas (all 434 group records), B0-B3. Only its two outputs differ, u9 (the append slots) and u8 (the append counters).
+- Decoded with the program's own arithmetic, the 434 group records stay in range: B indices 0x6ce3-0x1a2a2, offsets in
+  A inside its 174 MiB view, the counter offset into u8 at most 411 bytes of 32 KiB. Serials 73, 98 and 154 (the same
+  dispatch in earlier frames, 434 groups, all finished) decode the same. The stuck dispatch differs from them only in
+  per-frame data (t77's record offsets, t16's floats), title = card in each.
+
+**Run 3 (`20261201-184900-h1-snap-old`, old core, G1's base + the snapshot, 120 s).** Stated before it: the old core's
+matching dispatch (by position: the program's first frames; the scenes are not byte-identical) beside serial 180; any
+view or byte that differs is the cause; all identical = stop. Ran clean (p50 43 ms); 1,500 dispatches snapshotted from the
+program's first frame (old frames 911-965). The old core's frames show `fc5e66f8f873d3bb` with 409 groups where the new
+core's show 433-434 (scene data). Matched: old serial 209 (frame 918, the 8th frame).
+- **The same structure on both cores:** every view the same size (t16 0x120, t77 0x1c8, u9 0x200000, u8 0x8000, A
+  0xae00000, B0-B3 0x5c00 / 0x30 / 0xea00 / 0x38b0), the same root constants (0x20, 0x11), the same record layout and
+  flags; title = card on the old core too (its B copies were not found by `peek`: no card bytes for them).
+- **One input differs: u8, the append counters.** Each lane adds 1 to record `s43` of u8 and writes its entry into u9 at
+  the bucket's base plus the old count; `9146291b38ea9ce1` resets u8's records to (0, 1, 1, 0). The card's u8 just
+  before the dispatch:
+  - old core: every x count 0 before all **640 of 640** dispatches with work;
+  - new core: x counts **not reset** before **20 of 104** (serial 180: 1, 1, 1, 2, 1, 1, ... in the first records;
+    others 2, 2, 2, 1, 4, 1 and 32, 0, 86, 11, 1, 6); title memory holds neither (the title never writes u8).
+- **Where:** the recording held by the first unfinished batch decodes as: the reset as a direct `Dispatch(16, 1, 1)`
+  (1,024 threads x 0x20 = all of u8), a title barrier, then per bucket set a triple of indirect dispatches (the append
+  program, a second program, pipeline `31292f00`, and the reset `9146291b38ea9ce1`, records side by side in one
+  CPU-written chunk at +0x00 / +0x20 / +0x40), a title barrier before each triple. In all **21 of 97** recordings with
+  a missing reset, the affected dispatch is **the first append of the recording**, the one that depends on the direct
+  reset at its head; every later append in a recording (after an indirect reset) sees zero. The snapshot's copy comes
+  after a global barrier, so ordering on the card cannot explain it: the direct reset was not recorded before it, or did
+  not write this u8 (I; not separable without another run).
+- **Layer:** the new core's translation of the title's direct dispatch of `9146291b38ea9ce1` at a recording's head (no
+  "left out" count names it; the title's call stream holds it). Not the memory layer (title = card wherever the title
+  writes), not the descriptors (same views, same sizes), not the textures (run 1), not the counts (bounded, no loops).
+- **It does not by itself stall the card:** 20 of the 21 such dispatches finished (19 of `3b471c122be79b3e`). The stuck
+  one is the only `fc5e66f8f873d3bb` among them (1 of 1, against 7 finished with u8 reset). How a non-reset counter could
+  stall a loop-free program is not shown: the counts are small, and the store it feeds is bounded by its view (I).
+
+**What it says.** The two cores hand this program the same views and the same bytes, title = card, except u8: on the new
+core the title's own reset is missing before the first append of about one recording in five. That is a real new-core
+fault (the old core never shows it) and the only difference found; whether it is the hang's cause is open (20 of 21
+survived it). No fix: its cause in the new core's direct-dispatch path is not found, so nothing small and exact is
+ready. Diagnostics stay on the branch.
+
+**For the PM.** (1) The loop-count theory is retired for this hang (no loops; bounded counts). (2) Next, if you choose:
+one run of the snapshot extended to the reset dispatch itself (the direct `9146291b38ea9ce1`: was it translated and
+recorded, which u8 its table names, its group count) would say why the reset is missing; fixing that and seeing whether
+the hang goes is the test of cause. (3) Otherwise the hang stays parked with this named. 3 runs used of 3.
