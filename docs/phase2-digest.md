@@ -4124,7 +4124,7 @@ loss; invariants 0. Medians over t >= 120 s unless marked.
 
 **Merged to `main` (rule 5):** exact, and the blank-slot count reads 0. On by default (no setting).
 
-## 59. Session MG: card writes kept by a merge on the card (2026-12-02). Built behind `VICTORY_MERGE=1`, off by default: the CPU comparison of card-writable tiles falls from 61-65 ms to 5 ms a frame and the worker from 100-106 to about 60; the audit reads 0 bytes off after one fix; the exit is not met in full (the worker is 59 against 50, 33.5 MB more card memory, and the picture is judged only to 300 s), so it is not merged: branch `memory-merge` on opti
+## 59. Session MG: card writes kept by a merge on the card (2026-12-02). Built behind `VICTORY_MERGE=1`, off by default: the CPU comparison of card-writable tiles falls from 61-65 ms to 5 ms a frame and the worker from 100-106 to about 60; the audit reads 0 bytes off after one fix; the exit is not met in full (the worker is 59 against 50, 33.5 MB more card memory, and the one 600 s picture run lost textures after 400 s where `main` did not), so it is not merged: branch `memory-merge` on opti
 
 The brief is `docs/MEMORY-BUILD-BRIEF-MERGE.md`; the designs and the review it rests on are `docs/MEMORY-DESIGN-B.md`
 and `docs/MEMORY-DESIGN-REVIEW.md`, the facts `docs/MEMORY-FACTS.md` (all brought over from branch `memory-design`).
@@ -4272,11 +4272,11 @@ disturbance, in the direction of making it slower.)
 | The sync worker, serial (`harvest_busy_ms`) | 105.7 (101) | **59.3** | <= 50 | **no** |
 | Storing card results (`land_ms`) | 28.3 (27) | **24.5** | no worse; 10-14 expected | yes; the 10-14 not |
 | The layer's card passes | 7.74: compare 5.12, results out 1.66, page copies 0.78, records 0.18 | **7.96**: find 3.53, merge 0.37, ack 0.10, results out 3.02, page copies 0.75, records (tiles with no base: none here) 0.19 | <= 9, each part | yes |
-| Card memory the layer holds | mirror 3.62 GB bound, compare 0.983, ring 0.26 | mirror 3.94 (it grows with the frames rendered, not with the setting: below), compare 1.016, ring 0.26: **+33.5 MB**, the find's marks | no more | **no** (+0.03 GB) |
+| Card memory the layer holds | mirror 3.62 GB bound, compare 0.983, ring 0.26 | mirror 3.94 (run to run it varies by more than this: below), compare 1.016, ring 0.26: **+33.5 MB**, the find's marks | no more | **no** (+0.03 GB) |
 | Process memory (the run's anonymous memory) | 6.18 GB | 5.42 GB: **-0.76 GB** | "last sent" freed | yes |
 | Audit | 0 bytes in 50.6k tile audits (today's path) | 128 bytes in 68.0k before the fix; **0 bytes in 50.1k** after it | 0 bytes off | yes, after the fix |
 | Card hang, device loss | none (600 s, today's path with the audit) | none in either 600 s run | none | yes |
-| Picture | - | as the same-day `main` run by eye (`mg/pic1/pairs.png`: same geometry, textures and light at 9 paired moments; the known lilac foliage in both). **After 400 s not judged: below** | as `main` | to 300 s yes; 600 s **open** |
+| Picture | - | as the same-day `main` run by eye (`mg/pic1/pairs.png`: same geometry, textures and light at 9 paired moments; the known lilac foliage in both). **After 400 s, in the one long picture run, not as `main`: below** | as `main` | to 300 s yes; at 600 s **no** in that run |
 
 Beside the table (M, not exit items): title threads' waits on the layer's locks 102 -> 11 ms a frame
 (`title_card_wait_ms`); bytes uploaded for the merge 45 MB a frame (`merge_mb`); 0.87 M ack records a frame; 5 bytes
@@ -4303,24 +4303,61 @@ are inside the exit with it, but it is not "sized to the count". The fix is to s
 (the same pieces hand the same ranges every frame), with the per-tile sum as the fallback: about -2.4 ms of card time
 (I). Not built: the run count was past twice the expected.
 
-**The picture after 400 s, and the mirror's growth (M, then I).** The fixed build's 600 s run shows the house as the
-300 s pairs do until about 350 s (`mg/pic2/pairs.png`), and at 540 s and 590 s the same view has black objects
-(umbrella, towels, chairs, a window, the dish) and two pale squares (`mg/pic2/late2.jpg`). It is the texture room,
-not bytes: the card's use reaches its budget at about 400 s (11.02 of 11.07 GB), from then on no texture is remade
-(`texture_remakes` stands at 23,395) and every filled one is refused (`texture_refused` 44k at 361 s, 219k at 595 s);
-the audit reads 0 bytes off through it. All three 600 s runs print "texture room used up" once, today's path too;
-there the card ends at 10.37 GB and textures are still being remade (44k refused, 30k remade). What fills the card is
-the mirror: its bound memory grows with the frames rendered and has no ceiling (+0.5 to +0.7 GB between frame 2,000
-and frame 6,000 in the three 600 s runs, slowing, not stopping), and a run with the setting on renders more frames in
-the same seconds. The setting binds no mirror memory itself (R: binding is asked by the title's resources and by card
-copies). At an equal count of frames the mirror is the same within the spread between runs at 3,000 frames
-(3.28-3.58 GB off, 3.42-3.66 on, nine runs); at 6,000 it is 3.61 off in the one run that got there and 3.91 and 4.05
-on, that off run being 0.3 low from its start: one run of today's path does not settle whether a part of it is the
-setting's (I: it is not). The marks' 33.5 MB is about a twentieth of the difference in the card's use. **Not measured:** the picture of `main` at the same count of frames
-(`main` does not reach it in 600 s), so "as `main`" is judged to 300 s only. I did not spend a twelfth run on it: a
-600 s run of `main` ends well under the budget and would not be like for like. What it means for whoever makes the
-frame faster: the house fills the card sooner, and the mirror's growth is the next ceiling (T3's residency work is on
-the texture side of the same room).
+**The picture after 400 s, and the mirror (M; rewritten after a review, 2026-12-02).** The fixed build's 600 s run
+(`mg-audit600e`) shows the house as the 300 s pairs do until about 350 s (`mg/pic2/pairs.png`), and at 540 s and 590 s
+the same view has black objects (umbrella, towels, chairs, a window, the dish) and two pale squares
+(`mg/pic2/late2.jpg`). It is the texture room, not bytes: the card's use reaches its budget at about 400 s (11.02 of
+11.07 GB), from then on no texture is remade (`texture_remakes` stands at 23,395) and every filled one is refused
+(`texture_refused` 44k at 361 s, 219k at 595 s); the audit reads 0 bytes off through it. What fills the card in that
+run is the mirror: 3,860 MiB bound at frame 6,000 (the gauge `mirror_bound_mb`), about 400 above the runs with the
+setting off.
+
+*What this paragraph said first, and does not hold:* that the mirror grows with the frames rendered, that the
+setting's runs only get further in the same seconds, and that `main` would show the same at the same frame. The
+review's run `20261202-141243-mg-main-long` (`main`, diag, 850 s) is past frame 7,500 with a clean picture
+(`rv/pic/main-vs-on-late.jpg`), its mirror at 3,465 MiB at frame 6,000 and its card flat near 10.4 GB. So `main` does
+not show it at the same frame: **in `mg-audit600e` the picture is not as `main` after 400 s.**
+
+*The measurement asked for.* Counters only (`N/memory/asks.rs`, commit 70ba7e9; line `mirror asks`, once per 1,000
+frames): the mirror's bound bytes by who asked for the bind, and the title's own allocations, frees and views mapped.
+One pair on that build, release, 600 s, no audit: `20261202-145536-mg-asks-off`, `20261202-150546-mg-asks-on`
+(script `mg/asks.py`). Both ran to time, Xid 0.
+
+| At frame 6,000 (MiB bound, since the start) | Setting off | Setting on | On - off |
+|---|---|---|---|
+| The mirror, all | 3,634 | 3,314 | **-320** |
+| Buffer views (the title's view calls over memory not bound yet) | 2,130 | 1,931 | -199 |
+| Root views at translation (about 1 MiB an ask: the run's `VICTORY_ROOT_VIEW_MB=1`) | 718 | 599 | -119 |
+| Buffer creation | 666 | 664 | -2 |
+| Upload arena 64, by-address directory 16, descriptor heap 38, vertex and index views 2, by-address pages 0.3 | 120 | 120 | 0 |
+| Card copies (four paths: buffer copy source and destination, texture to buffer, buffer to texture) | 0 | 0 | 0 |
+| Growth from frame 2,000 to 6,000 | +405: buffer views +220, root views +183, creation +2 | +271: buffer views +134, root views +134, creation +2 | |
+| The title: allocations | 10, 4,791 MiB, none freed | the same | 0 |
+| The title: views mapped | 490k, 38.8 GB | 459k, 36.8 GB | -31k |
+| The title: buffers created; view calls over unbound memory | 10,584; 16,931 | 9,003; 15,361 | |
+| Seconds to reach the frame | 549 | 356 | |
+
+- **The pair does not show the gap: with the setting on the mirror is 320 MiB smaller, not larger.** That run went
+  on to frame 10,011 in 594 s with the mirror at 3,402 MiB and the card at 10.41 of 11.06 GB, textures still being
+  remade; the off run ended at 10.66 GB. So neither "the setting makes the mirror larger" nor "a faster run asks for
+  more" holds as a rule: the faster run asked for less at an equal frame, and bound less at equal seconds too.
+- **Ruled out (M):** every asker inside the memory layer and everything merge mode owns. Card copies bind nothing
+  (their asks are at addresses the directory does not know); by-address pages 0.3 MiB; arenas, the directory and the
+  descriptor heap are fixed at the start; buffer creation binds 2 MiB after frame 2,000. A copy that binds its
+  destination for want of staging room reads 0 in every long run. The title's allocations are identical in all
+  runs (the directory's cursor and its 16 regions too).
+- **Where runs differ (M):** only in buffer views and root views into the page pools, both asked by the title (its
+  view calls, its lists' root arguments). All of the mirror's growth after frame 2,000 is those two, in both runs.
+- **Not named:** why those two vary by several hundred MiB between runs. At frame 6,000 the six long runs read
+  3,446 / 3,465 / 3,634 off and 3,732 / 3,860 / 3,314 on; at frame 4,000, 3,289 / 3,381 / 3,504 off and 3,214 / 3,337 /
+  3,494 / 3,598 / 3,695 on. The setting's runs reach higher and spread wider, the two highest at frame 6,000 are the two that
+  also had the audit on, and the one run with the counters is the lowest of all: three runs a side do not say whether the
+  setting moves the odds, and for the earlier runs the asker is inferred (the same two, every other being constant),
+  not measured. I stopped at the two runs asked for.
+- **Nothing fixed:** the cause is not inside merge mode. Named for whoever owns the mirror's room: a tile once bound
+  is never let go, so the mirror is the sum of every pool address the title ever viewed (the ledger's residency
+  row), and a root view binds 1 MiB at an ask whatever the program reads (a fifth of the mirror, nearly half of
+  its growth after frame 2,000). When a run lands high, the card fills and the textures pay.
 
 ### What it says
 
@@ -4332,8 +4369,9 @@ the texture side of the same room).
   taken back, a find that copies a pair made equal again), two found by the review and one by the audit. The audit
   was worth building: its finding was 128 bytes in ten minutes and invisible to every test written before it.
 - **The exit is not met in full**, so the setting stays off and nothing is merged (brief section 7): the worker is
-  59 against 50 (the subscribers' floor), card memory is 33.5 MB up (the marks), and the picture is judged equal to
-  `main` only to 300 s. The landing is better than today but not the 10-14 expected (not an exit item).
+  59 against 50 (the subscribers' floor), card memory is 33.5 MB up (the marks), and the one long picture run with
+  the setting on lost textures after 400 s where `main` did not (its mirror was 400 MiB larger; not shown to be the
+  setting's, not shown not to be). The landing is better than today but not the 10-14 expected (not an exit item).
 
 ### Left open, named
 
@@ -4346,7 +4384,8 @@ the texture side of the same room).
 - One speed run (`mg-on2`) landed 44.5k blocks a frame with twice the stored bytes, from its first gameplay second,
   where every other run of the day landed 19-22k: a content class not seen before (the house runs' two known classes
   are ~8k and ~17-21k). The same build's audit run was in the usual class. Not explained.
-- The picture after 400 s with the setting on against `main` at the same count of frames (above), and the mirror's
-  growth without a ceiling.
+- Why the mirror's size at a frame varies by several hundred MiB between runs (buffer views and root views into the
+  pools), and whether the setting moves the odds of a large one (above). A 600 s diag picture run with the setting on
+  and the counters would show whether the black objects come back.
 - The ledger's rows for merge mode (13). gamelab's digest does not parse the budget line yet: the numbers here are
   from `mg/mgmed.py`.
