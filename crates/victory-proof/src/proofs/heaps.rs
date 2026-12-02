@@ -1260,17 +1260,18 @@ fn dispatch_folded(l: &ID3D12GraphicsCommandList, prog: &Program, heap: u64, tab
         l.SetComputeRootSignature(&prog.root);
         l.SetPipelineState(&prog.pso);
         l.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
-        // Root views after the user data, SRVs then UAVs (the harness's root signature).
-        let mut param = 1;
-        for &slot in &prog.shader.root_srvs {
-            let gpu = if slot == SLOT_STRIDES || slot == SLOT_TABLE_STRIDES { strides.ok_or("no strides table")? } else { return Err(format!("root SRV {slot}")) };
-            l.SetComputeRootShaderResourceView(param, gpu);
-            param += 1;
-        }
-        for &slot in &prog.shader.root_uavs {
-            let gpu = if slot == SLOT_HEAP_GUARD { guard.or_else(harness::fold_guard).ok_or("no alarm buffer")? } else { return Err(format!("root UAV {slot}")) };
-            l.SetComputeRootUnorderedAccessView(param, gpu);
-            param += 1;
+        // Root views after the user data, by slot then kind (the harness's root signature,
+        // `emit::host` `root_signature_for`: 0 CBV, 1 SRV, 2 UAV).
+        let mut views: Vec<(u8, u8)> = prog.shader.root_srvs.iter().map(|&r| (r, 1)).chain(prog.shader.root_uavs.iter().map(|&r| (r, 2))).collect();
+        views.sort_unstable();
+        views.dedup();
+        for (k, &(slot, kind)) in views.iter().enumerate() {
+            let param = 1 + k as u32;
+            match (slot, kind) {
+                (SLOT_STRIDES | SLOT_TABLE_STRIDES, 1) => l.SetComputeRootShaderResourceView(param, strides.ok_or("no strides table")?),
+                (SLOT_HEAP_GUARD, 2) => l.SetComputeRootUnorderedAccessView(param, guard.or_else(harness::fold_guard).ok_or("no alarm buffer")?),
+                _ => return Err(format!("root view {slot} of kind {kind}")),
+            }
         }
         l.Dispatch(groups, 1, 1);
     }
