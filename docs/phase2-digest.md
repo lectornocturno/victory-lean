@@ -3713,6 +3713,10 @@ Recommended: option 3, and only if a city census says the pool outgrows the fixe
 4. My mistake: a compile check at 23:07 ran without the build lock, beside the last ~40 s of N1's `1b-new1` speed run
    (N1 kept the run and reports the clean blocks beside it).
 
+**Merged (2026-12-02, the PM's word):** `n2-fold`'s four commits on `main` after digest 55, code identical to the
+tested branch (`main` had moved by docs only); no new build or test run at the merge (the PM's call: tested on the
+branch). The census stays on `n2-census`.
+
 ## 55. Session N1: speed check 1b, then the picture triage (2026-12-01/02, overnight)
 
 Wave C row N1. Run plan with each run's purpose written before it was queued, and the session journal:
