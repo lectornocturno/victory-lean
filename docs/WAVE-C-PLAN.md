@@ -176,6 +176,18 @@ session only if it still hangs).
 |---|---|---|
 | **W1 The white phase** | With indirect dispatches out the old core's scene is steadily black; the new core's swings to blown-out white. Find what in the new core makes the white frames (from C6's and C5's picture runs and a diag capture first; candidates I: the ambient stand-in, castable views, the exposure fed by work left out). Runs: 2. | The cause named with its evidence; fixed if small and exact, else to the PM. The new core's scene steady (black, like the old core's with indirect dispatches out) until those run. |
 
+### The indirect-dispatch hang: the one diagnostic session (2026-12-01)
+
+S0, P1 and M3 are in (digest 46-48). The PM ran M3's build with `VICTORY_INDIRECT=1`: **hung at 53 s**, with the
+by-address readers in. So the last untested feed difference (gate 2.7) is ruled out, and the plan's condition for the
+one diagnostic session is met (G1: the scene is black without this work). The hang came at ~58 s (C4), ~53 s (C10)
+and 53 s (M3): the same moment each time, about the first gameplay frames (I). That is not a race: the program is fed
+wrong from its first real run.
+
+| # | Scope | Exit |
+|---|---|---|
+| **H1 The hang, read instead of guessed** (branch only, rule 5; one session, 3 runs) | (1) **Make it survivable** (diagnostics only): a total-work cap per invocation in the translation of the hanging program and the one before it (the per-loop limit of 256 does not bound nested loops), so the dispatch ends; when the cap is hit it records the program, the loop, and the counts it read with where it loaded them. (2) **Read what it was fed:** at that dispatch, on the new core, the bytes of every buffer and constant it binds, from the card's copy (now readable: the card survives) and from title memory. (3) **The same on the old core** at the same dispatch of the same program (diagnostics switch on a branch, as G1's; the old core on `main` stays frozen), and the two set side by side. No guess is tested: the runs only read. | The input that differs between the cores at the hanging dispatch, and the layer that fed it, named with the bytes; or, if nothing differs, that fact with the evidence, to the PM. A fix only if it is small, exact and inside the mandate; otherwise named and brought to the PM. No further hang session without the PM. |
+
 ### Stage 2: complete the frame (four to six sessions)
 
 Opens with a one-commit preparation by the C4 session, merged before the others start: the per-op arms of
