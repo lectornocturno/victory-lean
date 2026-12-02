@@ -174,6 +174,78 @@ pub fn choose_by(entries: &[Entry], now: u64, (floor, free): (u64, Option<u64>))
     out
 }
 
+// ---- T3: textures let go to a small copy ----
+
+/// What letting go does to a filled texture the policy may choose (T3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LetGo {
+    /// Let go whole: no slot shows it, so nothing goes null.
+    Outright,
+    /// Replaced by a small copy of its smallest levels: its slots show that
+    /// copy from the harvest that uploads it (never null).
+    Small,
+}
+
+/// Whether a filled texture only the registry holds may be let go, and how
+/// (T3): `uploaded`, its first upload is recorded; `shown`, slots that show
+/// it; `small`, it is a small copy itself; `shrinks`, a small copy of it
+/// would free most of its bytes. Not before its first upload (slots wait on
+/// it). Shown by no slot: whole. Shown: to a small copy when one can be
+/// made; a small copy, or a texture that has none, is kept while a slot
+/// shows it (`None`): a texture's slots are never written null for room.
+pub fn let_go(uploaded: bool, shown: u32, small: bool, shrinks: bool) -> Option<LetGo> {
+    if !uploaded {
+        None
+    } else if shown == 0 {
+        Some(LetGo::Outright)
+    } else if shrinks && !small {
+        Some(LetGo::Small)
+    } else {
+        None
+    }
+}
+
+/// Whether a small copy of `small_bytes` frees enough of a texture's
+/// `bytes` to be worth making: at least three quarters.
+pub fn shrinks(bytes: u64, small_bytes: u64) -> bool {
+    small_bytes.saturating_mul(4) <= bytes
+}
+
+/// What becomes of a host copy replaced under its key (let go to a small
+/// copy, or made larger, C8) and held until its slots move (T3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Swap {
+    /// The copy now under the key has no first upload yet: its slots keep
+    /// showing the old one.
+    Wait,
+    /// The copy now under the key is uploaded: the old one's slots are made
+    /// again (they find it), in the same harvest, before its batch.
+    Replace,
+    /// Nothing is under the key any more: the old one's slots go null and
+    /// are made again when asked (counted as null from eviction).
+    Gone,
+}
+
+/// `current`: the copy now under the old one's key, as whether its first
+/// upload is recorded.
+pub fn swap(current: Option<bool>) -> Swap {
+    match current {
+        None => Swap::Gone,
+        Some(true) => Swap::Replace,
+        Some(false) => Swap::Wait,
+    }
+}
+
+/// Whether an ask for levels from `first` makes a filled copy that begins
+/// at `base` larger (C8's growth; the room's rules then decide how large).
+/// `forced`: the core's own remake of a slot it made before (a slot moved to
+/// a small copy, one whose texture was uploaded or grew): only the title's
+/// asks grow a copy (T3), or a small copy would be made large again at the
+/// remake that shows it.
+pub fn grows(filled: bool, first: u32, base: u32, forced: bool) -> bool {
+    filled && first < base && !forced
+}
+
 /// What an ask for a written texture's host copy does (C8, part b).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WrittenAsk {
@@ -235,29 +307,47 @@ impl Waits {
     }
 }
 
+/// What a [`Book`] entry tells its texture (T3): one more slot shows it, one
+/// fewer does. The host heap's entries count on the texture
+/// (`HostTexture::shown`), so the sweep can tell a texture no slot shows.
+pub trait Shows {
+    fn up(&self) {}
+    fn down(&self) {}
+}
+
+impl Shows for u8 {}
+impl Shows for (bool, u32) {}
+
 /// Which texture each slot shows (by serial, with what the caller needs to
 /// write the slot null), and what an eviction does to slots. Pure: the host
-/// heap keeps one per lock shard.
+/// heap keeps one per lock shard. Every entry is counted on its texture
+/// while it is in the book ([`Shows`]).
 #[derive(Debug)]
-pub struct Book<T> {
+pub struct Book<T: Shows> {
     shown: std::collections::HashMap<u32, (u32, T)>,
 }
 
-impl<T> Default for Book<T> {
+impl<T: Shows> Default for Book<T> {
     fn default() -> Self {
         Book { shown: std::collections::HashMap::new() }
     }
 }
 
-impl<T> Book<T> {
-    /// Slot `slot` now shows texture `serial`.
+impl<T: Shows> Book<T> {
+    /// Slot `slot` now shows texture `serial` (counted on it; the one it
+    /// showed before, if any, is told one fewer).
     pub fn show(&mut self, slot: u32, serial: u32, payload: T) {
-        self.shown.insert(slot, (serial, payload));
+        payload.up();
+        if let Some((_, was)) = self.shown.insert(slot, (serial, payload)) {
+            was.down();
+        }
     }
 
     /// Slot `slot` shows no texture (any more).
     pub fn clear(&mut self, slot: u32) {
-        self.shown.remove(&slot);
+        if let Some((_, was)) = self.shown.remove(&slot) {
+            was.down();
+        }
     }
 
     pub fn serial_of(&self, slot: u32) -> Option<u32> {
@@ -276,7 +366,12 @@ impl<T> Book<T> {
     /// Takes `slot` off its texture if it still shows one in `gone` (it may
     /// have been made again since it was listed): what to write it null with.
     pub fn evict(&mut self, slot: u32, gone: &std::collections::HashSet<u32>) -> Option<T> {
-        if self.shown.get(&slot).is_some_and(|s| gone.contains(&s.0)) { self.shown.remove(&slot).map(|s| s.1) } else { None }
+        if !self.shown.get(&slot).is_some_and(|s| gone.contains(&s.0)) {
+            return None;
+        }
+        let (_, was) = self.shown.remove(&slot)?;
+        was.down();
+        Some(was)
     }
 
     pub fn len(&self) -> usize {
@@ -537,6 +632,98 @@ mod tests {
         assert_eq!(w.take_serials(&gone), vec![1]);
         assert_eq!(w.take(&[1 << 63 | 5]), vec![2]);
     }
+    // ---- T3: let go to a small copy ----
+
+    #[test]
+    fn a_shown_texture_is_let_go_only_to_a_small_copy() {
+        // (uploaded, shown, small, shrinks)
+        assert_eq!(let_go(true, 0, false, false), Some(LetGo::Outright), "shown by no slot: whole");
+        assert_eq!(let_go(true, 0, true, false), Some(LetGo::Outright), "a small copy no slot shows goes too");
+        assert_eq!(let_go(true, 3, false, true), Some(LetGo::Small));
+        assert_eq!(let_go(true, 1, false, false), None, "shown with no small copy: kept whole");
+        assert_eq!(let_go(true, 1, true, true), None, "a small copy that is shown: kept");
+        assert_eq!(let_go(false, 0, false, true), None, "not before its first upload");
+        assert_eq!(let_go(false, 2, false, true), None);
+    }
+
+    #[test]
+    fn a_small_copy_is_made_only_when_it_frees_most_of_the_texture() {
+        assert!(shrinks(4 * MB, MB));
+        assert!(!shrinks(4 * MB - 1, MB));
+        assert!(shrinks(1 << 20, 64 << 10));
+        assert!(!shrinks(128 << 10, 64 << 10));
+    }
+
+    #[test]
+    fn a_replaced_copy_moves_its_slots_when_the_new_one_is_uploaded() {
+        assert_eq!(swap(Some(false)), Swap::Wait);
+        assert_eq!(swap(Some(true)), Swap::Replace);
+        assert_eq!(swap(None), Swap::Gone);
+    }
+
+    #[test]
+    fn only_the_titles_asks_grow_a_copy() {
+        // (filled, first, base, forced)
+        assert!(grows(true, 0, 4, false), "a view of levels the copy lacks");
+        assert!(!grows(true, 0, 4, true), "the core's own remake of a slot");
+        assert!(!grows(true, 4, 4, false) && !grows(true, 6, 4, false), "levels the copy has");
+        assert!(!grows(false, 0, 4, false), "written textures never shrink or grow");
+    }
+
+    /// A payload that counts on a shared tally, as `HostTexture::shown`.
+    #[derive(Debug)]
+    struct Tally(std::rc::Rc<std::cell::Cell<i64>>);
+    impl Shows for Tally {
+        fn up(&self) {
+            self.0.set(self.0.get() + 1);
+        }
+        fn down(&self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
+
+    #[test]
+    fn every_texture_counts_the_slots_that_show_it() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        // Four textures (serials 1-4), 64 slots, a long run of shows, clears
+        // and evictions in a fixed pseudo-random order: each texture's count
+        // is always the slots the book has on it.
+        let counts: Vec<Rc<Cell<i64>>> = (0..5).map(|_| Rc::new(Cell::new(0))).collect();
+        let mut book: Book<Tally> = Book::default();
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        for step in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let slot = (x % 64) as u32;
+            let serial = 1 + ((x >> 8) % 4) as u32;
+            match (x >> 16) % 5 {
+                0..=2 => book.show(slot, serial, Tally(counts[serial as usize].clone())),
+                3 => book.clear(slot),
+                _ => {
+                    let gone: HashSet<u32> = [serial].into();
+                    for s in book.candidates(&gone) {
+                        book.evict(s, &gone);
+                    }
+                }
+            }
+            for s in 1..5u32 {
+                let on = (0..64).filter(|&i| book.serial_of(i) == Some(s)).count() as i64;
+                assert_eq!(counts[s as usize].get(), on, "texture {s} at step {step}");
+            }
+        }
+        // A slot shown again on the same texture is one slot.
+        let c = Rc::new(Cell::new(0));
+        let mut book: Book<Tally> = Book::default();
+        book.show(9, 7, Tally(c.clone()));
+        book.show(9, 7, Tally(c.clone()));
+        assert_eq!(c.get(), 1);
+        book.clear(9);
+        book.clear(9);
+        assert_eq!(c.get(), 0, "cleared once");
+    }
+
     #[test]
     fn refusal_counts_only_what_is_really_in_use() {
         // 10,000 budget; in use 9,850 (98.5 %) with 0 written: counted with the

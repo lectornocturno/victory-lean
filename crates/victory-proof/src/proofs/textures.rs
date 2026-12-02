@@ -13,6 +13,11 @@
 //!   lists whose barriers the state model stitches, read back; a bench preload read back.
 //! - `twin`: a depth texture with unordered access gets its colour twin.
 //! - `room`: a texture nothing holds is let go, one held is not; its memory stops being tracked.
+//! - `small` (T3): a texture a slot shows (counted by hand: no host heaps here) is let go to a small
+//!   copy of its smallest levels under its key; the old copy stands in until the small one's first
+//!   upload, then moves off; every level of the small copy samples as the title's; a forced remake
+//!   does not grow it, the title's ask does (the small copy standing in until the larger one is
+//!   uploaded, which then samples whole); a small copy a slot shows is kept, one no slot shows goes.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -55,8 +60,8 @@ pub fn run(gpu: &Gpu, _o: &Options) -> Report {
             return r;
         }
     };
-    let tests: [(&str, fn(&Gpu, &Sampler, &mut Report) -> R<()>); 5] =
-        [("filled", filled), ("view_memory", view_memory), ("target", target), ("twin", twin), ("room", room)];
+    let tests: [(&str, fn(&Gpu, &Sampler, &mut Report) -> R<()>); 6] =
+        [("filled", filled), ("view_memory", view_memory), ("target", target), ("twin", twin), ("room", room), ("small", small)];
     for (name, f) in tests {
         if let Err(e) = f(gpu, &sampler, &mut r) {
             r.check(name, false, e);
@@ -510,3 +515,75 @@ fn room(gpu: &Gpu, _s: &Sampler, r: &mut Report) -> R<()> {
     Ok(())
 }
 
+
+fn small(gpu: &Gpu, s: &Sampler, r: &mut Report) -> R<()> {
+    let (w, h, mips) = (256u32, 256u32, 9u32);
+    let l = layout(w, h, 1, mips)?;
+    let at = watched(l.size as usize)?;
+    fill(&l, at, 0x91, None)?;
+    let desc = words(3, u64::from(w), h, 1, mips as u16, RGBA8, 0x100 | Swizzle::SW_4KB_S.0, 0);
+    let big = texture::at(at as u64, &desc, 0).ok_or("no host texture")?;
+    cycle(gpu, |_| Ok(()))?;
+    let (serial, bytes) = (big.serial, big.bytes);
+    // A slot shows it (as a host heap's book would count it).
+    big.proof_shown(true);
+    drop(big);
+    texture::sweep_idle_now();
+    let small = texture::current(at as u64, &desc).ok_or("nothing under its key after the let-go")?;
+    r.check(
+        "small: a texture a slot shows is let go to a small copy under its key",
+        small.is_small() && small.base > 0 && small.serial != serial && small.bytes * 4 <= bytes,
+        format!("serial {serial} -> {}, base {}, {} -> {} bytes", small.serial, small.base, bytes, small.bytes),
+    );
+    let stands = texture::stand_in(&small).map(|o| o.serial);
+    r.check("small: the old copy stands in until the small one is uploaded", !small.uploaded() && stands == Some(serial), format!("{stands:?}"));
+    cycle(gpu, |_| Ok(()))?;
+    let stands = texture::stand_in(&small).map(|o| o.serial);
+    r.check("small: uploaded at the next harvest, the old copy moved off", small.uploaded() && stands.is_none(), format!("{stands:?}"));
+    // Every level of the small copy is the title's level `base + k`.
+    let mut bad = Vec::new();
+    // SAFETY: a live texture.
+    let host_mips = u32::from(unsafe { small.texture.GetDesc() }.MipLevels);
+    for k in 0..host_mips {
+        let m = small.base + k;
+        let (mw, mh) = ((w >> m).max(1), (h >> m).max(1));
+        let got = s.sample(gpu, &small, k, 0, mw, mh, None)?;
+        let (ok, detail) = same(&got, &texels(0x91, mw, mh, m, 0));
+        if !ok {
+            bad.push(format!("level {m}: {detail}"));
+        }
+    }
+    r.check("small: every level of the small copy samples as the title's", bad.is_empty() && host_mips + small.base == mips, if bad.is_empty() { format!("{host_mips} levels from {}", small.base) } else { bad.join("; ") });
+    // The core's own remake of a slot (forced) does not grow it.
+    {
+        let _forced = texture::forced(true);
+        let same_copy = texture::at(at as u64, &desc, 0).ok_or("no host texture (forced)")?;
+        r.check("small: a forced remake shows the small copy, not grown", same_copy.serial == small.serial, format!("{}", same_copy.serial));
+    }
+    // A small copy a slot shows is kept; one no slot shows goes whole.
+    small.proof_shown(true);
+    texture::sweep_idle_now();
+    let kept = texture::current(at as u64, &desc).is_some_and(|c| c.serial == small.serial);
+    r.check("small: a small copy a slot shows is kept", kept, String::new());
+    // The title's ask for its larger levels grows it; the small copy stands in until that is uploaded.
+    let grown = texture::at(at as u64, &desc, 0).ok_or("no host texture (grown)")?;
+    let stands = texture::stand_in(&grown).map(|o| o.serial);
+    r.check(
+        "small: the title's ask grows it whole, the small copy standing in meanwhile",
+        grown.base == 0 && !grown.is_small() && grown.serial != small.serial && stands == Some(small.serial),
+        format!("serial {} base {} stand-in {stands:?}", grown.serial, grown.base),
+    );
+    cycle(gpu, |_| Ok(()))?;
+    r.check("small: the grown copy uploaded, the small one moved off", grown.uploaded() && texture::stand_in(&grown).is_none(), String::new());
+    check_all(gpu, s, r, "small: the grown copy samples whole", &grown, &l, 0x91, None)?;
+    // Let go again with no slot showing it: whole, nothing under the key.
+    let (gs, ss) = (grown.serial, small.serial);
+    drop((grown, small));
+    texture::sweep_idle_now();
+    r.check(
+        "small: a texture no slot shows goes whole",
+        texture::current(at as u64, &desc).is_none() && texture::by_serial(resource::HostResource(gs)).is_none(),
+        format!("{gs} {ss}"),
+    );
+    Ok(())
+}

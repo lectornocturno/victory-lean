@@ -292,13 +292,44 @@ pub(crate) fn dirty_spans(spans: &[Span], base: u64, runs: &[(u64, u64)]) -> Vec
 /// placed and not an alias; here every filled texture is uploaded from its
 /// title memory by address, and aliases are not made: castable views.)
 pub(crate) fn reducible(desc: &ResourceDesc) -> bool {
+    small_ok(desc) && sizes::texture_layout(desc).is_some_and(|t| t.planes[0].layout.desc.block > 1)
+}
+
+/// Whether a filled texture can be let go to a small copy of its smallest
+/// levels (T3, [`small_level`]): the shape [`reducible`] asks for, in any
+/// format (block-compressed or not): 2D, one slice, more than one level,
+/// one sample, one plane, a swizzle with addressing here.
+pub(crate) fn small_ok(desc: &ResourceDesc) -> bool {
     const TEXTURE_2D: u32 = 3;
     if !fills(desc) || desc.dimension != TEXTURE_2D || desc.depth_or_array_size != 1 || desc.mip_levels <= 1 || desc.sample_count > 1 {
         return false;
     }
-    sizes::texture_layout(desc)
-        .filter(|t| t.planes.len() == 1)
-        .is_some_and(|t| t.planes[0].layout.desc.block > 1 && !t.planes[0].layout.desc.swizzle.xor())
+    sizes::texture_layout(desc).filter(|t| t.planes.len() == 1).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+}
+
+/// The level a filled texture's small copy begins at (T3: what a texture let
+/// go for room keeps, so its slots show its smallest levels and never go
+/// null): the largest copy whose card bytes (`alloc` of the level it would
+/// begin at) are at most `limit`, else the smallest copy there can be.
+/// Levels as [`base_level`] picks them (whole blocks; the console's tail
+/// begins at its first level). `None`: no copy smaller than the whole
+/// ([`small_ok`] fails, or no level past 0 can begin one).
+pub(crate) fn small_level(desc: &ResourceDesc, alloc: impl Fn(u32) -> u64, limit: u64) -> Option<u32> {
+    if !small_ok(desc) {
+        return None;
+    }
+    let mut last = 0;
+    for first in 1..u32::from(desc.mip_levels) {
+        let base = level_in(desc, first);
+        if base == 0 || base == last {
+            continue;
+        }
+        last = base;
+        if alloc(base) <= limit {
+            return Some(base);
+        }
+    }
+    (last > 0).then_some(last)
 }
 
 /// The first level the host copy of a filled texture begins at for views
@@ -310,6 +341,15 @@ pub(crate) fn reducible(desc: &ResourceDesc) -> bool {
 /// at the tail's first.
 pub(crate) fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     if first == 0 || !reducible(desc) {
+        return 0;
+    }
+    level_in(desc, first)
+}
+
+/// [`base_level`]'s levels for a texture its caller found of [`small_ok`]'s
+/// shape (any format).
+fn level_in(desc: &ResourceDesc, first: u32) -> u32 {
+    if first == 0 {
         return 0;
     }
     let Some(t) = sizes::texture_layout(desc) else { return 0 };
@@ -581,6 +621,62 @@ mod tests {
         assert_eq!((h.width, h.height, h.mip_levels), (256, 256, 9));
         assert_eq!(key_words(&from_level(&d, 0)), key_words(&d));
     }
+    // ---- T3: small copies ----
+
+    /// Card bytes of a copy from level `base`: the levels' bytes (4x4
+    /// blocks of `block` bytes, or `texel` bytes a texel) rounded up to
+    /// 64 KiB, as a committed texture takes them.
+    fn bytes_from(d: &ResourceDesc, base: u32, block: u64, texel: u64) -> u64 {
+        let mut sum = 0;
+        for l in base..u32::from(d.mip_levels) {
+            let (w, h) = ((d.width >> l).max(1), (u64::from(d.height) >> l).max(1));
+            sum += if block > 0 { w.div_ceil(4) * h.div_ceil(4) * block } else { w * h * texel };
+        }
+        sum.next_multiple_of(64 << 10)
+    }
+
+    #[test]
+    fn small_copies_take_any_format_of_the_reducible_shape() {
+        // Block-compressed (BC1 71) and plain (RGBA8 28) 2D textures with levels.
+        assert!(small_ok(&tex(1024, 1024, 1, 11, 71, 0)));
+        assert!(small_ok(&tex(256, 256, 1, 9, 28, 0)));
+        // Plain formats can have a small copy, but the room's cut stays C8's.
+        assert!(!reducible(&tex(256, 256, 1, 9, 28, 0)));
+        assert_eq!(base_level(&tex(256, 256, 1, 9, 28, 0), 3), 0);
+        // Not: an array, one level, a target, unordered access, 3D, multisampled.
+        let mut ms = tex(256, 256, 1, 9, 28, 0);
+        ms.sample_count = 4;
+        let mut d3 = tex(64, 64, 4, 7, 28, 0);
+        d3.dimension = 4;
+        for n in [tex(256, 256, 2, 9, 28, 0), tex(256, 256, 1, 1, 71, 0), tex(256, 256, 1, 9, 28, RENDER_TARGET), tex(256, 256, 1, 9, 28, UNORDERED), d3, ms] {
+            assert!(!small_ok(&n), "{n:?}");
+            assert_eq!(small_level(&n, |_| 0, 64 << 10), None, "{n:?}");
+        }
+    }
+
+    #[test]
+    fn the_small_copy_is_the_largest_tail_that_fits() {
+        // 2048x2048 BC1, 12 levels: 2.7 MB. Level 5 (64x64) and below are 2.7 KB
+        // (one 64 KiB allocation); level 4 (128x128) and below 10.9 KB; level 3
+        // (256x256) and below 43.7 KB; level 2 (512x512) 175 KB.
+        let d = tex(2048, 2048, 1, 12, 71, 0);
+        let alloc = |b: u32| bytes_from(&d, b, 8, 0);
+        let b = small_level(&d, alloc, 64 << 10).expect("a small copy");
+        assert!(alloc(b) <= 64 << 10, "{b}");
+        assert!(b == 0 || alloc(b - 1) > 64 << 10 || base_level(&d, b - 1) == b, "the largest that fits: {b}");
+        assert!((2048u64 >> b).is_multiple_of(4), "whole blocks: {b}");
+        assert!(b >= 3, "{b}");
+        // Nothing fits the limit: the smallest copy there can be (the deepest level a copy can begin at).
+        let deepest = small_level(&d, |_| u64::MAX, 64 << 10).expect("the smallest copy");
+        assert!(deepest >= b && deepest > 0);
+        assert_eq!(deepest, base_level(&d, 11), "as the room's cut would begin it");
+        // Plain RGBA8 256x256, 9 levels: level 2 (64x64, 21.8 KB with its tail) fits, level 1 (87 KB) does not.
+        let p = tex(256, 256, 1, 9, 28, 0);
+        let pb = small_level(&p, |b| bytes_from(&p, b, 0, 4), 64 << 10).expect("a small copy");
+        assert!(pb >= 2, "{pb}");
+        assert!(bytes_from(&p, pb, 0, 4) <= 64 << 10);
+    }
+
     #[test]
     fn views_shift_by_the_copys_first_level() {
         // A 2D view of levels 3.. (all), clamp 3.5, on a copy from level 2.

@@ -172,8 +172,8 @@ impl HostWrite for Writes<'_> {
     // shortcut: a slot shows a texture without holding it, and this touch
     // (a view asked for again, or seen again in a dirty tile) is all that
     // keeps the texture off the budget policy: a view the title wrote once
-    // and never asks for again loses its texture when over the line, and
-    // the slot stays null (ledger; 2.9: lists name textures).
+    // and never asks for again loses its texture when over the line (T3: to
+    // a small copy of its smallest levels, which the slot then shows; ledger).
     fn touch(&self, index: u32) {
         if let Some(t) = self.host.kept[index as usize % KEPT].lock().unwrap_or_else(|e| e.into_inner()).payload(index).and_then(|s| s.weak.upgrade()) {
             t.touch_coarse();
@@ -261,6 +261,20 @@ struct Shown {
     weak: std::sync::Weak<crate::texture::HostTexture>,
     unordered: bool,
     dimension: u32,
+}
+
+/// The book counts a slot on its texture while the slot shows it (T3).
+impl crate::texture::policy::Shows for Shown {
+    fn up(&self) {
+        if let Some(t) = self.weak.upgrade() {
+            t.shown.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    fn down(&self) {
+        if let Some(t) = self.weak.upgrade() {
+            let _ = t.shown.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1));
+        }
+    }
 }
 
 pub(crate) fn sweep_retired() {
@@ -746,13 +760,27 @@ impl HostHeap {
     /// serial; `shape` is the view's kind and dimension, for the null view
     /// written if it goes). Called with the slot's lock held and `kept`
     /// alive, so a texture is never let go before its slot has its serial.
+    ///
+    /// T3: each texture counts the slots that show it (`HostTexture::shown`),
+    /// here, under the shard's lock: one shown by none is let go whole, one
+    /// shown is let go only to a small copy. A slot booked on a copy whose
+    /// slots were already moved off it (`moved`) is counted and made again
+    /// at the next sync (it cannot happen while slots are made only by the
+    /// sync, after the upload trigger that moves them: `MOVED_LATE` 0).
     fn keep(&self, index: u32, kept: Option<super::texture::Kept>, shape: (bool, u32)) {
+        use std::sync::atomic::Ordering::Relaxed;
         if kept.is_none() && !self.keeping.contains(index) {
             return;
         }
         let mut shard = self.kept[index as usize % KEPT].lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = kept {
             self.keeping.put(index);
+            if t.moved.load(Relaxed) {
+                crate::texture::MOVED_LATE.fetch_add(1, Relaxed);
+                self.redo.put(index);
+            }
+            // (Counted on `t` by the book; `t` is held, so the count's
+            // weak reference is live.)
             shard.show(index, t.serial, Shown { weak: std::sync::Arc::downgrade(&t), unordered: shape.0, dimension: shape.1 });
         } else {
             self.keeping.remove(index);
@@ -761,20 +789,20 @@ impl HostHeap {
     }
 
     /// Writes null into every slot showing a texture whose serial is in
-    /// `gone` (let go by 2.5's policy) and notes them as evicted: they are made
-    /// again when asked for. Harvest worker; not inside a slot's lock. How many.
-    ///
-    /// shortcut: a texture let go is made again only when its view is
-    /// asked for again, and its slot stays null until that first upload is
-    /// recorded: the title may see one frame of the null view (ledger; 2.9:
-    /// lists name textures, upload before the batch).
+    /// `gone` and notes them as evicted: they are made again when asked for.
+    /// Harvest worker; not inside a slot's lock. How many. T3: only a texture
+    /// no slot shows is let go whole, so this nulls slots only when a small
+    /// copy could not be made or nothing is under a replaced copy's key
+    /// (counted: `null_slots` on the texture line).
     pub fn evict_textures(&self, device: &ID3D12Device, gone: &std::collections::HashSet<u32>) -> u64 {
         self.unshow_textures(device, gone, false)
     }
 
-    /// Writes null into the slots that show a filled copy replaced by a
-    /// larger one (C8) and has them made again at the next sync (`redo`):
-    /// their records now find the larger copy.
+    /// Writes null into the slots that show a copy replaced under its key
+    /// (C8's larger copy, T3's small one) and has them made again at the
+    /// next sync (`redo`): their records now find the copy there now. T3:
+    /// called once that copy's first upload is recorded, in the upload
+    /// trigger before this harvest's sync, so the null is never sent.
     pub fn replace_textures(&self, device: &ID3D12Device, old: &std::collections::HashSet<u32>) -> u64 {
         self.unshow_textures(device, old, true)
     }

@@ -6,12 +6,14 @@ use super::*;
 
 
 /// The most of a root view that is bound and, when written, read back:
-/// `VICTORY_ROOT_VIEW_MB`, default 16 MiB. shortcut: a root view has no
-/// size (the console's has none either); it reaches to the end of its
-/// region, capped here (taken overnight, for the PM to confirm).
+/// `VICTORY_ROOT_VIEW_MB`, default 1 MiB (T3; 16 before, which broke the
+/// character at the house: N1's run t9, digest 55; every run line since
+/// speed check 1 has used 1). shortcut: a root view has no size (the
+/// console's has none either); it reaches to the end of its region, capped
+/// here.
 fn root_view_cap() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
-    *CAP.get_or_init(|| std::env::var("VICTORY_ROOT_VIEW_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(16u64) << 20)
+    *CAP.get_or_init(|| std::env::var("VICTORY_ROOT_VIEW_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(1u64) << 20)
 }
 
 /// The most of a root UAV taken as written (told to the spine and read

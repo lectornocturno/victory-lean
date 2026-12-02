@@ -127,6 +127,12 @@ pub(crate) fn resolve(view: &View) -> Got {
     // `ever_uploaded` is never cleared: a view made once stays showable for
     // as long as its texture lives.)
     if t.filled && t.layout.is_some() && !t.ever_uploaded.load(Relaxed) {
+        // T3: a copy that replaced one still held (let go to a small copy, or
+        // grown): the slot shows the old one meanwhile, and moves with its
+        // slots when this one is uploaded (`texture::settle`).
+        if let Some(old) = crate::texture::stand_in(&t) {
+            return Got::View(old);
+        }
         NOT_MADE[2].fetch_add(1, Relaxed);
         return Got::Waiting(u64::from(t.serial));
     }

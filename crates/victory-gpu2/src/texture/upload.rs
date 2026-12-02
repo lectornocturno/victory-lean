@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 use super::desc::{self, state};
-use super::host::{HostTexture, copy_location_buffer, copy_texture, device, filled_in, flush_pending, log_line, sweep};
+use super::host::{HostTexture, copy_location_buffer, copy_texture, device, filled_in, flush_pending, log_line, settle, sweep};
 use crate::budget::{self, Counter};
 use crate::memory::harvest::Ring;
 use crate::memory::{CardWork, DirtySubscriber, HarvestEpoch, PageRun, TILE};
@@ -156,6 +156,32 @@ impl DirtySubscriber for super::UploadTrigger {
         sweep(false);
         flush_pending();
         log_line();
+        upload(epoch, runs, into);
+        // T3: after this harvest's first uploads are recorded, before the
+        // descriptor sync (the next subscriber, on this thread): copies
+        // replaced under their key move their slots to the uploaded one now.
+        settle();
+    }
+
+    fn landed(&self, epoch: HarvestEpoch) {
+        let mut u = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gone = Vec::new();
+        if let Some(u) = u.as_mut() {
+            u.landed = u.landed.max(epoch.0);
+            u.ring.landed(epoch.0);
+            for s in u.slots.iter_mut().filter(|s| s.epoch != 0 && s.epoch <= epoch.0) {
+                gone.append(&mut s.held);
+            }
+        }
+        drop(u);
+        // Let go outside the lock (a last holder untracks, which takes the spine's).
+        drop(gone);
+    }
+}
+
+/// The uploads of one harvest's dirty `runs`, into its card work.
+fn upload(epoch: HarvestEpoch, runs: &[PageRun], into: &mut CardWork) {
+    {
         if crate::memory::card::card().is_none() || runs.is_empty() {
             return;
         }
@@ -180,21 +206,6 @@ impl DirtySubscriber for super::UploadTrigger {
                 }
             }
         }
-    }
-
-    fn landed(&self, epoch: HarvestEpoch) {
-        let mut u = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut gone = Vec::new();
-        if let Some(u) = u.as_mut() {
-            u.landed = u.landed.max(epoch.0);
-            u.ring.landed(epoch.0);
-            for s in u.slots.iter_mut().filter(|s| s.epoch != 0 && s.epoch <= epoch.0) {
-                gone.append(&mut s.held);
-            }
-        }
-        drop(u);
-        // Let go outside the lock (a last holder untracks, which takes the spine's).
-        drop(gone);
     }
 }
 

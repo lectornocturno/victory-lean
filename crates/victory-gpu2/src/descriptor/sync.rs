@@ -419,6 +419,10 @@ fn round(what: Round<'_>) {
                 Job::Slots { work, slots, force, api } => {
                     let w = &works[*work];
                     let Some(host) = w.heap.host.get().and_then(|h| h.as_ref()) else { return };
+                    // The core's own remakes (slots moved to a small copy, a
+                    // texture uploaded or grown, retried): they never grow a
+                    // copy (T3, `texture::policy::grows`).
+                    let _forced = crate::texture::forced(*force && !*api);
                     let mut k = 0;
                     let mut maker = host.maker(device, raw_constants);
                     for &index in slots {

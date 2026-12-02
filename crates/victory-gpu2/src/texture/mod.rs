@@ -35,11 +35,16 @@
 //!   reference, so a filled texture nothing else holds (no resource object,
 //!   list or present: only this registry) can go: idle ones go after
 //!   [`idle`], and over the budget the least recently asked for go first
-//!   ([`policy`], pure). Its slots are written null (on the harvest worker,
-//!   never the title's or the submit thread) and the host copy is held until
-//!   the batches sent meanwhile have landed. A view asked for again makes it
-//!   again. Textures the card writes are never evicted by the policy. Past the
-//!   room a filled texture is refused (its views stay empty until
+//!   ([`policy`], pure). **T3: slots are never written null for room.** A
+//!   texture no slot shows goes whole; one a slot shows goes to a **small
+//!   copy** of its smallest levels (`policy::let_go`, `desc::small_level`),
+//!   entered under its key, and its slots move to it in the harvest that
+//!   uploads it ([`settle`]); one that can have no small copy is kept. A
+//!   small copy grows again when the title asks for its larger levels (a
+//!   view made of it, a list naming it), under the room's rules, never at the
+//!   core's own remakes. Old copies are held until the batches sent meanwhile
+//!   have landed. Textures the card writes are never evicted by the policy.
+//!   Past the room a filled texture is refused (its views stay empty until
 //!   `descriptor::retexture`); a written one is made all the same (counted,
 //!   said).
 //! - **Twins.** A depth texture the title also writes as unordered access
@@ -175,6 +180,45 @@ pub static REFUSED_TOP: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub static REFUSED_SHAPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static SMALLER_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// T3 counts since the start: filled textures let go to a small copy, let
+/// go whole (no slot showed them), small copies grown again by an ask, small
+/// copies the host would not make (their texture let go to null instead),
+/// slots that showed a copy being replaced while its upload was not in (a
+/// stand-in), and slots booked on a copy already moved off (must stay 0).
+pub static SMALL_LET_GO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WHOLE_LET_GO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SMALL_GROWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SMALL_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static STAND_INS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOVED_LATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A small copy's card bytes the policy aims for (T3): the largest tail of
+/// levels that fits one committed allocation's least size.
+pub const SMALL_BYTES: u64 = 64 << 10;
+
+std::thread_local! {
+    /// Set while this thread makes slots the core makes again on its own
+    /// (a slot moved to a small copy, one whose texture was uploaded or
+    /// grew, ...): asks made then never grow a copy ([`policy::grows`]).
+    static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While the guard lives, this thread's asks are the core's own remakes
+/// (`forced`), which never grow a copy (T3). (Public for the harness.)
+pub fn forced(forced: bool) -> impl Drop {
+    struct Was(bool);
+    impl Drop for Was {
+        fn drop(&mut self) {
+            FORCED.with(|f| f.set(self.0));
+        }
+    }
+    Was(FORCED.with(|f| f.replace(forced)))
+}
+
+fn is_forced() -> bool {
+    FORCED.with(std::cell::Cell::get)
+}
+
 /// Written textures by who asked first (made), and their bytes, since the
 /// start (C8's measurement; the `texture` 10 s line).
 pub static WRITTEN_BY: [std::sync::atomic::AtomicU64; Ask::COUNT] = [const { std::sync::atomic::AtomicU64::new(0) }; Ask::COUNT];
@@ -257,6 +301,18 @@ mod host {
         pub(crate) layout: Option<victory_formats::texture::Layout>,
         pub(crate) spans: Vec<Span>,
         pub(crate) footprints: Vec<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32)>,
+        /// Slots that show it (T3: kept by the host heaps' books, `keep`). A
+        /// texture shown by none can be let go whole: nothing goes null.
+        pub(crate) shown: AtomicU32,
+        /// A small copy a texture was let go to (T3): never let go to
+        /// another; let go whole once no slot shows it.
+        pub(crate) small: bool,
+        /// Filled, not small: the level its small copy would begin at and
+        /// that copy's card bytes, when it can have one (T3, at its making).
+        small_plan: Option<(u32, u64)>,
+        /// Replaced under its key and its slots moved off it (T3): a slot
+        /// booked on it after that is counted ([`MOVED_LATE`]) and made again.
+        pub(crate) moved: AtomicBool,
     }
 
     // SAFETY: D3D12 resources are free-threaded; the rest is plain data.
@@ -299,6 +355,28 @@ mod host {
                 GAVE_UP.fetch_add(1, Relaxed);
             }
             first
+        }
+
+        /// Whether a view of it may be made now: its first upload is
+        /// recorded or given up, or it has no layout to upload by (`resolve`
+        /// waits for neither).
+        pub(crate) fn showable(&self) -> bool {
+            self.ever_uploaded.load(Relaxed) || self.layout.is_none()
+        }
+
+        /// Whether it is a small copy a texture was let go to (T3).
+        pub fn is_small(&self) -> bool {
+            self.small
+        }
+
+        /// The harness: one slot more (`true`) or less shows it, as a host
+        /// heap's book counts (the harness has no host heaps).
+        pub fn proof_shown(&self, up: bool) {
+            if up {
+                self.shown.fetch_add(1, Relaxed);
+            } else {
+                let _ = self.shown.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1));
+            }
         }
 
         /// Whether its first upload is recorded (a filled texture).
@@ -589,8 +667,10 @@ mod host {
             t.touch();
             // A view of larger levels than a filled copy has: made again
             // from the level it shows, when the room lets it be (else it
-            // shows what the copy has).
-            if !(filled && first < t.base) {
+            // shows what the copy has). T3: only at the title's asks, never
+            // at the core's own remakes (`forced`): a small copy would be
+            // made large again at the remake that moves its slots onto it.
+            if !super::policy::grows(filled, first, t.base, super::is_forced()) {
                 return Some(t);
             }
             match filled_base(title, first, true) {
@@ -677,6 +757,13 @@ mod host {
             }
         };
         let (layout, spans, footprints) = if filled { filled_parts(&device, title, &host_desc, base) } else { (None, Vec::new(), Vec::new()) };
+        // T3: where its small copy would begin, and that copy's bytes, if it
+        // can have one (asked once, here, not at every sweep).
+        let small_plan = if filled && layout.is_some() {
+            desc::small_level(title, |b| alloc(&desc::from_level(&full_desc, b)), super::SMALL_BYTES).map(|b| (b, alloc(&desc::from_level(&full_desc, b))))
+        } else {
+            None
+        };
         let t = Arc::new(HostTexture {
             texture,
             serial: 0,
@@ -700,6 +787,10 @@ mod host {
             layout,
             spans,
             footprints,
+            shown: AtomicU32::new(0),
+            small: false,
+            small_plan,
+            moved: AtomicBool::new(false),
         });
         // Under the lock: another thread may have made the same key meanwhile
         // (then this one goes, and that one is given).
@@ -719,38 +810,91 @@ mod host {
             }
             if t.filled {
                 MADE.fetch_add(1, Relaxed);
-                if r.evicted.remove(&key) {
+                // (A small copy grown again is a texture let go and wanted
+                // again, as a re-make after eviction is: T3.)
+                if r.evicted.remove(&key) || replaced.as_ref().is_some_and(|o: &Arc<HostTexture>| o.small) {
                     REMADE.fetch_add(1, Relaxed);
                     budget::add(Counter::TextureRemakes, 1);
                 }
             }
-            r.serial = r.serial.wrapping_add(1).max(1);
-            let mut t = t;
-            Arc::get_mut(&mut t).expect("not shared yet").serial = r.serial;
-            r.by_serial.insert(t.serial, Arc::downgrade(&t));
-            if t.filled {
-                r.filled.insert((address, t.serial), Arc::downgrade(&t));
-                r.longest = r.longest.max(t.layout.as_ref().map_or(0, |l| l.size));
-            }
-            r.by_key.insert(key, t.clone());
             if !t.filled {
                 super::WRITTEN_BY[ask as usize].fetch_add(1, Relaxed);
                 super::WRITTEN_BY_BYTES[ask as usize].fetch_add(t.bytes, Relaxed);
             }
-            budget::add(Counter::TextureCardBytes, t.bytes);
-            (if t.filled { &FILLED_BYTES } else { &WRITTEN_BYTES }).fetch_add(t.bytes, Relaxed);
-            LIVE.fetch_add(1, Relaxed);
-            t
+            enter(r, t)
         });
         if let Some(old) = replaced {
-            // Its slots are made again from the larger copy at the next sync
-            // (null until it is uploaded); held until the batches sent have
-            // landed (`flush_pending`).
+            // Its slots keep showing it until the larger copy's first upload
+            // is recorded, then are made again from that (T3: `settle`, in
+            // the harvest that records it, so no batch sees them null); held
+            // until then, and after until the batches sent have landed.
             super::GROWN.fetch_add(1, Relaxed);
-            GROWN_PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(old);
-            PENDING_ANY.store(true, Relaxed);
+            if old.small {
+                super::SMALL_GROWN.fetch_add(1, Relaxed);
+            }
+            swap_out(old);
         }
         Some(t)
+    }
+
+    /// Enters host texture `t` in the registry under its key (a serial, the
+    /// filled index, the counts). Under the registry's lock.
+    fn enter(r: &mut Registry, t: Arc<HostTexture>) -> Arc<HostTexture> {
+        r.serial = r.serial.wrapping_add(1).max(1);
+        let mut t = t;
+        Arc::get_mut(&mut t).expect("not shared yet").serial = r.serial;
+        r.by_serial.insert(t.serial, Arc::downgrade(&t));
+        if t.filled {
+            r.filled.insert((t.address, t.serial), Arc::downgrade(&t));
+            r.longest = r.longest.max(t.layout.as_ref().map_or(0, |l| l.size));
+        }
+        r.by_key.insert(t.key, t.clone());
+        budget::add(Counter::TextureCardBytes, t.bytes);
+        (if t.filled { &FILLED_BYTES } else { &WRITTEN_BYTES }).fetch_add(t.bytes, Relaxed);
+        LIVE.fetch_add(1, Relaxed);
+        t
+    }
+
+    /// The small copy of filled texture `b` (T3, its `small_plan`): its
+    /// smallest levels, from the same title memory, made now and not
+    /// entered. None if it has no plan or the host would not make it, or it
+    /// could not be uploaded (it would show what the card left there).
+    fn make_small(b: &HostTexture) -> Option<HostTexture> {
+        let (base, _) = b.small_plan?;
+        let full = desc::host_desc(&b.title, refused)?;
+        let host = desc::from_level(&full, base);
+        let device = device();
+        let (texture, bytes) = committed(&device, &host, state::COPY_DEST, None)?;
+        let (layout, spans, footprints) = filled_parts(&device, &b.title, &host, base);
+        layout.as_ref()?;
+        Some(HostTexture {
+            texture,
+            serial: 0,
+            address: b.address,
+            title: b.title,
+            host,
+            filled: true,
+            bytes,
+            state: AtomicU32::new(state::COPY_DEST),
+            twin: None,
+            key: b.key,
+            used: AtomicU64::new(b.used.load(Relaxed)),
+            uploaded: AtomicBool::new(false),
+            named: AtomicBool::new(false),
+            asks: AtomicU32::new(b.asks.load(Relaxed)),
+            title_state: b.title_state,
+            base,
+            ever_uploaded: AtomicBool::new(false),
+            first: AtomicU32::new(b.first.load(Relaxed)),
+            tracked: Mutex::new(None),
+            layout,
+            spans,
+            footprints,
+            shown: AtomicU32::new(0),
+            small: true,
+            small_plan: None,
+            moved: AtomicBool::new(false),
+        })
     }
 
     fn refuse() {
@@ -1018,6 +1162,13 @@ mod host {
     /// Written textures made at their first use (C2), since the start.
     pub static WRITTEN_FIRST_USE: AtomicU64 = AtomicU64::new(0);
 
+    /// The host copy under title `address` and description `desc_words` now,
+    /// without asking for it (nothing is made, grown or touched): the harness.
+    pub fn current(address: u64, desc_words: &[u32; 14]) -> Option<Arc<HostTexture>> {
+        let key = (address, desc::key_words(&desc::from_words(desc_words)));
+        registry(|r| r.by_key.get(&key).cloned())
+    }
+
     /// The host texture with serial `h` while something holds it.
     pub fn by_serial(h: HostResource) -> Option<Arc<HostTexture>> {
         registry(|r| r.by_serial.get(&h.0).and_then(Weak::upgrade))
@@ -1050,8 +1201,99 @@ mod host {
     static PENDING: Mutex<Vec<Arc<HostTexture>>> = Mutex::new(Vec::new());
     static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
-    /// Filled copies replaced by larger ones: their slots are made again.
-    static GROWN_PENDING: Mutex<Vec<Arc<HostTexture>>> = Mutex::new(Vec::new());
+    /// Host copies replaced under their key (T3: let go to a small copy, or
+    /// made larger, C8), **held here** while their slots still show them,
+    /// until the copy now under the key has its first upload recorded
+    /// ([`settle`]).
+    static SWAPS: Mutex<Vec<Arc<HostTexture>>> = Mutex::new(Vec::new());
+    static SWAPS_ANY: AtomicBool = AtomicBool::new(false);
+
+    fn swap_out(old: Arc<HostTexture>) {
+        SWAPS.lock().unwrap_or_else(|e| e.into_inner()).push(old);
+        SWAPS_ANY.store(true, Relaxed);
+    }
+
+    /// The copy a slot shows in place of `t` while `t`'s first upload is not
+    /// in (T3): the newest one `t` replaced under its key that is uploaded,
+    /// still held for its swap. The slot is then moved with that copy's
+    /// slots when `t` is uploaded ([`settle`]), so a texture let go or grown
+    /// shows its old copy, not null, for the harvest its new copy waits.
+    pub fn stand_in(t: &HostTexture) -> Option<Arc<HostTexture>> {
+        if !SWAPS_ANY.load(Relaxed) {
+            return None;
+        }
+        let s = SWAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let old = s.iter().rev().find(|o| o.key == t.key && o.showable() && !o.moved.load(Relaxed)).cloned();
+        if old.is_some() {
+            super::STAND_INS.fetch_add(1, Relaxed);
+        }
+        old
+    }
+
+    /// The replaced copies whose swap is due ([`super::policy::swap`]): their
+    /// slots are made again from the copy now under their key, whose first
+    /// upload is recorded (or, with nothing under the key, written null as
+    /// after eviction), then they are retired. Harvest worker, in the upload
+    /// trigger **after** this harvest's uploads are recorded and before the
+    /// descriptor sync (the subscribers run in that order on one thread): the
+    /// slots are written null and made again in the same harvest, so the
+    /// batch it gates shows the new copy and no batch shows the null.
+    pub(crate) fn settle() {
+        use super::policy::Swap;
+        if !SWAPS_ANY.load(Relaxed) {
+            return;
+        }
+        let (mut replace, mut gone) = (Vec::new(), Vec::new());
+        {
+            let mut s = SWAPS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut keep = Vec::with_capacity(s.len());
+            for old in s.drain(..) {
+                let now = registry(|r| r.by_key.get(&old.key).map(|c| c.showable()));
+                match super::policy::swap(now) {
+                    Swap::Wait => keep.push(old),
+                    Swap::Replace => replace.push(old),
+                    Swap::Gone => gone.push(old),
+                }
+            }
+            for old in replace.iter().chain(&gone) {
+                old.moved.store(true, Relaxed);
+            }
+            SWAPS_ANY.store(!keep.is_empty(), Relaxed);
+            *s = keep;
+        }
+        if !replace.is_empty() {
+            crate::descriptor::textures_replaced(&replace.iter().map(|h| h.serial).collect::<Vec<_>>());
+        }
+        if !gone.is_empty() {
+            crate::descriptor::textures_gone(&gone.iter().map(|h| h.serial).collect::<Vec<_>>());
+        }
+        // Their slots no longer show them: held until every batch sent so far
+        // has landed.
+        for h in replace.into_iter().chain(gone) {
+            crate::descriptor::retire_texture(h);
+        }
+    }
+
+    /// Small copies alive and their card bytes; filled textures a slot shows
+    /// that have no small copy (kept whole by T3's rule), and their bytes.
+    fn small_stats(r: &Registry) -> (u64, u64, u64, u64) {
+        let (mut n, mut b, mut kn, mut kb) = (0, 0, 0, 0);
+        for h in r.by_key.values().filter(|h| h.filled) {
+            if h.small {
+                n += 1;
+                b += h.bytes;
+            } else if !shrinkable(h) && h.shown.load(Relaxed) > 0 {
+                kn += 1;
+                kb += h.bytes;
+            }
+        }
+        (n, b, kn, kb)
+    }
+
+    /// Whether letting `h` go to its small copy frees most of its bytes.
+    fn shrinkable(h: &HostTexture) -> bool {
+        h.small_plan.is_some_and(|(b, bytes)| b > h.base && super::policy::shrinks(h.bytes, bytes))
+    }
 
     /// Lets go of host textures only the registry holds: filled ones by the
     /// budget policy ([`super::policy`]: idle ones, least recently used first
@@ -1082,9 +1324,9 @@ mod host {
         // the old core, whose floor is for making only).
         let card = card_now();
         let line = if card.is_some() { 0 } else { budget() };
-        let gone: Vec<Arc<HostTexture>> = registry(|r| {
+        let gone: (Vec<Arc<HostTexture>>, Vec<Arc<HostTexture>>) = registry(|r| {
             if limited && t.saturating_sub(r.swept) < if now { 100 } else { 500 } {
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             }
             r.swept = t;
             // Bounded: keys of textures let go and keys the host refused.
@@ -1096,8 +1338,15 @@ mod host {
             }
             let released = super::IDLE.as_millis() as u64;
             // Only the registry holds them (a clone is made under this lock).
+            // T3: a filled one is let go whole when no slot shows it, to a
+            // small copy when it can have one, and is kept otherwise
+            // (`policy::let_go`): slots are never written null for room.
+            // (Nothing else holding it, no slot can come to show it: a slot
+            // is booked on a texture held, and the registry hands out none
+            // while this lock is held.)
             let mut used = 0u64;
             let mut entries = Vec::new();
+            let mut how: HashMap<u32, super::policy::LetGo> = HashMap::new();
             let mut ids: Vec<Key> = Vec::new();
             for (k, h) in &r.by_key {
                 used += h.bytes;
@@ -1105,7 +1354,13 @@ mod host {
                     continue;
                 }
                 if h.filled {
-                    entries.push(super::policy::Entry { id: u64::from(h.serial), bytes: h.bytes, last_used: h.used.load(Relaxed) });
+                    let Some(go) = super::policy::let_go(h.showable(), h.shown.load(Relaxed), h.small, shrinkable(h)) else { continue };
+                    let freed = match go {
+                        super::policy::LetGo::Small => h.bytes.saturating_sub(h.small_plan.map_or(0, |p| p.1)),
+                        super::policy::LetGo::Outright => h.bytes,
+                    };
+                    how.insert(h.serial, go);
+                    entries.push(super::policy::Entry { id: u64::from(h.serial), bytes: freed, last_used: h.used.load(Relaxed) });
                 } else if t.saturating_sub(h.used.load(Relaxed)) >= released {
                     ids.push(*k);
                 }
@@ -1124,19 +1379,50 @@ mod host {
                     ids.push(*k);
                 }
             }
-            let mut gone = Vec::new();
+            let (mut gone, mut shrink) = (Vec::new(), Vec::new());
             for k in ids {
                 if let Some(h) = r.by_key.remove(&k) {
                     r.by_serial.remove(&h.serial);
                     r.filled.remove(&(h.address, h.serial));
+                    if how.get(&h.serial) == Some(&super::policy::LetGo::Small) {
+                        shrink.push(h);
+                        continue;
+                    }
                     if h.filled {
                         r.evicted.insert(k);
+                        super::WHOLE_LET_GO.fetch_add(1, Relaxed);
                     }
                     gone.push(h);
                 }
             }
-            gone
+            (gone, shrink)
         });
+        let (mut gone, shrink) = gone;
+        // T3: the small copies, made outside the registry's lock and entered
+        // under their key (unless a view made the key again meanwhile: then
+        // that copy is the one shown). The old copy is held, its slots still
+        // showing it, until the small copy's first upload ([`settle`]).
+        for b in shrink {
+            match make_small(&b) {
+                Some(small) => {
+                    let small = registry(|r| (!r.by_key.contains_key(&b.key)).then(|| enter(r, Arc::new(small))));
+                    if let Some(small) = small {
+                        small.track_shown();
+                    }
+                    super::SMALL_LET_GO.fetch_add(1, Relaxed);
+                    LET_GO.fetch_add(1, Relaxed);
+                    swap_out(b);
+                }
+                None => {
+                    // The host would not make it: let go to null, as before
+                    // T3 (counted as null from eviction).
+                    super::SMALL_FAILED.fetch_add(1, Relaxed);
+                    once_warn("a small copy of a texture let go was not made: its slots go null until it is asked for again");
+                    registry(|r| r.evicted.insert(b.key));
+                    gone.push(b);
+                }
+            }
+        }
         if gone.is_empty() {
             return;
         }
@@ -1152,14 +1438,6 @@ mod host {
     pub fn flush_pending() {
         if !PENDING_ANY.swap(false, Relaxed) {
             return;
-        }
-        let grown = std::mem::take(&mut *GROWN_PENDING.lock().unwrap_or_else(|e| e.into_inner()));
-        if !grown.is_empty() {
-            let serials: Vec<u32> = grown.iter().map(|h| h.serial).collect();
-            crate::descriptor::textures_replaced(&serials);
-            for h in grown {
-                crate::descriptor::retire_texture(h);
-            }
         }
         let gone = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
         let serials: Vec<u32> = gone.iter().map(|h| h.serial).collect();
@@ -1258,6 +1536,17 @@ mod host {
             uv_only_created_read = uv_by_state[2].0, uv_only_created_read_mb = uv_by_state[2].1 >> 20,
             "written textures held by unordered views only (C10), by the state the title created them in: writable {} ({} MB), common {} ({} MB), read only {} ({} MB)",
             uv_by_state[0].0, uv_by_state[0].1 >> 20, uv_by_state[1].0, uv_by_state[1].1 >> 20, uv_by_state[2].0, uv_by_state[2].1 >> 20
+        );
+        let (small_alive, small_bytes, kept_whole, kept_whole_bytes) = registry(|r| small_stats(r));
+        tracing::info!(
+            target: "texture",
+            small_let_go = ld(&super::SMALL_LET_GO), whole_let_go = ld(&super::WHOLE_LET_GO), small_grown = ld(&super::SMALL_GROWN),
+            small_failed = ld(&super::SMALL_FAILED), stand_ins = ld(&super::STAND_INS), moved_late = ld(&super::MOVED_LATE),
+            small_alive, small_mb = small_bytes >> 20, kept_whole, kept_whole_mb = kept_whole_bytes >> 20,
+            swaps_waiting = SWAPS.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            "textures let go (T3, since the start): to a small copy {}, whole (no slot showed them) {}; small copies grown again {}, not made {}; stand-ins shown {}; slots booked late on a moved copy {} | alive: small copies {} ({} MB), shown with no small copy (kept whole) {} ({} MB)",
+            ld(&super::SMALL_LET_GO), ld(&super::WHOLE_LET_GO), ld(&super::SMALL_GROWN), ld(&super::SMALL_FAILED), ld(&super::STAND_INS), ld(&super::MOVED_LATE),
+            small_alive, small_bytes >> 20, kept_whole, kept_whole_bytes >> 20
         );
         tracing::info!(
             target: "texture",
