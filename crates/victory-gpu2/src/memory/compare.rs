@@ -477,12 +477,12 @@ impl Caps {
     }
 
     /// The cap of the next **find** (merge mode), of `blocks` blocks on tiles whose last finds found
-    /// `expect` blocks: half as much again and 256 more (so the copy to staging is about what is found, not
-    /// twice the largest find of the last 64 harvests), at least what an overflow owes, at most `most` (a
-    /// pair takes two blocks' room: half the out buffer's blocks).
+    /// `expect` blocks: half as much again and 64 more (so the copy to staging is about what is found, not
+    /// twice the largest find of the last 64 harvests, and a quiet find copies 33 KB), at least what an
+    /// overflow owes, at most `most` (a pair takes two blocks' room: half the out buffer's blocks).
     pub fn cap_sized(&mut self, blocks: u64, expect: u64, most: u32) -> u32 {
         let owed = u64::from(std::mem::take(&mut self.owed));
-        let want = (expect + expect / 2 + 256).max(owed).min(u64::from(most.min(self.max))).max(u64::from(CAP_MIN));
+        let want = (expect + expect / 2 + u64::from(CAP_MIN)).max(owed).min(u64::from(most.min(self.max))).max(u64::from(CAP_MIN));
         blocks.min(want) as u32
     }
 

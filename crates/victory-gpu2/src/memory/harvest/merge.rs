@@ -1049,39 +1049,39 @@ pub(crate) mod tests {
     }
 
     /// Sequence 7: a find that overflows. A find's out buffer is sized by what the last finds found on its
-    /// tiles (256 blocks with nothing known). Blocks past the cap are not taken and not marked; the ranges
+    /// tiles (64 blocks with nothing known). Blocks past the cap are not taken and not marked; the ranges
     /// are compared again, with a cap of at least what the card counted, and the rest is found then, the
     /// blocks already taken left out. After the landing the tiles' counts size the next find.
     #[test]
     fn an_overflowing_find_leaves_the_rest_for_the_next_one() {
         let mut w = World::new(2, 64);
-        let n = 256 + 44u64;
+        let n = 300u64;
         for k in 0..n {
             w.card_write(BASE + k * compare::BLOCK + 8, &[0xD0 | (k % 16) as u8]);
         }
         let first = w.find();
         let d = |b: &(Back, u64)| b.0.set.as_ref().map(|(set, out)| compare::decode(set, out, |_, _| {}).unwrap()).unwrap();
         let cap = |b: &(Back, u64)| b.0.set.as_ref().unwrap().0.cap;
-        assert!(d(&first).overflow() && d(&first).taken == 256 && cap(&first) == 256, "{:?}", d(&first));
+        assert!(d(&first).overflow() && d(&first).taken == 64 && cap(&first) == 64, "{:?}", d(&first));
         // (As `narrow::land_set` at an overflow: the ranges are carried and the cap rule told the count.)
         w.s.compare_owes(d(&first).count);
         let p = w.harvest();
         w.sync(&p);
         // The carried ranges, compared again before the first landing: only what was left.
         let second = w.find();
-        assert_eq!((d(&second).count, d(&second).overflow(), cap(&second)), (44, false, 300));
+        assert_eq!((d(&second).count, d(&second).overflow(), cap(&second)), (236, false, 300));
         assert_eq!(w.land(&first) + w.land(&second), n);
         w.settle("overflow");
         for k in 0..n {
             assert_eq!(w.title(BASE + k * compare::BLOCK + 8, 1), [0xD0 | (k % 16) as u8], "block {k}");
         }
-        // The same writes again: the find is sized by the last counts (256 on the first tile, 44 found
-        // last on the second), half as much again and 256, and takes all at once.
+        // The same writes again: the find is sized by the tiles' last counts (192 and 44 at the second
+        // landing: 236), half as much again and 64, and takes all 300 at once.
         for k in 0..n {
             w.card_write(BASE + k * compare::BLOCK + 8, &[0x10 | (k % 16) as u8]);
         }
         let third = w.find();
-        assert_eq!((d(&third).count, d(&third).overflow(), cap(&third)), (300, false, 512), "sized by the tiles' last finds (and at most the blocks compared)");
+        assert_eq!((d(&third).count, d(&third).overflow(), cap(&third)), (300, false, 418), "sized by the tiles' last finds");
         w.land(&third);
         w.settle("sized");
     }
