@@ -3451,7 +3451,7 @@ on the new core; what is left visible is the chain's vegetation, glass and inter
 wasted by briefing errors (old core, then release without captures); rules added to my notes.
 
 
-## 52. Session I1: consolidate (2026-12-01). All five pieces merged and exact on the session branch; the house is steady on it, with no hang and alarms 1 and 3 at 0; but alarm 2 fires in both runs at the new boundary the moved hole made; `main` not touched, to the PM
+## 52. Session I1: consolidate (2026-12-01). The fold, memory by address, indirect dispatches, the copies and the hold are on `main`, exact; the house is steady on it, with no hang, nothing reading null and all three alarms at 0. Hole A stays D2's: moving it a chunk made tables cross the new seam (alarm 2, 122-181 a run), so the fold design's assumption that tables never cross a chunk edge is overturned
 
 Wave C row I1. Branch `worktree-bridge-cse_01BSwhda7DjRLyUKvkau661Q` (opti), head after this section; run tree `i1-run-new`
 (+ the run-only core-new commit, 52e6e89). Scratch: `/mnt/M.2/gta6/victory-lean/i1/`. M unless marked.
@@ -3530,3 +3530,30 @@ untested boundary at another chunk edge; the first extra chunk goes into hole B;
   the script on disk is not the one behind M3's 28/29.
 - C5: its 20/20 set was not saved as a script; it was not re-run. C5's native tests and card proof `footprints` pass.
 - D2's card mutation set (6) not re-run: the card proofs above cover the same paths on the merged build.
+
+**The PM's decision (option a) and what was done.**
+- Hole A is back to D2's `(0x21000, 192,512)`; 6,144 slots spare; seams at 1,040,384 and 1,232,896.
+- The title's one write into 0x21000 is a counted shortcut on the ledger (`N/descriptor/fold.rs` `HOLES`). When it
+  happens, that slot reads null, and alarm 1 counts it on the descriptor line.
+- `docs/D1-HEAP-FOLD.md` records that assumption A (tables never cross a chunk) is overturned.
+- Kept from the review: indirect dispatches default on only while the fold is on.
+
+**For later sessions (noted, not acted on).**
+- The harvest stress fails about 3 in 3,600 runs with the lost-writes fix on (the stress always models it on), all
+  of one kind. So the fix is not the cause of that failure; the cause is still unknown.
+- M3's saved mutation script (`m3/mut/run.py`) does not reproduce the 28/29 M3 reported: 24/29 on M3's own branch.
+- C5's mutation set (20/20) was never saved.
+- Palms appear in some frames with the compute chain off (`i1-pic1`), though G1 tied the vegetation to the chain.
+
+**The run on `main` (the merged build + the run-only core-new commit, 5102ef0).** `20261201-221452-i1-pic2`: diag,
+captures, the eight switches only.
+- 300 s, no hang, no crash, Xid 0 in play. Alarms 0 / 0 / 0 on all 29 descriptor lines (`spare=6144`); `null_tables`
+  0 / 0.
+- Indirect ran 1.25 M, left out 0. Left out: no pipeline 113k, builder 36k.
+- Picture (`i1/pic2/vs-d2`): **a steady 3D house** as in D2's run 3b. Gameplay luma 96-137. One black frame at the
+  cut into gameplay, as in every run (1440 here, 1500 in the others).
+- Cost arriving, not judged: p50 / p90 88.1 / 104.2 ms (t >= 120 s); `present_wait` 37 ms; worker 85 ms; card 94 %
+  of budget; textures 5.1 GB.
+Runs in all: 3 (`i1-pic1`, `i1-rel1` on the shorter hole; `i1-pic2` on the final build). The release record is
+`i1-rel1`'s: same code except the hole and the fold's room, which changes no slot. A release run of the final build
+was not made: the PM asked for one picture run.
