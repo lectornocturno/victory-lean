@@ -73,8 +73,8 @@ pub enum Table {
 impl HeapFold {
     /// The fold of a title heap of `top` slots into a host heap whose title slots are
     /// `[0, room)` (the null slot `null` and anything of the host's own above them), with the
-    /// title's holes `holes` (`(start, len)`, below the identity piece, in title order, apart; at
-    /// most [`PIECES`]), twins of `twin` slots behind each seam, and the identity piece ending on
+    /// title's holes `holes` (`(start, len)`, below the identity piece, apart, filled in the order
+    /// given; at most [`PIECES`]), twins of `twin` slots behind each seam, and the identity piece ending on
     /// a multiple of `chunk`. None when no fold is needed (`top <= room`) or the holes cannot take
     /// what lies past the identity piece (with the twins).
     pub fn new(top: u32, room: u32, null: u32, holes: &[(u32, u32)], chunk: u32, twin: u32) -> Option<HeapFold> {
@@ -85,17 +85,16 @@ impl HeapFold {
         // The identity piece, its twin and the sink below the room (the sink must be none of the
         // host's own slots above it).
         let identity_end = room.checked_sub(twin + 1)? / chunk * chunk;
-        // Holes: in order, inside the identity piece, apart.
-        let mut end = 0;
+        // Holes: inside the identity piece, apart (in any order: the moves fill them in the order
+        // given).
         let mut hs = [(0, 0); PIECES];
         for (k, &(start, len)) in holes.iter().enumerate() {
             if len == 0 {
                 continue;
             }
-            if start < end || start.checked_add(len)? > identity_end {
+            if start.checked_add(len)? > identity_end || hs[..k].iter().any(|&(s, l)| l > 0 && start < s + l && s < start + len) {
                 return None;
             }
-            end = start + len;
             hs[k] = (start, len);
         }
         let mut left = top - identity_end;
@@ -399,6 +398,34 @@ mod tests {
         }
     }
 
+    /// N2's layout at the house (`victory-gpu2` `fold::layout`): the identity piece up to the room
+    /// less the twin and sink (off a chunk), hole B first with a twin behind it, the rest at the
+    /// top of the title's shader-indexed pool (hole A's top), its bottom left to the pool.
+    #[test]
+    fn n2_s_layout_fills_hole_b_then_the_top_of_hole_a() {
+        let room = NULL - 257;
+        let ie = room - TWIN - 1;
+        let b_take = 18_432 - TWIN;
+        let a_len = TOP - ie - b_take;
+        let holes = [(0x53800, 18_432), (0x50000 - a_len, a_len)];
+        let f = HeapFold::new(TOP, room, NULL, &holes, 1, TWIN).expect("fits");
+        assert_eq!(f.identity_end, ie);
+        assert_eq!(f.sink, room - 1);
+        assert_eq!(f.moves[0], Move { from: ie, len: b_take, to: 0x53800 });
+        assert_eq!(f.moves[1], Move { from: ie + b_take, len: a_len, to: 0x50000 - a_len });
+        assert_eq!(f.moves[1].from + f.moves[1].len, TOP);
+        assert!(0x50000 - a_len >= 0x21000 + 6_000, "the pool keeps a margin above D2's hole A start");
+        check_unique(&f);
+        // The pool's slots below the moved block are its own (identity), not a hole.
+        assert_eq!(f.host(0x21000), Some(0x21000));
+        assert_eq!(f.host(0x50000 - a_len - 1), Some(0x50000 - a_len - 1));
+        assert!(f.in_hole(0x50000 - a_len));
+        // Both seams twinned; the seam off a chunk reads on into its twin.
+        assert_eq!(f.twin_of(ie), Some(ie));
+        assert_eq!(f.twin_of(ie + b_take), Some(0x53800 + b_take));
+        assert_eq!(f.table(ie - 3, ie + 100), Table::Folded(ie - 3));
+    }
+
     #[test]
     fn indices_at_or_past_the_top_read_null() {
         let f = twinned();
@@ -414,8 +441,9 @@ mod tests {
         assert_eq!(HeapFold::new(900_000, NULL, NULL, &D2, C, TWIN), None, "fits as it is");
         // At the portable 1,000,000 the holes are short (D1: 245,442 needed).
         assert_eq!(HeapFold::new(TOP, 999_999, 999_999, &D2, C, TWIN), None);
-        // Holes out of order, overlapping, or above the identity piece.
-        assert_eq!(HeapFold::new(TOP, NULL, NULL, &[(0x53800, 18_432), (0x21000, 192_512)], C, TWIN), None);
+        // Holes overlapping, or above the identity piece (out of title order is allowed: filled
+        // in the order given).
+        assert!(HeapFold::new(TOP, NULL, NULL, &[(0x53800, 18_432), (0x21000, 192_512)], C, TWIN).is_some());
         assert_eq!(HeapFold::new(TOP, NULL, NULL, &[(0x21000, 192_512), (0x21000 + 192_511, 18_432)], C, TWIN), None);
         assert_eq!(HeapFold::new(TOP, NULL, NULL, &[(0xfe000, 192_512)], C, TWIN), None);
         // A piece after a seam shorter than the twin (its twin would run into the next piece).

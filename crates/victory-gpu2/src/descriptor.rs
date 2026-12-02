@@ -656,7 +656,7 @@ fn line() {
          pre: heap_pre_rounds {:.1} (empty {:.1}, with work {:.1}) heap_pre_ms {:.3} (empty ones {:.3}) cut {:.2} (with work {:.2}) waited_ms {:.3} (in gate_ms) \
          heap_pre_slots {:.0} (in the slots made by API and by byte copies above; not in the budget line's heap_sync_slots) looked {:.0} left_to_later {:.0} put_back {:.0} | views_over_heap {} records_over_heap {} roots_over_heap {} copies_over_heap {} \
          heaps_not_noted {} | null_tables: draws {:.1} dispatches {:.1} (a table with slots that have no host slot: they read null) | \
-         fold {} alarms: hole_writes {} crossing_tables {} computed_into_hole {} (since the start; any above 0: the fixed fold does not hold) | heaps: {}",
+         fold {} alarms: hole_writes {} crossing_tables {} computed_into_hole {} (since the start; any above 0: the fixed fold does not hold) hole_slots {} | heaps: {}",
         d(sync::SYNCS),
         d(sync::BY_API),
         d(sync::BY_BYTES),
@@ -742,6 +742,7 @@ fn line() {
         fold::alarms()[0],
         fold::alarms()[1],
         fold::alarms()[2],
+        fold::hole_slots().map_or_else(|| "0".to_string(), |(n, lo, hi)| format!("{n} (lowest {lo:#x}, highest {hi:#x})")),
         heaps.join("; "),
     );
 }

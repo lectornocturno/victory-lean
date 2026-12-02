@@ -304,7 +304,7 @@ impl HostHeap {
             tracing::info!(title_count, identity_end = f.identity_end, size, "host heap folded: title slots past the identity piece live in the title's holes");
         } else if !sampler
             && let Some(f) = super::fold::fold()
-            && title_count > f.holes[0].0
+            && f.holes.iter().any(|&(start, len)| len > 0 && title_count > start)
         {
             // Shaders fold every heap index they compute: in another view heap this
             // large, indices in the holes or past the identity piece would read wrong.

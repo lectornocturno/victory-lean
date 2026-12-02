@@ -25,19 +25,39 @@ use victory_shader::emit::HeapFold;
 
 /// The title heap the fold is for (the house's census, digest 50).
 pub const TITLE_SLOTS: u32 = 1_245_184;
-/// The title's never-written stretches, `(first slot, slots)`: chunks 66-159 and 167-175.
-/// shortcut: (ledger, I1) the title wrote one view into hole A's first slot (0x21000) in one of
-/// D2's four runs; that view is not made and reads null (alarm 1, on the descriptor line). Not
-/// moved: hole A a chunk shorter put the seam between the moves (title 1,230,848) on a chunk edge
-/// the title's tables cross (alarm 2, 122-181 a run, digest 52). D2's seams (1,040,384 and
-/// 1,232,896) have had no crossing in five runs.
-pub const HOLES: [(u32, u32); 2] = [(0x21000, 192_512), (0x53800, 18_432)];
-/// The title hands out its tables by chunks of 64 KiB (2,048 slots); the identity piece ends on one.
+/// The end of the title's shader-indexed pool (chunks 0-159): the slots shaders index themselves
+/// grow from the bottom; its top was never seen used. Its high-water at the house differs run to
+/// run (N2, I): 0x20807 (`n2-census2`), 0x20c83 (D1's census), at least 0x2100e (`i2-chain1`).
+pub const POOL_END: u32 = 0x50000;
+/// D2's hole A start (chunk 66): the fold keeps the pool its own slots at least this far.
+pub const POOL_KEPT: u32 = 0x21000;
+/// The never-used stretch between the small table block and the ring (chunks 167-175).
+pub const HOLE_B: (u32, u32) = (0x53800, 18_432);
+/// The title hands out its tables by chunks of 64 KiB (2,048 slots).
 pub const CHUNK: u32 = 2048;
 /// Title slots past each seam kept twice (N2): the longest table the census saw is 258 slots
-/// (`n2-census`), so a table starting before a seam reads at most 257 past it. The title's tables
-/// do cross chunk edges (digest 52); with the twins a seam needs no edge they never cross.
+/// (`n2-census2`: 57.6 M tables), so a table starting before a seam reads at most 257 past it. The
+/// title's tables do cross chunk edges (digest 52; the census: 216 of the ring's 431 edges), so a
+/// seam with no twin splits tables wherever it is put.
 pub const TWIN: u32 = 257;
+
+/// N2's layout for a host room of `room` title slots: the identity piece up to the room less the
+/// twin and the sink (its seam off a chunk: the twin makes any seam safe); hole B first, with a
+/// twin behind it; the rest at the top of the shader-indexed pool, so that the pool's growth from
+/// below meets the moved slots as late as it can. The pool's slots below the moved block are its
+/// own (identity). None when the pool would keep less than [`POOL_KEPT`].
+///
+/// shortcut: (ledger, N2) the pool's high-water is a fact about this scene: past the moved
+/// block's start a view the title writes there is not made and reads null (alarm 1, with its
+/// slots on the descriptor line), and computed indices there read null (alarm 3).
+pub fn layout(room: u32) -> Option<[(u32, u32); 2]> {
+    let identity_end = room.checked_sub(TWIN + 1)?;
+    let need = TITLE_SLOTS.checked_sub(identity_end)?;
+    let b_take = HOLE_B.1 - TWIN;
+    let a_len = need.saturating_sub(b_take);
+    let a_start = POOL_END.checked_sub(a_len)?;
+    (a_start >= POOL_KEPT).then_some([HOLE_B, (a_start, a_len)])
+}
 
 static FOLD: OnceLock<Option<HeapFold>> = OnceLock::new();
 
@@ -51,7 +71,8 @@ fn wanted() -> bool {
 /// its own slots (the null slot). Once.
 pub(crate) fn init(views: u32, room: u32) -> Option<HeapFold> {
     *FOLD.get_or_init(|| {
-        let fold = if wanted() { HeapFold::new(TITLE_SLOTS, room, views - 1, &HOLES, CHUNK, TWIN) } else { None };
+        let holes = layout(room);
+        let fold = if wanted() { holes.and_then(|h| HeapFold::new(TITLE_SLOTS, room, views - 1, &h, 1, TWIN)) } else { None };
         victory_shader::emit::set_view_heap_fold(fold);
         match &fold {
             Some(f) => tracing::info!(
@@ -59,7 +80,8 @@ pub(crate) fn init(views: u32, room: u32) -> Option<HeapFold> {
                 identity_end = f.identity_end,
                 moved = TITLE_SLOTS - f.identity_end,
                 twin = f.twin,
-                spare = HOLES.iter().map(|h| h.1).sum::<u32>() - (TITLE_SLOTS - f.identity_end) - f.twin * f.moves.iter().filter(|m| m.len > 0).count().saturating_sub(1) as u32,
+                pool_kept_to = f.moves[1].to,
+                margin = f.moves[1].to - POOL_KEPT,
                 "view heap fold: title slots past the host's room move into the title's holes"
             ),
             None if wanted() => tracing::warn!(views, room, "view heap fold: the holes cannot take what lies past the host's room; no fold"),
@@ -89,9 +111,36 @@ pub(crate) static NULL_TABLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2]
 
 /// A title view written into hole slot `index` (alarm 1): counted, said once.
 pub(crate) fn hole_write(index: u32) {
+    note_hole_slot(index);
     if HOLE_WRITES.fetch_add(1, Ordering::Relaxed) == 0 {
         tracing::error!(index, "view heap fold: the title wrote a view into a hole; its slot is not made (the fixed fold does not hold here)");
     }
+}
+
+/// Alarm 1's slots (N2): the distinct hole slots the title wrote a view into, and the lowest and
+/// highest (a make is retried at each sync, so the count of makes says little about the reach).
+static HOLE_SLOTS: std::sync::Mutex<(Vec<u64>, u32, u32, u32)> = std::sync::Mutex::new((Vec::new(), 0, u32::MAX, 0));
+
+fn note_hole_slot(index: u32) {
+    let mut g = HOLE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (bits, distinct, low, high) = &mut *g;
+    if bits.is_empty() {
+        bits.resize(TITLE_SLOTS.div_ceil(64) as usize, 0);
+    }
+    if let Some(w) = bits.get_mut(index as usize / 64)
+        && *w & 1 << (index % 64) == 0
+    {
+        *w |= 1 << (index % 64);
+        *distinct += 1;
+        *low = (*low).min(index);
+        *high = (*high).max(index);
+    }
+}
+
+/// Alarm 1's slots: distinct, lowest, highest (None: none).
+pub(crate) fn hole_slots() -> Option<(u32, u32, u32)> {
+    let g = HOLE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    (g.1 > 0).then_some((g.1, g.2, g.3))
 }
 
 /// A draw (`compute` false) or dispatch read a table with null slots.
@@ -193,4 +242,34 @@ pub(crate) fn guard_count() -> u64 {
 /// The alarms since the start: [hole writes, crossing tables, computed indices into a hole].
 pub(crate) fn alarms() -> [u64; 3] {
     [HOLE_WRITES.load(Ordering::Relaxed), CROSSING.load(Ordering::Relaxed), guard_count()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// This card: 1,041,451 views (D2's `heaplimit`), less the null slot and M3's 257.
+    const ROOM: u32 = 1_041_451 - 1 - 257;
+
+    #[test]
+    fn the_layout_fits_this_card_with_the_pool_kept_past_d2_s_hole() {
+        let holes = layout(ROOM).expect("fits");
+        assert_eq!(holes[0], HOLE_B);
+        let f = HeapFold::new(TITLE_SLOTS, ROOM, 1_041_450, &holes, 1, TWIN).expect("fold");
+        assert_eq!(f.identity_end, ROOM - TWIN - 1);
+        assert_eq!(f.moves[1].from + f.moves[1].len, TITLE_SLOTS);
+        assert_eq!(f.moves[1].to + f.moves[1].len, POOL_END);
+        // The pool keeps 6,438 slots past D2's hole A start (0x21000), 8,479 past n2-census2's top.
+        assert_eq!(f.moves[1].to - POOL_KEPT, 6_438);
+        assert!(f.sink < ROOM);
+    }
+
+    #[test]
+    fn no_layout_when_the_pool_would_lose_d2_s_part() {
+        // The portable 1,000,000-view heap: 41k fewer title slots; the pool would give up more.
+        assert_eq!(layout(1_000_000 - 1 - 257), None);
+        // A twin's worth of room less still fits; two thousand less still keeps the pool to D2's start.
+        assert!(layout(ROOM - 2_000).is_some());
+        assert_eq!(layout(ROOM - 7_000), None);
+    }
 }

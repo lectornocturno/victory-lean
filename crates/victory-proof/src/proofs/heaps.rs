@@ -1343,7 +1343,9 @@ fn folded(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
     r.check("folded: a moved slot's strides word is at its host slot", s1.is_some() && s1 == s0, format!("{s0:?} {s1:?}"));
 
     // Computed indices: the program reads the heap at the byte offset in its index buffer.
-    let decoy = f.moves[0].from + (0x30000 - f.moves[0].to); // the title slot folded onto host slot 0x30000
+    // The title slot folded onto host slot 0x30000 (in a hole: the move that lands there).
+    let onto = f.moves.iter().find(|m| 0x30000u32.wrapping_sub(m.to) < m.len).ok_or("no move onto host slot 0x30000")?;
+    let decoy = onto.from + (0x30000 - onto.to);
     place_data(decoy, 20_480);
     let cases: [(&str, u32, Option<u64>); 6] = [
         ("identity", 100_000, Some(0)),
