@@ -560,11 +560,14 @@ fn small(gpu: &Gpu, s: &Sampler, r: &mut Report) -> R<()> {
         let same_copy = texture::at(at as u64, &desc, 0).ok_or("no host texture (forced)")?;
         r.check("small: a forced remake shows the small copy, not grown", same_copy.serial == small.serial, format!("{}", same_copy.serial));
     }
-    // A small copy a slot shows is kept; one no slot shows goes whole.
+    // A small copy a slot shows is kept (only the registry holding it, as a slot leaves it).
     small.proof_shown(true);
+    let small_serial = small.serial;
+    drop(small);
     texture::sweep_idle_now();
-    let kept = texture::current(at as u64, &desc).is_some_and(|c| c.serial == small.serial);
-    r.check("small: a small copy a slot shows is kept", kept, String::new());
+    let small = texture::current(at as u64, &desc).filter(|c| c.serial == small_serial);
+    r.check("small: a small copy a slot shows is kept", small.is_some(), String::new());
+    let small = small.ok_or("the small copy went")?;
     // The title's ask for its larger levels grows it; the small copy stands in until that is uploaded.
     let grown = texture::at(at as u64, &desc, 0).ok_or("no host texture (grown)")?;
     let stands = texture::stand_in(&grown).map(|o| o.serial);

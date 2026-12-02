@@ -802,7 +802,8 @@ impl HostHeap {
     /// (C8's larger copy, T3's small one) and has them made again at the
     /// next sync (`redo`): their records now find the copy there now. T3:
     /// called once that copy's first upload is recorded, in the upload
-    /// trigger before this harvest's sync, so the null is never sent.
+    /// trigger before this harvest's sync, which makes them again (only a
+    /// batch already on the card can read the null meanwhile).
     pub fn replace_textures(&self, device: &ID3D12Device, old: &std::collections::HashSet<u32>) -> u64 {
         self.unshow_textures(device, old, true)
     }

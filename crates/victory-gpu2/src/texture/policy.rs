@@ -333,6 +333,16 @@ impl<T: Shows> Default for Book<T> {
     }
 }
 
+/// A book that goes (its host heap released) tells every texture it counted
+/// (review of T3: else they would count slots that no longer exist).
+impl<T: Shows> Drop for Book<T> {
+    fn drop(&mut self) {
+        for (_, (_, was)) in self.shown.drain() {
+            was.down();
+        }
+    }
+}
+
 impl<T: Shows> Book<T> {
     /// Slot `slot` now shows texture `serial` (counted on it; the one it
     /// showed before, if any, is told one fewer).
@@ -722,6 +732,12 @@ mod tests {
         book.clear(9);
         book.clear(9);
         assert_eq!(c.get(), 0, "cleared once");
+        // A book that goes (its heap released) tells what it counted.
+        book.show(1, 7, Tally(c.clone()));
+        book.show(2, 7, Tally(c.clone()));
+        assert_eq!(c.get(), 2);
+        drop(book);
+        assert_eq!(c.get(), 0, "a released heap's slots no longer count");
     }
 
     #[test]
