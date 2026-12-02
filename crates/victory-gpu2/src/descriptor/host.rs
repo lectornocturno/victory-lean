@@ -49,8 +49,23 @@ pub(crate) fn probe_view_limit(device: &ID3D12Device) -> u32 {
                 })
                 .is_ok()
         };
-        let views = if fits(UNCAPPED_VIEWS) { UNCAPPED_VIEWS } else { PORTABLE_VIEWS };
+        // The most this host takes (D2: a search, not two tries; the RTX 4070 Ti under vkd3d-proton
+        // takes 1,041,451, the `heaplimit` proof), at least the portable count.
+        let views = if fits(UNCAPPED_VIEWS) {
+            UNCAPPED_VIEWS
+        } else if !fits(PORTABLE_VIEWS) {
+            PORTABLE_VIEWS
+        } else {
+            let (mut lo, mut hi) = (PORTABLE_VIEWS, UNCAPPED_VIEWS);
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if fits(mid) { lo = mid } else { hi = mid }
+            }
+            lo
+        };
         victory_shader::emit::set_view_heap_limit(views - 1);
+        // The title slots the host heap holds are those below the null slot.
+        super::fold::init(views, views - 1);
         tracing::info!(views, "host view heaps hold {views} views; view indices clamp to the null slot at the end");
         views
     })
@@ -64,9 +79,14 @@ pub(crate) struct HostHeap {
     cpu: usize,
     pub gpu: u64,
     step: u32,
-    /// Title slots that have host slots (fewer than the title's when the
-    /// host caps the heap: the rest read the null slot).
+    /// Title slots the heap keeps books for: the title's, when it is
+    /// folded; else those that have host slots (fewer than the title's when
+    /// the host caps the heap: the rest read the null slot).
     pub count: u32,
+    /// The fold of this heap's title slots into its host slots (D2,
+    /// `super::fold`): the bookkeeping is by title slot, and every host write
+    /// goes to [`HostHeap::host_slot`]. None: title slot = host slot.
+    fold: Option<victory_shader::emit::HeapFold>,
     sampler: bool,
     /// The slots' bookkeeping (what each was made from and shows, the slot
     /// sets, the key cache's table): `HostHeap` derefs to it.
@@ -114,15 +134,15 @@ struct Writes<'a> {
 impl HostWrite for Writes<'_> {
     fn copy(&self, to: u32, from: u32) {
         if let Some(fast) = &self.host.fast {
-            fast.copy(self.device, self.host.cpu(to), from);
+            fast.copy(self.device, self.host.at(to), from);
         }
     }
     fn null(&self, to: u32, kind: round::NullKind) {
         match &self.host.nulls {
             // SAFETY: a slot of the null block (a CPU-side heap of ours, made
             // once and never written again) to a slot of the host heap.
-            Some(nulls) => unsafe { self.device.CopyDescriptorsSimple(1, self.host.cpu(to), nulls.at(kind), nulls.kind) },
-            None => make::null_of(self.device, kind, self.host.cpu(to)),
+            Some(nulls) => unsafe { self.device.CopyDescriptorsSimple(1, self.host.at(to), nulls.at(kind), nulls.kind) },
+            None => make::null_of(self.device, kind, self.host.at(to)),
         }
     }
     fn stride(&self, to: u32, word: u32) {
@@ -154,7 +174,7 @@ impl HostWrite for Writes<'_> {
         // serial leaves the registry with it; one made again has another).
         // Held until the slot keeps its serial.
         let Some(t) = crate::texture::by_serial(crate::resource::HostResource(mark.serial)) else { return false };
-        fast.copy(self.device, self.host.cpu(to), from);
+        fast.copy(self.device, self.host.at(to), from);
         t.touch();
         self.host.keep(to, Some(t), (mark.unordered, mark.dimension));
         true
@@ -232,12 +252,24 @@ impl HostHeap {
         } else {
             (D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, probe_view_limit(device))
         };
+        // The title heap the fold is for: every title slot has its books
+        // here, and a host slot unless it lies in a hole.
+        let fold = if sampler { None } else { super::fold::for_heap(title_count) };
         // The last view slot is the null slot shaders clamp to.
-        let count = if sampler { title_count.min(size) } else { title_count.min(size - 1) };
+        let count = if fold.is_some() {
+            title_count
+        } else if sampler {
+            title_count.min(size)
+        } else {
+            title_count.min(size - 1)
+        };
         // shortcut: (carried over from the old core) title slots past the
-        // host's cap read the null slot.
+        // host's cap read the null slot, where the heap is not folded.
         if count < title_count {
             tracing::warn!(title_count, count, "host heap capped: title slots past it read the null slot");
+        }
+        if let Some(f) = &fold {
+            tracing::info!(title_count, identity_end = f.identity_end, size, "host heap folded: title slots past the identity piece live in the title's holes");
         }
         // SAFETY: plain heap creation.
         let heap: ID3D12DescriptorHeap = match unsafe {
@@ -261,6 +293,7 @@ impl HostHeap {
             gpu,
             step,
             count,
+            fold,
             sampler,
             book: Book::new(count, sampler, fast.as_ref().map_or(0, |f| f.count)),
             strides,
@@ -313,8 +346,44 @@ impl HostHeap {
         Ok(())
     }
 
+    /// The CPU handle of host slot `index`.
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + index as usize * self.step as usize }
+    }
+
+    /// The host slot of title slot `index` (D2's fold; without one, the same
+    /// slot). None: no host slot (in a hole of a folded heap, or past the
+    /// books).
+    pub fn host_slot(&self, index: u32) -> Option<u32> {
+        match &self.fold {
+            Some(f) => f.host(index),
+            None => (index < self.count).then_some(index),
+        }
+    }
+
+    /// The CPU handle of title slot `index`'s host slot. Called only for
+    /// slots that have one (the makes check first); else, folded, the null
+    /// slot's (written null again, harmless), and unfolded the slot itself
+    /// (as before the fold).
+    fn at(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        debug_assert!(self.host_slot(index).is_some(), "title slot {index} has no host slot");
+        self.cpu(self.host_slot(index).unwrap_or(self.fold.map_or(index, |f| f.null)))
+    }
+
+    /// Whether a make of title slot `index` stops here for want of a host
+    /// slot: past the books, or (counted, alarm 1) a view the title wrote
+    /// into a hole of a folded heap (key `key`, 0: none).
+    fn no_host_slot(&self, index: u32, key: impl FnOnce() -> u64) -> bool {
+        if index >= self.count {
+            return true;
+        }
+        if self.host_slot(index).is_some() {
+            return false;
+        }
+        if key() != 0 {
+            super::fold::hole_write(index);
+        }
+        true
     }
 
     /// Whether the unmirrored slots are to be retried by a sync that read
@@ -357,14 +426,17 @@ impl Maker<'_> {
     /// already (`force`: make it anyway). Whether it was made. (Slots written
     /// by API and retried slots: read last.)
     pub fn make(&mut self, index: u32, handle: u64, force: bool) -> bool {
-        if index >= self.host.count {
+        let read = || {
+            let mut words = [0u8; 12];
+            crate::memory::read_title(handle, &mut words);
+            let w = |i: usize| u32::from_le_bytes(words[4 * i..4 * i + 4].try_into().unwrap_or_default());
+            record::key_of([w(0), w(1), w(2)])
+        };
+        if self.host.no_host_slot(index, read) {
             return false;
         }
         self.s.begin(index);
-        let mut words = [0u8; 12];
-        crate::memory::read_title(handle, &mut words);
-        let w = |i: usize| u32::from_le_bytes(words[4 * i..4 * i + 4].try_into().unwrap_or_default());
-        let key = record::key_of([w(0), w(1), w(2)]);
+        let key = read();
         self.make_locked(index, key, force)
     }
 
@@ -374,7 +446,7 @@ impl Maker<'_> {
     /// after that read dirtied its page again and is the next harvest's).
     /// Whether it was made.
     pub fn make_key(&mut self, index: u32, key: u64) -> bool {
-        if index >= self.host.count {
+        if self.host.no_host_slot(index, || key) {
             return false;
         }
         self.s.begin(index);
@@ -464,7 +536,7 @@ impl Maker<'_> {
             && matches!(plan, Plan::Constant { as_raw: false, .. } | Plan::Buffer { .. } | Plan::Sampler(_) | Plan::ConsoleSampler(_))
             && let Some(fast) = &host.fast
             && let Some(table) = &host.book.table
-            && let Some((copied, made)) = fast.put(table, host.sampler, device, key, regions, stride, host.cpu(index), |to| {
+            && let Some((copied, made)) = fast.put(table, host.sampler, device, key, regions, stride, host.at(index), |to| {
                 let made = make::make(device, &plan, view.as_ref(), to);
                 // (A typed view off its element is a null of the plan's kind
                 // for as long as the mirror place holds: kept like a view.)
@@ -498,7 +570,7 @@ impl Maker<'_> {
         // key and texture in the key cache (`Session::texture_view`), and
         // kept by the slot below.
         let made = if host.sampler && matches!(plan, Plan::Nothing) {
-            make::null_sampler(device, host.cpu(index));
+            make::null_sampler(device, host.at(index));
             Made::Null
         } else if let Plan::Texture { unordered, dimension } = plan
             && super::texture::views_on()
@@ -517,7 +589,7 @@ impl Maker<'_> {
             let write = |slot: Option<u32>, t: &super::texture::Kept| match (slot, fast) {
                 (Some(slot), Some(fast)) => super::texture::write(device, v, t, fast.at(slot)),
                 (Some(_), None) => false,
-                (None, _) => super::texture::write(device, v, t, host.cpu(index)),
+                (None, _) => super::texture::write(device, v, t, host.at(index)),
             };
             // (No key cache heap: no table either, `Book::new`; so `Some(slot)` comes with `fast`.)
             match self.s.texture_view(index, key, keyed && fast.is_some(), stride, (unordered, dimension), null, got, write) {
@@ -526,7 +598,7 @@ impl Maker<'_> {
                 super::book::TextureMade::Null => Made::Texture,
             }
         } else {
-            make::make(device, &plan, view.as_ref(), host.cpu(index))
+            make::make(device, &plan, view.as_ref(), host.at(index))
         };
         // A host write that is not one of the typed nulls: unknown.
         host.show(index, round::UNKNOWN);
@@ -644,9 +716,9 @@ impl HostHeap {
             drop(shard);
             self.keeping.remove(index);
             if unordered {
-                make::null_uav(device, false, dimension, self.cpu(index));
+                make::null_uav(device, false, dimension, self.at(index));
             } else {
-                make::null_texture(device, dimension, self.cpu(index));
+                make::null_texture(device, dimension, self.at(index));
             }
             // A host write that is not one of the sync's typed nulls (the
             // strides word is the texture view's): unknown, under the lock.
@@ -662,15 +734,20 @@ impl HostHeap {
         nulled
     }
 
-    /// The strides table's word for slot `index` (the test bed).
+    /// The strides table's word for title slot `index` (the test bed): at its
+    /// host slot, where shaders read it.
     pub fn stride(&self, index: u32) -> Option<u32> {
         let (_, _, data) = self.strides.as_ref()?;
+        let index = self.host_slot(index)?;
         // SAFETY: inside the mapping.
         (index < victory_shader::emit::SLOT_STRIDES_COUNT).then(|| unsafe { (*data as *const u32).add(index as usize).read_volatile() })
     }
 
+    /// Writes title slot `index`'s strides word at its host slot (shaders
+    /// read the table at the index they fold, and tables at their folded base).
     fn write_stride(&self, index: u32, word: u32) {
         if let Some((_, _, data)) = &self.strides
+            && let Some(index) = self.host_slot(index)
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
             // SAFETY: inside the mapping; shaders read it while we write (an

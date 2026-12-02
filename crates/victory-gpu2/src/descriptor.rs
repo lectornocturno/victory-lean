@@ -43,6 +43,7 @@
 //! [`Gate::HeapSynced`]: crate::line::Gate::HeapSynced
 
 mod book;
+pub(crate) mod fold;
 pub mod heap;
 #[cfg(test)]
 mod model;
@@ -165,6 +166,57 @@ pub fn buffer_view(handle: u64) -> Option<(u64, u64, bool)> {
 pub fn heap_of(handle: u64) -> Option<(u64, u32, bool)> {
     let (h, _) = heap::find(handle)?;
     Some((h.start, h.step, h.samplers()))
+}
+
+/// The user word of a descriptor table at `handle` (`bind.rs` `user_word`):
+/// the byte offset of its first descriptor in its host heap. In the folded
+/// view heap (D2) the title slot's host slot; a table starting where the
+/// title slot has none (a hole, past the top) reads the null slot (every
+/// entry past it is clamped to it by the shader). None: outside the heaps.
+pub fn table_word(handle: u64) -> Option<u32> {
+    let (h, _) = heap::find(handle)?;
+    let at = handle - h.start;
+    let step = u64::from(h.step.max(1));
+    if h.samplers() {
+        return Some(at as u32);
+    }
+    match fold::for_heap(h.desc.count) {
+        Some(f) => {
+            let host = f.host((at / step) as u32).unwrap_or(f.null);
+            Some((u64::from(host) * step + at % step) as u32)
+        }
+        None => Some(at as u32),
+    }
+}
+
+/// What a table at `handle` whose last entry is at dword `last_dword` reads
+/// (counted per draw on the descriptor line, D2): whether any of its slots
+/// read the null slot for want of a host slot (with the fold: starting in a
+/// hole or past the title's top; without: past the host heap's cap), and
+/// whether it crosses a piece of the fold (alarm 2). Sampler heaps: neither.
+#[cfg(windows)]
+pub(crate) fn table_reads(handle: u64, last_dword: u32) -> (bool, bool) {
+    let Some((h, _)) = heap::find(handle) else { return (false, false) };
+    if h.samplers() {
+        return (false, false);
+    }
+    let step = u64::from(h.step.max(1));
+    let first = ((handle - h.start) / step) as u32;
+    let last = ((handle + u64::from(last_dword) * 4 - h.start) / step) as u32;
+    match fold::for_heap(h.desc.count) {
+        Some(f) => match f.table(first, last) {
+            victory_shader::emit::FoldTable::Folded(_) => (false, false),
+            victory_shader::emit::FoldTable::Crosses(_) => {
+                fold::crossing(first, last);
+                (false, true)
+            }
+            victory_shader::emit::FoldTable::Null => (true, false),
+        },
+        None => {
+            let cap = h.host.get().and_then(|x| x.as_ref()).map_or(u32::MAX, |x| x.count);
+            (last >= cap, false)
+        }
+    }
 }
 
 /// Every slot left null for want of a host texture (refused, past the room)
@@ -498,6 +550,7 @@ fn line() {
         pre: [u64; 6],
         pre_sync: [u64; 6],
         not_made: [u64; 4],
+        null_tables: [u64; 2],
     }
     static LAST: Mutex<Option<(std::time::Instant, [u64; 9], [u64; 10], [u64; 4], u64, More)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -523,6 +576,7 @@ fn line() {
         pre: crate::memory::pre_counts(),
         pre_sync: sync::PRE.each_ref().map(|c| c.load(Relaxed)),
         not_made: texture::NOT_MADE.each_ref().map(|c| c.load(Relaxed)),
+        null_tables: fold::NULL_TABLES.each_ref().map(|c| c.load(Relaxed)),
     };
     let frame = crate::frame::current();
     let Some((_, d0, k0, c0, f0, m0)) = last.replace((now, done, kinds, cache, frame, more)) else {
@@ -562,7 +616,8 @@ fn line() {
          regions_epoch_moves {} ({:.2} a frame) locatable_epoch_moves {} unmirrored_hits {:.0} | gate_ms {:.3} | \
          pre: heap_pre_rounds {:.1} (empty {:.1}, with work {:.1}) heap_pre_ms {:.3} (empty ones {:.3}) cut {:.2} (with work {:.2}) waited_ms {:.3} (in gate_ms) \
          heap_pre_slots {:.0} (in the slots made by API and by byte copies above; not in the budget line's heap_sync_slots) looked {:.0} left_to_later {:.0} put_back {:.0} | views_over_heap {} records_over_heap {} roots_over_heap {} copies_over_heap {} \
-         heaps_not_noted {} | heaps: {}",
+         heaps_not_noted {} | null_tables: draws {:.1} dispatches {:.1} (a table with slots that have no host slot: they read null) | \
+         fold {} alarms: hole_writes {} crossing_tables {} computed_into_hole {} (since the start; any above 0: the fixed fold does not hold) | heaps: {}",
         d(sync::SYNCS),
         d(sync::BY_API),
         d(sync::BY_BYTES),
@@ -642,6 +697,12 @@ fn line() {
         heap::OVER_HEAP[heap::OVER_ROOTS].load(Relaxed),
         heap::OVER_HEAP[heap::OVER_COPIES].load(Relaxed),
         heap::HEAP_RANGES_FULL.load(Relaxed),
+        (more.null_tables[0] - m0.null_tables[0]) as f64 / frames,
+        (more.null_tables[1] - m0.null_tables[1]) as f64 / frames,
+        fold::fold().map_or_else(|| "off".to_string(), |f| format!("on (identity to {}, top {})", f.identity_end, f.top)),
+        fold::alarms()[0],
+        fold::alarms()[1],
+        fold::alarms()[2],
         heaps.join("; "),
     );
 }
