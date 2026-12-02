@@ -3450,3 +3450,83 @@ on the new core; what is left visible is the chain's vegetation, glass and inter
 (4) With indirect dispatches on, ~107k draws a window wait for pipelines: not looked into. (5) Two of my runs were
 wasted by briefing errors (old core, then release without captures); rules added to my notes.
 
+
+## 52. Session I1: consolidate (2026-12-01). All five pieces merged and exact on the session branch; the house is steady on it, with no hang and alarms 1 and 3 at 0; but alarm 2 fires in both runs at the new boundary the moved hole made; `main` not touched, to the PM
+
+Wave C row I1. Branch `worktree-bridge-cse_01BSwhda7DjRLyUKvkau661Q` (opti), head after this section; run tree `i1-run-new`
+(+ the run-only core-new commit, 52e6e89). Scratch: `/mnt/M.2/gta6/victory-lean/i1/`. M unless marked.
+
+**What is merged on the branch, in the row's order.**
+1. `d2-fold` (78b8b66), then hole A started a chunk later: `(0x21800, 190,464)`, 4,096 slots spare; native tests follow.
+2. `m3-address` (aca8494). Join with the fold as D2's run tree resolved it (read and checked against `d2-run-m3`): M3's
+   257-slot run stays just below the null slot. The fold holds while its identity piece ends below the run.
+   Silent join: the proof table's length (the compiler would have caught it).
+3. Indirect dispatches on by default (`VICTORY_INDIRECT` unset). After the review, only while the fold is on: with
+   it off the cap returns, and so does the hang.
+4. `c5-copies` (6f2aafe). Joins: the translate line carries M3's and C5's fields. C5's count of by-address users that
+   can store goes (M3 runs them). Dropping a resource tells both M3 and the water read back. The proof table
+   holds `heaplimit`, `address` and `footprints`.
+5. `VICTORY_RESULTS_FIRST` on by default (`=0` gives the old path).
+6. From the review (04c2185): the fold's room leaves out M3's run (mirror size read without making the spine); the
+   fold is kept only while its sink is strictly below the run.
+
+Not merged (rule 5): `h1-hang`, `s0-split`, `g1-knockout`, `p1-card-lanes`. The run line loses `VICTORY_INDIRECT=1`
+and `VICTORY_RESULTS_FIRST=1`; the eight other switches stay.
+
+**Exactness.**
+- Native suites: `victory-gpu2` 400 (373 + M3's 21 + C5's 6), `victory-shader` 228, `victory-proof` 3. All pass. Windows
+  check of the old core clean.
+- Mutation sets: see the end of this section.
+- Card proofs (diag, run tree): default set 7/7 (views, constants, copies, mirror, indirect, address, footprints).
+  `heaplimit` PASS. `heaps`: every check ok as in D2's `d2-heaps4` (the `folded` record: identity to 1,040,384, moves
+  to 0x21800 and 0x53800, sink 1,040,384, null 1,041,450). It fails only the known `house` 1 ms gate, and in one run
+  two `speed` timing gates, beside a compile job (0.002 ms in the two quiet runs). Driver lines 0 in all.
+- One fresh review of the joins: no fault on the default path. Taken: indirect dispatches tied to the fold; the
+  fold's room and the strict bound. Not taken: with the fold off, title slots at M3's run read it (the ledger's
+  carried-over row).
+
+**Harvest stress with the hold on.** 25 rounds, optimized with debug assertions, P1's keep-going count (scratch only):
+**3 of 3,600 runs fail, all the one kind already on `main`** (a card-owned byte where title and mirror agree and the
+oracle expects another), none new. P1 read 4 of 3,600. The stress has always modelled the hold as on (`run` passes
+`first = true`), so the failure P1 found was with the hold on in the model. The merge neither causes nor fixes it.
+
+**Runs** (2 of about 3; headless house 300 s, LEAN3, fresh `frozen-house1`, the eight switches, nothing else).
+
+| | `20261201-215457-i1-pic1` (diag, captures) | `20261201-220008-i1-rel1` (release) |
+|---|---|---|
+| Outcome | 300 s, no hang, no crash; Xid 31 x3 only at the kill | the same |
+| Alarms: hole writes / crossing tables / computed into a hole | 0 / **122** / 0 (since the start; first at ~60 s) | 0 / **181** / 0 |
+| `null_tables` | 0 / 0 on every line | 0 / 0 |
+| Indirect ran / left out | 581k / 0 | 1.12 M / 0 |
+| Left out: no pipeline, builder, memory by address | 105k, 36k, 0 | 110k, 40k, 0 |
+| Buffer-texture copies: back made, up left out (unmirrored) | 210, 315 | 232, 348 |
+| Frame p50 / p90 (t >= 120 s) | 96.2 / 126.8 ms | 80.0 / 112.7 ms |
+| `present_wait`, worker busy (last line) | 69 ms, 81 ms | 40 ms, 81 ms |
+| Card memory, textures | 92 % of budget, 5.06 GB | 96 %, 5.07 GB |
+
+Cost arriving, not judged.
+
+**Alarm 2.** The error line names the table: title slots 1,230,843-1,230,859 (in the release run 1,230,845-1,230,850).
+That is across 1,230,848, the boundary between the two moved stretches. Moving hole A a chunk shorter moved that
+boundary from 1,232,896, which no table crossed in D2's four runs, onto the edge of chunk 601, which the title's
+tables do cross. The design's assumption (A) that tables never cross a chunk is false at this edge. Such a table's
+slots past the boundary read the wrong views (not null).
+
+**The picture** (`picpair.py`, `i1/pic1/vs-d2`, `vs-old`): a steady 3D house, as in D2's run 3b (luma 89-160, no
+black/white swing). Glass and interior still magenta. Palms show in several frames with the chain off (not looked into).
+
+**For the PM.** The fold as briefed (hole A a chunk later) does not hold: alarm 2 fires in both runs. Per the row,
+nothing went to `main`. Options, each needing one run:
+(a) D2's holes as they were (alarm 2 at 0 in five runs; alarm 1 once in four: one slot reads null);
+(b) hole A a chunk later and the moved range split in three, so the moves keep D2's boundary 1,232,896. This adds one
+untested boundary at another chunk edge; the first extra chunk goes into hole B;
+(c) `main` without the fold: M3, C5 and the hold, with indirect dispatches off by default (no steady house);
+(d) option 2, the chunk map (2-3 sessions).
+
+**Mutation sets** (native, on the merged tree):
+- D2: 15/15 caught. One pattern was stale after D2's review and was applied to the current line.
+- M3: 24/29 with `m3/mut/run.py`. On `m3-address` alone the same five behave identically: three patterns no longer
+  match that branch's code, and two survive (`open: twice`, `open: only closed`). The merge changed none of them;
+  the script on disk is not the one behind M3's 28/29.
+- C5: its 20/20 set was not saved as a script; it was not re-run. C5's native tests and card proof `footprints` pass.
+- D2's card mutation set (6) not re-run: the card proofs above cover the same paths on the merged build.
