@@ -5,7 +5,8 @@
 //! Tests: `alias`, `remap`, `mixed_page`, `same_value_rewrite`, `copy_order`, `value_later_list`,
 //! `out_of_order`, `decommit`, `budget`.
 //!
-//! **Merge mode** (`VICTORY_MERGE=1` with `VICTORY_COMPARE=1`; `victory-gpu2::memory::harvest::merge`):
+//! **Merge mode** (on by default with `VICTORY_COMPARE=1`, off with `VICTORY_MERGE=0`;
+//! `victory-gpu2::memory::harvest::merge`):
 //! card tiles with a slot of the reference keep no "last sent"; their dirty parts go up whole and are
 //! merged on the card against the slot (the base), and card results come back as pairs (new, old). The
 //! proof says whether it ran, and then runs one case a sequence of the protocol on the real card
@@ -101,7 +102,9 @@ pub fn run(gpu: &Gpu, _o: &Options) -> Report {
     ];
     // Merge mode: asked for and running, or neither.
     r.say(format!("info merge mode: {} (VICTORY_MERGE={})", if card.merges() { "on" } else { "off" }, std::env::var("VICTORY_MERGE").unwrap_or_else(|_| "(not set)".into())));
-    r.check("mode: merge mode runs when VICTORY_MERGE=1", !Card::merge_asked() || card.merges(), format!("merges {}", card.merges()));
+    // (On by default wherever the compare runs; `VICTORY_MERGE=0` turns it off.)
+    let want = Card::merge_asked() && Card::compare_asked();
+    r.check("mode: merge mode runs with the compare unless VICTORY_MERGE=0, and only then", card.merges() == want, format!("merges {}, want {want}", card.merges()));
     for (name, f) in tests {
         if card.merges() && name == "same_value_rewrite" {
             r.say("info same_value_rewrite: left out in merge mode (a whole entry lands against \"last sent\"; harvest_readback is the case through the find)".to_string());

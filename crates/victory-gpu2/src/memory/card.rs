@@ -209,8 +209,11 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
     }
     // The card-side compare (2.8b step 7), behind its switch: the harvest
     // takes slots and the readback step compares only once the pass is there.
-    if Card::merge_asked() && !Card::compare_asked() {
+    if Card::merge_set() && !Card::compare_asked() {
         tracing::error!("mirror: VICTORY_MERGE=1 needs VICTORY_COMPARE=1 (the base is the compare's reference): MERGE MODE IS OFF");
+    }
+    if !Card::merge_asked() && Card::compare_asked() {
+        tracing::warn!(target: "memory", "memory: VICTORY_MERGE=0: merge mode is off (card tiles keep \"last sent\" and are compared on the CPU, as before digest 59)");
     }
     if Card::compare_asked() {
         let make = |merge: bool| match c.scatter.get() {
@@ -222,7 +225,7 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
         // the ack. If those cannot be made the compare is made as before, said loudly.
         let made = if Card::merge_asked() {
             make(true).or_else(|e| {
-                tracing::error!(error = e, "mirror: merge mode could not be made: FALLING BACK to today's path (VICTORY_MERGE has no effect)");
+                tracing::error!(error = e, "mirror: merge mode could not be made: FALLING BACK to the path before it (\"last sent\" and the CPU comparison)");
                 make(false)
             })
         } else {
@@ -265,7 +268,7 @@ pub fn init(device: &ID3D12Device, queue: &ID3D12CommandQueue, room: u64) -> R<&
                     super::spine().set_merge(true);
                     tracing::warn!(
                         target: "memory",
-                        "memory: VICTORY_MERGE: card tiles with a slot of the reference keep no \"last sent\": their dirty parts go up whole and are merged on the card against the slot (the base); card results are found as pairs (new, old), landed against title memory and acked to the base | the find's marks {} MiB of card memory (in the out buffer's figure above); a find takes at most {pairs} pairs",
+                        "memory: VICTORY_MERGE (on by default; VICTORY_MERGE=0 turns it off): card tiles with a slot of the reference keep no \"last sent\": their dirty parts go up whole and are merged on the card against the slot (the base); card results are found as pairs (new, old), landed against title memory and acked to the base | the find's marks {} MiB of card memory (in the out buffer's figure above); a find takes at most {pairs} pairs",
                         (u64::from(slots) * u64::from(compare::TILE_BLOCKS) * 8) >> 20,
                     );
                 }
@@ -1686,8 +1689,15 @@ impl Card {
         Ok(())
     }
 
-    /// Whether `VICTORY_MERGE=1` asks for merge mode (`harvest::merge`; off by default).
+    /// Whether merge mode is asked for (`harvest::merge`): **on by default** (the PM's, 2026-12-02,
+    /// digest 59), wherever the compare runs (`VICTORY_COMPARE=1`: the base is the compare's
+    /// reference). `VICTORY_MERGE=0` turns it off (the path before it: "last sent" and the CPU comparison).
     pub fn merge_asked() -> bool {
+        !std::env::var("VICTORY_MERGE").is_ok_and(|v| v.trim() == "0")
+    }
+
+    /// `VICTORY_MERGE=1` was set by hand (said loudly when the compare is off: nothing to merge against).
+    fn merge_set() -> bool {
         std::env::var("VICTORY_MERGE").is_ok_and(|v| v.trim() == "1")
     }
 

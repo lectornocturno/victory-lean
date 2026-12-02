@@ -1,4 +1,5 @@
-//! Merge mode (`VICTORY_MERGE=1`, off by default; `docs/MEMORY-BUILD-BRIEF-MERGE.md`): card writes are kept by a
+//! Merge mode (on by default wherever the compare runs, `VICTORY_MERGE=0` turns it off; the PM's, 2026-12-02;
+//! `docs/MEMORY-BUILD-BRIEF-MERGE.md`, digest 59): card writes are kept by a
 //! merge **on the card**, and the CPU keeps no copy of what it sent. Platform-free; tested natively.
 //!
 //! **The base.** The compare's reference `R` changes meaning for a card tile with a slot (a **base tile**,
