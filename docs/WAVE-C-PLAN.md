@@ -251,6 +251,18 @@ Then: a picture triage session (the differences against the old core, each with 
 left out for want of a pipeline first; glass and interior glowing; patches on the rail; flatter light), the parity
 check, speed check 1b, and the pacing-thread design session.
 
+### Overnight 2026-12-01/02 (approved by the PM; unattended, nothing to `main` but docs)
+
+I2's chain run: the compute chain runs 600 s with no hang and the vegetation draws, so both hangs were the heap cap.
+But with the chain on the fold's alarms fire (hole writes ~900k, computed indices into a hole ~2.3M, crossings 0):
+the chain keeps views at the start of hole A, which D1's census (chain off) saw as never written. The chain stays on
+in the run line; the fold is known inexact until redone.
+
+| # | Scope | Exit |
+|---|---|---|
+| **N1 Speed check 1b, then the picture triage** (the card; expect about 14 runs) | (1) Speed check 1b first: release, headless house, new core (`main`, chain on) against the frozen old-core binary, alternated, 2 each, with the breakdown: frame, worker busy and its steps, what runs beside it, landing, `present_wait`, card busy and `card_ms`, card memory against budget. It names which limit sets the frame now: the worker, the card, or card memory. Caveat: the chain runs partly on empty views until N2. (2) Then the triage: the draws left out for want of a pipeline (~107k per 10 s); each visible difference against the old core, worst first, with its cause. Small exact fixes on branches. | The 1b table and what paces, to the PM. The table of differences (cause, fixed or not, branch, size of what is left), a before-and-after sheet. |
+| **N2 The fold, redone** (beside N1; expect about 3 runs) | A census of the title's heap with everything on (chain, indirect dispatches), from `i2-chain1` where it serves: what the chain writes and indexes in hole A, which chunk edges tables cross. Then: if a fixed fold can be re-laid to fit (holes where nothing is written or indexed, seams only where no table crosses or made safe to cross by a short second copy behind the seam), build it on a branch with D2's tests, mutations and proofs extended; if not, option 2's design brought up to date and sized, not built. | Alarms 0 / 0 / 0 at the house with the chain and indirect dispatches on, on the branch; or the design with the census, to the PM. |
+
 ### Stage 2: complete the frame (four to six sessions)
 
 Opens with a one-commit preparation by the C4 session, merged before the others start: the per-op arms of
