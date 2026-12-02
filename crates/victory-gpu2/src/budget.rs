@@ -635,6 +635,10 @@ pub(crate) fn start() {
                     )
                 );
                 tracing::info!(target: "budget", "{}", crate::gauges::line(frames));
+                // (Session MG) Who asked for the mirror's bound memory: once per 1,000 frames.
+                if let Some(l) = crate::memory::asks::tick(frames, frames_before, began.elapsed().as_secs()) {
+                    tracing::info!(target: "budget", "{l}");
+                }
                 // (2.8l, `VICTORY_FRAME_TRACE=1`) One line a present since the last second.
                 crate::ftrace::flush(|l| tracing::info!(target: "budget", "{l}"));
                 (before, frames_before) = (now, frames);

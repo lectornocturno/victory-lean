@@ -135,7 +135,7 @@ impl Recorder {
             // SAFETY: upload memory of ours, `out` bytes, written only here.
             let dst = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, out as usize) };
             crate::primitive::expand_rects(&src, dst, stride as usize, &elements);
-            let Some((gpu, len)) = self.mirror(at, out) else {
+            let Some((gpu, len)) = self.mirror(at, out, crate::memory::asks::Asker::Rects) else {
                 count(C::Unmirrored, 1);
                 once!("translate: upload memory is not mirrored: expanded rectangles are left out");
                 return false;

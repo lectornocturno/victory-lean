@@ -198,7 +198,7 @@ pub(crate) fn allocate(bytes: u64, align: u64) -> Option<u64> {
     // Bound after it is in the list: a card made meanwhile binds it in
     // `bind_arena` if not here (binding twice binds nothing new).
     if let Some(c) = super::card::card() {
-        c.bind(base as u64, ARENA as u64);
+        c.bind_as(base as u64, ARENA as u64, super::asks::Asker::Arena);
     }
     at
 }
@@ -217,7 +217,7 @@ pub(crate) fn bind_arena() {
     let bases: Vec<usize> = CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).arenas.iter().map(|a| a.0).collect();
     if let Some(c) = super::card::card() {
         for base in bases {
-            c.bind(base as u64, ARENA as u64);
+            c.bind_as(base as u64, ARENA as u64, super::asks::Asker::Arena);
         }
     }
 }

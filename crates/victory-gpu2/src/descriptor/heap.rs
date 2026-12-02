@@ -246,7 +246,7 @@ impl Watch {
                 Some(t) => Watch::Tracked(t),
                 None => Watch::None,
             }
-        } else if crate::memory::make_resident(start, size) {
+        } else if crate::memory::make_resident_as(start, size, crate::memory::asks::Asker::DescriptorHeap) {
             Watch::Bound
         } else {
             Watch::None

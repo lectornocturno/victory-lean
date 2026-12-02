@@ -493,9 +493,9 @@ pub(crate) mod host {
             }
             // Bound now if it is not (a page at a time past a refusal: no
             // room for all of it may leave room for some).
-            if !crate::memory::make_resident(address, len) {
+            if !crate::memory::make_resident_as(address, len, crate::memory::asks::Asker::ByAddress) {
                 for i in 0..pages as u64 {
-                    crate::memory::make_resident(address + i * PAGE, PAGE);
+                    crate::memory::make_resident_as(address + i * PAGE, PAGE, crate::memory::asks::Asker::ByAddress);
                 }
             }
             (0..pages as u64).map(|i| crate::memory::locate(address + i * PAGE, PAGE).map(|r| r.offset)).collect()
@@ -524,7 +524,7 @@ pub(crate) mod host {
                 .dir
                 .add(entries as u64, DIRECTORY_BYTES, crate::memory::directory::RegionKind::Watched)
                 .map_err(|e| format!("directory region: {e:?}"))?;
-            if !card.bind(entries as u64, DIRECTORY_BYTES) {
+            if !card.bind_as(entries as u64, DIRECTORY_BYTES, crate::memory::asks::Asker::Directory) {
                 return Err("directory not bound".into());
             }
             let r = crate::memory::locate(entries as u64, DIRECTORY_BYTES).ok_or("directory not located")?;

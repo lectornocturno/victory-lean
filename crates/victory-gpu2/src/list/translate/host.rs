@@ -50,6 +50,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
+use crate::memory::asks::Asker;
+
 use super::super::record::{Held, NO_PIPELINE, op};
 use super::super::{Recorded, Translated};
 use super::rest::{ALL, Move, Rest};
@@ -551,7 +553,7 @@ impl Recorder {
     /// The card address and length of `[address, address + want)` cut at
     /// its region's end, bound now if it is not (its contents go up with the
     /// batch's harvest, asked after translation). None if not mirrored.
-    fn mirror(&self, address: u64, want: u64) -> Option<(u64, u64)> {
+    fn mirror(&self, address: u64, want: u64, who: Asker) -> Option<(u64, u64)> {
         let card = self.card?;
         if address == 0 || want == 0 {
             return None;
@@ -562,7 +564,7 @@ impl Recorder {
         // three for memory outside every heap's span.)
         crate::descriptor::count_over_heap_root(address, len);
         let r = crate::memory::locate(address, len)
-            .or_else(|| crate::memory::make_resident(address, len).then(|| crate::memory::locate(address, len)).flatten())?;
+            .or_else(|| crate::memory::make_resident_as(address, len, who).then(|| crate::memory::locate(address, len)).flatten())?;
         // Guard (always on): a view that would pass the mirror is never
         // handed to the host (every root CBV, SRV and UAV, vertex and index
         // view comes through here). Left out as unmirrored, and counted.

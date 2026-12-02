@@ -523,7 +523,7 @@ fn bind_for(view: &View) {
     // bytes on the card (counted; none is known).
     heap::count_over_heap(heap::OVER_VIEWS, address, bytes);
     if crate::memory::locate_clipped(address, bytes).is_none() {
-        crate::memory::make_resident(address, bytes);
+        crate::memory::make_resident_as(address, bytes, crate::memory::asks::Asker::BufferView);
     }
 }
 

@@ -22,6 +22,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
+use super::asks::Asker;
 use super::compare;
 use super::harvest::{AckPiece, RefCopy, Ring, RingMemory, ScatterPiece, Staging, SyncCopy};
 use super::scatter;
@@ -664,7 +665,12 @@ impl Card {
     /// heap. Their contents go up at the next harvest. False if the range is
     /// not in one region, or the room is used up.
     pub fn bind(&self, at: u64, len: u64) -> bool {
-        self.bind_many(&[(at, len)]) == 1
+        self.bind_as(at, len, Asker::Other)
+    }
+
+    /// [`bind`](Self::bind), the asker named (`asks`: counters only).
+    pub(crate) fn bind_as(&self, at: u64, len: u64, who: Asker) -> bool {
+        self.bind_many(&[(at, len, who)]) == 1
     }
 
     /// [`bind`](Self::bind) for many ranges at once, in **one** tile-mapping
@@ -672,7 +678,7 @@ impl Card {
     /// ~0.5 ms on the calling thread, and a burst of calls holds up the next
     /// list). How many of the ranges are bound now (in the order given: a
     /// range past the room, and those after it, are not).
-    pub fn bind_many(&self, ranges: &[(u64, u64)]) -> usize {
+    pub(crate) fn bind_many(&self, ranges: &[(u64, u64, Asker)]) -> usize {
         let spine = super::spine();
         // The unbound runs are found and marked bound under the heaps' lock:
         // two threads binding overlapping ranges must not both bind a tile
@@ -685,11 +691,16 @@ impl Card {
         let mut new: Vec<(u64, u64)> = Vec::new();
         let mut claimed = std::collections::HashSet::new();
         let mut bound = 0;
-        'ranges: for &(at, len) in ranges {
-            let Some((_, r)) = spine.dir.lookup(at) else { break };
+        'ranges: for &(at, len, who) in ranges {
+            let Some((_, r)) = spine.dir.lookup(at) else {
+                super::asks::asked(who, 0);
+                super::asks::refused(who);
+                break;
+            };
             let r = *r;
             let end = at.saturating_add(len).min(r.end());
             let (m0, m1) = (r.mirror_of(at / TILE * TILE) / TILE, r.mirror_of(end.div_ceil(TILE) * TILE) / TILE);
+            super::asks::asked(who, m1.saturating_sub(m0) * TILE);
             // Tiles met already in this batch (overlapping ranges) are not
             // bound twice: the marks come after the calls.
             let mut runs: Vec<(u64, u64)> = Vec::new();
@@ -710,6 +721,7 @@ impl Card {
                 if let Some(n) = T.now() {
                     tracing::warn!(need, bound = h.bound_bytes, room = self.room, times = n, "mirror: room used up, range not bound");
                 }
+                super::asks::refused(who);
                 break 'ranges;
             }
             for (first, count) in runs {
@@ -730,6 +742,7 @@ impl Card {
                         )
                     };
                     let Some(heap) = made.ok().and(heap) else {
+                        super::asks::refused(who);
                         tracing::warn!(tiles, "mirror: card heap not made");
                         // The runs of this range met so far are bound: their
                         // contents must go up too.
@@ -743,6 +756,7 @@ impl Card {
                 let start = h.next;
                 h.next += count;
                 h.bound_bytes += count * TILE;
+                super::asks::bound(who, count * TILE, r.kind == super::directory::RegionKind::Pool);
                 new.push((r.start + (first * TILE - r.mirror), count * TILE));
                 match calls.last_mut() {
                     Some((last, rs)) if *last == heap => rs.push((first, count, start)),
@@ -1330,7 +1344,7 @@ impl Card {
         let spine = super::spine();
         let d = spine.dir.locate(dst, len);
         let mut s = spine.dir.locate(src, len);
-        if d.is_some() && s.is_none() && self.bind(src, len) {
+        if d.is_some() && s.is_none() && self.bind_as(src, len, Asker::CopySrc) {
             // Bound now: its contents go up with this batch's harvest (asked
             // after translation), ahead of the copy.
             s = spine.dir.locate(src, len);
@@ -1359,7 +1373,7 @@ impl Card {
                     // tiles go up with this batch's harvest, ahead of the
                     // copy, as a source bound above does.
                     use super::instr::{N, add};
-                    if self.bind(dst, len)
+                    if self.bind_as(dst, len, Asker::CopyDst)
                         && let Some((dm, _)) = spine.dir.locate(dst, len)
                         && super::inside(dm, len, self.capacity)
                     {
@@ -1514,7 +1528,7 @@ impl Card {
         copy: impl FnOnce(&ID3D12Resource, u64),
     ) -> R<CopyRoute> {
         let spine = super::spine();
-        let d = spine.dir.locate(dst, len).or_else(|| self.bind(dst, len).then(|| spine.dir.locate(dst, len)).flatten());
+        let d = spine.dir.locate(dst, len).or_else(|| self.bind_as(dst, len, Asker::TextureInto).then(|| spine.dir.locate(dst, len)).flatten());
         let Some((dm, _)) = d else {
             let Some((w, wlen)) = written.filter(|&(w, n)| w >= dst && n != 0 && w + n <= dst + len) else {
                 return Err("the destination is not mirrored, and the copy writes rows with gaps".into());
@@ -1634,7 +1648,7 @@ impl Card {
         copy: impl FnOnce(&ID3D12Resource, u64),
     ) -> R<()> {
         let spine = super::spine();
-        let s = spine.dir.locate(src, len).or_else(|| self.bind(src, len).then(|| spine.dir.locate(src, len)).flatten());
+        let s = spine.dir.locate(src, len).or_else(|| self.bind_as(src, len, Asker::TextureFrom).then(|| spine.dir.locate(src, len)).flatten());
         let Some((sm, _)) = s else { return Err("the source is not mirrored and cannot be bound".into()) };
         if !super::inside(sm, len, self.capacity) {
             self.refused("buffer copy into a texture", sm, len);

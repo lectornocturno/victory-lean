@@ -163,7 +163,7 @@ impl Recorder {
         };
         // The records in the mirror (bound now if they are not: they go up
         // with the batch's harvest, or the card wrote them there).
-        let Some((gpu, got)) = self.mirror(at, len) else {
+        let Some((gpu, got)) = self.mirror(at, len, crate::memory::asks::Asker::Indirect) else {
             return self.left_out(C::IndirectUnmirrored, "arguments not mirrored");
         };
         if got < len {

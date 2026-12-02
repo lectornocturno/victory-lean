@@ -229,7 +229,7 @@ impl Recorder {
             }
             for &(slot, param) in &stage.root_cbvs {
                 let gpu = match self.t.root(compute, slot) {
-                    Root::View(address) => self.mirror(*address, ROOT_CBV_BYTES).map(|(g, _)| g),
+                    Root::View(address) => self.mirror(*address, ROOT_CBV_BYTES, crate::memory::asks::Asker::Root).map(|(g, _)| g),
                     _ => None,
                 };
                 let Some(gpu) = gpu else {
@@ -255,7 +255,7 @@ impl Recorder {
                     match self.t.root(compute, slot) {
                         Root::View(address) => {
                             let bias = if biased(tr, slot) { address & 15 } else { 0 };
-                            self.mirror(address - bias, root_view_cap()).map(|(g, _)| g)
+                            self.mirror(address - bias, root_view_cap(), crate::memory::asks::Asker::Root).map(|(g, _)| g)
                         }
                         _ => None,
                     }
@@ -310,7 +310,7 @@ impl Recorder {
                     Root::View(address) => {
                         let address = *address;
                         let bias = if biased(tr, slot) { address & 15 } else { 0 };
-                        self.mirror(address - bias, root_view_cap()).map(|(g, len)| (g, address - bias, len))
+                        self.mirror(address - bias, root_view_cap(), crate::memory::asks::Asker::Root).map(|(g, len)| (g, address - bias, len))
                     }
                     _ => None,
                 };
@@ -464,7 +464,7 @@ impl Recorder {
             }
             n = slot + 1;
             let v = self.t.vertex[slot];
-            if let Some((gpu, len)) = self.mirror(v.address, u64::from(v.size)) {
+            if let Some((gpu, len)) = self.mirror(v.address, u64::from(v.size), crate::memory::asks::Asker::VertexIndex) {
                 *view = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: gpu, SizeInBytes: len as u32, StrideInBytes: v.stride };
             }
         }
@@ -476,7 +476,7 @@ impl Recorder {
         }
         if indexed {
             let v = self.t.index;
-            let Some((gpu, len)) = self.mirror(v.address, u64::from(v.size)) else {
+            let Some((gpu, len)) = self.mirror(v.address, u64::from(v.size), crate::memory::asks::Asker::VertexIndex) else {
                 count(C::Unmirrored, 1);
                 once!("translate: an index buffer that is not mirrored: the draw is left out");
                 return false;

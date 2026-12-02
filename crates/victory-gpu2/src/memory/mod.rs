@@ -63,6 +63,7 @@ use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub(crate) mod address;
+pub(crate) mod asks;
 #[cfg(windows)]
 pub mod card;
 mod directory;
@@ -2451,13 +2452,18 @@ pub mod by_address {
 /// when they are made (2.5, 2.6); shortcut: every one is bound, in the order
 /// asked, up to the room (the residency policy is 2.11's).
 pub fn make_resident(address: u64, len: u64) -> bool {
+    make_resident_as(address, len, asks::Asker::Other)
+}
+
+/// [`make_resident`], the asker named (`asks`: counters only).
+pub(crate) fn make_resident_as(address: u64, len: u64, who: asks::Asker) -> bool {
     #[cfg(windows)]
     {
-        card::card().is_some_and(|c| c.bind(address, len))
+        card::card().is_some_and(|c| c.bind_as(address, len, who))
     }
     #[cfg(not(windows))]
     {
-        let _ = (address, len);
+        let _ = (address, len, who);
         false
     }
 }
@@ -2474,9 +2480,9 @@ pub fn bind_soon(address: u64, len: u64) {
         if card::card().is_none() || len == 0 {
             return;
         }
-        static WORK: (Mutex<(Vec<(u64, u64)>, bool)>, Condvar) = (Mutex::new((Vec::new(), false)), Condvar::new());
+        static WORK: (Mutex<(Vec<(u64, u64, asks::Asker)>, bool)>, Condvar) = (Mutex::new((Vec::new(), false)), Condvar::new());
         let mut w = WORK.0.lock().unwrap_or_else(|e| e.into_inner());
-        w.0.push((address, len));
+        w.0.push((address, len, asks::Asker::Buffer));
         if !w.1 {
             w.1 = true;
             let spawned = std::thread::Builder::new().name("victory-bind".into()).spawn(|| {
@@ -2752,11 +2758,16 @@ pub fn title_memory_reading() -> Reading {
 /// The title allocated graphics memory: a mirror region (bound when
 /// resources and views there ask).
 pub fn title_memory_allocated(at: usize, len: usize) {
+    asks::title(asks::Title::Allocs, 1);
+    asks::title(asks::Title::AllocBytes, len as u64);
     match spine().dir.add(at as u64, len as u64, RegionKind::Watched) {
         // Taken back with its tiles bound (or committed anew): what the title
         // holds now goes up.
         Ok(_) => force_clipped(at, len, Src::Allocated),
-        Err(e) => tracing::debug!(?e, len, "mirror: allocation not mirrored"),
+        Err(e) => {
+            asks::title(asks::Title::AllocRefused, 1);
+            tracing::debug!(?e, len, "mirror: allocation not mirrored")
+        }
     }
 }
 
@@ -2777,6 +2788,8 @@ pub fn title_memory_freed(at: usize, len: usize) {
             _ => return,
         }
     };
+    asks::title(asks::Title::Frees, 1);
+    asks::title(asks::Title::FreedBytes, len);
     // (C5: a water read back over this memory no longer lands.)
     #[cfg(windows)]
     crate::texback::replaced(at as u64, len);
@@ -2809,6 +2822,8 @@ pub fn title_memory_freeing(at: usize, len: usize) {
 /// Title memory now shows other pages (a view follows): its tiles take
 /// them whole at the next harvest.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    asks::title(asks::Title::Remaps, 1);
+    asks::title(asks::Title::RemapBytes, len as u64);
     // (C5: a water read back over this memory no longer lands.)
     #[cfg(windows)]
     crate::texback::replaced(at as u64, len as u64);
@@ -2822,6 +2837,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 
 /// Title memory is about to be unmapped: it shows nothing from now on.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    asks::title(asks::Title::Unmaps, 1);
+    asks::title(asks::Title::UnmapBytes, len as u64);
     // A sealed tile's bytes live only in the mirror: fetched while its
     // address still shows the page (the page may be shown again elsewhere).
     fetch_range(at as u64, len as u64, FetchWhy::Unmap);
@@ -2857,6 +2874,8 @@ pub fn title_memory_section_gone(section: usize) {
 /// A view of a section was mapped at `at`: the pool around it is a mirror
 /// region (made at its first view), and the pages' aliases are noted.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    asks::title(asks::Title::Views, 1);
+    asks::title(asks::Title::ViewBytes, len as u64);
     let s = spine();
     // A sealed page shown at a second address: fetched first (at its own
     // address), so the new one shows its bytes.
