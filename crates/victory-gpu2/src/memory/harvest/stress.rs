@@ -417,6 +417,13 @@ fn run(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, p_once
 /// [`run`], with results first (C10) on or off.
 #[allow(clippy::too_many_arguments)]
 fn run_with(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, p_once: bool, shards: usize, epochs: u64, seen: &Seen, first: bool) {
+    run_full(seed, small, threads, compare, seal, p_once, shards, epochs, seen, first, false);
+}
+
+/// [`run_with`], in merge mode or not (`merge`: with the compare; card tiles with a slot are base tiles,
+/// `harvest::merge`).
+#[allow(clippy::too_many_arguments)]
+fn run_full(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, p_once: bool, shards: usize, epochs: u64, seen: &Seen, first: bool, merge: bool) {
     let s = Spine::new(64 * TILE);
     s.set_card_lock(if small { card_lock::SMALL } else { 0 } | if p_once { card_lock::SEALED_ONCE } else { 0 });
     // (`104`: 4 shards of groups of 4 tiles; any other N > 1: a shard a tile.)
@@ -429,7 +436,9 @@ fn run_with(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, p
     s.set_threads(threads);
     s.set_scatter(seed % 2 == 0);
     if compare {
-        s.set_compare(64 * TILE, compare::CAP_MAX);
+        // (Merge mode, some seeds: fewer slots than card tiles, so some keep today's path.)
+        s.set_compare(if merge && seed % 5 == 0 { 9 } else { 64 } * TILE, compare::CAP_MAX);
+        s.set_merge(merge);
     }
     s.dir.add(BASE, TILES * TILE, RegionKind::Watched).unwrap();
     s.dir.bind_mark(0, TILES);
@@ -777,7 +786,7 @@ fn run_with(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, p
             want.insert(a, b);
         }
     }
-    let tag = format!("seed {seed}, small {small}, threads {threads}, compare {compare}, seal {seal}, P {p_once}, shards {shards} of {} tiles", 1u64 << shift);
+    let tag = format!("seed {seed}, small {small}, threads {threads}, compare {compare}, merge {merge}, seal {seal}, P {p_once}, shards {shards} of {} tiles", 1u64 << shift);
     // (Aliases: their title bytes are their view tile's; their mirror tile,
     // once bound, is not checked: landings store at the view address.)
     for k in 0..ALIASES {
@@ -797,7 +806,12 @@ fn run_with(seed: u64, small: bool, threads: usize, compare: bool, seal: bool, p
             );
         }
         if tile_kind(k) != 2 {
-            assert!(s.last_sent(t).as_deref() == Some(mirror), "{tag}: last sent of card tile {k}");
+            if s.card.lock(t, At::Test).get(&t).is_some_and(|ct| ct.base) {
+                // Merge mode: no "last sent"; the base holds the mirror's bytes.
+                assert!(s.last_sent(t).is_none() && c.fake.settled(&s, t), "{tag}: the base of card tile {k}");
+            } else {
+                assert!(s.last_sent(t).as_deref() == Some(mirror), "{tag}: last sent of card tile {k}");
+            }
         }
     }
 }
@@ -813,14 +827,100 @@ fn land(w: &World<'_>, backs: &[Back], after: u64) {
         w.title.store(a, b, "a landing");
         w.seen.landed.fetch_add(b.len() as u64, Relaxed);
     };
+    /// The compare's landing: its stores, and (merge mode) its reads of title memory.
+    struct Lands<'a, F: FnMut(u64, &[u8])>(&'a Title, F);
+    impl<F: FnMut(u64, &[u8])> Store for Lands<'_, F> {
+        fn run(&mut self, at: u64, bytes: &[u8], _whole: bool) {
+            (self.1)(at, bytes)
+        }
+        fn read(&mut self, at: u64, dst: &mut [u8]) -> bool {
+            // (As `safe::read`: no fault; the tile is not sealed, the landing holds its shard.)
+            let t = self.0.tile(at);
+            assert!(!t.noaccess, "a landing read a no-access (sealed) tile at {at:#x}");
+            let off = (at % TILE) as usize;
+            dst.copy_from_slice(&t.bytes[off..off + dst.len()]);
+            true
+        }
+    }
     for back in backs {
         for (a, bytes) in &back.whole {
             s.land(*a, bytes, after, |a, b| store(a, b));
         }
         if let Some((set, out)) = &back.set {
-            s.land_compared(set, out, after, |a, b, _| store(a, b)).expect("a sound out buffer");
+            s.land_compared_with(set, out, after, Lands(w.title, |a: u64, b: &[u8]| store(a, b))).expect("a sound out buffer");
         }
     }
+}
+
+/// The stress in merge mode (`harvest::merge`): the compare on, card tiles with a slot keep no "last sent".
+/// The same runs as the main test's compare half. `VICTORY_STRESS_KEEP_GOING=1`: failures are counted by
+/// kind and printed, not raised (to compare the rate and kind with the main test's).
+#[test]
+fn the_stress_in_merge_mode_ends_exact() {
+    stress_rounds(true);
+}
+
+/// As the main test with the compare on and merge mode off, counted the same way (the reference for
+/// [`the_stress_in_merge_mode_ends_exact`]; runs only with `VICTORY_STRESS_KEEP_GOING=1`).
+#[test]
+fn the_stress_with_the_compare_counted() {
+    if std::env::var("VICTORY_STRESS_KEEP_GOING").is_ok_and(|v| v == "1") {
+        stress_rounds(false);
+    }
+}
+
+fn stress_rounds(merge: bool) {
+    STRESS_YIELDS.fetch_add(1, Relaxed);
+    let rounds: u64 = std::env::var("VICTORY_STRESS_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let keep_going = std::env::var("VICTORY_STRESS_KEEP_GOING").is_ok_and(|v| v == "1");
+    let list: Vec<usize> = std::env::var("VICTORY_STRESS_SHARDS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![1, 4, 64, 104]);
+    let mut n = 0u64;
+    let seen = Seen::default();
+    let mut kinds: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    for round in 0..rounds {
+        for &shards in &list {
+            for small in [false, true] {
+                for threads in [1, 2, 4] {
+                    for (seal, p_once) in [(false, false), (true, false), (true, true)] {
+                        n += 1;
+                        let seed = 0x0123_4567_89AB_CDEF ^ (n * 0x9E37_79B9) ^ (round << 40) ^ 0x4D45_5247;
+                        if !keep_going {
+                            run_full(seed, small, threads, true, seal, p_once, shards, 40, &seen, true, merge);
+                            continue;
+                        }
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_full(seed, small, threads, true, seal, p_once, shards, 40, &seen, true, merge)));
+                        if let Err(e) = r {
+                            let said = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                            // The kind: the message with its numbers taken out.
+                            let kind: String = said.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect::<String>().split('#').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("#");
+                            let k = kinds.entry(kind).or_insert((0, said));
+                            k.0 += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    STRESS_YIELDS.fetch_sub(1, Relaxed);
+    let got = |a: &AtomicU64| a.load(Relaxed);
+    let failed: u64 = kinds.values().map(|k| k.0).sum();
+    eprintln!(
+        "stress (merge {merge}): {n} runs, {failed} failed: {} harvests, {} fetches, {} faults, {} bytes landed, {} hand-overs, {} on a signal",
+        got(&seen.epochs),
+        got(&seen.fetches),
+        got(&seen.faults),
+        got(&seen.landed),
+        got(&seen.handovers),
+        got(&seen.signal_handovers)
+    );
+    for (kind, (count, first)) in &kinds {
+        eprintln!("stress (merge {merge}) kind x{count}: {kind}\n    first: {first}");
+    }
+    assert!(got(&seen.landed) > 0 && got(&seen.handovers) > 0, "the runs did too little");
+    assert!(keep_going || failed == 0);
 }
 
 /// Seeded runs over the settings (off and on), P (with the labels), harvest threads 1, 2 and 4,

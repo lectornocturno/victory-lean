@@ -632,7 +632,7 @@ pub(super) fn read_back(
     let mut counted = None;
     if !pieces.is_empty() {
         let set = s.compare_set(&pieces, compared.clone());
-        let (bytes, out) = (set.bytes(), compare::out_bytes(set.cap));
+        let (bytes, out) = (set.bytes(), set.out_len());
         let tiles = s.compared_tiles(epoch, &set);
         // (One dispatch a mirror window with entries: the find passes.)
         let passes = set.dispatches.iter().filter(|d| d.count != 0).count() as u64;
@@ -866,7 +866,7 @@ mod tests {
                 return None;
             }
             // (As the card side: the entry's length is its out buffer's.)
-            self.entries.push(Some((set.ranges[0].0, compare::out_bytes(set.cap), None)));
+            self.entries.push(Some((set.ranges[0].0, set.out_len(), None)));
             let i = self.entries.len() as u16 - 1;
             self.sets.insert(i, set);
             Some(ReadbackIndex(i))

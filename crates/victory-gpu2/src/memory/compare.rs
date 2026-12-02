@@ -86,6 +86,9 @@ pub const NO_SLOT: u32 = u32::MAX;
 pub const HEADER: u64 = 16;
 /// Bytes of one found block's id (entry, block).
 pub const ID_BYTES: u64 = 8;
+/// Bytes of one found block of a find (merge mode, [`Set::pairs`]): the
+/// mirror's block, then the base's.
+pub const PAIR: u64 = 2 * BLOCK;
 /// The cap's floor ([`Caps`]): a quiet harvest's compare copies at most
 /// [`out_bytes`] of this to staging (16.9 KB). The spec's 256 made every
 /// compare of 256 blocks or more copy 67.6 KB.
@@ -305,6 +308,10 @@ pub struct Set {
     /// The written ranges the set stands for (title address, bytes): in
     /// flight until it lands, carried again when it overflows.
     pub ranges: Vec<(u64, u64)>,
+    /// Merge mode (`harvest::merge`): the set is a **find**. A found block
+    /// comes back as the mirror's bytes and then the base's ([`PAIR`] bytes),
+    /// and the card leaves the base as it is.
+    pub pairs: bool,
 }
 
 impl Set {
@@ -395,6 +402,17 @@ impl Set {
     /// Bytes of mirror compared.
     pub fn bytes(&self) -> u64 {
         self.blocks * BLOCK
+    }
+
+    /// Bytes one found block takes in the out buffer.
+    pub fn found_bytes(&self) -> u64 {
+        if self.pairs { PAIR } else { BLOCK }
+    }
+
+    /// Bytes of the set's out buffer ([`out_bytes`]; a find's blocks are
+    /// pairs).
+    pub fn out_len(&self) -> u64 {
+        data_at(self.cap) + u64::from(self.cap) * self.found_bytes()
     }
 }
 
@@ -502,10 +520,14 @@ impl Decoded {
 /// Reads the out buffer of `set`'s compare: `found(title address of the
 /// block, its 256 bytes as the mirror held them)` for each block taken, in
 /// the buffer's order (the card's threads fill it in any order).
+///
+/// A find's blocks ([`Set::pairs`]) are [`PAIR`] bytes: the mirror's 256,
+/// then the base's.
 pub fn decode<'a>(set: &Set, out: &'a [u8], mut found: impl FnMut(u64, &'a [u8])) -> Result<Decoded, String> {
-    if (out.len() as u64) < out_bytes(set.cap) {
-        return Err(format!("an out buffer of {} bytes for cap {} (needs {})", out.len(), set.cap, out_bytes(set.cap)));
+    if (out.len() as u64) < set.out_len() {
+        return Err(format!("an out buffer of {} bytes for cap {} (needs {})", out.len(), set.cap, set.out_len()));
     }
+    let width = set.found_bytes();
     let dword = |at: u64| u32::from_le_bytes(out[at as usize..at as usize + 4].try_into().expect("4 bytes"));
     let count = dword(0);
     let records = count.min(set.cap);
@@ -515,8 +537,8 @@ pub fn decode<'a>(set: &Set, out: &'a [u8], mut found: impl FnMut(u64, &'a [u8])
         let (id, block) = (dword(HEADER + k * ID_BYTES), dword(HEADER + k * ID_BYTES + 4));
         match set.entries.get(id as usize) {
             Some(e) if e.blocks().contains(&block) => {
-                let at = (data + k * BLOCK) as usize;
-                found(set.tiles[id as usize] + u64::from(block) * BLOCK, &out[at..at + BLOCK as usize]);
+                let at = (data + k * width) as usize;
+                found(set.tiles[id as usize] + u64::from(block) * BLOCK, &out[at..at + width as usize]);
                 d.taken += 1;
             }
             _ => d.bad += 1,
@@ -561,6 +583,61 @@ pub(crate) fn model_on<'a>(set: &Set, mirror: impl Fn(u64) -> &'a [u8], twin: &m
                 let at = (data + k * BLOCK) as usize;
                 out[at..at + b].copy_from_slice(m);
                 twin[r..r + b].copy_from_slice(m);
+            }
+        }
+    }
+    out[..4].copy_from_slice(&n.to_le_bytes());
+    out
+}
+
+/// The mark of a found pair in the native tests' card (the shader's is two
+/// 32-bit hashes of the same 512 bytes).
+#[cfg(test)]
+pub(crate) fn model_mark(new: &[u8], old: &[u8]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for &b in new.iter().chain(old) {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h | 1
+}
+
+/// What the find's shader does (merge mode), on the CPU: a block whose
+/// mirror bytes differ from the base's takes a place in the out buffer
+/// unless its mark says this very pair was copied out before; below the cap
+/// its pair is written and the mark set. The base is not written. `marks`:
+/// by (slot, block).
+#[cfg(test)]
+pub(crate) fn model_find(set: &Set, mirror: &[u8], twin: &[u8], marks: &mut std::collections::HashMap<(u32, u32), u64>) -> Vec<u8> {
+    assert!(set.pairs);
+    let mut out = vec![0u8; set.out_len() as usize];
+    let data = data_at(set.cap);
+    let mut n = 0u32;
+    let b = BLOCK as usize;
+    for d in &set.dispatches {
+        for e in &set.entries[d.first as usize..(d.first + d.count) as usize] {
+            for block in e.blocks() {
+                let m = (d.window + u64::from(e.base) * 4 + u64::from(block) * BLOCK) as usize;
+                let r = (u64::from(e.slot) * TILE + u64::from(block) * BLOCK) as usize;
+                let (new, old) = (&mirror[m..m + b], &twin[r..r + b]);
+                if new == old {
+                    continue;
+                }
+                let mark = model_mark(new, old);
+                if marks.get(&(e.slot, block)) == Some(&mark) {
+                    continue;
+                }
+                let k = u64::from(n);
+                n += 1;
+                if k >= u64::from(set.cap) {
+                    continue;
+                }
+                let id = (HEADER + k * ID_BYTES) as usize;
+                out[id..id + 4].copy_from_slice(&e.id.to_le_bytes());
+                out[id + 4..id + 8].copy_from_slice(&block.to_le_bytes());
+                let at = (data + k * PAIR) as usize;
+                out[at..at + b].copy_from_slice(new);
+                out[at + b..at + 2 * b].copy_from_slice(old);
+                marks.insert((e.slot, block), mark);
             }
         }
     }

@@ -944,7 +944,7 @@ impl Card {
                     continue;
                 };
                 // (Guard: staging past the staging buffer, entries past the ring.)
-                if !super::inside(at, e.len, self.rb_bytes) || !super::inside(ring_at, wire.len() as u64, RING_BYTES) || e.len != compare::out_bytes(set.cap) {
+                if !super::inside(at, e.len, self.rb_bytes) || !super::inside(ring_at, wire.len() as u64, RING_BYTES) || e.len != set.out_len() {
                     self.refused("compare staging", at, e.len);
                     continue;
                 }

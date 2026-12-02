@@ -46,6 +46,12 @@ pub(crate) trait Store {
             self.run(base + u64::from(r.off), &block[r.off as usize..(r.off + r.len) as usize], false);
         }
     }
+    /// Merge mode (`harvest::merge`): what title memory holds at `at` now, into `dst`. False: it cannot
+    /// be read (the default: a store that cannot read lands no pair).
+    fn read(&mut self, at: u64, dst: &mut [u8]) -> bool {
+        let _ = (at, dst);
+        false
+    }
 }
 
 impl<F: FnMut(u64, &[u8], bool)> Store for F {

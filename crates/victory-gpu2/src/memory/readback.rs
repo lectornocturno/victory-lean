@@ -93,7 +93,7 @@ pub(crate) static STORED: AtomicU64 = AtomicU64::new(0);
 /// copied by the harvest's readback list; its landing ([`land`]) lands the
 /// blocks the card found. None when every entry is taken.
 pub(crate) fn written_set(set: super::compare::Set) -> Option<ReadbackIndex> {
-    let len = super::compare::out_bytes(set.cap);
+    let len = set.out_len();
     let address = set.ranges.first().map_or(0, |r| r.0);
     put_copy(&mut table(), Entry { rb: Readback { address, len, kind: ReadbackKind::Written }, from: None, set: Some(std::sync::Arc::new(set)), #[cfg(windows)] tex: None })
 }

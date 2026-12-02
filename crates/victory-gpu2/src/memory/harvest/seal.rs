@@ -186,7 +186,17 @@ impl Spine {
         // gone for any tile the title left alone).
         let landed_after = self.landed_after.load(std::sync::atomic::Ordering::Acquire);
         ct.undo.retain(|u| u.epoch > landed_after);
-        if ct.sent.is_none() || !ct.undo.is_empty() {
+        // Merge mode (`merge`): the rule is "page clean and the base equals title memory". The base equals
+        // title memory once nothing of the tile is on its way: no ack the base has not been told (a
+        // landing's store), and no visit whose batch has not landed (its upload, its first fill). The clean
+        // page is checked below, as for any tile.
+        let unsettled = if ct.base {
+            ct.acks.retain(|a| a.epoch.is_none_or(|e| e > landed_after));
+            !ct.acks.is_empty() || ct.visited > landed_after
+        } else {
+            ct.sent.is_none() || !ct.undo.is_empty()
+        };
+        if unsettled {
             add(N::SealNoSent, 1);
             return false;
         }
@@ -457,7 +467,17 @@ impl Spine {
                 later[f..f + old.len()].fill(true);
             }
         }
-        let sent = ct.sent.get_or_insert_with(|| vec![0; TILE as usize].into_boxed_slice());
+        // Merge mode (`merge`): a base tile keeps no "last sent". It was sealed with nothing of it on its
+        // way, so no harvest above `v` sent a byte of it: every byte of title memory takes the card's, and
+        // the fetch's own list copied the same bytes into its base (`Card::fetch_tile`). Kept bytes (a
+        // DMA's) then differ from the base where they differ from the card's, and the forced upload below
+        // merges exactly those.
+        let mut sent = if ct.base {
+            ct.acks.clear();
+            None
+        } else {
+            Some(ct.sent.get_or_insert_with(|| vec![0; TILE as usize].into_boxed_slice()))
+        };
         // Kept bytes are the title's: not stored. "Last sent" takes the
         // card's bytes there (the mirror's), unless a later harvest sent
         // them, so the forced diff below sends the DMA's where they differ.
@@ -465,7 +485,9 @@ impl Spine {
             let (f, t) = (f.min(TILE as usize), t.min(TILE as usize));
             for i in f..t {
                 if !later[i] {
-                    sent[i] = bytes[i];
+                    if let Some(sent) = sent.as_mut() {
+                        sent[i] = bytes[i];
+                    }
                     later[i] = true;
                 }
             }
@@ -479,7 +501,9 @@ impl Spine {
             }
             let j = (i..TILE as usize).find(|&k| later[k]).unwrap_or(TILE as usize);
             store(tile + i as u64, &bytes[i..j]);
-            sent[i..j].copy_from_slice(&bytes[i..j]);
+            if let Some(sent) = sent.as_mut() {
+                sent[i..j].copy_from_slice(&bytes[i..j]);
+            }
             out.stored += (j - i) as u64;
             i = j;
         }

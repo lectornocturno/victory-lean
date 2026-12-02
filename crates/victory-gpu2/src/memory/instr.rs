@@ -104,6 +104,11 @@ pub(crate) enum Src {
     /// A compare's out buffer that cannot be trusted (`narrow::land_set`):
     /// the card results it took into the reference are gone.
     CompareLost,
+    /// Merge mode (`harvest::merge`): a landing left bytes to the title (it stored there while the card's
+    /// write was in flight): the tile goes up again.
+    MergeKept,
+    /// Merge mode: title memory of a found block could not be read (drops the base; the tile goes up whole).
+    MergeUnread,
     /// Tests and callers with no source of their own.
     Other,
 }
@@ -134,6 +139,8 @@ const SRC_NAMES: [&str; SOURCES] = [
     "unmapping",
     "copy_failed",
     "compare_lost",
+    "merge_kept",
+    "merge_unread",
     "other",
 ];
 

@@ -324,9 +324,26 @@ pub enum Counter {
     /// a title store overwritten by an older card result, or a race the
     /// title made with the card (`VICTORY_CLOBBER_COUNT=1`).
     LandClobberBytes,
+    /// Merge mode (`memory::harvest::merge`, `VICTORY_MERGE`). Card time of the sync lists' merge dispatches
+    /// and of their ack dispatch (both in `CardNs`); title bytes uploaded whole for the merge, base tiles
+    /// visited with something to send, ack records applied; visits of card tiles that have no base slot
+    /// (today's CPU path); bytes of found pairs the find wrote to PC memory; bytes landings left as the
+    /// title's, and blocks found again before their ack reached the card; the audit's tiles and its bytes
+    /// off (any is a protocol error).
+    MergeNs,
+    AckNs,
+    MergeBytes,
+    MergeTiles,
+    AckRecords,
+    MergeNoSlotVisits,
+    FoundPairBytes,
+    MergeKeptBytes,
+    MergeRefound,
+    MergeAuditTiles,
+    MergeAuditBadBytes,
 }
 
-const COUNT: usize = Counter::LandClobberBytes as usize + 1;
+const COUNT: usize = Counter::MergeAuditBadBytes as usize + 1;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -446,6 +463,17 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::ResultsHeld, "results_held", Kind::Info, Unit::N),
     (Counter::ResultsHoldNs, "results_hold_ms", Kind::Info, Unit::Ns),
     (Counter::LandClobberBytes, "land_clobber_bytes", Kind::Info, Unit::Bytes),
+    (Counter::MergeNs, "merge_ms", Kind::Budget, Unit::Ns),
+    (Counter::AckNs, "ack_ms", Kind::Budget, Unit::Ns),
+    (Counter::MergeBytes, "merge_mb", Kind::Info, Unit::Mb),
+    (Counter::MergeTiles, "merge_tiles", Kind::Info, Unit::N),
+    (Counter::AckRecords, "ack_records", Kind::Info, Unit::N),
+    (Counter::MergeNoSlotVisits, "merge_noslot_visits", Kind::Info, Unit::N),
+    (Counter::FoundPairBytes, "found_pair_mb", Kind::Info, Unit::Mb),
+    (Counter::MergeKeptBytes, "merge_kept_bytes", Kind::Info, Unit::Bytes),
+    (Counter::MergeRefound, "merge_refound", Kind::Info, Unit::N),
+    (Counter::MergeAuditTiles, "merge_audit_tiles", Kind::Total, Unit::N),
+    (Counter::MergeAuditBadBytes, "merge_audit_bad_bytes", Kind::Total, Unit::Bytes),
 ];
 const _: () = {
     let mut i = 0;

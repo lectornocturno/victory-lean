@@ -66,6 +66,10 @@ mod slim;
 pub(crate) use slim::{Run, Store};
 mod cards;
 pub(crate) mod landsplit;
+mod merge;
+pub(crate) use merge::{ACK_BYTES, AckPiece, MergeCopy};
+#[cfg(test)]
+pub(crate) use merge::{ack_apply, merge_apply};
 use cards::{CardMap, Cards};
 #[cfg_attr(not(windows), allow(unused_imports))]
 pub(crate) use seal::OnFault;
@@ -192,6 +196,15 @@ pub(crate) struct Plan {
     pub epoch: u64,
     /// Instruments (2.8b): where its card tiles and copies came from.
     pub counts: instr::PlanCounts,
+    /// Merge mode ([`merge`]): base tiles' dirty parts, uploaded whole and merged on the card against the
+    /// base (after the copies and the acks).
+    pub merges: Vec<MergeCopy>,
+    /// Merge mode: the acks of the landings since the tiles' last visits (ahead of the merges).
+    pub acks: Option<AckPiece>,
+    /// Merge mode: base tiles visited with something to send; card tiles visited on today's path because
+    /// they have no base slot.
+    pub merged: u64,
+    pub noslot: u64,
 }
 
 impl Plan {
@@ -512,6 +525,12 @@ pub(crate) struct Spine {
     /// View pages sealed so far (only rises; `SEALED` is a net count): P's
     /// check that no seal is created during step 4.
     pub(crate) seals_created: std::sync::atomic::AtomicU64,
+    /// Merge mode ([`merge`]; [`set_merge`](Self::set_merge), `VICTORY_MERGE`): card tiles with a slot of
+    /// the reference keep no "last sent"; the slot is their base.
+    merge: std::sync::atomic::AtomicBool,
+    /// Merge mode, counted: bytes landings left as the title's; blocks found again before their ack.
+    pub(crate) merge_kept: std::sync::atomic::AtomicU64,
+    pub(crate) merge_refound: std::sync::atomic::AtomicU64,
 }
 
 /// The card lock's settings (2.8h). The small fixes are on by default (the
@@ -589,6 +608,9 @@ impl Spine {
             physical: Watched::new(At::Physical, physical),
             aliased_n,
             seals_created: std::sync::atomic::AtomicU64::new(0),
+            merge: std::sync::atomic::AtomicBool::new(false),
+            merge_kept: std::sync::atomic::AtomicU64::new(0),
+            merge_refound: std::sync::atomic::AtomicU64::new(0),
             forced: Mutex::new(BTreeMap::new()),
             card: Cards::new(cards::from_env()),
             tracked: Mutex::new(HashMap::new()),
@@ -682,6 +704,18 @@ impl Spine {
         }
     }
 
+    /// Turns merge mode on for the harvests to come ([`merge`]): only with the compare on
+    /// ([`set_compare`](Self::set_compare)), and only once whoever records the lists can record the merge,
+    /// the acks and the find (`card::init`). Never turned off again.
+    pub fn set_merge(&self, on: bool) {
+        self.merge.store(on && self.compares(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether merge mode is on.
+    pub fn merges(&self) -> bool {
+        self.merge.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Whether the card-side compare is on.
     pub fn compares(&self) -> bool {
         self.refs.lock().unwrap_or_else(|e| e.into_inner()).is_some()
@@ -737,7 +771,10 @@ impl Spine {
     /// every time).
     pub fn compare_set(&self, pieces: &[compare::Piece], ranges: Vec<(u64, u64)>) -> compare::Set {
         let turn = self.compare_turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        compare::Set::rotated(pieces, ranges, turn, |blocks| self.compare_cap(blocks))
+        let mut set = compare::Set::rotated(pieces, ranges, turn, |blocks| self.compare_cap(blocks));
+        // (Merge mode: every tile with a ready slot is a base tile, and the compare is a find.)
+        set.pairs = self.merges();
+        set
     }
 
     /// A compare that found `count` blocks overflowed and its ranges are
@@ -776,7 +813,11 @@ impl Spine {
         // (Shard by shard: what it does is per tile.)
         for i in 0..self.card.n() {
             let mut c = self.card.shard(i, At::PutBack);
-            let visited: Vec<u64> = c.iter().filter(|(_, ct)| ct.place.filled_in(epoch) || ct.undo.iter().any(|u| u.epoch == epoch)).map(|(&t, _)| t).collect();
+            let visited: Vec<u64> = c
+                .iter()
+                .filter(|(_, ct)| ct.place.filled_in(epoch) || ct.undo.iter().any(|u| u.epoch == epoch) || (ct.base && (ct.visited == epoch || ct.acks.iter().any(|a| a.epoch == Some(epoch)))))
+                .map(|(&t, _)| t)
+                .collect();
             for &tile in &visited {
                 undo_epoch(&mut c, tile, epoch);
                 let Some(ct) = c.get_mut(&tile) else { continue };
@@ -827,7 +868,7 @@ impl Spine {
             let ready = c
                 .tile(tile)
                 .get(&tile)
-                .filter(|ct| ct.sent.is_some())
+                .filter(|ct| ct.sent.is_some() || ct.base)
                 .and_then(|ct| ct.place.ready(epoch))
                 .and_then(|slot| self.bound_mirror(tile).map(|m| (slot, m)));
             match ready {
@@ -859,9 +900,9 @@ impl Spine {
         // (One clock pair per set, not per block: 2.8h.)
         let held = std::time::Instant::now();
         let mut blocks = 0u64;
-        let decoded = if self.small_fixes() {
+        let decoded = if self.small_fixes() || set.pairs {
             // 2.8h A2: the blocks grouped by tile, each tile landed under one
-            // take of the card lock.
+            // take of the card lock. (A find's pairs always: `merge::land`.)
             let mut found: Vec<(u64, &[u8])> = Vec::new();
             // (2.8l, `VICTORY_LAND_SPLIT=1`) The decode, before any take: `land_decode_ms`
             // (its sort and tile spans are added in `land_blocks`).
@@ -1346,7 +1387,8 @@ impl Spine {
         for (i, j) in spans {
             let tile = found[i].0 / TILE * TILE;
             let blocks = &found[i..j];
-            let twice = blocks.windows(2).any(|w| w[0].0 + w[0].1.len() as u64 > w[1].0);
+            let twice = blocks.windows(2).any(|w| w[0].0 + compare::BLOCK > w[1].0);
+            let pairs = blocks[0].1.len() as u64 == compare::PAIR;
             let opened = match open.as_mut() {
                 Some(f) if self.dir.mirror_of(tile).is_some() => f(tile),
                 _ => false,
@@ -1358,8 +1400,9 @@ impl Spine {
             crate::budget::add(crate::budget::Counter::LandTakes, 1);
             let l = if twice {
                 let mut l = Landing::default();
-                for &(a, b) in blocks {
-                    let k = self.land_held(&mut c, Landed::Written, a, b, after, store);
+                for blk in blocks {
+                    // (A find's pairs: block by block through the base landing.)
+                    let k = if pairs { self.land_tile(&mut c, tile, std::slice::from_ref(blk), after, store, &mut scratch) } else { self.land_held(&mut c, Landed::Written, blk.0, blk.1, after, store) };
                     l.stored += k.stored;
                     l.no_sent += k.no_sent;
                     l.whole_undo += k.whole_undo;
@@ -1369,6 +1412,24 @@ impl Spine {
                 self.land_tile(&mut c, tile, blocks, after, store, &mut scratch)
             };
             drop(c);
+            // Merge mode: what the base landing asks for once the shard is let go.
+            let did = std::mem::take(&mut scratch.did);
+            if did.unread {
+                // resend: title memory of a found block cannot be read, so whether the title stored there
+                // is not known: whole, from title memory (its base filled again).
+                self.resend(tile, TILE, Src::MergeUnread);
+            } else if did.force {
+                // The title's bytes stayed over a card result: the tile goes up again.
+                self.force(tile, TILE, Src::MergeKept);
+            }
+            if did.kept != 0 {
+                self.merge_kept.fetch_add(did.kept, std::sync::atomic::Ordering::Relaxed);
+                crate::budget::add(crate::budget::Counter::MergeKeptBytes, did.kept);
+            }
+            if did.refound != 0 {
+                self.merge_refound.fetch_add(did.refound, std::sync::atomic::Ordering::Relaxed);
+                crate::budget::add(crate::budget::Counter::MergeRefound, did.refound);
+            }
             if opened && l.stored == 0 {
                 crate::budget::add(crate::budget::Counter::LandOpenUnused, 1);
             }
@@ -1435,6 +1496,34 @@ impl Spine {
                 return out;
             }
             _ => {}
+        }
+        let pairs = blocks[0].1.len() as u64 == compare::PAIR;
+        if let Some(ct) = c.get_mut(&tile).filter(|ct| ct.base || pairs) {
+            // Merge mode: a find's pairs land on the base tile they were found on.
+            let found = blocks.len() as u64 * compare::BLOCK;
+            if !ct.base || !pairs {
+                // The tile lost its base since the find (forgotten: it goes up whole), or a block that is
+                // no pair: nothing to tell the card's bytes by.
+                out.no_sent += found;
+                return out;
+            }
+            if ct.place.ready(after + 1).is_none() {
+                // Its base was filled by a harvest the find did not see (a whole send since).
+                out.whole_undo += found;
+                return out;
+            }
+            let did = merge::land(tile, ct, blocks, after, store, &mut scratch.merge, &mut out);
+            crate::budget::add(crate::budget::Counter::LandStoreRuns, did.runs);
+            crate::budget::add(crate::budget::Counter::LandStoreCalls, did.calls);
+            scratch.did.kept += did.kept;
+            scratch.did.refound += did.refound;
+            scratch.did.force |= did.force;
+            scratch.did.unread |= did.unread;
+            return out;
+        }
+        if pairs {
+            out.no_sent += blocks.len() as u64 * compare::BLOCK;
+            return out;
         }
         let Some(CardTile { sent: Some(sent), undo, .. }) = c.get_mut(&tile) else {
             out.no_sent += total;
@@ -1554,6 +1643,22 @@ impl Spine {
                 return;
             }
             _ => {}
+        }
+        if c.get(&tile).is_some_and(|ct| ct.base) {
+            // Merge mode: a whole entry on a base tile (its slot was not ready for the harvest that read
+            // it back, or a copy destination that came under a card tile). There is no "last sent" to tell
+            // the card's bytes by: a written entry stores nothing (the find brings what the base does not
+            // hold), a copy destination everything (title memory then differs from the base and goes up).
+            match kind {
+                Landed::Written => out.no_sent += len as u64,
+                Landed::CopyDest => {
+                    store.run(a, now, true);
+                    crate::budget::add(crate::budget::Counter::LandStoreRuns, 1);
+                    crate::budget::add(crate::budget::Counter::LandStoreCalls, 1);
+                    out.stored += len as u64;
+                }
+            }
+            return;
         }
         match c.get_mut(&tile) {
             Some(CardTile { sent: Some(sent), undo, .. }) => {
@@ -2099,7 +2204,9 @@ impl Spine {
         for i in 0..self.card.n() {
             let card = self.card.shard(i, At::HarvestScan);
             for (&t, ct) in card.iter() {
-                if ct.sent.is_none() {
+                // (A base tile, merge mode, keeps no "last sent": it comes when it is dirty, or when a
+                // landing left acks for its next visit.)
+                if if ct.base { ct.acks.iter().any(|a| a.epoch.is_none()) } else { ct.sent.is_none() } {
                     tiles.entry(t).or_insert(0);
                 }
             }
@@ -2149,8 +2256,9 @@ impl Spine {
         let mut sealed_puts = 0u64;
         let scatter_on = self.scatter.load(std::sync::atomic::Ordering::Acquire);
         let compare_on = self.compares();
+        let merge_on = self.merges();
         let mut bufs = self.scatter_bufs.lock().unwrap_or_else(|e| e.into_inner());
-        let ScatterBufs { windows, active, long } = &mut *bufs;
+        let ScatterBufs { windows, active, long, acks: ack_records, ack_tiles, ack_reserved } = &mut *bufs;
         // Every harvest starts with no record and no ring promise. A harvest
         // that panicked after committing records (the worker survives it)
         // would else leave them, and their promised ring room, to be sent
@@ -2170,6 +2278,9 @@ impl Spine {
                 active.clear();
             }
             long.clear();
+            ack_records.clear();
+            ack_tiles.clear();
+            *ack_reserved = 0;
             ring.lock().unwrap_or_else(|e| e.into_inner()).drop_promises();
         }
         let mut alloc = |len: u64, plan: &mut Plan, room: &mut dyn FnMut() -> bool| -> Option<u64> {
@@ -2293,8 +2404,79 @@ impl Spine {
                 continue;
             }
             match card.get_mut(&tile) {
+                Some(ct) if ct.base => {
+                    // Merge mode ([`merge`]): the dirty parts go up whole, read once, straight into the
+                    // ring; the card merges them against the base. The acks of the landings since the
+                    // tile's last visit ride the same list, ahead of the merge, and the parts they touch
+                    // go up with them (read here, after those landings' stores: the shard is held).
+                    let Some(slot) = ct.place.live() else {
+                        // (Never: a base tile's slot is filled.) No base: whole again.
+                        ct.base = false;
+                        ct.acks.clear();
+                        put_back.push((tile, WHOLE));
+                        continue;
+                    };
+                    // (The "both" set's dirty stamps: the seals' "recent" rule reads them.)
+                    let by_title = if unwatched.contains(&tile) {
+                        0
+                    } else if forced_by.contains_key(&tile) {
+                        title_parts.get(&tile).copied().unwrap_or(0)
+                    } else {
+                        mask
+                    };
+                    for (k, d) in ct.both.dirty.iter_mut().enumerate() {
+                        if by_title & (1 << k) != 0 {
+                            *d = seq;
+                        }
+                    }
+                    let up = mask | merge::unsent_parts(&ct.acks);
+                    if up != 0 {
+                        let from = ack_records.len();
+                        merge::unsent_records(&ct.acks, slot, ack_records);
+                        let need = ((ack_records.len() - from) as u64 * merge::ACK_BYTES).next_multiple_of(16);
+                        let runs = part_runs(up);
+                        let total: u64 = runs.iter().map(|(p0, p1)| (p1 - p0) * PAGE).sum();
+                        // Room first, never waited for (a landing needs this shard): the tile whole or
+                        // not at all.
+                        let at = {
+                            let mut r = ring.lock().unwrap_or_else(|e| e.into_inner());
+                            if r.reserve(need) {
+                                let at = r.alloc(total);
+                                if at.is_none() {
+                                    r.unreserve(need);
+                                }
+                                at
+                            } else {
+                                None
+                            }
+                        };
+                        let Some(mut at) = at else {
+                            ack_records.truncate(from);
+                            put_back.push((tile, mask));
+                            continue;
+                        };
+                        *ack_reserved += need;
+                        plan.bytes += total;
+                        plan.merged += 1;
+                        for (p0, p1) in runs {
+                            let len = (p1 - p0) * PAGE;
+                            rd.read((tile + p0 * PAGE) as usize, memory.bytes(at, len), checked.contains(&tile));
+                            plan.merges.push(MergeCopy { ring: at, mirror: mirror + p0 * PAGE, base: u64::from(slot) * TILE + p0 * PAGE, len });
+                            at += len;
+                        }
+                        for a in ct.acks.iter_mut().filter(|a| a.epoch.is_none()) {
+                            a.epoch = Some(epoch);
+                        }
+                        if ack_records.len() > from {
+                            ack_tiles.push((tile, mirror));
+                        }
+                        ct.visited = epoch;
+                        records_only = true;
+                    }
+                }
                 Some(CardTile { sent: Some(sent), undo, both, place, .. }) => {
                     plan.diffed += 1;
+                    plan.noslot += u64::from(merge_on);
                     // The slot of `R` that takes our copies into this tile too.
                     let live = if compare_on { place.live() } else { None };
                     // (Instruments: how the tile came here.)
@@ -2490,9 +2672,19 @@ impl Spine {
                     }
                     plan.counts.card_first += 1;
                     plan.counts.card_copy(0, TILE as usize, &mut None);
-                    ct.sent = Some(scratch.clone().into_boxed_slice());
-                    ct.undo.retain(|u| u.epoch > landed_after);
-                    ct.undo.push(Undo::whole(epoch));
+                    if merge_on && ct.place.filled_in(epoch) {
+                        // Merge mode: the slot the list fills is the tile's base from here on, and no
+                        // "last sent" is kept. (Landings of finds that ran before this fill skip the
+                        // tile: `TileRef::ready`.)
+                        ct.base = true;
+                        ct.acks.clear();
+                        ct.undo.clear();
+                        ct.visited = epoch;
+                    } else {
+                        ct.sent = Some(scratch.clone().into_boxed_slice());
+                        ct.undo.retain(|u| u.epoch > landed_after);
+                        ct.undo.push(Undo::whole(epoch));
+                    }
                 }
                 None => {}
             }
@@ -2539,6 +2731,41 @@ impl Spine {
             win.records.clear();
             win.tiles.clear();
             win.bytes = 0;
+        }
+        // Merge mode: the acks, one piece of the ring (its room was promised tile by tile).
+        if !ack_records.is_empty() || *ack_reserved != 0 {
+            let bytes = ack_records.len() as u64 * merge::ACK_BYTES;
+            let placed = ring.lock().unwrap_or_else(|e| e.into_inner()).place(std::mem::take(ack_reserved));
+            match placed {
+                Some(at) if !ack_records.is_empty() => {
+                    memory.bytes(at, bytes).copy_from_slice(merge::ack_bytes(ack_records));
+                    plan.acks = Some(AckPiece { ring: at, count: ack_records.len() as u32 });
+                }
+                Some(_) => {}
+                None => {
+                    // No room for the promised records after all: every tile with acks in this plan is
+                    // put back as a lost plan's tiles are (its acks wait for its next visit again, its
+                    // parts go with them: a tile goes whole or not at all).
+                    tracing::error!(tiles = ack_tiles.len(), "harvest: no ring room for the promised ack records; their tiles go up at the next harvest");
+                    let mirrors: std::collections::HashSet<u64> = ack_tiles.iter().map(|&(_, m)| m).collect();
+                    let mut lost = 0;
+                    plan.merges.retain(|c| {
+                        let gone = mirrors.contains(&(c.mirror / TILE * TILE));
+                        lost += u64::from(gone) * c.len;
+                        !gone
+                    });
+                    plan.bytes -= lost;
+                    let titles: Vec<u64> = ack_tiles.iter().map(|&(t, _)| t).collect();
+                    self.card.each(&titles, At::HarvestWindow, |c, t| undo_epoch(c, t, epoch));
+                    for &t in &titles {
+                        put_back.push((t, WHOLE));
+                    }
+                    let titles: std::collections::HashSet<u64> = titles.into_iter().collect();
+                    plan.touched.retain(|t| !titles.contains(t));
+                }
+            }
+            ack_records.clear();
+            ack_tiles.clear();
         }
         drop(bufs);
         crate::budget::add_since(crate::budget::Counter::HarvestReadNs, read_started);
@@ -2756,6 +2983,8 @@ pub(crate) struct Landing {
 /// `tile` (from its undo log), as if the harvest had not visited it.
 fn undo_epoch(card: &mut HashMap<u64, CardTile>, tile: u64, epoch: u64) {
     let Some(ct) = card.get_mut(&tile) else { return };
+    // (Merge mode: a base tile's acks wait again; a first fill that never ran leaves no base.)
+    merge::unsend(ct, epoch);
     while ct.undo.last().is_some_and(|u| u.epoch == epoch) {
         let u = ct.undo.pop().expect("checked");
         match (&mut ct.sent, u.whole) {
@@ -2784,6 +3013,11 @@ struct ScatterBufs {
     active: Vec<usize>,
     /// Ring pieces of the long runs of the tile being visited.
     long: Vec<u64>,
+    /// Merge mode: the harvest's ack records, the tiles they are for (title tile, mirror tile) and the ring
+    /// bytes promised for them.
+    acks: Vec<merge::AckRecord>,
+    ack_tiles: Vec<(u64, u64)>,
+    ack_reserved: u64,
 }
 
 #[derive(Default)]
@@ -2889,10 +3123,13 @@ fn forget_tile(dir: &Directory, s: &mut CardTile, gone: bool) -> bool {
     if gone {
         Spine::unseal_gone(dir, s);
     }
-    let had = s.sent.is_some();
+    let had = s.sent.is_some() || s.base;
     s.sent = None;
     s.undo.clear();
     s.place.forget();
+    // (Merge mode: no base either; the tile goes up whole and its slot is filled again.)
+    s.base = false;
+    s.acks.clear();
     had
 }
 
@@ -2903,6 +3140,10 @@ struct LandScratch {
     later: Vec<bool>,
     /// The slim path's (2.8l).
     slim: slim::Packed,
+    /// Merge mode: the base landing's buffers, and what it asks of the caller for the tile in hand
+    /// (taken once its shard is let go).
+    merge: merge::Scratch,
+    did: merge::BaseLanded,
 }
 
 /// A card-written tile: "last sent", and what harvests changed in it since
@@ -2927,6 +3168,13 @@ struct CardTile {
     /// 2.8h): cleared there when it stops being sealed, whatever the mirror
     /// place of its address is by then.
     sealed_bit: Option<u64>,
+    /// Merge mode ([`merge`]): its slot of the reference is its **base**, and `sent` is none for good.
+    base: bool,
+    /// Merge mode: what landings took from the card here that the finds still to land have not seen in
+    /// the base ([`merge::Ack`]).
+    acks: Vec<merge::Ack>,
+    /// Merge mode: the harvest that last sent anything of it (its parts, its acks, its first fill).
+    visited: u64,
 }
 
 /// Per 4 KiB part of a card tile, the harvest (the spine's count of them,
@@ -3258,7 +3506,7 @@ pub(crate) mod tests {
 
     /// Whether a plan sends nothing, by copy or by record.
     pub(crate) fn nothing(p: &Plan) -> bool {
-        p.copies.is_empty() && p.scatter.is_empty()
+        p.copies.is_empty() && p.scatter.is_empty() && p.merges.is_empty() && p.acks.is_none()
     }
 
     /// The card lock's takes and releases of every main path (2.8i), as
@@ -3613,6 +3861,20 @@ pub(crate) mod tests {
         pub twin: Vec<u8>,
         /// Mirror tile number → slot.
         pub tables: HashMap<u64, u32>,
+        /// Merge mode: the find's marks, by (slot, block).
+        pub marks: HashMap<(u32, u32), u64>,
+    }
+
+    /// A landing's store into the test's title memory that can also read it (merge mode's landing does).
+    pub(crate) struct OsStore<'a>(pub &'a mut FakeOs);
+
+    impl Store for OsStore<'_> {
+        fn run(&mut self, at: u64, bytes: &[u8], _whole: bool) {
+            self.0.write(at, bytes);
+        }
+        fn read(&mut self, at: u64, dst: &mut [u8]) -> bool {
+            Os::read(self.0, at as usize, dst, false)
+        }
     }
 
     /// What a harvest's readback list brought back of one range.
@@ -3625,7 +3887,7 @@ pub(crate) mod tests {
 
     impl FakeCard {
         pub fn new() -> FakeCard {
-            FakeCard { mirror: vec![0u8; 64 * TILE as usize], twin: vec![0u8; 64 * TILE as usize], tables: HashMap::new() }
+            FakeCard { mirror: vec![0u8; 64 * TILE as usize], twin: vec![0u8; 64 * TILE as usize], tables: HashMap::new(), marks: HashMap::new() }
         }
 
         /// The sync list of `plan`: the copies (mirror, `R`, tables), then
@@ -3639,6 +3901,29 @@ pub(crate) mod tests {
                     self.tables.insert(c.at / 4, u32::from_le_bytes(from.try_into().unwrap()));
                 } else {
                     self.twin[c.at as usize..(c.at + c.len) as usize].copy_from_slice(from);
+                }
+            }
+            // Merge mode: the acks (the base where it still holds what the landing knew), then the
+            // merges (per byte, where the ring differs from the base: mirror and base take it).
+            if let Some(p) = plan.acks {
+                let mut seen = HashSet::new();
+                for k in 0..u64::from(p.count) {
+                    let r = &ring[(p.ring + ACK_BYTES * k) as usize..][..ACK_BYTES as usize];
+                    let d = |i: usize| u32::from_le_bytes(r[i..i + 4].try_into().unwrap());
+                    let (key, new, old) = (d(0), d(4), d(8));
+                    let at = u64::from(key & 0x0FFF_FFFF) as usize * 4;
+                    assert!(key >> 28 != 0 && seen.insert(at), "an ack with no byte, or two for the dword at {at:#x} of the base");
+                    let base = u32::from_le_bytes(self.twin[at..at + 4].try_into().unwrap());
+                    self.twin[at..at + 4].copy_from_slice(&ack_apply(base, (key >> 28) as u8, new, old).to_le_bytes());
+                }
+            }
+            for c in &plan.merges {
+                assert!(c.len.is_multiple_of(PAGE) && c.mirror.is_multiple_of(PAGE) && c.base.is_multiple_of(PAGE) && c.ring.is_multiple_of(16));
+                for i in (0..c.len as usize).step_by(4) {
+                    let d = |b: &[u8], at: u64| u32::from_le_bytes(b[at as usize + i..at as usize + i + 4].try_into().unwrap());
+                    let (m, b) = merge_apply(d(ring, c.ring), d(&self.mirror, c.mirror), d(&self.twin, c.base));
+                    self.mirror[c.mirror as usize + i..c.mirror as usize + i + 4].copy_from_slice(&m.to_le_bytes());
+                    self.twin[c.base as usize + i..c.base as usize + i + 4].copy_from_slice(&b.to_le_bytes());
                 }
             }
             for (at, mask, data) in records_of(ring, plan) {
@@ -3667,7 +3952,7 @@ pub(crate) mod tests {
                 .collect();
             let set = (!pieces.is_empty()).then(|| {
                 let set = s.compare_set(&pieces, compared);
-                let out = compare::model(&set, &self.mirror, &mut self.twin);
+                let out = if set.pairs { compare::model_find(&set, &self.mirror, &self.twin, &mut self.marks) } else { compare::model(&set, &self.mirror, &mut self.twin) };
                 (set, out)
             });
             Back { whole, set }
@@ -3691,7 +3976,7 @@ pub(crate) mod tests {
                 stored += s.land(*a, bytes, through, |a, b| os.write(a, b));
             }
             if let Some((set, out)) = &self.set {
-                stored += s.land_compared(set, out, through, |a, b, _| os.write(a, b)).expect("a sound out buffer").landing.stored;
+                stored += s.land_compared_with(set, out, through, OsStore(os)).expect("a sound out buffer").landing.stored;
             }
             stored
         }
