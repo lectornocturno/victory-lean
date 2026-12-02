@@ -4036,3 +4036,90 @@ call (~50 ms frame at best, I). H3 (one card tile per view page) census rides on
 needs a mandate exception, not asked; H5 (ticks) is a card-memory lever; reuse and the gap join ruled out.
 The review changed: H2's form and figure (40-45 -> ~50 at best), H1's figure (65-70 -> 70-75) and its undo, the order
 (H2b before H2), the source split's claims, and dropped a ~38 ms "card floor".
+
+## 58. Session T3: textures let go to a small copy (2026-12-02). No slot goes null from eviction at the house (0 all run, `main` 9.2k); the late pink-white surfaces are gone, and so are the black deck, square blocks and magenta glass N1 put down to room; it costs ~0.4 GB of card memory (93.4 % of the system's budget against 90.5 %) and ~60 % more refusals; merged
+
+Wave C row T3. Code 17d0373 + review fixes 3baad77 + proof de73e09; run tree `/mnt/M.2/gta6/victory-lean/t3/run-tree`
+(+ run-only core-new); builds `lean-t3-diag`, `lean-t3-rel` (eb0211a, the code of 3baad77). Run plan written before
+queueing: `t3/runs-plan.md`. M unless marked.
+
+### What was built (R)
+- **Let go by whether a slot shows it** (`policy::let_go`). Each texture counts the slots that show it
+  (`HostTexture::shown`, kept by the host heaps' books through `policy::Shows`; a released heap's book uncounts its
+  slots). A filled texture only the registry holds, uploaded and not pinned, is let go **whole** when no slot shows it
+  (nothing goes null), to a **small copy** when one is shown and a small copy frees at least three quarters of it, and
+  is **kept** otherwise (an array, cube, 3D, one level, no console layout, or already small).
+- **The small copy** (`desc::small_ok`, `small_level`, `make_small`): its smallest levels, the largest tail whose
+  card bytes fit 64 KiB (one committed allocation's least size), else the smallest tail there can be; the reducible
+  shape in any format (C8's cut stays block-compressed only). Made outside the registry's lock; then in one step the
+  old copy leaves its key and the small copy takes it, if nothing took the old one meanwhile (else the let-go is
+  dropped). Tracked from its first level, uploaded at the next harvest like any filled texture.
+- **Slots move when the new copy is uploaded** (`settle`, `policy::swap`). The old copy is held with its slots still
+  showing it. In the upload trigger, after the harvest's first uploads are recorded and before the descriptor sync
+  (the subscribers run in that order on one thread), each held copy whose key now has an uploaded copy has its slots
+  written null and put in `redo`; that harvest's sync makes them again from the new copy. C8's larger copies (growth)
+  go the same way. A slot made while a new copy waits for its upload shows the copy it replaced (a stand-in). A copy
+  entered in place of another is pinned (not let go) until the harvest after its slots moved. Copies being replaced
+  count as freed for the room's rules.
+- **Growth only at the title's asks** (`policy::grows`): a small copy grows when a view made by the plan path or a
+  list asks for its larger levels, under the room's rules; never in the sync's forced slot jobs (redo, uploaded,
+  retexture, mirror retries: a thread-local guard), or the remake that moves its slots would grow it back.
+- `VICTORY_ROOT_VIEW_MB` defaults to 1 (N1's t9; every run line has used 1).
+- Nothing is made or looked up per draw; nothing runs on the submit thread.
+- Counters, texture line: `small_let_go`, `whole_let_go`, `small_grown`, `small_failed`, `stand_ins` (per make),
+  `moved_late` (must be 0), small copies alive and MB, shown textures kept whole and MB, `swaps_waiting`.
+
+### Exactness
+Native 409 pass (new: small copies' shape and level, let-go rule, the threshold, swap, growth, slot counts over a
+20,000-step mix of shows, clears, evictions and a released book). Mutations 20 of 20 caught (`t3/mut.py`). Windows type
+check clean. Harness (diag, real stack): `textures` PASS with a new case `small` (11 checks: a shown texture let go
+384 -> 64 KiB under its key, the old copy standing in until the upload, every level of the small copy sampled as the
+title's, no growth at a forced remake, growth at the title's ask with the small copy standing in, a shown small copy
+kept, a just-moved copy pinned until the next harvest, an unshown one going whole); `views` PASS; `heaps` exactness
+PASS, its `house` speed case fails as before (#7). One fresh review before the first game run: 7 findings, 6 fixed
+(a new small copy could go whole before its slots reached it: pinned; a released heap left counts behind: book drop;
+the room counted replaced copies twice; a key re-made between the old copy's removal and the small copy's entry: one
+step; counters; a proof check that held whatever the rule), 1 named (a batch already on the card can read the
+transient null; ledger).
+
+### The runs (2 of about 3; two earlier queue entries were refused before running: my brief named the recipe `house`,
+not `lean-house`)
+`20261202-070850-t3-pic1` (diag, I2's capture list) and `20261202-071401-t3-rel1` (release); 300 s headless house,
+fresh `frozen-house1`, LEAN3, the seven switches, **no texture-room switches**. Both ran to time, Xid 0, no device
+loss; invariants 0. Medians over t >= 120 s unless marked.
+
+| House | **T3 rel1** | `main` 1b-new2 (N1) | T3 pic1 (diag) | `main` t4-instr (diag) |
+|---|---|---|---|---|
+| Slots null from eviction (t 120 / 180 / 240 / end) | **0 / 0 / 0 / 0** | 9,197 at end | **0 / 0 / 0 / 0** | 7,842 at end (max 9.6k) |
+| Let go: to a small copy / whole; small grown; small not made | 958 / 47,226; 422; 0 | 71,860 (all to null) | 1,063 / 48,144; 384; 0 | 69,665 |
+| Stand-ins (per make) / slots booked late | 8,906 / 0 | - | 8,430 / 0 | - |
+| Small copies alive (MB); shown, kept whole (MB) | 494 (30); 31,398 (2,367) | - | 565 (35); 32,029 (2,398) | - |
+| Re-makes, total; per 10 s late | **8,529**; 354 | 27,095; 294 | 6,620; 288 | 17,205; 148 |
+| Refused per 10 s late | 909 | 567 | 926 | 952 |
+| Textures alive; on the card (filled / written) MB | 33.7k; 5,392 (2,615 / 2,776) | 24.3k; 4,825 (2,048 / 2,776) | 34.0k; 5,272 | 23.8k; 4,833 |
+| Card used / system budget (DXGI) | **10,412 / 11,147 MB (93.4 %)** | 10,036 / 11,096 (90.5 %) | 10,535 / 11,147 (94.5 %) | 10,464 / 11,096 (94.3 %) |
+| VRAM max (digest) | 11.33 GB | 11.08 | 11.39 | |
+| `land_blocks` (class) | 21.0k (heavy) | 21.3k (heavy) | 36.4k (diag) | 21.4k |
+| heap_sync_ms / heap_gate_ms | 11.8 / 3.2 | 9.7 / 1.9 | | |
+| Frame p50 / p90 / p99 (cost arriving, not judged) | 103.8 / 120.9 / 185.5 | 104.7 / 121.5 / 156.9 | | |
+
+### What it says
+- **The exit is met (M).** No slot is null from eviction at any point of either run (`main`: 7.8-9.2k at the end);
+  no small copy failed; no slot was booked on a copy already moved off.
+- **The picture (M, by eye; sheets `t3/sheet-late.png`, `t3/sheet-early.png`, pair `t3/pair-3000.png`: old core |
+  `main` before (t4-instr) | T3 | everything kept (t5-keep, the room switches)).** The late pink-white rail and
+  furniture are gone. So are, from the first gameplay frames, the black deck, the blue-grey square blocks and the
+  magenta glass, which N1 attributed to filled textures refused for room. T3 still refuses ~900 a 10 s, so those
+  faults were mostly slots nulled by let-go (I: the picture and the counters, not a separate test). By eye T3 is close
+  to the keep-everything run in every shot compared, and to the old core except for the faults N1 left open: lilac
+  foliage, the missing beard. Picture runs may no longer need the room switches (I: one run).
+- **The cost (M).** Card memory +0.38 GB (93.4 % of the system's budget against 90.5 %; past C8's 92 % and the 90 %
+  target), because shown textures with no small copy are kept (31k, 2.4 GB; most are small or one-level). Refusals
+  are up ~60 % a 10 s (909 against 567), with no visible effect at the house. The descriptor sync is +2.1 ms of wall
+  (11.8 against 9.7) and +1.3 ms of gate. Re-makes are 3.2x fewer a run. The frame is unchanged (103.8 against 104.7;
+  same landing class).
+- **Named, larger than this row:** the shown-and-kept set (arrays, cubes, one-level textures) is the next residency
+  item if card memory needs it back. Small copies grow only at a plan-path make or a list (a key-cache hit asks
+  nothing), so a texture shown only by persistent slots stays small when room returns (ledger).
+
+**Merged to `main` (rule 5):** exact, and the blank-slot count reads 0. On by default (no setting).
