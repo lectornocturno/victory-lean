@@ -7287,12 +7287,26 @@ impl<'a> Lower<'a> {
         if sampler || !src.leaves().iter().any(heap) {
             return;
         }
+        // A pixel shader that stores nothing keeps early depth testing: no alarm there (its hole
+        // reads still read null). shortcut: alarm 3 does not see pixel shaders that do not store.
+        if self.s.pixel && !self.stores_memory() {
+            return;
+        }
         let c = self.cur;
         let sink = self.s.m.i32(f.sink);
         let hit = self.s.m.cmp(c, pred::EQ, index, sink);
         // (The handle in the entry block, made now: it dominates every placement.)
         self.s.root_uav_handle(super::shader::SLOT_HEAP_GUARD);
         self.alarms.push((hit, c));
+    }
+
+    /// Whether the program stores to memory or a resource (buffer, image, global or flat stores
+    /// and atomics; not LDS or scratch): its translation has UAV writes already.
+    fn stores_memory(&self) -> bool {
+        self.x.p.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| {
+            let n = i.name();
+            (n.contains("store") || n.contains("atomic")) && !n.starts_with("ds_") && !n.starts_with("scratch_")
+        })
     }
 
     /// Places the hole alarms computed since the last boundary. An alarm whose block is still the

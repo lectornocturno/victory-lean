@@ -270,6 +270,13 @@ impl HostHeap {
         }
         if let Some(f) = &fold {
             tracing::info!(title_count, identity_end = f.identity_end, size, "host heap folded: title slots past the identity piece live in the title's holes");
+        } else if !sampler
+            && let Some(f) = super::fold::fold()
+            && title_count > f.holes[0].0
+        {
+            // Shaders fold every heap index they compute: in another view heap this
+            // large, indices in the holes or past the identity piece would read wrong.
+            tracing::error!(title_count, "view heap fold: a second view heap that shaders' folded indices would misread (the fixed fold does not hold here)");
         }
         // SAFETY: plain heap creation.
         let heap: ID3D12DescriptorHeap = match unsafe {

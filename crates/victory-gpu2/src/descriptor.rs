@@ -147,6 +147,14 @@ pub fn host_heap(heap: usize) -> Option<(windows::Win32::Graphics::Direct3D12::I
     Some((host.heap.clone(), host.strides_gpu()))
 }
 
+/// The host slot of title slot `index` of the title heap at `heap` (D2's
+/// fold; None: no host slot, or no host heap yet).
+#[cfg(windows)]
+pub(crate) fn host_slot(heap: usize, index: u32) -> Option<u32> {
+    let h = heap::visible_heaps().into_iter().find(|h| h.start as usize == heap)?;
+    h.host.get()?.as_ref()?.host_slot(index)
+}
+
 /// The title memory the buffer or constant view in slot `handle` shows:
 /// (address, bytes), and whether it is an unordered access view. None for
 /// anything else (2.8: the ranges a list writes through UAVs in tables, and

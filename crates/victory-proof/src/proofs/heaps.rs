@@ -1294,7 +1294,11 @@ fn folded(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
     let heap = harness::heap(0, TITLE, mem as u64).ok_or("folded heap not made")?;
     let at = |i: u32| heap + u64::from(i) * STEP;
     let idx = watched(64 << 10)?;
+    victory_shader::emit::take_fold_stats();
     let prog = gpu.program(&crate::program::heap_copy())?;
+    // Places the translation counts a hole in (each lane that hits one adds one at each).
+    let sites = { let s = victory_shader::emit::take_fold_stats(); u64::from(s[1] + s[2]) };
+    r.say(format!("record: folded: the program's hole alarm sites: {sites}"));
     let place_data = |t: u32, off: u64| harness::placed_buffer(at(t), false, bed.data as u64, DATA as u64, raw_srv(off / 4, N));
     let place_out = |t: u32, k: u32| harness::placed_buffer(at(t), true, bed.out as u64, OUT as u64, raw_uav(u64::from(k * N), N));
     cycle_on(gpu, heap, |_| Ok(()))?;
@@ -1359,7 +1363,11 @@ fn folded(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
         let (bad, what) = compare(&got, &want);
         r.check(&format!("folded: a computed index into {name}"), bad == 0, what);
     }
-    r.check("folded: alarm 3 counts the lanes whose index fell into a hole, and only those", after[2] - before[2] == u64::from(N), format!("{}", after[2] - before[2]));
+    r.check(
+        "folded: alarm 3 counts the lanes whose index fell into a hole (once a site), and only those",
+        sites > 0 && after[2] - before[2] == u64::from(N) * sites,
+        format!("{} (lanes {N} x sites {sites})", after[2] - before[2]),
+    );
     // For the record: the hole case again with the alarm buffer in card memory (a default heap)
     // instead of the core's CPU-readable one, read back by a copy.
     let card_guard = gpu.card_buffer(256)?;

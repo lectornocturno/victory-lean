@@ -34,7 +34,8 @@ pub struct HeapFold {
     /// The holes, `(start, len)` in title slots: never written by the title.
     pub holes: [(u32, u32); 2],
     /// The host slot a computed index into a hole reads: `identity_end`, the first host slot past
-    /// the identity piece, which no title slot maps to and nothing makes (null from the start).
+    /// the identity piece (below the room), which no title slot maps to and nothing makes (null
+    /// from the start).
     pub sink: u32,
     /// The host heap's null slot (its last).
     pub null: u32,
@@ -63,7 +64,9 @@ impl HeapFold {
         if top <= room || room > null {
             return None;
         }
-        let identity_end = room / chunk * chunk;
+        // (Below the room even when it lies on a chunk: the sink, the first host slot past the
+        // identity piece, must be none of the host's own slots above the room.)
+        let identity_end = room.saturating_sub(1) / chunk * chunk;
         // Holes: in order, chunk-aligned, inside the identity piece, apart.
         let mut end = 0;
         for &(start, len) in &holes {
@@ -275,6 +278,16 @@ mod tests {
         assert_eq!(HeapFold::new(TOP, NULL, NULL, [(0x21001, 192_512), (0x53800, 18_432)], C), None);
         assert_eq!(HeapFold::new(TOP, NULL, NULL, [(0x53800, 18_432), (0x21000, 192_512)], C), None);
         assert_eq!(HeapFold::new(TOP, NULL, NULL, [(0xfe000, 192_512), (0, 0)], C), None);
+    }
+
+    #[test]
+    fn the_sink_stays_below_a_room_on_a_chunk() {
+        // A room on a chunk boundary (host slots of its own from there): the identity piece ends a
+        // chunk lower, so the sink is not the host's first own slot.
+        let room = 1_040_384;
+        let f = HeapFold::new(TOP, room, NULL, HOLES, C).expect("fits with one chunk less");
+        assert!(f.sink < room);
+        assert_eq!(f.identity_end, room - C);
     }
 
     #[test]
