@@ -3632,3 +3632,83 @@ cause shown for any of them):
 | 9 | The fold does not hold for the chain's views (alarm 1 ~900k, alarm 3 ~2.3 M a run) | counters | To the PM: option 2 (chunk map) or a census with the chain on |
 
 Runs: 2 of about 2 (`i2-chain1`, `i2-desk`). Cost arriving, not judged.
+
+## 54. Session N2: the fold, redone (2026-12-02, overnight). With everything on, the holes are free in the census run; what I2 saw was the shader-indexed pool reaching past its usual top, not the chain's views. Tables cross half the ring's chunk edges, so the fold gets twins behind its seams; the moved slots go to the top of the pool. Built on branch `n2-fold`: alarms 0 / 0 / 0 in two 600 s house runs with the chain and indirect dispatches on
+
+Wave C row N2 (overnight, unattended). Branches (opti, not merged): `n2-fold` (2b3579f, the fold), `n2-census`
+(2412a19, the census, diagnostics only). Journal and scratch: `/mnt/M.2/gta6/victory-lean/n2/` (`journal.md`,
+`tools/census.py`, `census2/`, `pic-fold2-vs-i2/`). Design: `docs/D1-HEAP-FOLD.md`, section "N2". M = measured at
+the house, I = inferred, A = assumed.
+
+**Step 1, the census with everything on.** `VICTORY_HEAP_CENSUS=1` (branch `n2-census`): per title slot, written
+(records scanned from title memory each second, and every hole write exactly), covered by a draw's or a dispatch's
+table, inside a table (a seam there splits it), and computed into a hole by graphics, compute or the chain's programs
+(an atomic `or` into a bitmap in the alarm buffer, by lanes whose index falls into a hole, in a branch); every chunk
+edge a table crosses, with how far it reaches; table lengths.
+- `n2-census1` (20261201-233441): **void.** The first census noted every lane's computed index, pixel shaders
+  included; same-address atomics made the card crawl from frame 1,316 (~37 batches per 3.7 s, no hang). Only its table
+  data to frame 1,421 is kept.
+- `n2-census2` (20261202-000150, diag, 600 s, I2's seven switches): 3,087 frames (the census slows it to p50 258 ms),
+  no card stuck, the chain ran.
+  - **Both D2 holes unused all run:** 0 hole writes, 0 lanes computing into them (any kind), no table there; alarms
+    0 / 0 / 0 on all 59 lines.
+  - The shader-indexed pool's used part ends at 0x20806 (D1: 0x20c82; `i2-chain1`: at least 0x2100d; D2's `d2-run2`:
+    0x21000). `i2-chain1`'s first hole write came at ~66 s (frame ~1,420), D2's at ~68 s; census2 passed frame 3,000
+    with none. **Reading (I):** chunks 0-159 are the title's shader-indexed pool; hole A is its unused top; its
+    high-water varies by run. N1's `t5-keep` (chain on, `main`) also read alarms 0 / 0 / 0. So I2's "the chain's views
+    lie in hole A" was one run where the pool grew further.
+  - **Tables:** 57.6 M (p50 28k a frame, max 50k); **the longest 258 slots**; 2.62 M cross a chunk edge; 219 edges
+    crossed, 216 of the ring's 431; a crossing table reaches at most 226 past the edge. Slots no table ever spans: 432
+    of the ring's 884,736. D2's seams were never crossed; 1,230,848 was (162 tables, as in I1).
+
+**Step 2, the decision: a fixed fold fits; built.**
+- **Twins:** behind each piece that another follows, a second copy of the first 257 title slots past the seam, written
+  by every host write of those slots (the key cache's copies, nulls, texture views, makes in place, eviction, strides;
+  ~514 slots). A table reaching up to 257 past its piece's end reads on into the twin, so a seam no longer needs an
+  edge tables never cross. Nothing per draw, nothing on the submit thread.
+- **Layout** (this card, room 1,041,193): identity to 1,040,935 (off a chunk); title 1,040,935 + 18,175 into hole B,
+  its twin behind it; the other 186,074 slots into **the top of the pool** (0x22926 - 0x4ffff). The pool keeps
+  0x0 - 0x22925 as its own slots: 6,438 past D2's hole A start, 8,479 past census2's top. Growth into that margin reads
+  right; past it, alarm 1 (now with distinct slots, lowest and highest on the descriptor line) and alarm 3.
+- Alarm 2 now means a table reaching past a twin, or running from a piece into a hole inside it.
+- Exactness: native `victory-gpu2` 402, `victory-shader` 230, `victory-proof` 3; native mutations 11 / 13 (two
+  equivalent); card mutations 2 / 2 (twin writes dropped; the twin's strides word dropped); card proof `heaps` (`n2-heaps1`): all 39 `folded` checks pass, among them
+  tables across each seam read through the twin and a byte-copied record read through the identity twin (the one fail
+  is the known `house` 1 ms gate). One fresh review before the runs: no missed twin write; five findings fixed (a
+  double make that could disagree, a table running into a hole inside its piece, single-move guards, two proof gaps,
+  a comment).
+
+**Runs** (diag, headless house, fresh `frozen-house1`, 600 s, chain and indirect dispatches on):
+
+| Run | Switches | Frames | Alarms | `null_tables` | Hole slots | Hang |
+|---|---|---|---|---|---|---|
+| `20261202-002728-n2-fold1` | I2's seven + N1's texture room (10,240 / 9,216 MB) | 5,045 | 0 / 0 / 0 on every line | 0 / 0 | 0 | none |
+| `20261202-003739-n2-fold2` | I2's seven (as `i2-chain1`) | 5,866 | 0 / 0 / 0 on every line | 0 / 0 | 0 | none |
+
+Picture (`picpair.py`, `n2-fold2` against `i2-chain1`): the same steady house; the foliage still lilac / white. With
+census2 and N1's `t5-keep` (alarms 0, foliage lilac), **the foliage colour is not the hole** (to N1's triage). Cost
+arriving, not judged: whole-run p50 127 / 109 ms (diag, captures).
+
+**Measured and assumed.** M: the census (one run), the two runs' alarms, the proof, the tests. I: that 0x0-0x4ffff is
+one pool growing from the bottom, and that the high-water varies with something other than frame count. A: that no
+table longer than 258 slots exists (none in 57.6 M).
+
+**What must hold in the city** (I): (1) the pool's high-water stays below 0x22926 (the house: ~133-137k slots
+against a limit of 141,606, a 3-6 % margin; the weak point); (2) no table over 258 slots crosses a seam; (3) the
+heap's size and the ring's place stay as at the house. Failing (1) shows as alarm 1 with its slots, and alarm 3; those
+views read null, nothing else. (2) shows as alarm 2.
+
+**The larger design, brought up to date and sized** (`D1-HEAP-FOLD.md`): option 2 (chunk map) needs twins per host
+chunk too (295 host chunks for the ring's 432) and runs dry with two frames in flight (I); option 3 (new: two host
+heaps, the draw picks the one holding its tables; the pool whole in both, no epochs, no shader fold), ~2 sessions.
+Recommended: option 3, and only if a city census says the pool outgrows the fixed layout.
+
+**For the PM.**
+1. Merge `n2-fold` (it replaces D2's fold on `main`: twins instead of luck at the seams, the pool's margin where it
+   grows, identity to the room). Recommended: yes. It met the row's exit at the house in two runs; the hole-A write
+   ledger row and I2's chain reading are superseded.
+2. Next check for the fold: a census in the city (the pool's high-water). The census build is on `n2-census`; the old
+   core's diagnostics build on a PM drive also serves (the title's use does not depend on the core).
+3. Runs: 3 counted (census2, fold1, fold2) of about 3, plus one void (census1) and the card proof and mutations.
+4. My mistake: a compile check at 23:07 ran without the build lock, beside the last ~40 s of N1's `1b-new1` speed run
+   (N1 kept the run and reports the clean blocks beside it).
