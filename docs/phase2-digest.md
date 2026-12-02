@@ -3266,3 +3266,54 @@ ready. Diagnostics stay on the branch.
 one run of the snapshot extended to the reset dispatch itself (the direct `9146291b38ea9ce1`: was it translated and
 recorded, which u8 its table names, its group count) would say why the reset is missing; fixing that and seeing whether
 the hang goes is the test of cause. (3) Otherwise the hang stays parked with this named. 3 runs used of 3.
+
+### H1, second round (2026-12-01, the PM's go: find why the reset is missing, fix it, then see whether the hang goes)
+
+Offline first, then one run of three; **stopped at the cause, which is larger than a small fix** (the PM's rule). Branch
+`h1-hang` (opti `0b79191`, not merged). M unless marked.
+
+**From the code and the call stream, before the run.**
+- (1) **The chain-off switch does not touch the reset:** `9146291b38ea9ce1` is not one of the twelve names, and the switch
+  matches only those, in the direct and the indirect path.
+- (2) **A pipeline not ready does not explain it:** the reset's host pipeline was made ~8 s into the run, long before its
+  first bind (~52 s), and a pipeline not ready is counted (`no pipeline`). One uncounted exit exists (`list()` failing).
+- (3) **The order of binding is right:** decoded heads (`h1/calls.py`, the card-stuck reports of five runs) all set the
+  reset's root signature, then its table, then its constant, then `Dispatch(16, 1, 1)`, then a title barrier, then the
+  first append. What comes before varies (a list reset, a depth clear, a value write or wait, graphics). The one thing
+  every head reset shares: its table is the first descriptor of a fresh 64 KiB chunk of the title's heap (`...ffc0`,
+  `...ff80`). The stuck reports cover only recordings that had not run, so affected and clean heads could not be told
+  apart from them.
+
+**Run 4 (`20261201-190848-h1-reset-new`, new core, run 2's configuration, the snapshot extended to the reset program;
+each view's title record key against the key its host slot was made from; unordered views copied again after the
+dispatch).** Stated before it: (A) no head-reset snapshot = never recorded; (B) the reset ran and zeroed the append's
+counters, so something between wrote them; (C) the reset ran and its target is unchanged, with its host slot not made
+from the title's record = descriptor layer; (D) it reset another address. The run ended at 57 s in a crash (Xid 31, no
+card-stuck line, not a hang) after 1,271 frames; the snapshot had what it needed.
+- **(C), sharpened:** in **all 65** recordings whose first append found its counters not reset, the head reset **ran**
+  (both stamps), named **the same counters** as the append (same address), and left them **unchanged** (the copy after
+  it equals the copy before). Its table slot had **no host slot**: title slots 0xf4e5a-0x12fffe (1.003-1.245 M) against
+  a host heap of 1,000,000, so the shader read the null slot and its stores went nowhere. Every head reset with a host
+  slot (slots up to 0xf3ffe) reset its counters: 229 of 229. The 12 "clean" recordings past the cap had nothing to reset.
+- **The stuck dispatch of run 2 is one of these too:** its table is title slot 0xf54e6, past the cap, so on the card all
+  its table views (t16, t77, the texture, u8, u9) were the null slot. (The snapshot read the title's buffers directly,
+  which is why its bytes looked right.) 29 other dispatches with work and tables past the cap finished.
+
+**The cause: the ledger's "title view slots past the host's cap read the null slot" (2.6).** The title's view heap has
+1,245,184 slots; its per-list tables run up to its top. This card cannot hold it: vkd3d-proton 3.2 with
+`VK_EXT_descriptor_heap` sizes a shader-visible view heap from the driver's `maxResourceHeapSize`, 32 MiB on the 4070 Ti,
+about 1,045,000 32-byte views (the probe's 2^21 is refused; the 1,000,000 fallback is ~45,000 below the most). Raising the
+host heap to the card's most would reach title slot ~1.045 M, not 1.245 M: no setting fixes it. The old core reaches such
+tables by copying them into slots of its own at each draw (`G/draw.rs` `needs_snapshot`, "fresh tables"), the per-draw
+descriptor work the mandate forbids (item 1, rule 3).
+
+**For the PM (no fix made; 1 run of 3 used).**
+1. The missing reset, and with it every draw or dispatch whose table lands in title slots 1.0-1.245 M, is the heap-cap
+   shortcut. Its reach is wider than the reset: on this card those draws and dispatches run on null views.
+2. Fixing it needs one of: (a) the old core's per-draw table copies for tables past the cap (an exception to mandate
+   item 1, with its cost to be measured); (b) a fold of the title's heap into the host's (a design: table offsets and
+   heap-computed indices both, and the descriptor sync, so two title slots never share a host slot while both are live);
+   (c) something else at the design gate. Each is larger than this session's bar.
+3. Whether the hang goes with the reset fixed stays untested until one of those is built.
+4. Run 4 crashed at 57 s instead of hanging (Xid 31, no card stuck): one run, not explained.
+
