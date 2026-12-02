@@ -1307,6 +1307,19 @@ pub(crate) mod tests {
         w.audit_round(copies);
         assert_eq!(w.s.audit_counts(), (0, 0, 1), "the title's store is no error");
 
+        // The title stores after the tile's last visit and before the check: the tile is dirty in the
+        // checking harvest (its visit comes after the check), and that alone makes the audit void.
+        let mut w = World::new(1, 64);
+        w.s.set_audit(1);
+        let copies = w.audit_copies();
+        let p = w.harvest();
+        w.sync(&p);
+        w.s.audit_arrived(copies);
+        w.os.write(BASE + 5, &[0xEE]);
+        let p = w.harvest();
+        w.sync(&p);
+        assert_eq!(w.s.audit_counts(), (0, 0, 1), "a store the checking harvest finds is no error");
+
         // A find over the tile, and a landing on it, between the pick and the check: void.
         let mut w = World::new(1, 64);
         w.s.set_audit(1);
