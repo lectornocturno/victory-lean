@@ -290,11 +290,22 @@ mod tests {
     fn the_fold_reaches_computed_indices_only() {
         use victory_shader::emit::{HeapFold, SLOT_HEAP_GUARD, set_view_heap_fold};
         let f = HeapFold::new(1_245_184, 1_041_450, 1_041_450, [(0x21000, 192_512), (0x53800, 18_432)], 2048).unwrap();
+        use victory_shader::emit::take_fold_stats;
         set_view_heap_fold(Some(f));
+        take_fold_stats();
         let folded = translate(&heap_copy()).expect("translates folded");
+        let folded_stats = take_fold_stats();
         let table = translate(&copy(Read::Raw)).expect("copy translates folded");
+        let table_stats = take_fold_stats();
         set_view_heap_fold(None);
         let plain = translate(&heap_copy()).expect("translates");
+        let plain_stats = take_fold_stats();
+        // The computed index (the read buffer's) folded (once per place it is computed) and its
+        // alarm placed in a branch at an instruction boundary; the table's own entries are not
+        // folded in the shader.
+        assert!(folded_stats[0] >= 1 && folded_stats[1] >= 1 && folded_stats[2] == 0, "folded: {folded_stats:?}");
+        assert_eq!(table_stats, [0, 0, 0], "table only");
+        assert_eq!(plain_stats, [0, 0, 0], "no fold");
         assert!(folded.root_uavs.contains(&SLOT_HEAP_GUARD), "{:?}", folded.root_uavs);
         assert!(!plain.root_uavs.contains(&SLOT_HEAP_GUARD));
         assert!(!table.root_uavs.contains(&SLOT_HEAP_GUARD));

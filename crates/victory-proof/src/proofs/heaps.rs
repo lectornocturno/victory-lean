@@ -1246,7 +1246,7 @@ fn cycle_on(gpu: &Gpu, heap: u64, f: impl FnOnce(&ID3D12GraphicsCommandList) -> 
 /// A dispatch of `prog` with its table at the title handle `table`, the user words as a list
 /// binding it computes them (`descriptor::table_word`: the folded base), and our own root views
 /// (the strides table, the fold's alarm buffer) bound.
-fn dispatch_folded(l: &ID3D12GraphicsCommandList, prog: &Program, heap: u64, table: u64, groups: u32) -> R<()> {
+fn dispatch_folded(l: &ID3D12GraphicsCommandList, prog: &Program, heap: u64, table: u64, groups: u32, guard: Option<u64>) -> R<()> {
     use victory_shader::emit::{SLOT_HEAP_GUARD, SLOT_STRIDES, SLOT_TABLE_STRIDES};
     use victory_shader::native::RootType;
     let word = victory_gpu2::descriptor::table_word(table).ok_or("table outside the heaps")?;
@@ -1268,7 +1268,7 @@ fn dispatch_folded(l: &ID3D12GraphicsCommandList, prog: &Program, heap: u64, tab
             param += 1;
         }
         for &slot in &prog.shader.root_uavs {
-            let gpu = if slot == SLOT_HEAP_GUARD { harness::fold_guard().ok_or("no alarm buffer")? } else { return Err(format!("root UAV {slot}")) };
+            let gpu = if slot == SLOT_HEAP_GUARD { guard.or_else(harness::fold_guard).ok_or("no alarm buffer")? } else { return Err(format!("root UAV {slot}")) };
             l.SetComputeRootUnorderedAccessView(param, gpu);
             param += 1;
         }
@@ -1311,9 +1311,9 @@ fn folded(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
     place_out(1_150_001, 210);
     cycle_on(gpu, heap, |l| {
         for &(t, _) in &tables {
-            dispatch_folded(l, &bed.copy, heap, at(t), N.div_ceil(GROUP))?;
+            dispatch_folded(l, &bed.copy, heap, at(t), N.div_ceil(GROUP), None)?;
         }
-        dispatch_folded(l, &bed.copy, heap, at(1_150_000), N.div_ceil(GROUP))
+        dispatch_folded(l, &bed.copy, heap, at(1_150_000), N.div_ceil(GROUP), None)
     })?;
     for (k, &(t, off)) in tables.iter().enumerate() {
         let got = out_block(gpu, bed, 200 + k as u32, N)?;
@@ -1347,7 +1347,7 @@ fn folded(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
     let before = harness::fold_alarms();
     cycle_on(gpu, heap, |l| {
         for j in 0..cases.len() as u32 {
-            dispatch_folded(l, &prog, heap, at(1_200_000 + 2 * j), N.div_ceil(GROUP))?;
+            dispatch_folded(l, &prog, heap, at(1_200_000 + 2 * j), N.div_ceil(GROUP), None)?;
         }
         Ok(())
     })?;
@@ -1359,20 +1359,29 @@ fn folded(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
         r.check(&format!("folded: a computed index into {name}"), bad == 0, what);
     }
     r.check("folded: alarm 3 counts the lanes whose index fell into a hole, and only those", after[2] - before[2] == u64::from(N), format!("{}", after[2] - before[2]));
+    // For the record: the hole case again with the alarm buffer in card memory (a default heap)
+    // instead of the core's CPU-readable one, read back by a copy.
+    let card_guard = gpu.card_buffer(256)?;
+    // SAFETY: a live buffer.
+    let va = unsafe { card_guard.GetGPUVirtualAddress() };
+    cycle_on(gpu, heap, |l| dispatch_folded(l, &prog, heap, at(1_200_000 + 2 * 4), N.div_ceil(GROUP), Some(va)))?;
+    let counted = copy_out(gpu, &card_guard, 0, 1)?;
+    r.say(format!("record: folded: the hole case counted in a card-memory alarm buffer: {} (core's buffer: {})", counted[0], harness::fold_alarms()[2] - before[2]));
 
     // Alarm 1: a view written into a hole is not made (the slot folded there keeps its view).
     let a0 = harness::fold_alarms()[0];
     place_data(0x30000, 0);
-    cycle_on(gpu, heap, |l| dispatch_folded(l, &prog, heap, at(1_200_000 + 2 * 3), N.div_ceil(GROUP)))?;
+    cycle_on(gpu, heap, |l| dispatch_folded(l, &prog, heap, at(1_200_000 + 2 * 3), N.div_ceil(GROUP), None))?;
     let (bad, what) = compare(&out_block(gpu, bed, 223, N)?, &data_at(20_480, N));
     r.check("folded: alarm 1 counts a view written into a hole", harness::fold_alarms()[0] > a0, format!("{}", harness::fold_alarms()[0] - a0));
     r.check("folded: the hole's view is not made over the slot folded there", bad == 0 && harness::made(heap, 0x30000) == Some(0), what);
 
     // Alarm 2 and null tables, as a list binding them counts them.
     let c0 = harness::fold_alarms()[1];
-    r.check("folded: a table across the identity piece's end crosses", harness::table_reads(at(f.identity_end - 1), 8) == (false, true), format!("{:?}", harness::table_reads(at(f.identity_end - 1), 8)));
-    r.check("folded: a table running off the top crosses", harness::table_reads(at(TITLE - 1), 8) == (false, true), format!("{:?}", harness::table_reads(at(TITLE - 1), 8)));
-    r.check("folded: a table starting in a hole reads null", harness::table_reads(at(0x30000), 8) == (true, false), format!("{:?}", harness::table_reads(at(0x30000), 8)));
+    let (across, off_top, in_hole) = (harness::table_reads(at(f.identity_end - 1), 8), harness::table_reads(at(TITLE - 1), 8), harness::table_reads(at(0x30000), 8));
+    r.check("folded: a table across the identity piece's end crosses", across == (false, true), format!("{across:?}"));
+    r.check("folded: a table running off the top crosses", off_top == (false, true), format!("{off_top:?}"));
+    r.check("folded: a table starting in a hole reads null", in_hole == (true, false), format!("{in_hole:?}"));
     r.check("folded: alarm 2 counted both crossings", harness::fold_alarms()[1] - c0 == 2, format!("{}", harness::fold_alarms()[1] - c0));
     r.check(
         "folded: a table in a hole binds at the null slot",

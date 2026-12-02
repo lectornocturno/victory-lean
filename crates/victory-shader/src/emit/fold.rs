@@ -160,6 +160,27 @@ impl HeapFold {
 
 static FOLD: std::sync::RwLock<Option<HeapFold>> = std::sync::RwLock::new(None);
 
+std::thread_local! {
+    /// What this thread's translations emitted of the fold: computed indices folded, alarms placed
+    /// in a branch, alarms placed without one (tests and diagnostics: [`take_fold_stats`]).
+    static STATS: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// Notes one emission of kind `k` ([`take_fold_stats`]).
+pub(crate) fn note(k: usize) {
+    STATS.with(|s| {
+        let mut v = s.get();
+        v[k] += 1;
+        s.set(v);
+    });
+}
+
+/// What this thread's translations emitted of the fold since the last call: computed indices
+/// folded, hole alarms placed in a branch, hole alarms placed without one.
+pub fn take_fold_stats() -> [u32; 3] {
+    STATS.with(|s| s.replace([0; 3]))
+}
+
 /// The fold shaders translated from now on apply to heap indices they compute (None: none). Set
 /// at device creation, before any pipeline, with the view heap limit.
 pub fn set_view_heap_fold(fold: Option<HeapFold>) {
@@ -269,6 +290,11 @@ mod tests {
         let a = house();
         let b = HeapFold::new(TOP - C, NULL, NULL, HOLES, C).unwrap();
         assert_ne!(a.word(), b.word());
+        for k in 0..2 {
+            let mut c = a;
+            c.moves[k].to += C;
+            assert_ne!(a.word(), c.word(), "move {k}");
+        }
         assert_ne!(a.word(), 0);
     }
 }

@@ -7311,6 +7311,7 @@ impl<'a> Lower<'a> {
         let alarms = std::mem::take(&mut self.alarms);
         let here: Vec<V> = alarms.iter().filter(|a| branch && a.1 == self.cur).map(|a| a.0).collect();
         for &(hit, block) in alarms.iter().filter(|a| !(branch && a.1 == self.cur)) {
+            super::fold::note(2);
             let n = self.s.m.cast(block, Cast::ZExt, hit, i32t);
             self.s.op(block, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[guard, add, zero, iu, iu, n]);
         }
@@ -7318,6 +7319,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let any = rest.iter().fold(first, |a, &b| self.s.m.bin(c, Bin::Or, a, b));
         let at = self.begin_guarded(Some(any));
+        super::fold::note(1);
         self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[guard, add, zero, iu, iu, one]);
         self.end_guarded(at, &[]);
     }
@@ -7789,6 +7791,7 @@ impl<'a> Lower<'a> {
         let top = self.s.m.i32(f.top);
         let past = self.s.m.cmp(c, pred::IUGE, index, top);
         let null = self.s.m.i32(f.null);
+        super::fold::note(0);
         self.s.m.select(c, past, null, out)
     }
 
