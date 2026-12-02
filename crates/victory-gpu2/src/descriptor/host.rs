@@ -288,7 +288,8 @@ impl HostHeap {
         // The title heap the fold is for (D2), while its identity piece and
         // sink stay below the run (the sink is the slot at `identity_end`):
         // every title slot has its books here, and a host slot unless it lies
-        // in a hole.
+        // in a hole. (N2: the sink is the slot at `identity_end + twin`, the
+        // identity piece's twin below it.)
         let fold = if sampler { None } else { super::fold::for_heap(title_count).filter(|f| base.is_some_and(|b| f.sink < b)) };
         let count = match base {
             _ if fold.is_some() => title_count,
@@ -666,12 +667,29 @@ impl Maker<'_> {
                 super::book::TextureMade::Null => Made::Texture,
             }
         } else {
-            // (Each of the slot's host slots; the make is the same each time.)
-            let mut made = None;
-            for &at in host.ats(index).iter() {
-                made = Some(make::make(device, &plan, view.as_ref(), at));
+            // The slot's own host slot, then its twin (N2). A buffer or constant view looks the
+            // mirror up at each make: if the two makes disagree (a place became locatable, or
+            // went, between them) they are made again; still apart, both are written null and the
+            // slot waits as unmirrored (retried when something becomes locatable).
+            let ats = host.ats(index);
+            let mut made = make::make(device, &plan, view.as_ref(), ats[0]);
+            if let Some(&twin) = ats.get(1) {
+                let same = |a: &Made, b: &Made| std::mem::discriminant(a) == std::mem::discriminant(b);
+                let mut other = make::make(device, &plan, view.as_ref(), twin);
+                if !same(&made, &other) {
+                    made = make::make(device, &plan, view.as_ref(), ats[0]);
+                    other = make::make(device, &plan, view.as_ref(), twin);
+                }
+                if !same(&made, &other)
+                    && let Some(kind) = round::null_kind(&plan, false, host.sampler)
+                {
+                    for &at in ats.iter() {
+                        make::null_of(device, kind, at);
+                    }
+                    made = Made::Unmirrored;
+                }
             }
-            made.expect("a slot has its own host slot")
+            made
         };
         // A host write that is not one of the typed nulls: unknown.
         host.show(index, round::UNKNOWN);

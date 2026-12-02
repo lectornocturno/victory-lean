@@ -80,8 +80,7 @@ pub(crate) fn init(views: u32, room: u32) -> Option<HeapFold> {
                 identity_end = f.identity_end,
                 moved = TITLE_SLOTS - f.identity_end,
                 twin = f.twin,
-                pool_kept_to = f.moves[1].to,
-                margin = f.moves[1].to - POOL_KEPT,
+                pool_kept_to = f.moves.iter().filter(|m| m.len > 0).map(|m| m.to).min().unwrap_or(0),
                 "view heap fold: title slots past the host's room move into the title's holes"
             ),
             None if wanted() => tracing::warn!(views, room, "view heap fold: the holes cannot take what lies past the host's room; no fold"),

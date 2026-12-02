@@ -203,6 +203,12 @@ impl HeapFold {
         let Some(p) = self.piece(first) else { return Table::Null };
         let (end, twinned) = self.piece_end(p);
         let last = last.max(first);
+        // (A hole inside the identity piece that the table runs into: its slots there read moved
+        // views.)
+        let in_piece = last.min(end - 1);
+        if self.holes.iter().any(|&(s, l)| l > 0 && s <= in_piece && first < s + l) {
+            return Table::Crosses(base);
+        }
         if last < end || (twinned && last - end < self.twin && last < self.top) {
             Table::Folded(base)
         } else {
@@ -378,6 +384,8 @@ mod tests {
                 assert!(f.hosts(t).contains(&Some(h)), "title {t}: host {h} is neither its slot nor its twin");
             }
         }
+        // Running from the identity piece into a hole: crosses (its slots there read moved views).
+        assert_eq!(f.table(0x21000 - 2, 0x21000 + 1), Table::Crosses(0x21000 - 2));
         // Off the top, in a hole, past the top.
         assert_eq!(f.table(TOP - 1, TOP + 3), Table::Crosses(f.host(TOP - 1).unwrap()));
         assert_eq!(f.table(0x21000, 0x21004), Table::Null);

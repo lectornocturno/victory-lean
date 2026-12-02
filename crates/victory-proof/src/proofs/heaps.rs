@@ -1291,7 +1291,12 @@ fn folded(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
     };
     r.say(format!("record: folded: identity to {}, moves {:?}, holes {:?}, twin {}, sink {}, null {}", f.identity_end, f.moves, f.holes, f.twin, f.sink, f.null));
     // N2: the seam between the first two moves (a twin behind each seam).
+    if f.moves[1].len == 0 {
+        r.check("folded: the fold has two moves (a seam between them)", false, format!("{:?}", f.moves));
+        return Ok(());
+    }
     let seam = f.moves[1].from;
+    let in_move0 = f.moves[0].from + 100;
     let mem = watched(TITLE as usize * STEP as usize)?;
     let heap = harness::heap(0, TITLE, mem as u64).ok_or("folded heap not made")?;
     let at = |i: u32| heap + u64::from(i) * STEP;
@@ -1312,6 +1317,7 @@ fn folded(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
         (100_000u32, 0u64),
         (1_040_382, 4096),
         (1_100_000, 8192 + 16),
+        (in_move0, 8192 + 16),
         (1_232_894, 3 * 65536),
         (1_240_000, 12_288),
         (f.identity_end - 1, 24_576),
@@ -1339,6 +1345,14 @@ fn folded(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
     }
     let (bad, what) = compare(&out_block(gpu, bed, 210, N)?, &data_at(0, N));
     r.check("folded: a record copied as bytes into a moved slot reads its source's view", bad == 0, what);
+    // N2: a record copied as bytes into the slot just past the identity seam (the key cache's copy,
+    // to its own host slot and its twin): the table across the seam writes where that record says.
+    // The record is the output view of the table at 1,040,382 (out block 201).
+    // SAFETY: two slots of the folded heap (memory the test made).
+    unsafe { std::ptr::copy_nonoverlapping(at(1_040_383) as *const u8, at(f.identity_end) as *mut u8, STEP as usize) };
+    cycle_on(gpu, heap, |l| dispatch_folded(l, &bed.copy, heap, at(f.identity_end - 1), N.div_ceil(GROUP), None))?;
+    let (bad, what) = compare(&out_block(gpu, bed, 201, N)?, &data_at(24_576, N));
+    r.check("folded: a record copied as bytes past the identity seam is read through its twin", bad == 0, what);
     let (s0, s1) = (harness::stride(heap, 100_000), harness::stride(heap, 1_100_000));
     r.check("folded: a moved slot's strides word is at its host slot", s1.is_some() && s1 == s0, format!("{s0:?} {s1:?}"));
 
@@ -1349,7 +1363,7 @@ fn folded(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
     place_data(decoy, 20_480);
     let cases: [(&str, u32, Option<u64>); 6] = [
         ("identity", 100_000, Some(0)),
-        ("first move", 1_100_000, Some(8192 + 16)),
+        ("the first move", in_move0, Some(8192 + 16)),
         ("second move", 1_240_000, Some(12_288)),
         ("the slot folded onto 0x30000", decoy, Some(20_480)),
         ("a hole (0x30000: reads null, not the slot folded there)", 0x30000, None),
