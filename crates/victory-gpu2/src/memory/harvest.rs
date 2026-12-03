@@ -538,6 +538,11 @@ pub(crate) struct Spine {
     /// View pages sealed so far (only rises; `SEALED` is a net count): P's
     /// check that no seal is created during step 4.
     pub(crate) seals_created: std::sync::atomic::AtomicU64,
+    /// The review's card candidates ([`levers::card_candidates`]): every card tile that may need a
+    /// visit whatever the title wrote (a base tile with acks no list carries yet, a tile with no "last
+    /// sent"), added with its shard held wherever a tile can come to that ([`Spine::soon`]); the scan
+    /// looks at these instead of every card tile. A leaf lock: nothing is taken while it is held.
+    visit_soon: Mutex<std::collections::HashSet<u64>>,
     /// Merge mode ([`merge`]; [`set_merge`](Self::set_merge), `VICTORY_MERGE`): card tiles with a slot of
     /// the reference keep no "last sent"; the slot is their base.
     merge: std::sync::atomic::AtomicBool,
@@ -628,6 +633,7 @@ impl Spine {
             physical: Watched::new(At::Physical, physical),
             aliased_n,
             seals_created: std::sync::atomic::AtomicU64::new(0),
+            visit_soon: Mutex::new(std::collections::HashSet::new()),
             merge: std::sync::atomic::AtomicBool::new(false),
             merge_kept: std::sync::atomic::AtomicU64::new(0),
             merge_refound: std::sync::atomic::AtomicU64::new(0),
@@ -913,6 +919,7 @@ impl Spine {
                 .collect();
             for &tile in &visited {
                 undo_epoch(&mut c, tile, epoch);
+                self.soon(tile);
                 let Some(ct) = c.get_mut(&tile) else { continue };
                 if ct.place.filled_in(epoch) || ct.undo.iter().any(|u| u.epoch == epoch) {
                     ct.sent = None;
@@ -1217,7 +1224,10 @@ impl Spine {
         }
         let mut c = self.card.cursor(At::Declare);
         for tile in at / TILE..at.saturating_add(len).div_ceil(TILE) {
-            c.tile(tile * TILE).entry(tile * TILE).or_default();
+            if let std::collections::hash_map::Entry::Vacant(v) = c.tile(tile * TILE).entry(tile * TILE) {
+                v.insert(CardTile::default());
+                self.soon(tile * TILE);
+            }
         }
     }
 
@@ -1293,12 +1303,14 @@ impl Spine {
                 for (t, s) in c.iter_mut() {
                     if (first..last).contains(&(t / TILE)) {
                         dropped += u64::from(forget_tile(&self.dir, s, gone));
+                        self.soon(*t);
                     }
                 }
             } else {
                 for tile in self.card.tiles_in(i, first, last) {
                     if let Some(s) = c.get_mut(&(tile * TILE)) {
                         dropped += u64::from(forget_tile(&self.dir, s, gone));
+                        self.soon(tile * TILE);
                     }
                 }
             }
@@ -1622,6 +1634,8 @@ impl Spine {
             ct.moved += 1;
             ct.found_last = blocks.len().min(usize::from(u16::MAX)) as u16;
             let did = merge::land(tile, ct, blocks, after, store, &mut scratch.merge, &mut out);
+            // (Its acks wait for the tile's next visit.)
+            self.soon(tile);
             crate::budget::add(crate::budget::Counter::LandStoreRuns, did.runs);
             crate::budget::add(crate::budget::Counter::LandStoreCalls, did.calls);
             scratch.did.kept += did.kept;
@@ -1874,10 +1888,26 @@ impl Spine {
     /// are forced, and what it changed in card tiles' "last sent" is undone
     /// from their undo logs, so the next harvest sends exactly those bytes
     /// again (no whole send over card results that have not landed yet).
+    /// Card tile `tile` may need a visit whatever the title writes ([`Self::visit_soon`]); called with
+    /// its shard held. Nothing unless the review's card candidates are on.
+    fn soon(&self, tile: u64) {
+        if levers::card_candidates() {
+            self.visit_soon.lock().unwrap_or_else(|e| e.into_inner()).insert(tile);
+        }
+    }
+
+    /// Whether card tile `ct` needs a visit whatever the title wrote: the scan's test.
+    fn needs_visit(ct: &CardTile) -> bool {
+        if ct.base { ct.acks.iter().any(|a| a.epoch.is_none()) } else { ct.sent.is_none() }
+    }
+
     pub fn put_back(&self, plan: &Plan) {
         self.check_unsent(plan.epoch);
         // (One take a shard: at one shard, one take.)
-        self.card.each(&plan.touched, At::PutBack, |c, t| undo_epoch(c, t, plan.epoch));
+        self.card.each(&plan.touched, At::PutBack, |c, t| {
+            undo_epoch(c, t, plan.epoch);
+            self.soon(t);
+        });
         for &t in &plan.touched {
             self.force(t, TILE, Src::PutBack);
         }
@@ -2181,17 +2211,27 @@ impl Spine {
             }
             let (m0, m1) = (r.mirror / TILE, r.mirror_of(r.end()) / TILE);
             crate::budget::add(crate::budget::Counter::RvWatchWalkTiles, m1.saturating_sub(m0));
-            let mut t = m0;
-            let looked = |t: u64| self.dir.is_watched(t) && want.mirror_tile(&self.dir, t);
-            while t < m1 {
-                if !looked(t) {
-                    t += 1;
-                    continue;
+            // The runs of looked-at mirror tiles: tile by tile, or (`VICTORY_WATCH_WORDS=1`, the review) 64
+            // tiles a step over the same bitmaps ([`set_runs`]).
+            let mut looked_runs: Vec<(u64, u64)> = Vec::new();
+            if levers::watch_words() {
+                set_runs(m0, m1, |w| self.dir.watched_word(w) & want.mirror_word(&self.dir, w), |s, e| looked_runs.push((s, e)));
+            } else {
+                let mut t = m0;
+                let looked = |t: u64| self.dir.is_watched(t) && want.mirror_tile(&self.dir, t);
+                while t < m1 {
+                    if !looked(t) {
+                        t += 1;
+                        continue;
+                    }
+                    let s = t;
+                    while t < m1 && looked(t) {
+                        t += 1;
+                    }
+                    looked_runs.push((s, t));
                 }
-                let s = t;
-                while t < m1 && looked(t) {
-                    t += 1;
-                }
+            }
+            for (s, t) in looked_runs {
                 let at = r.start + (s - m0) * TILE;
                 let len = (t - s) * TILE;
                 crate::budget::add(crate::budget::Counter::WatchBytes, len);
@@ -2202,6 +2242,22 @@ impl Spine {
                 crate::budget::add_since(crate::budget::Counter::RvWatchOsNs, os_started);
                 crate::budget::add(crate::budget::Counter::RvWatchCalls, 1);
                 crate::budget::add(crate::budget::Counter::RvWatchFound, pages.len() as u64);
+                // (The review: the extent a scan of hot memory only would walk: the 2 MiB chunks of the
+                // range holding a page found written. Pages come back ascending.)
+                {
+                    const CHUNK: u64 = 2 << 20;
+                    let (lo, hi) = (at, at + len);
+                    let mut last = u64::MAX;
+                    let mut hot = 0u64;
+                    for &p in &pages {
+                        let c = p as u64 / CHUNK;
+                        if c != last {
+                            last = c;
+                            hot += ((c + 1) * CHUNK).min(hi) - (c * CHUNK).max(lo);
+                        }
+                    }
+                    crate::budget::add(crate::budget::Counter::RvWatchHotBytes, hot);
+                }
                 if watched_ok {
                     for &p in &pages {
                         let p = p as u64;
@@ -2305,6 +2361,8 @@ impl Spine {
         }
         // (2.8g) The dirty runs and parts are final here: with helpers, the
         // subscribers start now, beside step 4.
+        crate::budget::add_since(crate::budget::Counter::RvStep3ForcedNs, step3_started);
+        let beside_started = std::time::Instant::now();
         let threads = self.threads();
         let early_out = (threads >= 2).then(|| {
             let parts: Vec<TileParts> = tiles.iter().filter(|&(&t, &m)| m != 0 && self.watched(t)).map(|(&t, &m)| TileParts { address: t, mask: m }).collect();
@@ -2313,6 +2371,8 @@ impl Spine {
             beside(b.clone());
             b
         });
+        crate::budget::add_since(crate::budget::Counter::RvStep3BesideNs, beside_started);
+        let busy_started = std::time::Instant::now();
         // 4. Read into the ring. Card-written tiles with no "last sent" yet
         // take it now, written or not.
         let all_parts = tiles.values().filter(|&&m| m == WHOLE).count() as u64;
@@ -2341,6 +2401,7 @@ impl Spine {
         self.audit_check(&tiles, os, &wanted);
         // The scope check: picks this harvest takes again are void.
         self.check_moved(&tiles);
+        crate::budget::add_since(crate::budget::Counter::RvStep3BusyNs, busy_started);
         // Lanes (2.8g): more than two threads, and a platform that reads and
         // writes the ring from several threads.
         // SAFETY (both `shared` calls): the handle is used only inside this
@@ -2353,19 +2414,63 @@ impl Spine {
         crate::budget::add_since(crate::budget::Counter::RvStep3Ns, step3_started);
         let cardscan_started = std::time::Instant::now();
         let tiles_before_scan = tiles.len();
-        // (Shard by shard: at one shard, one take, as before.)
-        for i in 0..self.card.n() {
-            let card = self.card.shard(i, At::HarvestScan);
-            crate::budget::add(crate::budget::Counter::RvCardScanTiles, card.len() as u64);
-            for (&t, ct) in card.iter() {
-                // (A base tile, merge mode, keeps no "last sent": it comes when it is dirty, or when a
-                // landing left acks for its next visit.)
-                if if ct.base { ct.acks.iter().any(|a| a.epoch.is_none()) } else { ct.sent.is_none() } {
-                    tiles.entry(t).or_insert(0);
+        if lanes == 0 && levers::card_candidates() {
+            // The review's candidates: the tiles that may need a visit, by shard, each looked at under
+            // its shard; those that still may are kept for the next scan. Once a frame (every 32nd
+            // harvest) every card tile is looked at too, and a tile that needs a visit the candidates
+            // did not name is counted (`rv_cardscan_miss`, must stay 0) and taken.
+            let mut cands: Vec<u64> = std::mem::take(&mut *self.visit_soon.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
+            cands.sort_unstable_by_key(|&t| (self.card.of(t), t));
+            crate::budget::add(crate::budget::Counter::RvCardScanTiles, cands.len() as u64);
+            let mut keep: Vec<u64> = Vec::new();
+            let mut k = 0;
+            while k < cands.len() {
+                let i = self.card.of(cands[k]);
+                let card = self.card.shard(i, At::HarvestScan);
+                while k < cands.len() && self.card.of(cands[k]) == i {
+                    let t = cands[k];
+                    if card.get(&t).is_some_and(Self::needs_visit) {
+                        tiles.entry(t).or_insert(0);
+                        keep.push(t);
+                    }
+                    k += 1;
                 }
             }
-            if lanes != 0 {
-                card_set.extend(tiles.keys().copied().filter(|&t| self.card.of(t) == i && card.contains_key(&t)));
+            if !keep.is_empty() {
+                self.visit_soon.lock().unwrap_or_else(|e| e.into_inner()).extend(keep);
+            }
+            // (Native tests: at every harvest, and a miss fails the test.)
+            if cfg!(test) || epoch % 32 == 0 {
+                let mut missed = 0u64;
+                for i in 0..self.card.n() {
+                    let card = self.card.shard(i, At::HarvestScan);
+                    let named = self.visit_soon.lock().unwrap_or_else(|e| e.into_inner());
+                    for (&t, ct) in card.iter() {
+                        if Self::needs_visit(ct) && !tiles.contains_key(&t) && !named.contains(&t) {
+                            missed += 1;
+                            tiles.insert(t, 0);
+                        }
+                    }
+                }
+                debug_assert_eq!(missed, 0, "the card candidates missed a tile that needs a visit");
+                crate::budget::add(crate::budget::Counter::RvCardScanMiss, missed);
+                CARD_SCAN_MISSED.fetch_add(missed, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else {
+            // (Shard by shard: at one shard, one take, as before.)
+            for i in 0..self.card.n() {
+                let card = self.card.shard(i, At::HarvestScan);
+                crate::budget::add(crate::budget::Counter::RvCardScanTiles, card.len() as u64);
+                for (&t, ct) in card.iter() {
+                    // (A base tile, merge mode, keeps no "last sent": it comes when it is dirty, or when a
+                    // landing left acks for its next visit.)
+                    if Self::needs_visit(ct) {
+                        tiles.entry(t).or_insert(0);
+                    }
+                }
+                if lanes != 0 {
+                    card_set.extend(tiles.keys().copied().filter(|&t| self.card.of(t) == i && card.contains_key(&t)));
+                }
             }
         }
         crate::budget::add(crate::budget::Counter::RvCardScanHits, (tiles.len() - tiles_before_scan) as u64);
@@ -2573,6 +2678,7 @@ impl Spine {
                         // (Never: a base tile's slot is filled.) No base: whole again.
                         ct.base = false;
                         ct.acks.clear();
+                        self.soon(tile);
                         put_back.push((tile, WHOLE));
                         continue;
                     };
@@ -2891,7 +2997,10 @@ impl Spine {
                     plan.refs.retain(|c| !mirrors.contains(&c.mirror));
                     plan.bytes -= lost + win.bytes;
                     let titles: Vec<u64> = win.tiles.iter().map(|&(t, _)| t).collect();
-                    self.card.each(&titles, At::HarvestWindow, |c, t| undo_epoch(c, t, epoch));
+                    self.card.each(&titles, At::HarvestWindow, |c, t| {
+                        undo_epoch(c, t, epoch);
+                        self.soon(t);
+                    });
                     for &(t, _) in &win.tiles {
                         put_back.push((t, WHOLE));
                     }
@@ -2927,7 +3036,10 @@ impl Spine {
                     });
                     plan.bytes -= lost;
                     let titles: Vec<u64> = ack_tiles.iter().map(|&(t, _)| t).collect();
-                    self.card.each(&titles, At::HarvestWindow, |c, t| undo_epoch(c, t, epoch));
+                    self.card.each(&titles, At::HarvestWindow, |c, t| {
+                        undo_epoch(c, t, epoch);
+                        self.soon(t);
+                    });
                     for &t in &titles {
                         put_back.push((t, WHOLE));
                     }
@@ -3388,6 +3500,83 @@ struct LandScratch {
     did: merge::BaseLanded,
 }
 
+/// Card tiles the review's candidates missed, since the start (the cross-check; must stay 0; tests read it).
+pub(crate) static CARD_SCAN_MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The runs `[s, e)` of set bits in tiles `[from, to)` of the bitmap whose word `w` (tiles
+/// `[64 w, 64 w + 64)`) is `word(w)`, rising; each word is read once a boundary it holds (the review's
+/// word walk: the tile-by-tile walk's runs, 64 tiles a step).
+pub(crate) fn set_runs(from: u64, to: u64, word: impl Fn(usize) -> u64, mut run: impl FnMut(u64, u64)) {
+    let above = |b: u64| if b >= 64 { 0 } else { u64::MAX << b };
+    let mut t = from;
+    while t < to {
+        // The first set bit at or after `t`.
+        let mut w = t / 64;
+        let mut bits = word(w as usize) & above(t % 64);
+        while bits == 0 {
+            w += 1;
+            if w * 64 >= to {
+                return;
+            }
+            bits = word(w as usize);
+        }
+        let s = w * 64 + u64::from(bits.trailing_zeros());
+        if s >= to {
+            return;
+        }
+        // The first clear bit after it.
+        let mut w = s / 64;
+        let mut gaps = !word(w as usize) & above(s % 64);
+        let e = loop {
+            if gaps != 0 {
+                break (w * 64 + u64::from(gaps.trailing_zeros())).min(to);
+            }
+            w += 1;
+            if w * 64 >= to {
+                break to;
+            }
+            gaps = !word(w as usize);
+        };
+        run(s, e);
+        t = e;
+    }
+}
+
+/// The review's levers (2026-12-03, `docs/phase2-digest.md`): each off unless its setting is 1, or
+/// `VICTORY_REVIEW_LEVERS=1` for all three. Read once.
+pub(crate) mod levers {
+    fn read(name: &str) -> bool {
+        let one = |n: &str| std::env::var(n).is_ok_and(|v| v.trim() == "1");
+        one(name) || one("VICTORY_REVIEW_LEVERS")
+    }
+
+    #[cfg(test)]
+    std::thread_local! {
+        /// A test's choice for all three on this thread (None: the settings).
+        pub(crate) static TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    macro_rules! lever {
+        ($f:ident, $name:literal) => {
+            pub(crate) fn $f() -> bool {
+                #[cfg(test)]
+                if let Some(v) = TEST.with(|c| c.get()) {
+                    return v;
+                }
+                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *ON.get_or_init(|| read($name))
+            }
+        };
+    }
+
+    // Step 1's walk a word at a time.
+    lever!(watch_words, "VICTORY_WATCH_WORDS");
+    // The card tiles to look at for a visit kept as they change, not found by a walk of every card tile.
+    lever!(card_candidates, "VICTORY_CARD_CANDIDATES");
+    // Step 2's guards, one protect call per run of adjacent addresses.
+    lever!(guard_runs, "VICTORY_GUARD_RUNS");
+}
+
 /// A card-written tile: "last sent", and what harvests changed in it since
 /// the oldest landing still to come ([`Spine::land`]).
 #[derive(Default)]
@@ -3576,6 +3765,45 @@ pub(crate) mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    #[test]
+    fn the_word_walk_finds_the_tile_walks_runs() {
+        let mut seed = 0x77_u64;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for round in 0..2000 {
+            let words: Vec<u64> = (0..1 + rnd(6))
+                .map(|_| match rnd(5) {
+                    0 => 0,
+                    1 => u64::MAX,
+                    2 => u64::MAX << rnd(64),
+                    3 => u64::MAX >> rnd(64),
+                    _ => rnd(u64::MAX) ^ (rnd(u64::MAX) << 31),
+                })
+                .collect();
+            let n = words.len() as u64 * 64;
+            let bit = |t: u64| words.get((t / 64) as usize).is_some_and(|w| w >> (t % 64) & 1 == 1);
+            let (from, to) = (rnd(n + 8), rnd(n + 72));
+            let mut want = Vec::new();
+            let mut t = from;
+            while t < to {
+                if !bit(t) {
+                    t += 1;
+                    continue;
+                }
+                let s = t;
+                while t < to && bit(t) {
+                    t += 1;
+                }
+                want.push((s, t));
+            }
+            let mut got = Vec::new();
+            set_runs(from, to, |w| words.get(w).copied().unwrap_or(0), |s, e| got.push((s, e)));
+            assert_eq!(got, want, "round {round}: words {words:x?} from {from} to {to}");
+        }
+    }
+
     /// Title memory as a map of tiles, with write watching and protection.
     #[derive(Default)]
     pub(crate) struct FakeOs {
@@ -3610,12 +3838,15 @@ pub(crate) mod tests {
             self.noaccess.insert(at as u64);
             true
         }
-        fn protect(&mut self, at: usize, _len: usize, readonly: bool) -> bool {
-            self.noaccess.remove(&(at as u64));
-            if readonly {
-                self.readonly.insert(at);
-            } else {
-                self.readonly.remove(&at);
+        fn protect(&mut self, at: usize, len: usize, readonly: bool) -> bool {
+            // (A range of tiles, as the guard runs ask.)
+            for at in (at..at + len.max(TILE as usize)).step_by(TILE as usize) {
+                self.noaccess.remove(&(at as u64));
+                if readonly {
+                    self.readonly.insert(at);
+                } else {
+                    self.readonly.remove(&at);
+                }
             }
             true
         }
@@ -3839,6 +4070,8 @@ pub(crate) mod tests {
 
     #[test]
     fn the_card_lock_is_taken_where_it_was_before_shards() {
+        // (Today's lock pattern: the review's levers off, whatever the settings.)
+        levers::TEST.with(|c| c.set(Some(false)));
         for small in [false, true] {
             let s = Spine::new(64 * TILE);
             s.set_card_shards(1, cards::GROUP_SHIFT);
@@ -3872,6 +4105,8 @@ pub(crate) mod tests {
     /// (its takes go down the shards).
     #[test]
     fn with_shards_no_path_holds_two_and_landings_walk_down() {
+        // (Today's lock pattern: the review's levers off, whatever the settings.)
+        levers::TEST.with(|c| c.set(Some(false)));
         for (n, shift) in [(4, 0), (4, cards::GROUP_SHIFT), (64, 0), (64, cards::GROUP_SHIFT)] {
             for small in [false, true] {
                 let s = Spine::new(64 * TILE);

@@ -576,8 +576,10 @@ mod tests {
         readonly: std::collections::HashSet<usize>,
     }
     impl crate::memory::physical::Protect for Prot {
-        fn protect(&mut self, at: usize, _len: usize, readonly: bool) -> bool {
-            if readonly { self.readonly.insert(at) } else { self.readonly.remove(&at) };
+        fn protect(&mut self, at: usize, len: usize, readonly: bool) -> bool {
+            for at in (at..at + len.max(TILE as usize)).step_by(TILE as usize) {
+                if readonly { self.readonly.insert(at) } else { self.readonly.remove(&at) };
+            }
             true
         }
         fn noaccess(&mut self, at: usize, _len: usize) -> bool {

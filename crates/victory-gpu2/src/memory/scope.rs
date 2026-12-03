@@ -277,6 +277,14 @@ impl Want {
         }
     }
 
+    /// [`mirror_tile`](Self::mirror_tile) for mirror tiles `[64 w, 64 w + 64)`, a word.
+    pub fn mirror_word(&self, dir: &Directory, w: usize) -> u64 {
+        match self {
+            Want::All => u64::MAX,
+            Want::Tiles(t) => t.bits.get(w).copied().unwrap_or(0) | dir.tracked_word(w),
+        }
+    }
+
     /// Whether the tile at title address `at` is wanted.
     pub fn title(&self, dir: &Directory, at: u64) -> bool {
         match self {

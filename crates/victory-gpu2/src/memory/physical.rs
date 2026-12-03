@@ -49,6 +49,55 @@ pub(crate) enum NoSeal {
     Failed,
 }
 
+/// Whether the guards protect runs of adjacent addresses with one call (`VICTORY_GUARD_RUNS=1`, or
+/// `VICTORY_REVIEW_LEVERS=1`; off unless set).
+pub(crate) fn guard_runs() -> bool {
+    super::harvest::levers::guard_runs()
+}
+
+/// Guards pages whose addresses are `lists` (one list a page, every address read-only), with one
+/// protect call per run of adjacent addresses over all of them; whether each page's addresses are
+/// all read-only now. The end state is the per-page walk's: a run whose call fails is done address by
+/// address, and a page with any address that could not be made read-only gets every one of its
+/// addresses read-write again, as the walk does. (A run's call that fails changes nothing on the
+/// native path, which checks before it protects; on Wine's path a failed call may have changed part
+/// of the run, and the address-by-address calls that follow set every address of it anyway.)
+pub(crate) fn guard_in_runs(os: &mut impl Protect, lists: &[Vec<usize>]) -> Vec<bool> {
+    let mut all: Vec<usize> = lists.iter().flatten().copied().collect();
+    all.sort_unstable();
+    all.dedup();
+    let mut failed: HashSet<usize> = HashSet::new();
+    let mut i = 0;
+    while i < all.len() {
+        let mut j = i + 1;
+        while j < all.len() && all[j] == all[j - 1] + TILE as usize {
+            j += 1;
+        }
+        let ok = os.protect(all[i], (j - i) * TILE as usize, true);
+        crate::budget::add(crate::budget::Counter::RvViewsProtectRuns, 1);
+        if !ok {
+            for &a in &all[i..j] {
+                if !os.protect(a, TILE as usize, true) {
+                    failed.insert(a);
+                }
+            }
+        }
+        i = j;
+    }
+    lists
+        .iter()
+        .map(|addrs| {
+            let ok = !addrs.iter().any(|a| failed.contains(a));
+            if !ok {
+                for &a in addrs {
+                    os.protect(a, TILE as usize, false);
+                }
+            }
+            ok
+        })
+        .collect()
+}
+
 #[derive(Default)]
 pub(crate) struct Physical {
     /// Views by address: length, section, offset.
@@ -351,6 +400,14 @@ impl Physical {
             self.dirty.remove(p);
         }
         let mut again = Vec::new();
+        // (The review: the addresses guarded, to count the runs one call each would take.)
+        let mut protected: Vec<usize> = Vec::new();
+        // Guard runs (`VICTORY_GUARD_RUNS=1`, off unless set; the time-complexity review): the pages
+        // to guard are collected, and their addresses guarded one call per run of adjacent ones after
+        // the walk (still under this lock), not one call per address. Same end state (see
+        // [`guard_in_runs`]).
+        let runs_on = guard_runs();
+        let mut pending: Vec<Page> = Vec::new();
         for page in dirty {
             if self.sealed.contains_key(&page) {
                 // Sealed: the mirror holds everything there, and the page
@@ -379,6 +436,12 @@ impl Physical {
                     self.many += 1;
                 }
                 false
+            } else if runs_on {
+                crate::budget::add(crate::budget::Counter::RvViewsProtects, addrs.len() as u64);
+                protected.extend_from_slice(&addrs);
+                pending.push(page);
+                out.push((page, wanted));
+                continue;
             } else {
                 let protect_started = std::time::Instant::now();
                 let mut all = true;
@@ -391,6 +454,7 @@ impl Physical {
                     }
                 }
                 crate::budget::add(crate::budget::Counter::RvViewsProtects, addrs.len() as u64);
+                protected.extend_from_slice(&addrs);
                 crate::budget::add_since(crate::budget::Counter::RvViewsProtectNs, protect_started);
                 all
             };
@@ -402,8 +466,27 @@ impl Physical {
             }
             out.push((page, wanted));
         }
+        if !pending.is_empty() {
+            let protect_started = std::time::Instant::now();
+            let lists: Vec<Vec<usize>> = pending.iter().map(|&p| self.aliases(p).to_vec()).collect();
+            let done = guard_in_runs(os, &lists);
+            for (page, all) in pending.into_iter().zip(done) {
+                if all {
+                    self.guarded.insert(page);
+                    self.guards += 1;
+                } else {
+                    again.push(page);
+                }
+            }
+            crate::budget::add_since(crate::budget::Counter::RvViewsProtectNs, protect_started);
+        }
         self.dirty.extend(again);
         crate::budget::add(crate::budget::Counter::RvViewsOut, out.len() as u64);
+        if !runs_on {
+            protected.sort_unstable();
+            let runs = protected.iter().enumerate().filter(|&(i, &a)| i == 0 || protected[i - 1] + TILE as usize != a).count();
+            crate::budget::add(crate::budget::Counter::RvViewsProtectRuns, runs as u64);
+        }
         out
     }
 
@@ -537,21 +620,142 @@ mod tests {
             self.noaccess.insert(at);
             true
         }
-        fn protect(&mut self, at: usize, _len: usize, readonly: bool) -> bool {
-            self.noaccess.remove(&at);
-            if self.refuse.contains(&at) {
-                return false;
-            }
-            if readonly {
-                self.readonly.insert(at);
-            } else {
-                self.readonly.remove(&at);
+        fn protect(&mut self, at: usize, len: usize, readonly: bool) -> bool {
+            // (A range of tiles, as the guard runs ask: tile by tile, failing at a refused one.)
+            for at in (at..at + len.max(T)).step_by(T) {
+                self.noaccess.remove(&at);
+                if self.refuse.contains(&at) {
+                    return false;
+                }
+                if readonly {
+                    self.readonly.insert(at);
+                } else {
+                    self.readonly.remove(&at);
+                }
             }
             true
         }
     }
 
     const T: usize = TILE as usize;
+
+    /// Protection per tile with ranges (the guard runs' tests): a range call that meets a refused
+    /// tile fails having changed nothing (`partial` false, the native path) or the tiles before it
+    /// (`partial` true, as Wine may).
+    #[derive(Default, Clone, PartialEq, Eq, Debug)]
+    struct Ranged {
+        readonly: std::collections::BTreeSet<usize>,
+        refuse: std::collections::BTreeSet<usize>,
+        partial: bool,
+        calls: u64,
+    }
+
+    impl Protect for Ranged {
+        fn noaccess(&mut self, _at: usize, _len: usize) -> bool {
+            false
+        }
+        fn protect(&mut self, at: usize, len: usize, readonly: bool) -> bool {
+            self.calls += 1;
+            let tiles: Vec<usize> = (at..at + len).step_by(T).collect();
+            let bad = tiles.iter().position(|t| self.refuse.contains(t));
+            let upto = match bad {
+                Some(k) if self.partial => k,
+                Some(_) => 0,
+                None => tiles.len(),
+            };
+            for &t in &tiles[..upto] {
+                if readonly {
+                    self.readonly.insert(t);
+                } else {
+                    self.readonly.remove(&t);
+                }
+            }
+            bad.is_none()
+        }
+    }
+
+    #[test]
+    fn guard_runs_leave_what_the_per_page_walk_leaves() {
+        let mut seed = 0x5eed_u64;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for round in 0..400 {
+            // Pages with 1-4 aliases at addresses in a small space, so runs and gaps both happen.
+            let mut used = std::collections::BTreeSet::new();
+            let mut lists: Vec<Vec<usize>> = Vec::new();
+            for _ in 0..1 + rnd(12) {
+                let mut l = Vec::new();
+                for _ in 0..1 + rnd(4) {
+                    let a = 0x100_0000 + rnd(48) as usize * T;
+                    if used.insert(a) {
+                        l.push(a);
+                    }
+                }
+                if !l.is_empty() {
+                    lists.push(l);
+                }
+            }
+            let mut base = Ranged { partial: round % 2 == 1, ..Ranged::default() };
+            for _ in 0..rnd(4) {
+                base.refuse.insert(0x100_0000 + rnd(48) as usize * T);
+            }
+            for _ in 0..rnd(8) {
+                base.readonly.insert(0x100_0000 + rnd(48) as usize * T);
+            }
+            // The per-page walk, as `take_dirty_in` does it with the setting off.
+            let mut walk = base.clone();
+            let want: Vec<bool> = lists
+                .iter()
+                .map(|addrs| {
+                    let mut all = true;
+                    for &a in addrs {
+                        all &= walk.protect(a, T, true);
+                    }
+                    if !all {
+                        for &a in addrs {
+                            walk.protect(a, T, false);
+                        }
+                    }
+                    all
+                })
+                .collect();
+            let mut runs = base.clone();
+            let got = guard_in_runs(&mut runs, &lists);
+            assert_eq!(got, want, "round {round}: which pages are guarded");
+            assert_eq!(runs.readonly, walk.readonly, "round {round}: protection at every address");
+            if base.refuse.is_empty() {
+                assert!(runs.calls <= walk.calls, "round {round}: more calls than the walk");
+            }
+        }
+    }
+
+    #[test]
+    fn a_harvest_with_guard_runs_takes_what_one_without_takes() {
+        for runs_on in [false, true] {
+            super::super::harvest::levers::TEST.with(|c| c.set(Some(runs_on)));
+            let (mut p, mut os) = (Physical::default(), Ranged::default());
+            // Two pages shown twice, side by side at both places; one more page alone.
+            p.view(0x100_0000, 2 * T, 7, 0);
+            p.view(0x300_0000, 2 * T, 7, 0);
+            p.view(0x500_0000, T, 8, 0);
+            p.all_dirty(0x100_0000, 2 * T);
+            p.all_dirty(0x500_0000, T);
+            let mut out = p.take_dirty_in(&mut os, |_| true, |_| true);
+            out.sort();
+            assert_eq!(out.len(), 3);
+            assert_eq!(os.readonly.len(), 5, "runs {runs_on}: every address guarded");
+            assert_eq!(p.guards, 3);
+            assert!(p.dirty.is_empty());
+            if runs_on {
+                assert_eq!(os.calls, 3, "one call for each run of adjacent addresses");
+            } else {
+                assert_eq!(os.calls, 5);
+            }
+        }
+        super::super::harvest::levers::TEST.with(|c| c.set(None));
+    }
 
     #[test]
     fn a_write_through_one_alias_dirties_the_page_at_every_address() {

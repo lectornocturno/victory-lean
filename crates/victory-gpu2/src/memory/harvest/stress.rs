@@ -170,8 +170,11 @@ impl Protect for Os<'_> {
         self.0.tile(at as u64).noaccess = true;
         true
     }
-    fn protect(&mut self, at: usize, _len: usize, _readonly: bool) -> bool {
-        self.0.tile(at as u64).noaccess = false;
+    fn protect(&mut self, at: usize, len: usize, _readonly: bool) -> bool {
+        // (A range of tiles, as the guard runs ask.)
+        for at in (at..at + len.max(TILE as usize)).step_by(TILE as usize) {
+            self.0.tile(at as u64).noaccess = false;
+        }
         true
     }
 }

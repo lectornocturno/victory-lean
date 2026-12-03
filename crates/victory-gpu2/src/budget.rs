@@ -395,9 +395,15 @@ pub enum Counter {
     RvAfterNs,
     RvLandOpenNs,
     RvLandTileNs,
+    RvWatchHotBytes,
+    RvViewsProtectRuns,
+    RvCardScanMiss,
+    RvStep3ForcedNs,
+    RvStep3BesideNs,
+    RvStep3BusyNs,
 }
 
-const COUNT: usize = Counter::RvLandTileNs as usize + 1;
+const COUNT: usize = Counter::RvStep3BusyNs as usize + 1;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -572,6 +578,12 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::RvAfterNs, "rv_after_ms", Kind::Info, Unit::Ns),
     (Counter::RvLandOpenNs, "rv_land_open_ms", Kind::Info, Unit::Ns),
     (Counter::RvLandTileNs, "rv_land_tile_ms", Kind::Info, Unit::Ns),
+    (Counter::RvWatchHotBytes, "rv_watch_hot_mb", Kind::Info, Unit::Mb),
+    (Counter::RvViewsProtectRuns, "rv_views_protect_runs", Kind::Info, Unit::N),
+    (Counter::RvCardScanMiss, "rv_cardscan_miss", Kind::Info, Unit::N),
+    (Counter::RvStep3ForcedNs, "rv_step3_forced_ms", Kind::Info, Unit::Ns),
+    (Counter::RvStep3BesideNs, "rv_step3_beside_ms", Kind::Info, Unit::Ns),
+    (Counter::RvStep3BusyNs, "rv_step3_busy_ms", Kind::Info, Unit::Ns),
 ];
 const _: () = {
     let mut i = 0;

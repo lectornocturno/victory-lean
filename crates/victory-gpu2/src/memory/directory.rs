@@ -378,6 +378,17 @@ impl Directory {
         n
     }
 
+    /// Bits of mirror tiles `[64 w, 64 w + 64)` bound or tracked ([`is_watched`](Self::is_watched)
+    /// a word at a time; 0 past the end).
+    pub fn watched_word(&self, w: usize) -> u64 {
+        self.bound.get(w).map_or(0, |b| b.load(Ordering::Acquire)) | self.tracked_word(w)
+    }
+
+    /// Bits of mirror tiles `[64 w, 64 w + 64)` tracked (0 past the end).
+    pub fn tracked_word(&self, w: usize) -> u64 {
+        self.tracked.get(w).map_or(0, |b| b.load(Ordering::Acquire))
+    }
+
     /// Whether the harvest looks at mirror tile `mirror_tile`: bound or tracked.
     pub fn is_watched(&self, mirror_tile: u64) -> bool {
         self.is_bound(mirror_tile) || self.is_tracked(mirror_tile)
