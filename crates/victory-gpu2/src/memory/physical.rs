@@ -49,8 +49,8 @@ pub(crate) enum NoSeal {
     Failed,
 }
 
-/// Whether the guards protect runs of adjacent addresses with one call (`VICTORY_GUARD_RUNS=1`, or
-/// `VICTORY_REVIEW_LEVERS=1`; off unless set).
+/// Whether the guards protect runs of adjacent addresses with one call (on unless `VICTORY_GUARD_RUNS=0` or
+/// `VICTORY_REVIEW_LEVERS=0`).
 pub(crate) fn guard_runs() -> bool {
     super::harvest::levers::guard_runs()
 }
@@ -402,7 +402,7 @@ impl Physical {
         let mut again = Vec::new();
         // (The review: the addresses guarded, to count the runs one call each would take.)
         let mut protected: Vec<usize> = Vec::new();
-        // Guard runs (`VICTORY_GUARD_RUNS=1`, off unless set; the time-complexity review): the pages
+        // Guard runs (on unless `VICTORY_GUARD_RUNS=0`; the time-complexity review): the pages
         // to guard are collected, and their addresses guarded one call per run of adjacent ones after
         // the walk (still under this lock), not one call per address. Same end state (see
         // [`guard_in_runs`]).

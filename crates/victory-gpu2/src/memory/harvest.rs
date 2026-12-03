@@ -2211,8 +2211,8 @@ impl Spine {
             }
             let (m0, m1) = (r.mirror / TILE, r.mirror_of(r.end()) / TILE);
             crate::budget::add(crate::budget::Counter::RvWatchWalkTiles, m1.saturating_sub(m0));
-            // The runs of looked-at mirror tiles: tile by tile, or (`VICTORY_WATCH_WORDS=1`, the review) 64
-            // tiles a step over the same bitmaps ([`set_runs`]).
+            // The runs of looked-at mirror tiles: 64 tiles a step over the bitmaps ([`set_runs`], the review);
+            // `VICTORY_WATCH_WORDS=0`: tile by tile, as before.
             let mut looked_runs: Vec<(u64, u64)> = Vec::new();
             if levers::watch_words() {
                 set_runs(m0, m1, |w| self.dir.watched_word(w) & want.mirror_word(&self.dir, w), |s, e| looked_runs.push((s, e)));
@@ -3542,12 +3542,13 @@ pub(crate) fn set_runs(from: u64, to: u64, word: impl Fn(usize) -> u64, mut run:
     }
 }
 
-/// The review's levers (2026-12-03, `docs/phase2-digest.md`): each off unless its setting is 1, or
-/// `VICTORY_REVIEW_LEVERS=1` for all three. Read once.
+/// The review's levers (2026-12-03, `docs/phase2-digest.md` section 63): on by default since the confirming pair (the
+/// PM's decision); each off with its own setting `=0`, all three with `VICTORY_REVIEW_LEVERS=0` (a lever's own setting
+/// wins). Read once.
 pub(crate) mod levers {
     fn read(name: &str) -> bool {
-        let one = |n: &str| std::env::var(n).is_ok_and(|v| v.trim() == "1");
-        one(name) || one("VICTORY_REVIEW_LEVERS")
+        let set = |n: &str| std::env::var(n).ok().map(|v| v.trim() != "0");
+        set(name).or_else(|| set("VICTORY_REVIEW_LEVERS")).unwrap_or(true)
     }
 
     #[cfg(test)]

@@ -6,6 +6,15 @@ to O(1) time and O(n) space?"
 Every figure is per frame at the house, in the memory layer's own numbers (`scripts/newcore.sh numbers`, MEMORY
 LAYER rows). M = measured, I = inferred. Six house runs; the detail is in `docs/phase2-digest.md` section 63.
 
+## Outcome (added after the confirming pair)
+
+- **Confirmed:** with the three changes the worker does **46.1-46.7 ms** of serial work a frame, against 53.7-54.4
+  without them, on today's `main`. That is **−7.6 ms**, two runs a side, all four in the usual content class (M).
+- Storing the card's results also fell 2-3 ms (M).
+- **Your decision:** on by default, merged to `main`. `VICTORY_REVIEW_LEVERS=0` turns all three off, and each also has
+  its own `=0` setting.
+- **Open:** decisions 2 and 3 below.
+
 ## The short answer
 
 - **Yes, in several places, and none of them costs memory.** The worker does about 51.5 ms of serial work a frame on
@@ -104,8 +113,7 @@ than today's `main` for that reason.)
 
 ## Your decisions
 
-1. **Turn the three changes on by default?** All checks are exact. A confirming pair of runs on today's `main` at
-   usual content (two a side) would make the whole-worker figure a clean result.
+1. ~~Turn the three changes on by default?~~ Done: confirmed −7.6 ms and merged on by default.
 2. **Build "scan only the hot memory"?** It is the largest growth lever left (up to ~5.5 ms, I). It changes how
    writes are caught.
 3. **The descriptor-sync and label levers** are mid-size, exact, and inferred at 2-5 ms each.

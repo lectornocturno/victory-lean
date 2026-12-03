@@ -4797,7 +4797,7 @@ frame's limit.
 
 **Merged** (see the report): the five changes and the docs.
 
-## 63. Session TC: the memory layer's time complexity (2026-12-03). A review with measurements: where the work grows with what is watched rather than with what changed. Three exact levers built behind settings, **off by default** (`VICTORY_REVIEW_LEVERS=1` turns on all): −8.0 ms of the worker's serial work on their own steps (M, 2 runs a side, before section 62's changes; about −7.7 on top of today's `main`, I); a fourth, the in-flight set, is section 62's, on `main`; the largest growth lever left, the kernel scan, changes how writes are caught and is proposed, not built
+## 63. Session TC: the memory layer's time complexity (2026-12-03). A review with measurements: where the work grows with what is watched rather than with what changed. Three exact levers; **confirmed −7.6 ms of the worker on today's `main` (46.1-46.7 against 53.7-54.4, two runs a side) and merged on by default (the PM's decision; `VICTORY_REVIEW_LEVERS=0` for the path before)**. Built first behind settings, off by default: −8.0 ms of the worker's serial work on their own steps (M, 2 runs a side, before section 62's changes; about −7.7 on top of today's `main`, I); a fourth, the in-flight set, is section 62's, on `main`; the largest growth lever left, the kernel scan, changes how writes are caught and is proposed, not built
 
 The PM's question: "DSA and algorithm time complexity. Review of our memory layer for any big time complexity
 levers. Can we get O(n) time and O(n) space to O(1) time and O(n) space?" Branch `tc-review` (opti). M measured, I
@@ -4931,6 +4931,32 @@ memory, the fault handler, the landing's opener, tests); the stress harness woul
 The three levers are exact by every check run here and wait for the PM's word to go on by default (a setting each,
 `VICTORY_REVIEW_LEVERS=1` for all). A confirmation pair on today's `main` (two runs a side, usual content) would make
 the whole-worker figure a clean result.
+
+### The confirming pair, and the PM's decision (M)
+
+On the rebased tree (`2121fe8`: today's `main` with section 62, plus the levers off by default), build `tc-rv3`, four
+runs interleaved, all in the usual content class (22.2-24.5k blocks), all to time:
+
+| | off-a | off-b | on-a | on-b |
+|---|---|---|---|---|
+| serial work in all | 54.4 | 53.7 | **46.7** | **46.1** |
+| scan: which pages were written | 8.7 | 8.7 | 7.1 | 7.0 |
+| scan: shared-page protection (protect calls) | 9.4 (8.19) | 9.5 (8.25) | 5.7 (4.87) | 5.8 (4.94) |
+| card scan (`rv_cardscan_ms`) | 2.97 | 2.74 | 0.88 | 0.79 |
+| storing the card's results | 32.0 | 30.7 | 29.0 | 28.2 |
+| the landing's tile opens (`rv_land_open_ms`) | 13.3 | 13.4 | 10.4 | 10.8 |
+| result blocks found a frame | 24.2k | 22.2k | 24.5k | 23.0k |
+
+- **The worker: −7.6 ms, two runs a side, no overlap** (the inferred −7.7 above). `rv_cardscan_miss` 0 in both lever
+  runs; `rv_step3_busy_ms` 0.01 (section 62's change).
+- The landing falls 2-3 ms with them: its tile opens wait less on the worker's guard step (10.4-10.8 against 13.3-13.4).
+- Passes rise 33-34 → 35 (the worker is faster); the title's waits on our locks do not move beyond the spread.
+- The off side reads 2-3 ms above section 62's runs of the same code (51.3-51.6): the `rv_*` counters and run-to-run
+  spread, not separated.
+
+**The PM's decision (2026-12-03): on by default** (`VICTORY_REVIEW_LEVERS=0`, or each lever's own setting `=0`, for
+the path before). BASELINE's numbers are the two lever runs. Native: 466 pass at the new defaults and 466 with
+`VICTORY_REVIEW_LEVERS=0`. Merged to `main`.
 
 Section 62 hands this session a card-side lead: a UAV barrier between the find's window dispatches (`compare.rs`)
 that looks unneeded for the counter it guards (0.02-0.2 ms of card, I). Not looked at here.
