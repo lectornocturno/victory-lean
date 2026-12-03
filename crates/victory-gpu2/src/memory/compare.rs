@@ -996,6 +996,121 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 }
 "#;
 
+    /// The find, coalesced (`VICTORY_FIND_SHADER=1`, the default): the same marks, pairs and out buffer as
+    /// [`FIND`], with 16 threads a block. A group takes 16 blocks of an entry (the dispatch's z: which 16
+    /// of the tile's 256); a thread loads one 16-byte piece of its block from the mirror and from the base,
+    /// so a wave's loads lie side by side (the first form's thread loaded a whole block, 256 bytes from its
+    /// neighbours', and kept 32 values). Whether a block differs is told through group memory; the block's
+    /// first thread then does what [`FIND`]'s thread does (the same hash, text for text), reading the
+    /// block again only for a block that differs or holds a mark: a few in ten thousand.
+    const FIND16: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), DescriptorTable(UAV(u0)), DescriptorTable(UAV(u1, numDescriptors=3))"
+cbuffer Part : register(b0) { uint count; uint width; uint cap; uint data; };
+ByteAddressBuffer entries : register(t0);
+RWByteAddressBuffer window : register(u0);
+RWByteAddressBuffer twin : register(u1);
+RWByteAddressBuffer found : register(u2);
+RWByteAddressBuffer marks : register(u3);
+groupshared uint differs_at[16];
+uint rotl(uint x, uint k) { return (x << k) | (x >> (32u - k)); }
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
+    // (Every thread reaches both group barriers: no return before them.)
+    uint e = gid.y * width + gid.x;
+    uint base = 0u;
+    uint slot = 0u;
+    uint span = 0u;
+    uint id = 0u;
+    if (e < count) {
+        base = entries.Load(e * 16u);
+        slot = entries.Load(e * 16u + 4u);
+        span = entries.Load(e * 16u + 8u);
+        id = entries.Load(e * 16u + 12u);
+    }
+    uint from = span & 0xFFFFu;
+    uint to = span >> 16;
+    uint lb = tid.x >> 4;
+    uint q = tid.x & 15u;
+    uint block = gid.z * 16u + lb;
+    bool inside = e < count && block >= from && block < to;
+    uint m = (base << 2) + (block << 8);
+    uint r = (slot << 16) + (block << 8);
+    uint4 x = uint4(0u, 0u, 0u, 0u);
+    if (inside) {
+        x = twin.Load4(r + q * 16u) ^ window.Load4(m + q * 16u);
+    }
+    if (q == 0u) differs_at[lb] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (any(x != uint4(0u, 0u, 0u, 0u))) {
+        uint was;
+        InterlockedOr(differs_at[lb], 1u, was);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (q != 0u || !inside) return;
+    bool differs = differs_at[lb] != 0u;
+    uint mk = ((slot << 8) + block) << 3;
+    uint m1 = marks.Load(mk);
+    uint m2 = marks.Load(mk + 4u);
+    // An equal pair with no mark: nothing was copied out that says otherwise (nearly every block).
+    if (!differs && m1 == 0u && m2 == 0u) return;
+    uint4 v[16];
+    uint4 a[16];
+    uint k;
+    for (k = 0u; k < 16u; k++) {
+        a[k] = twin.Load4(r + k * 16u);
+        v[k] = window.Load4(m + k * 16u);
+    }
+    // The mark of the pair as it is now: its hash (never 0), or 0 for an equal pair.
+    uint h1 = 0u;
+    uint h2 = 0u;
+    if (differs) {
+        uint4 h = uint4(0x9E3779B1u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu);
+        uint4 g = uint4(0x165667B1u, 0xD3A2646Cu, 0xFD7046C5u, 0xB55A4F09u);
+        for (k = 0u; k < 16u; k++) {
+            h = (h ^ v[k]) * 0x01000193u;
+            h = (h << 13) | (h >> 19);
+            h = (h + a[k]) * 0x9E3779B1u;
+            h ^= h >> 15;
+            g = (g + v[k]) * 0xC2B2AE35u;
+            g ^= g >> 13;
+            g = (g ^ a[k]) * 0x27D4EB2Fu;
+            g = (g << 7) | (g >> 25);
+        }
+        h1 = (h.x * 0x85EBCA6Bu) ^ (rotl(h.y, 5u) * 0xC2B2AE35u) ^ (rotl(h.z, 11u) * 0x27D4EB2Fu) ^ (rotl(h.w, 17u) * 0x165667B1u);
+        h1 ^= h1 >> 16;
+        h1 *= 0x85EBCA6Bu;
+        h1 ^= h1 >> 13;
+        h1 |= 1u;
+        h2 = (g.x * 0x9E3779B1u) ^ (rotl(g.y, 9u) * 0x85EBCA6Bu) ^ (rotl(g.z, 19u) * 0xC2B2AE35u) ^ (rotl(g.w, 27u) * 0x27D4EB2Fu);
+        h2 ^= h2 >> 15;
+        h2 *= 0xC2B2AE35u;
+        h2 ^= h2 >> 16;
+    }
+    // The pair last copied out: nothing new.
+    if (m1 == h1 && m2 == h2) return;
+    uint n;
+    found.InterlockedAdd(0u, 1u, n);
+    if (n >= cap) return;
+    found.Store(16u + n * 8u, id);
+    found.Store(20u + n * 8u, block);
+    uint d = data + (n << 9);
+    for (k = 0u; k < 16u; k++) {
+        found.Store4(d + k * 16u, v[k]);
+        found.Store4(d + 256u + k * 16u, a[k]);
+    }
+    marks.Store(mk, h1);
+    marks.Store(mk + 4u, h2);
+}
+"#;
+
+    /// Which find shader runs: `VICTORY_FIND_SHADER` `0` the first form ([`FIND`], a block a thread),
+    /// else the coalesced one ([`FIND16`]).
+    fn find16() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_FIND_SHADER").map_or(true, |v| v.trim() != "0"))
+    }
+
     /// The merge (merge mode): one group a 4 KiB part (an entry: the part's byte in the ring, in its
     /// mirror window, in `R`), a thread 64 bytes. Where a ring byte differs from the base's, the mirror
     /// and the base take it; a dword that is equal is not touched. Root parameters: 1 the entries, 2 the
@@ -1245,7 +1360,9 @@ void main(uint3 id : SV_DispatchThreadID) {
                 let marks = card::committed_with(device, D3D12_HEAP_TYPE_DEFAULT, marks_bytes, uav, D3D12_RESOURCE_STATE_COMMON).map_err(|e| format!("the find's marks: {e}"))?;
                 // SAFETY: a valid description; the slot is one of the heap's extra ones.
                 unsafe { device.CreateUnorderedAccessView(&marks, None, Some(&raw_uav(marks_bytes)), scatter.extra_cpu(scatter::EXTRA_MARKS)) };
-                Some(Merge { find: scatter::compile(device, FIND, "find")?, merge: scatter::compile(device, MERGE, "merge")?, ack: scatter::compile(device, ACK, "ack")?, marks })
+                let find = if find16() { scatter::compile(device, FIND16, "find16")? } else { scatter::compile(device, FIND, "find")? };
+                tracing::info!(coalesced = find16(), "compare: the find's shader (VICTORY_FIND_SHADER)");
+                Some(Merge { find, merge: scatter::compile(device, MERGE, "merge")?, ack: scatter::compile(device, ACK, "ack")?, marks })
             } else {
                 None
             };
@@ -1409,7 +1526,8 @@ void main(uint3 id : SV_DispatchThreadID) {
                     l.SetComputeRootShaderResourceView(1, entries + u64::from(d.first) * ENTRY_BYTES);
                     l.SetComputeRootDescriptorTable(2, window);
                     l.SetComputeRootDescriptorTable(3, scatter.extra_gpu(scatter::EXTRA_TWIN));
-                    l.Dispatch(x, y, 1);
+                    // (The coalesced shader: a group a 16 blocks of an entry, the tile's 256 in z.)
+                    l.Dispatch(x, y, if find16() { TILE_BLOCKS / 16 } else { 1 });
                 }
             }
             Ok(())
