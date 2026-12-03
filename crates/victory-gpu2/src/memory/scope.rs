@@ -17,13 +17,16 @@
 //! cannot see are asked only inside it; a page outside stays dirty (its
 //! kernel bit, or its unguarded page) until a harvest wants it.
 //!
-//! **Wide submissions (the old core's rule, `victory-gpu` `draw.rs`
-//! `heap_buffers`).** Their named ranges at every harvest; everything such a
-//! program could pick, once a frame: the first harvest of a frame that serves
-//! a wide piece looks at all bound memory. (The old core refreshed the heap's
-//! buffer views once a frame and read loose memory live; here loose memory is
-//! a copy too, so more of it can be a frame late.) `wide-all`: every harvest
-//! that serves a wide piece looks at everything (the fallback).
+//! **Wide submissions.** By default (`wide-all`) every harvest that serves a
+//! wide piece looks at all bound memory; only harvests whose pieces can all be
+//! named, and those that serve no reader (behind a batch that wrote, carried
+//! ranges), are scoped. `heap` is the old core's rule (`victory-gpu`
+//! `draw.rs` `heap_buffers`): a wide piece's named ranges at every harvest,
+//! everything once a frame (or 100 ms). It hung the card in the title's
+//! compute chain (`list/translate/host/draw.rs` `HANG_CHAIN`) at the house's
+//! load (run `sc4-pic-heap`, digest 61): the old core read loose memory live,
+//! here it is a copy, so memory a frame late is late for the chain too.
+//! `all`: every harvest looks at everything (the path before).
 //!
 //! Staleness is per address: a view page taken for one address goes up at
 //! every bound address that shows it (as before), so no address of a taken
@@ -37,21 +40,22 @@ use super::directory::Directory;
 /// The setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// Every harvest looks at everything bound (today's scope; the default).
+    /// Every harvest looks at everything bound (the path before the scope).
     All,
     /// Named ranges at every harvest; everything once a frame when a wide
-    /// piece is served.
+    /// piece is served (hung the card: see the module text).
     Heap,
-    /// Named ranges, and everything at every harvest that serves a wide piece.
+    /// Named ranges, and everything at every harvest that serves a wide piece
+    /// (the default).
     WideAll,
 }
 
 impl Mode {
     pub fn parse(v: Option<&str>) -> Mode {
         match v.map(str::trim) {
-            Some("heap" | "1" | "on") => Mode::Heap,
-            Some("wide-all") => Mode::WideAll,
-            _ => Mode::All,
+            Some("all" | "0" | "off") => Mode::All,
+            Some("heap") => Mode::Heap,
+            _ => Mode::WideAll,
         }
     }
 
@@ -64,14 +68,21 @@ impl Mode {
     }
 }
 
-/// `VICTORY_SCOPE` (`all` by default; `heap`; `wide-all`), read once.
+/// `VICTORY_SCOPE` (`wide-all` by default; `all`: the path before; `heap`), read once.
 pub fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let m = Mode::parse(std::env::var("VICTORY_SCOPE").ok().as_deref());
-        if m != Mode::All {
-            tracing::warn!(target: "memory", "memory: VICTORY_SCOPE={}: a harvest looks only at what its submissions name (wide ones: everything once a frame{})", m.name(), if m == Mode::WideAll { ", here at every harvest" } else { "" });
-        }
+        tracing::warn!(
+            target: "memory",
+            "memory: VICTORY_SCOPE={}: {}",
+            m.name(),
+            match m {
+                Mode::All => "every harvest looks at everything bound",
+                Mode::WideAll => "a harvest looks only at what its submissions name, everything when one holds a wide piece",
+                Mode::Heap => "a harvest looks only at what its submissions name, wide ones everything once a frame (hung the card at the house's load)",
+            }
+        );
         m
     })
 }
@@ -408,12 +419,13 @@ mod tests {
     }
 
     #[test]
-    fn the_setting_is_all_unless_it_names_a_scope() {
-        assert_eq!(Mode::parse(None), Mode::All);
+    fn the_setting_is_wide_all_unless_it_says_all_or_heap() {
+        assert_eq!(Mode::parse(None), Mode::WideAll);
         assert_eq!(Mode::parse(Some("all")), Mode::All);
+        assert_eq!(Mode::parse(Some("0")), Mode::All);
         assert_eq!(Mode::parse(Some("heap")), Mode::Heap);
         assert_eq!(Mode::parse(Some("wide-all")), Mode::WideAll);
-        assert_eq!(Mode::parse(Some("junk")), Mode::All);
+        assert_eq!(Mode::parse(Some("junk")), Mode::WideAll);
     }
 
     #[test]

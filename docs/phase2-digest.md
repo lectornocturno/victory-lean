@@ -4575,3 +4575,127 @@ A fresh-eyes review of items 2-4: no correctness finding (the coalesced find equ
 counter included; no stale stamps reported; nothing a size can lose); two bookkeeping fixes made: the stamped lists
 picked by a hash (a fixed modulo could stamp the same list every frame), the find counters counted once a set has its
 staging. Not reviewed or mutated: the instruments and the alarm switch (diagnostics, defaults unchanged).
+
+## 61. Session SC: the read scope (2026-12-02/03). **Merged, on by default as `wide-all` (the PM's decision: "it merges if it is exact and it gains"; the target was not met and that was accepted):** a harvest looks only at the memory its submissions name, and at everything when one of them holds a program whose reads cannot be named; write watch falls from 11.2 to 8.5 ms a frame, the guards do not fall (8.1 to 8.5-9.0); 0 bytes off in the scope check and the merge audit; the old core's once-a-frame rule for such programs (`heap`) hung the card in the title's compute chain and is not the default
+
+The brief (in the session's prompt): make the memory layer's scan cheaper by looking only at what each batch can read;
+target write watch plus guards from ~20 to at most 10 ms a frame and the worker (`harvest_busy_ms`) from 59 to at most
+50; stop and report if not met. Read first: `docs/MEMORY-FACTS.md` sections 3 and 12, `MEMORY-DESIGN-A.md` section 1,
+`MEMORY-DESIGN-B.md` "the scoped harvest", `MEMORY-DESIGN-REVIEW.md` A5-A7, A11, B1-B2. Labels: **M** measured, **R**
+read from code, **I** inferred. Runs: `/mnt/M.2/gta6/victory-linux/runs/`; scratch `/mnt/M.2/gta6/victory-lean/sc/`
+(scripts `scmed.py` (medians over t >= 120 s), `asks.py` (asks by why), `mutate.py`; run trees `run-sc1`, `run-sc2`).
+
+### What was built (R)
+
+- **The setting** `VICTORY_SCOPE` (`N/memory/scope.rs`): `wide-all` (default), `all` (`0`, `off`: the path before),
+  `heap` (the old core's rule; hung the card, below). The start-up line says which.
+- **Recording at translation.** Each piece keeps the title ranges it names (`list::Piece::reads`): everything through
+  `Recorder::mirror` (root views, vertex and index views, indirect arguments, rects), the buffer and constant views at
+  its programs' table entries and the views whose address a program takes as a word (`bind.rs` `scope_stage`), copy
+  sources and buffer-to-texture footprints (`copy.rs`). A piece is **wide** when a program picks buffer views from the
+  heap by a computed index (the strides table, `SLOT_STRIDES`), reads title memory by address, or picks a table view by
+  a root constant. Off under `all`.
+- **Asks.** The line's ask at unfold carries every piece's reads; a piece's own re-ask carries its own
+  (`line/order.rs`, `step`). Asks behind a batch that wrote and for carried ranges read nothing (by their reason, in
+  `memory::request_harvest_why`; the flush code itself is untouched). Any other ask that says nothing brings everything.
+- **The want.** The worker takes the asks since the last harvest began, under the harvests' lock with `asked`, and
+  makes a `Want`: everything (`all`; any ask for everything; under `wide-all` any wide piece; under `heap` the first
+  wide harvest of a frame, or 100 ms after the last full one), else a bitmap of the named mirror tiles plus every
+  descriptor heap (`DirtySubscriber::always_ranges`); tracked (texture) tiles are always wanted.
+- **The scoped harvest** (`harvest.rs` `harvest_beside`). Step 1 asks write watch only over wanted tiles: bits outside
+  stay in the kernel. Step 1b keeps pre-round parts outside the want for a later harvest. Step 2
+  (`Physical::take_dirty_in`) looks only at dirty pages one of whose addresses is wanted; the rest stay dirty and
+  unguarded (no fault for nothing). A page taken goes up at every bound address that shows it, so no address of a
+  taken page is left stale. Forced, put-back and card tiles with acks are taken whatever the want.
+- **The merge audit** voids a tile the checking harvest did not look at (it may be dirty unseen).
+- **The scope check** (`VICTORY_SCOPE_CHECK=N` frames, release builds too; `harvest/check.rs`): on sampled frames each
+  scoped harvest picks up to 4 named plain tiles after its reads, keeps their title bytes, and the next readback list
+  copies their mirror tiles back (mirror-only audit picks); counters `scope_check_tiles`, `_bad_bytes` (any is an
+  error), `_void`, `_dirty`. What it cannot see is in the module text: a read that was never named.
+- **Counters** on the budget line: `scope_all_harvests`, `scope_harvests`, `scope_mb`, `scope_wide_harvests`,
+  `scope_always_mb`, `watch_mb`, `watch_tracked_mb`, `watch_pieced(_ms)`, `harvest_longest_ms` (each frame's longest
+  harvest, mean a frame), and a `memory: longest pass a frame` line every 10 s (p50/p90/p99/max, whole run and since
+  120 s).
+- **The view check** (`VICTORY_VIEW_CHECK=1`, diagnostics builds) now also keeps every table view the scope names and
+  reads its slot again at each send.
+
+### The numbers (M; house, release, medians over t >= 120 s; same build, `sc3-*` and `sc4-*`)
+
+| | `all` (2 runs) | `heap` (2) | `wide-all` (`sc4-wide2`) |
+|---|---|---|---|
+| harvest_watch_ms | 11.5 / 11.0 | 6.4 / 6.4 | 8.5 |
+| harvest_views_ms | 8.3 / 8.0 | 9.1 / 8.9 | 8.5 |
+| harvest_ms (the spine's own work) | 39.8 / 38.7 | 35.8 / 35.7 | 37.8 |
+| harvest_busy_ms | 58.3 / 57.5 | 54.7 / 54.8 | 54.5 |
+| harvests a frame (full of them) | 31 (31) | 34 (1) | 33 (15) |
+| page_copy_mb (merge parts in it: `merge_mb`) | 89.1 / 87.1 (47) | 83 (51) | 86.6 (48) |
+| watch_mb a frame (tracked) | 22,242 (1,939) | 7,468 (2,115) | 13,011 (2,083) |
+| longest pass, mean a frame / p99 since 120 s | 15.9, 15.0 / 39.0, 35.6 | 17.1, 17.0 / 34.9, 34.2 | 15.3 / 33.8 |
+| land_blocks | 20.5k / 20.8k | 22.3k / 22.4k | 22.1k |
+
+- `sc4-wide1` landed 36.2k blocks a frame (land_ms 37.6, busy 62.1): a heavier content class than every other run of
+  the day, like MG's `mg-on2`; its watch (8.48) and guards (8.96) read as `sc4-wide2`'s, its busy is not comparable.
+  So `wide-all`'s busy figure is one run; its watch and guards are two.
+- No timing run overlapped another job on the queue (the runner's minute samples for `sc4-wide*`; queue logs for
+  `sc3-*`). An earlier pair (`sc-heap1`, `sc-heap2`, older commits) read as `sc3-heap*`; `sc-heap2` overlapped
+  another session's mutation round.
+- **Why the target is out of reach for this mechanism:** guards follow title writes, not looks. Guard operations a
+  frame were the same scoped and not (763 against 760, `sc-heap1` against `mr-off1`, the `memory:` line's `guards`
+  over frames): a dirty view page is guarded again about once a frame whoever takes it. Write watch has a floor in
+  what is always looked at (2.1 GB of tracked texture memory and 0.7-1.3 GB of heaps a frame) and, under `wide-all`,
+  in the full harvests (15 of 33).
+- **Why harvests rise (31 to 33-34):** the asks are the same (58 a frame, the same mix); scoped harvests are shorter, so
+  fewer asks queue behind each (1.73 against 1.86 a harvest).
+- **page_copy_mb** is lower scoped (83-87 against 87-89): a page the title writes several times a frame goes up once
+  per reader, not once per harvest. (The facts sheet's 45 MB predates merge mode, whose merged parts it now counts.)
+
+### Exactness (M)
+
+- `scope_check_bad_bytes` 0 in every scoped run (8.4k-16.1k tiles a run); `merge_audit_bad_bytes` 0 in every run
+  (the audit covers fewer tiles when scoped: 12-52k against 79k, since a tile the harvest did not look at is void).
+- **`heap` hung the card** (`sc4-pic-heap`, diag, 600 s with the view check): at t ~75-78 s, the house's load, when the
+  first wide harvests of the run came (`scope_wide_harvests` 0 until then), the card stopped (Xid 109, then a crash
+  at 114 s). The card-stuck report named 7 of the 12 programs of the title's compute chain (`HANG_CHAIN`:
+  17af15c4015cb4b6, 24317e785c8688e3, 55679a0547649d0b, 89d08e561897d4e5, 91b10a73e48b2192, 9209777e8face9dd,
+  c1488f485ad606fb) and one more (26b28a692f100627): the chain the `rig-*` runs hung with memory one pass late
+  (facts 3.1). Four release runs of `heap` on earlier commits did not hang; the diag build's timing exposed it. The
+  `all` run of the same build ran clean. By the brief's stop rule the fallback, `wide-all`, was built (it was there
+  as a setting) and measured: 3 runs (two release, one diag picture), no hang, no device loss.
+- **The view check** (`sc4-pic-wide`): 1 named view of 190 M sends had changed its slot between translation and send,
+  in the chain's program 17af15c4015cb4b6 (frame 2637): a wide piece, whose harvest looks at everything under
+  `wide-all`. Among pieces that are not wide: 0.
+- **Picture** (`sc4-pic-wide` against `sc4-pic-all`, both diag 600 s on the same build): the same scenes, no
+  difference seen in the frames both reached. The scoped run ran at 4 fps (the view check keeps 515 M views) and
+  reached frame 4,200; the reference reached 7,800. Its last 400 s, where MG's run lost textures, are not compared.
+
+### Review (one fresh-eyes pass) and what came of it
+
+- **Fixed:** the check took a card shard under the physical lock (the order is card, then physical): a possible
+  deadlock with the check on. Sealed pages left the dirty set as before (a scoped take had kept them). `heap`'s full
+  pass also comes 100 ms after the last one (frames that stall).
+- **Measured, not fixed:** table views are resolved at translation, and a recording sent again keeps them (the view
+  check above: once in 190 M sends, in a wide piece).
+- **Shown by the hang:** wide pieces' memory a frame late (`heap`); hence the default.
+- **Test gaps named:** native cases added for pre-round parts outside the want, the audit outside the want, a sealed
+  page in a scoped take, `heap`'s time bound, the longest-pass counter. Still without a native case: the line's asks
+  carrying reads (`order.rs`), the worker's accumulation under its lock, the recorder's doors and the wide flag
+  (Windows-only), card-side mirror-only picks. The mutation round (`sc/mutate.py`, 21 mutations of the new logic: the
+  rule, the asks' accumulation, the want, steps 1, 1b and 2, the audit, the check, the counter): all 21 killed, by the
+  native cases named in `sc/mutate.log`.
+
+### Left open, named
+
+- **The target:** write watch plus guards 17.0 against 10; the worker 54.5 against 50 (one run). The guards are the
+  larger part and do not depend on the scope; the next lever is their cost: about 7 protect calls per shared page
+  (one per address), so one call over a run of adjacent dirty pages would cut them (I; the call's cost not measured).
+- **One long harvest at the load** (the PM's caveat): whole-run longest pass 349-358 ms scoped (`heap` and
+  `wide-all`) against 153-155 at `all`, at t 70-87 s, the house's load; after 120 s the p99 is no worse (33.8 against
+  35.6-39.0). Memory no scoped harvest wanted waits for the next full one, and at the load no wide piece came for
+  ~75 s. It grows with what is written between full harvests, so the city will show it more. A full harvest at least
+  every second whatever the asks would bound it (I; not built).
+- `heap` stays a setting; it is not safe for this title (above). Whether the chain's late input is a buffer the title
+  writes after the frame's full pass or loose memory a heap view shows was not found.
+- Guards scoped read 0.4-0.9 ms above `all` (the walk of pages left dirty, cut once by `take_dirty_in`'s filter).
+- The picture's last 400 s with the scope on.
+- Runs of the session: 11 game runs (4 `heap` timing, two of them on older commits; 2 `all` timing; 2 `wide-all`
+  timing; 3 diag picture), 0 void.
