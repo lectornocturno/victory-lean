@@ -2185,6 +2185,8 @@ impl Spine {
                 }
                 let at = r.start + (s - m0) * TILE;
                 let len = (t - s) * TILE;
+                crate::budget::add(crate::budget::Counter::WatchBytes, len);
+                crate::budget::add(crate::budget::Counter::WatchTrackedBytes, (s..t).filter(|&k| self.dir.is_tracked(k)).count() as u64 * TILE);
                 pages.clear();
                 if os.write_watch(at as usize, len as usize, &mut pages) {
                     for &p in &pages {

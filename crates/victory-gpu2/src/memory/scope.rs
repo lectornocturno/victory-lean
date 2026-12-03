@@ -273,7 +273,9 @@ pub(crate) fn begin(rule: &mut Rule, dir: &Directory, acc: Acc, frame: u64, alwa
         add(Counter::ScopeWideHarvests, u64::from(acc.wide));
         add(if all { Counter::ScopeAllHarvests } else { Counter::ScopeHarvests }, 1);
     }
-    let want = Want::of(dir, acc, all, if all { Vec::new() } else { always() });
+    let always = if all { Vec::new() } else { always() };
+    add(Counter::ScopeAlwaysBytes, always.iter().map(|r| r.1).sum());
+    let want = Want::of(dir, acc, all, always);
     if let Want::Tiles(t) = &want {
         add(Counter::ScopeBytes, t.count * TILE);
     }

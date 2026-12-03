@@ -42,6 +42,37 @@ impl Win {
         out.extend_from_slice(&self.found[..count]);
         true
     }
+
+    /// `write_watch` piece by committed piece.
+    fn watch_pieces(&mut self, at: usize, len: usize, out: &mut Vec<usize>) -> bool {
+        // The range may run past its allocation's end (a region holds whole
+        // 64 KiB tiles; an allocation need not be a multiple of them), or
+        // over pages not committed: one call for the whole range then fails.
+        // Each committed piece is asked alone; the rest is not memory the
+        // title can write. (Before this, such a range was taken whole at
+        // every harvest.)
+        let end = at.saturating_add(len);
+        let mut p = at;
+        let mut any = false;
+        while p < end {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            let n = unsafe { crate::native::VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
+            if n == 0 || info.RegionSize == 0 {
+                break;
+            }
+            let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+            if next <= p {
+                break;
+            }
+            if info.State == MEM_COMMIT && self.watch_one(p, next - p, out) {
+                any = true;
+            }
+            p = next;
+        }
+        any
+    }
 }
 
 /// Protection for the guards, through the native helper in pool memory.
@@ -129,32 +160,10 @@ impl Os for Win {
         if self.watch_one(at, len, out) {
             return true;
         }
-        // The range may run past its allocation's end (a region holds whole
-        // 64 KiB tiles; an allocation need not be a multiple of them), or
-        // over pages not committed: one call for the whole range then fails.
-        // Each committed piece is asked alone; the rest is not memory the
-        // title can write. (Before this, such a range was taken whole at
-        // every harvest.)
-        let end = at.saturating_add(len);
-        let mut p = at;
-        let mut any = false;
-        while p < end {
-            // SAFETY: plain data filled in by the query.
-            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-            // SAFETY: a valid out pointer of the right size.
-            let n = unsafe { crate::native::VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
-            if n == 0 || info.RegionSize == 0 {
-                break;
-            }
-            let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
-            if next <= p {
-                break;
-            }
-            if info.State == MEM_COMMIT && self.watch_one(p, next - p, out) {
-                any = true;
-            }
-            p = next;
-        }
+        let started = std::time::Instant::now();
+        crate::budget::add(crate::budget::Counter::WatchPieced, 1);
+        let any = self.watch_pieces(at, len, out);
+        crate::budget::add_since(crate::budget::Counter::WatchPiecedNs, started);
         any
     }
 

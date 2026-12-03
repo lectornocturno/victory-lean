@@ -356,9 +356,17 @@ pub enum Counter {
     ScopeCheckBadBytes,
     ScopeCheckVoid,
     ScopeCheckDirty,
+    /// Step 1's extent (`memory::scope`): bytes write watching was asked for, of them in tracked tiles; the
+    /// bytes of the memory a scoped harvest looks at whatever its submissions read (the heaps); asks whose
+    /// one call failed and went piece by piece (`VirtualQuery`), and their time.
+    WatchBytes,
+    WatchTrackedBytes,
+    ScopeAlwaysBytes,
+    WatchPieced,
+    WatchPiecedNs,
 }
 
-const COUNT: usize = Counter::ScopeCheckDirty as usize + 1;
+const COUNT: usize = Counter::WatchPiecedNs as usize + 1;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -500,6 +508,11 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::ScopeCheckBadBytes, "scope_check_bad_bytes", Kind::Total, Unit::Bytes),
     (Counter::ScopeCheckVoid, "scope_check_void", Kind::Total, Unit::N),
     (Counter::ScopeCheckDirty, "scope_check_dirty", Kind::Total, Unit::N),
+    (Counter::WatchBytes, "watch_mb", Kind::Info, Unit::Mb),
+    (Counter::WatchTrackedBytes, "watch_tracked_mb", Kind::Info, Unit::Mb),
+    (Counter::ScopeAlwaysBytes, "scope_always_mb", Kind::Info, Unit::Mb),
+    (Counter::WatchPieced, "watch_pieced", Kind::Info, Unit::N),
+    (Counter::WatchPiecedNs, "watch_pieced_ms", Kind::Info, Unit::Ns),
 ];
 const _: () = {
     let mut i = 0;
