@@ -48,7 +48,11 @@ fn view_format(view: u32, t: &HostTexture) -> u32 {
 /// turns them off (see `make::make`).
 pub(crate) fn views_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("VICTORY_TEXTURE_VIEWS").is_ok_and(|v| v.trim() == "0"))
+    *ON.get_or_init(|| {
+        let on = !std::env::var("VICTORY_TEXTURE_VIEWS").is_ok_and(|v| v.trim() == "0");
+        tracing::info!(on, "texture views (VICTORY_TEXTURE_VIEWS=0 turns them off: every texture slot a null view)");
+        on
+    })
 }
 
 /// What making a texture view came to.
