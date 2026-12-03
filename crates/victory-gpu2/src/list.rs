@@ -28,6 +28,8 @@
 pub(crate) mod marks;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) mod probe;
+#[cfg(windows)]
+pub(crate) mod profile;
 pub(crate) mod record;
 pub(crate) mod translate;
 

@@ -431,6 +431,10 @@ pub(crate) struct Recorder {
     /// Pipelines asked for and still being made (their draws left out): the
     /// recording may be translated again once they settle (C6, `Waits`).
     waits: Vec<crate::pipeline::Held>,
+    /// Card profile (a measurement branch, `VICTORY_CARD_PROFILE`): the open
+    /// piece's stamps, and the kind and pipeline of the call being recorded.
+    prof: Option<crate::list::profile::Piece>,
+    prof_key: (u8, u64),
     /// Dispatch marks (2.8e, diagnostics): the recording's number and its
     /// dispatches so far.
     #[cfg(feature = "diagnostics")]
@@ -477,6 +481,8 @@ impl Recorder {
             named: Default::default(),
             memory_base: 0,
             waits: Vec::new(),
+            prof: None,
+            prof_key: (crate::list::profile::SETUP, crate::list::profile::NONE),
             #[cfg(feature = "diagnostics")]
             marks: (recorded.number, 0),
             #[cfg(feature = "diagnostics")]
@@ -511,6 +517,11 @@ impl Recorder {
                 let l = o.list.clone();
                 self.open = Some(o);
                 self.set = Set::default();
+                // (Card profile: the list's first stamp, for the call that made it.)
+                self.prof = crate::list::profile::Piece::begin();
+                if let Some(p) = &mut self.prof {
+                    p.mark(&l, self.prof_key);
+                }
                 Some(l)
             }
             Err(e) => {
@@ -748,6 +759,28 @@ fn floats(w: &[u64], n: usize) -> Vec<f32> {
 impl Sink for Recorder {
     fn call(&mut self, o: u64, w: &[u64]) {
         let word = |i: usize| w.get(i).copied().unwrap_or(0);
+        if crate::list::profile::every() != 0 {
+            // (Card profile: a stamp where the kind of call or the pipeline changes.)
+            use crate::list::profile as pf;
+            let kind = match o {
+                op::DRAW | op::DRAW_INDEXED => pf::DRAW,
+                op::DISPATCH | op::DISPATCH_X => pf::DISPATCH,
+                op::DISPATCH_MESH | op::DISPATCH_MESH_X => pf::MESH,
+                op::EXECUTE_INDIRECT => pf::INDIRECT,
+                op::COPY_BUFFER | op::COPY_MEMORY | op::COPY_RESOURCE | op::COPY_RESOURCE_X | op::COPY_TEXTURE => pf::COPY,
+                op::CLEAR_RTV | op::CLEAR_DSV => pf::CLEAR,
+                op::RESOLVE => pf::RESOLVE,
+                op::BARRIER | op::BARRIER_GROUPS | op::SYNC => pf::BARRIER,
+                _ => u8::MAX,
+            };
+            if kind != u8::MAX {
+                let uses = matches!(kind, pf::DRAW | pf::DISPATCH | pf::MESH | pf::INDIRECT);
+                self.prof_key = (kind, if uses { self.t.pipeline } else { pf::NONE });
+                if let (Some(p), Some(open)) = (&mut self.prof, &self.open) {
+                    p.mark(&open.list, self.prof_key);
+                }
+            }
+        }
         match o {
             op::CLEAR_RTV => self.clear_rtv(w),
             op::CLEAR_DSV => self.clear_dsv(w),
@@ -806,6 +839,8 @@ impl Sink for Recorder {
         // C5: the water textures the piece wrote, into staging, before the
         // textures go back to rest.
         self.water_back();
+        let mut prof = self.prof.take();
+        self.prof_key = (crate::list::profile::SETUP, crate::list::profile::NONE);
         let Some(o) = self.open.take() else {
             // Nothing was recorded: nothing written, nothing to read back
             // but the copies' own entries (CPU copies).
@@ -813,11 +848,19 @@ impl Sink for Recorder {
             return super::PieceEnd { host: None, landing, written: Arc::new(written) };
         };
         let l = o.list.clone();
+        // (Card profile: what follows is the piece's end.)
+        if let Some(p) = &mut prof {
+            p.mark(&l, (crate::list::profile::END, crate::list::profile::NONE));
+        }
         // Textures back to their rest.
         let back = self.rest.end();
         self.barriers(&l, &back);
         // The clamps' scratch buffer back to rest, their notes for the landing.
         let clamps = self.indirect_end(&l);
+        if let Some(p) = prof.take() {
+            let infos = &self.infos;
+            p.end(&l, |index| infos.get(&index).and_then(|i| i.as_ref()).map(|i| i.name.clone()));
+        }
         // SAFETY: our open list.
         let host = match unsafe { l.Close() } {
             Ok(()) => Some(Arc::new(HostList { list: o.list, allocator: Some(o.allocator) })),

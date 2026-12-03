@@ -47,6 +47,195 @@ pub(crate) struct Host {
     reached: HANDLE,
     woken: HANDLE,
     presenter: Mutex<Option<Presenter>>,
+    /// Diagnostics (`VICTORY_CARD_STAMPS=1`): the card's time over every send.
+    stamps: Option<Mutex<Stamper>>,
+}
+
+/// Diagnostics only (`VICTORY_CARD_STAMPS=1`, a measurement branch): a card
+/// timestamp before and after the lists of every send, each in a small list
+/// of its own, so the sum of (after - before) is the time the card spent on
+/// everything the line sent (the title's lists and our own alike; idle gaps
+/// between sends are not in it). Read when the send's host value is reached,
+/// at a later send; printed as running totals on the `cardtime:` line about
+/// once a second. Not in it: the present's own list and first-touch fetches.
+struct Stamper {
+    heap: ID3D12QueryHeap,
+    read: ID3D12Resource,
+    at: usize,
+    frequency: u64,
+    slots: Vec<StampSlot>,
+    /// Slots whose send is on the card, oldest first; free ones.
+    flying: std::collections::VecDeque<usize>,
+    free: Vec<usize>,
+    ticks: u64,
+    sends: u64,
+    skipped: u64,
+    started: std::time::Instant,
+    said: std::time::Instant,
+}
+
+struct StampSlot {
+    allocator: ID3D12CommandAllocator,
+    before: ID3D12GraphicsCommandList,
+    after: ID3D12GraphicsCommandList,
+    flown: u64,
+}
+
+const STAMP_SLOTS: usize = 2048;
+
+impl Stamper {
+    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> windows::core::Result<Stamper> {
+        // SAFETY: plain object creation with valid descriptions; the buffer
+        // stays mapped (a readback heap).
+        unsafe {
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            device.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: (2 * STAMP_SLOTS) as u32, NodeMask: 0 },
+                &mut heap,
+            )?;
+            let mut read: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: (16 * STAMP_SLOTS) as u64,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut read,
+            )?;
+            let read = read.ok_or_else(windows::core::Error::empty)?;
+            let mut at = std::ptr::null_mut();
+            read.Map(0, None, Some(&mut at))?;
+            let now = std::time::Instant::now();
+            Ok(Stamper {
+                heap: heap.ok_or_else(windows::core::Error::empty)?,
+                read,
+                at: at as usize,
+                frequency: queue.GetTimestampFrequency()?.max(1),
+                slots: Vec::new(),
+                flying: std::collections::VecDeque::new(),
+                free: Vec::new(),
+                ticks: 0,
+                sends: 0,
+                skipped: 0,
+                started: now,
+                said: now,
+            })
+        }
+    }
+
+    /// Puts a stamp list before and after `lists`; the slot to hand to
+    /// [`flown`](Self::flown) with the send's host value. None (the send
+    /// goes unstamped, counted) when every slot is still on the card.
+    fn wrap(&mut self, host: &Host, lists: &mut Vec<Option<ID3D12CommandList>>) -> Option<usize> {
+        let done = host.done();
+        while let Some(&k) = self.flying.front() {
+            if self.slots[k].flown > done {
+                break;
+            }
+            self.flying.pop_front();
+            // SAFETY: the mapped readback buffer holds 16 bytes a slot; the
+            // card finished writing this slot's (its host value is reached).
+            let (a, b) = unsafe {
+                let p = (self.at + 16 * k) as *const u64;
+                (p.read_volatile(), p.add(1).read_volatile())
+            };
+            let d = b.saturating_sub(a);
+            // A wrapped or unwritten pair is left out (over 10 s).
+            if d < 10 * self.frequency {
+                self.ticks += d;
+            }
+            self.free.push(k);
+        }
+        if self.said.elapsed().as_millis() >= 1000 {
+            self.said = std::time::Instant::now();
+            let busy_ms = self.ticks as f64 * 1000.0 / self.frequency as f64;
+            tracing::info!(
+                target: "cardtime",
+                "cardtime: t {:.2} s busy_ms {:.1} sends {} skipped {} slots {} frames {}",
+                self.started.elapsed().as_secs_f64(),
+                busy_ms,
+                self.sends,
+                self.skipped,
+                self.slots.len(),
+                crate::frame::current(),
+            );
+        }
+        let k = match self.free.pop() {
+            Some(k) => k,
+            None if self.slots.len() < STAMP_SLOTS => {
+                // SAFETY: plain object creation; the lists are closed at once.
+                let made = unsafe {
+                    (|| -> windows::core::Result<StampSlot> {
+                        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                        let before: ID3D12GraphicsCommandList =
+                            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                        before.Close()?;
+                        let after: ID3D12GraphicsCommandList =
+                            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                        after.Close()?;
+                        Ok(StampSlot { allocator, before, after, flown: 0 })
+                    })()
+                };
+                match made {
+                    Ok(s) => {
+                        self.slots.push(s);
+                        self.slots.len() - 1
+                    }
+                    Err(_) => {
+                        self.skipped += 1;
+                        return None;
+                    }
+                }
+            }
+            None => {
+                self.skipped += 1;
+                return None;
+            }
+        };
+        let s = &self.slots[k];
+        // SAFETY: the slot's last send is done (or it never flew), so its
+        // allocator may be reset; one list of the two records at a time.
+        let recorded = unsafe {
+            (|| -> windows::core::Result<(ID3D12CommandList, ID3D12CommandList)> {
+                s.allocator.Reset()?;
+                s.before.Reset(&s.allocator, None)?;
+                s.before.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, (2 * k) as u32);
+                s.before.Close()?;
+                s.after.Reset(&s.allocator, None)?;
+                s.after.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, (2 * k + 1) as u32);
+                s.after.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, (2 * k) as u32, 2, &self.read, (16 * k) as u64);
+                s.after.Close()?;
+                Ok((s.before.cast()?, s.after.cast()?))
+            })()
+        };
+        match recorded {
+            Ok((before, after)) => {
+                lists.insert(0, Some(before));
+                lists.push(Some(after));
+                self.sends += 1;
+                Some(k)
+            }
+            Err(_) => {
+                self.free.push(k);
+                self.skipped += 1;
+                None
+            }
+        }
+    }
+
+    fn flown(&mut self, k: usize, value: u64) {
+        self.slots[k].flown = value;
+        self.flying.push_back(k);
+    }
 }
 
 // SAFETY: D3D12 devices, queues and fences are free-threaded; the events
@@ -99,7 +288,22 @@ fn create() -> windows::core::Result<Host> {
         let woken = CreateEventW(None, false, false, None)?;
         tracing::info!("host D3D12 device ready (new core)");
         crate::capture::init();
-        Ok(Host { device, queue, fence, signalled: AtomicU64::new(0), reached, woken, presenter: Mutex::new(None) })
+        // Diagnostics (a measurement branch): card timestamps around every send.
+        let stamps = if std::env::var("VICTORY_CARD_STAMPS").is_ok_and(|v| v.trim() == "1") {
+            match Stamper::new(&device, &queue) {
+                Ok(s) => {
+                    tracing::info!(target: "cardtime", "cardtime: stamps on (VICTORY_CARD_STAMPS=1), frequency {}", s.frequency);
+                    Some(Mutex::new(s))
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "cardtime: no stamps");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Host { device, queue, fence, signalled: AtomicU64::new(0), reached, woken, presenter: Mutex::new(None), stamps })
     }
 }
 
@@ -132,18 +336,27 @@ impl Host {
 
 impl Card for &'static Host {
     fn send(&self, lists: &[&crate::line::HostList]) -> u64 {
+        let mut stamped = None;
         if !lists.is_empty() {
-            let lists: Vec<Option<ID3D12CommandList>> = lists
+            let mut lists: Vec<Option<ID3D12CommandList>> = lists
                 .iter()
                 .map(|l| match l.list.cast::<ID3D12CommandList>() {
                     Ok(x) => Some(x),
                     Err(e) => self.lost("list cast", &e),
                 })
                 .collect();
+            if let Some(s) = &self.stamps {
+                let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
+                stamped = s.wrap(self, &mut lists);
+            }
             // SAFETY: closed lists recorded on our device, sent on our queue.
             unsafe { self.queue.ExecuteCommandLists(&lists) };
         }
-        self.signal()
+        let value = self.signal();
+        if let (Some(slot), Some(s)) = (stamped, &self.stamps) {
+            s.lock().unwrap_or_else(|e| e.into_inner()).flown(slot, value);
+        }
+        value
     }
 
     fn present(&self, job: &PresentJob) -> u64 {

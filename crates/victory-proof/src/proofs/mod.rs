@@ -10,6 +10,7 @@ mod heaps;
 mod house;
 mod indirect;
 mod mirror;
+mod overhead;
 mod pcmem;
 mod pipelines;
 mod ringcopy;
@@ -90,7 +91,7 @@ pub fn run(o: &Options) -> Vec<Report> {
         }
     };
     println!("device: {}", gpu.describe());
-    let all: [(&str, fn(&Gpu, &Options) -> Report); 18] = [
+    let all: [(&str, fn(&Gpu, &Options) -> Report); 19] = [
         ("views", views::run),
         ("constants", constants::run),
         ("copies", copies::run),
@@ -109,13 +110,14 @@ pub fn run(o: &Options) -> Vec<Report> {
         ("address", address::run),
         ("footprints", footprints::run),
         ("pcmem", pcmem::run),
+        ("overhead", overhead::run),
     ];
     let mut out = Vec::new();
     for (name, f) in all {
         let chosen = o.only.iter().any(|n| n == name);
         // The session soak, the spine, the textures and the heaps (which make the process-wide card
         // side) run only when named, each alone in its process.
-        if (!o.only.is_empty() || matches!(name, "session" | "spine" | "textures" | "heaps" | "pipelines" | "scatter" | "compare" | "house" | "ringcopy" | "heaplimit" | "pcmem")) && !chosen {
+        if (!o.only.is_empty() || matches!(name, "session" | "spine" | "textures" | "heaps" | "pipelines" | "scatter" | "compare" | "house" | "ringcopy" | "heaplimit" | "pcmem" | "overhead")) && !chosen {
             continue;
         }
         println!("== {name}");
