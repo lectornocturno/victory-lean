@@ -338,14 +338,16 @@ impl Book {
     /// whose key differs from the one their slot was made from, or whose slot
     /// was nulled by eviction: (slot, the key read) pushed to `changed`. Slots
     /// in `asked` (sorted) are left out. A record whose key is unchanged is
-    /// seen again: its texture is still wanted ([`Book::seen_again`]).
-    pub fn compare(&self, w: &impl HostWrite, bytes: &[u8], step: usize, first: u32, asked: &[u32], changed: &mut Vec<(u32, u64)>) {
+    /// seen again: its texture is still wanted ([`Book::seen_again`]). Returns how many unchanged records
+    /// were seen again in a slot that keeps a texture (the touches; the review's counter).
+    pub fn compare(&self, w: &impl HostWrite, bytes: &[u8], step: usize, first: u32, asked: &[u32], changed: &mut Vec<(u32, u64)>) -> u64 {
         let step = step.max(12);
         let made = self.made.get(first as usize..).unwrap_or_default();
         // No slot keeps a texture and none was nulled by eviction (texture
         // views off: always): an unchanged record is nothing to do, and the
         // two sets are not looked at per record.
         let plain = self.keeping.len() == 0 && self.evicted.len() == 0;
+        let mut touches = 0u64;
         // Slots asked by API: walked beside the records, not searched for each.
         let mut next = asked.partition_point(|&a| a < first);
         // (Records past the heap's last slot have none: the zip ends there.)
@@ -366,10 +368,14 @@ impl Book {
             if next < asked.len() && asked[next] == index {
                 continue;
             }
+            if same {
+                touches += u64::from(self.keeping.contains(index));
+            }
             if !same || self.seen_again(w, index) {
                 changed.push((index, key));
             }
         }
+        touches
     }
 }
 

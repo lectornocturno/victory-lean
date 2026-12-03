@@ -274,8 +274,14 @@ fn round(what: Round<'_>) {
             // the parts were used: an unchanged record seen in a dirty tile
             // is what tells its texture it is still wanted
             // (`Book::seen_again`), and that stays as it was.
-            Round::Gate { runs, .. } if host_now.is_some_and(|h| h.keeping.len() != 0 || h.evicted.len() != 0) => {
-                dirty_in(&heap, whole.get_or_insert_with(|| TileParts::whole(runs)))
+            Round::Gate { runs, parts, seen } if host_now.is_some_and(|h| h.keeping.len() != 0 || h.evicted.len() != 0) => {
+                let found = dirty_in(&heap, whole.get_or_insert_with(|| TileParts::whole(runs)));
+                // (The review: the records whole tiles give, and those the dirty parts would.)
+                let records = |r: &[(u32, u32)]| r.iter().map(|&(a, b)| u64::from(b - a)).sum::<u64>();
+                crate::budget::add(crate::budget::Counter::RvDescWhole, records(&found));
+                let by_parts = dirty_in(&heap, fresh.get_or_insert_with(|| super::round::parts_minus(parts, seen)));
+                crate::budget::add(crate::budget::Counter::RvDescParts, records(&by_parts));
+                found
             }
             // The records to compare: those with a byte in a part the
             // harvest found dirty by itself. The parts only a pre-round
@@ -542,7 +548,11 @@ fn compare_and_make(maker: &mut super::host::Maker<'_>, heap: &TitleHeap, host: 
                 bytes.resize(len, 0);
             }
             crate::memory::read_title(heap.start + first * step, &mut bytes[..len]);
-            host.compare(maker.writes(), &bytes[..len], step as usize, first as u32, asked, &mut changed);
+            let read = t.elapsed().as_nanos() as u64;
+            crate::budget::add(crate::budget::Counter::RvDescReadNs, read);
+            let touches = host.compare(maker.writes(), &bytes[..len], step as usize, first as u32, asked, &mut changed);
+            crate::budget::add(crate::budget::Counter::RvDescTouches, touches);
+            crate::budget::add(crate::budget::Counter::RvDescCmpNs, (t.elapsed().as_nanos() as u64).saturating_sub(read));
         });
         compare_ns += t.elapsed().as_nanos() as u64;
         // Made from the key just read: this one read of the piece (taken
