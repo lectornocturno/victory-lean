@@ -1302,7 +1302,12 @@ fn folded(gpu: &Gpu, bed: &Bed, _o: &Options, r: &mut Report) -> R<()> {
     let at = |i: u32| heap + u64::from(i) * STEP;
     let idx = watched(64 << 10)?;
     victory_shader::emit::take_fold_stats();
-    let prog = gpu.program(&crate::program::heap_copy())?;
+    // (The alarms are off by default since digest 60; this case checks them, so its program has them.)
+    let no_alarms = victory_shader::emit::no_hole_alarms();
+    victory_shader::emit::set_no_hole_alarms(false);
+    let prog = gpu.program(&crate::program::heap_copy());
+    victory_shader::emit::set_no_hole_alarms(no_alarms);
+    let prog = prog?;
     // Places the translation counts a hole in (each lane that hits one adds one at each).
     let sites = { let s = victory_shader::emit::take_fold_stats(); u64::from(s[1] + s[2]) };
     r.say(format!("record: folded: the program's hole alarm sites: {sites}"));

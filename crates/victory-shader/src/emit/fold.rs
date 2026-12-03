@@ -279,8 +279,9 @@ pub fn view_heap_fold() -> Option<HeapFold> {
 static NO_ALARMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the hole alarms are left out of translations (`Lower::hole_alarm`): the fold's
-/// indices into a hole still read the sink, nothing counts them. Off by default (alarms placed).
-/// In the translation cache's key (`host_settings`).
+/// indices into a hole still read the sink, nothing counts them. The translator's own default is
+/// false (alarms placed); the new core sets it true unless `VICTORY_HOLE_ALARMS=1`
+/// (`victory-gpu2` `descriptor::fold::init`). In the translation cache's key (`host_settings`).
 pub fn set_no_hole_alarms(off: bool) {
     NO_ALARMS.store(off, std::sync::atomic::Ordering::Relaxed);
 }

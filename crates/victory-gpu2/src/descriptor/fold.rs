@@ -74,11 +74,16 @@ pub(crate) fn init(views: u32, room: u32) -> Option<HeapFold> {
         let holes = layout(room);
         let fold = if wanted() { holes.and_then(|h| HeapFold::new(TITLE_SLOTS, room, views - 1, &h, 1, TWIN)) } else { None };
         victory_shader::emit::set_view_heap_fold(fold);
-        // (Card-time study: `VICTORY_HOLE_ALARMS=0` leaves the hole alarms out of translations.)
-        let no_alarms = std::env::var("VICTORY_HOLE_ALARMS").is_ok_and(|v| v.trim() == "0");
-        victory_shader::emit::set_no_hole_alarms(no_alarms);
-        if no_alarms {
-            tracing::warn!("view heap fold: hole alarms left out of translations (VICTORY_HOLE_ALARMS=0): alarms 1 and 3 cannot fire");
+        // The hole alarms are left out of translations unless `VICTORY_HOLE_ALARMS=1` (the PM's
+        // decision, 2026-12-02, digest 60): every lane's atomic add on one dword cost the title's
+        // lists ~6 ms of card time a frame at the house. Diagnostic runs that watch the fold turn
+        // them on.
+        let alarms = std::env::var("VICTORY_HOLE_ALARMS").is_ok_and(|v| v.trim() == "1");
+        victory_shader::emit::set_no_hole_alarms(!alarms);
+        if alarms {
+            tracing::info!("view heap fold: hole alarms placed in translations (VICTORY_HOLE_ALARMS=1)");
+        } else {
+            tracing::info!("view heap fold: hole alarms off (the default; VICTORY_HOLE_ALARMS=1 places them): alarm 3 cannot fire, alarm 1 counts views written into holes");
         }
         match &fold {
             Some(f) => tracing::info!(

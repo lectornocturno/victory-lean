@@ -4419,7 +4419,7 @@ of one long run (above).
 - **Runs of the whole session: 12** (9, the review's pair, this one); the brief expected about 4.
 
 
-## 60. Session KT: card time (2026-12-02). Ours ~11 -> 8.1-8.9 by the counters (~7.5 with the clamp stamps' own cost taken out); three exact changes built; the fold's hole alarms cost the title's lists ~6 ms: with them off the house is at 32.6-33.8 ms of card time; the alarms' default is the PM's
+## 60. Session KT: card time (2026-12-02). Ours ~11 -> 8.1-8.9 by the counters (~7.5 with the clamp stamps' own cost taken out); three exact changes built; the fold's hole alarms cost the title's lists ~6 ms: with them off the house is at 32.6-33.8 ms of card time. **Merged, the alarms off by default (the PM's decision)**
 
 Labels: **M** measured, **R** read from code, **I** inferred. Runs: `/mnt/M.2/gta6/victory-linux/runs/20261202-2*-kt-*`;
 scratch `/mnt/M.2/gta6/victory-lean/kt/` (check and mutation scripts, the static study `s3/`, picture pairs
@@ -4441,8 +4441,8 @@ scratch `/mnt/M.2/gta6/victory-lean/kt/` (check and mutation scripts, the static
    16-byte load each from the mirror and the base, a group-memory flag; the block's first thread then does exactly what
    the first form's thread did (the same hash text, read again only for a block that differs or holds a mark). The
    first form loaded a whole block a thread, 256 bytes from its neighbours', and kept 32 values in registers.
-5. **`VICTORY_HOLE_ALARMS=0`** (a translator setting, in the translation cache's key): the fold's hole alarms left
-   out of translations. **Default unchanged** (alarms on): see "the alarms" below.
+5. **`VICTORY_HOLE_ALARMS`** (a translator setting, in the translation cache's key): the fold's hole alarms left
+   out of translations. **Off by default since the PM's decision** (`=1` places them): see "the alarms" below.
 
 Gates: Windows type check and native tests before each game run (`cargo test -p victory-gpu2 -p victory-shader --lib`:
 442 and 230 pass); card proofs `overhead` (PASS, 0 driver lines) and `spine` with merge mode and the audit on the
@@ -4533,7 +4533,11 @@ diag, 300 s) against `main`'s `mg-main-long`: identical where the timeline is th
 frames show other camera positions, as runs at other speeds do; geometry, textures and light look as in `main`, the
 known lilac foliage in both (`kt/noalarm-sbs/`). Not a same-camera check.
 
-**Not decided here (the PM's):** the alarms are the fold's only instrument (alarm 3 read 0 since I1; alarms 1 and 3
+**Decided (the PM, 2026-12-02): off by default, merged.** `VICTORY_HOLE_ALARMS=1` places them (diag runs that
+watch the fold); alarms 1 and 2, the host's, stay on. The `heaps` proof turns them on for its own program. Ledger row
+added. What follows was the question as put:
+
+The alarms are the fold's only shader-side instrument (alarm 3 read 0 since I1; alarms 1 and 3
 fired with the chain on before N2). Three ways: off by default (`VICTORY_HOLE_ALARMS=1`-style switch for diag runs,
 the instrument then gone from timing runs); keep them but branch every one (carry the hit bit to the next place the
 translator can branch: exact, the instrument kept, a translator change of a few hundred lines with a picture check;
