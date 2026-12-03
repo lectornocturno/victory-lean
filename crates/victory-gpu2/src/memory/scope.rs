@@ -147,31 +147,43 @@ impl Acc {
     }
 }
 
-/// Which frame last had a harvest that looked at everything.
+/// A wide piece's memory is at most this late where frames stall (a loading screen with no frame
+/// waits): the full pass also comes when this long has gone since the last one (review).
+pub(crate) const ALL_EVERY_MS: u64 = 100;
+
+/// Which frame last had a harvest that looked at everything, and when (ms on the caller's clock).
 pub(crate) struct Rule {
     last_all: u64,
+    last_all_ms: u64,
 }
 
 impl Default for Rule {
     fn default() -> Rule {
-        Rule { last_all: u64::MAX }
+        Rule { last_all: u64::MAX, last_all_ms: 0 }
     }
 }
 
 impl Rule {
-    /// Whether a harvest begun in `frame` serving `acc` looks at everything.
-    pub fn all(&mut self, mode: Mode, acc: &Acc, frame: u64) -> bool {
+    /// Whether a harvest begun in `frame` at `now_ms` serving `acc` looks at everything.
+    pub fn all(&mut self, mode: Mode, acc: &Acc, frame: u64, now_ms: u64) -> bool {
         let all = match mode {
             Mode::All => true,
             _ if acc.all => true,
             Mode::WideAll => acc.wide,
-            Mode::Heap => acc.wide && self.last_all != frame,
+            Mode::Heap => acc.wide && (self.last_all != frame || now_ms.saturating_sub(self.last_all_ms) >= ALL_EVERY_MS),
         };
         if all {
             self.last_all = frame;
+            self.last_all_ms = now_ms;
         }
         all
     }
+}
+
+/// Milliseconds since the first call (the rule's clock).
+fn now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
 /// What a harvest looks at.
@@ -268,7 +280,7 @@ impl Want {
 pub(crate) fn begin(rule: &mut Rule, dir: &Directory, acc: Acc, frame: u64, always: impl FnOnce() -> Vec<(u64, u64)>) -> Want {
     use crate::budget::{Counter, add};
     let mode = mode();
-    let all = rule.all(mode, &acc, frame);
+    let all = rule.all(mode, &acc, frame, now_ms());
     if mode != Mode::All {
         add(Counter::ScopeWideHarvests, u64::from(acc.wide));
         add(if all { Counter::ScopeAllHarvests } else { Counter::ScopeHarvests }, 1);
@@ -409,8 +421,8 @@ mod tests {
         let mut r = Rule::default();
         let mut acc = Acc::default();
         acc.add(reads(&[(0x1000, 4)], false));
-        assert!(r.all(Mode::All, &acc, 1));
-        assert!(r.all(Mode::All, &Acc::default(), 1));
+        assert!(r.all(Mode::All, &acc, 1, 0));
+        assert!(r.all(Mode::All, &Acc::default(), 1, 0));
     }
 
     #[test]
@@ -420,12 +432,12 @@ mod tests {
         wide.add(reads(&[(0x1000, 4)], true));
         let mut narrow = Acc::default();
         narrow.add(reads(&[(0x1000, 4)], false));
-        assert!(!r.all(Mode::Heap, &narrow, 5));
-        assert!(r.all(Mode::Heap, &wide, 5), "the frame's first wide harvest");
-        assert!(!r.all(Mode::Heap, &wide, 5), "once a frame");
-        assert!(r.all(Mode::Heap, &wide, 6), "the next frame again");
-        assert!(r.all(Mode::WideAll, &wide, 6), "the fallback: every time");
-        assert!(!r.all(Mode::WideAll, &narrow, 6));
+        assert!(!r.all(Mode::Heap, &narrow, 5, 0));
+        assert!(r.all(Mode::Heap, &wide, 5, 0), "the frame's first wide harvest");
+        assert!(!r.all(Mode::Heap, &wide, 5, 0), "once a frame");
+        assert!(r.all(Mode::Heap, &wide, 6, 0), "the next frame again");
+        assert!(r.all(Mode::WideAll, &wide, 6, 0), "the fallback: every time");
+        assert!(!r.all(Mode::WideAll, &narrow, 6, 0));
     }
 
     #[test]
@@ -433,9 +445,20 @@ mod tests {
         let mut r = Rule::default();
         let mut acc = Acc::default();
         acc.add(Ask::Nothing);
-        assert!(!r.all(Mode::Heap, &acc, 1));
+        assert!(!r.all(Mode::Heap, &acc, 1, 0));
         acc.add(Ask::All);
-        assert!(r.all(Mode::Heap, &acc, 1));
+        assert!(r.all(Mode::Heap, &acc, 1, 0));
+    }
+
+    #[test]
+    fn where_frames_stall_the_full_pass_comes_by_time() {
+        let mut r = Rule::default();
+        let mut wide = Acc::default();
+        wide.add(reads(&[], true));
+        assert!(r.all(Mode::Heap, &wide, 9, 1000));
+        assert!(!r.all(Mode::Heap, &wide, 9, 1000 + ALL_EVERY_MS - 1));
+        assert!(r.all(Mode::Heap, &wide, 9, 1000 + ALL_EVERY_MS), "same frame, but long enough");
+        assert!(!r.all(Mode::Heap, &wide, 9, 1000 + ALL_EVERY_MS + 1));
     }
 
     #[test]
@@ -443,10 +466,10 @@ mod tests {
         let mut r = Rule::default();
         let mut all = Acc::default();
         all.add(Ask::All);
-        assert!(r.all(Mode::Heap, &all, 7));
+        assert!(r.all(Mode::Heap, &all, 7, 0));
         let mut wide = Acc::default();
         wide.add(reads(&[], true));
-        assert!(!r.all(Mode::Heap, &wide, 7));
+        assert!(!r.all(Mode::Heap, &wide, 7, 0));
     }
 
     #[test]

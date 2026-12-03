@@ -341,8 +341,9 @@ impl Physical {
         // most of the dirty set to later ones: run sc-heap1 spent 1.4 ms a frame more here
         // walking it whole at every harvest).
         let dirty: Vec<Page> = self.dirty.iter().copied().filter(|&p| {
+                // (Sealed pages and pages no address shows are dropped from the dirty set below, as before.)
                 let a = self.aliases(p);
-                a.is_empty() || a.iter().any(|&a| take(a))
+                a.is_empty() || self.sealed.contains_key(&p) || a.iter().any(|&a| take(a))
             })
             .collect();
         for p in &dirty {
@@ -762,5 +763,10 @@ mod tests {
         assert_eq!(d, vec![((1, 0), vec![0x100_0000, 0x200_0000])], "taken for one address, out at both");
         assert!(os.readonly.contains(&0x100_0000) && os.readonly.contains(&0x200_0000));
         assert_eq!(p.dirty_count(), 0);
+        // A sealed page marked dirty (a bind) leaves the dirty set whatever the harvest wants.
+        assert_eq!(p.seal((2, 0), 0x300_0000, &mut os, |_| true), Ok(1));
+        p.all_dirty(0x300_0000, T);
+        assert!(p.take_dirty_in(&mut os, |_| true, |_| false).is_empty());
+        assert_eq!(p.dirty_count(), 0, "never sealed and dirty at once");
     }
 }

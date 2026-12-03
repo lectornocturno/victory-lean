@@ -15,9 +15,15 @@
 //! and a later harvest changes the mirror tile only if it takes the tile,
 //! which voids the pick (`scope_check_void`; a lost sync list too). Anything
 //! else off is an error (`scope_check_bad_bytes`; a line says where, at most
-//! 20 times). A named tile the harvest should have taken and did not is
-//! still dirty at the pick: it shows as `scope_check_dirty` rising against
-//! a run with the scope at `all`.
+//! 20 times).
+//!
+//! **What it does not see** (review): it picks only from the ranges the harvest
+//! named, so a read that was never named (a table view the title changed after
+//! translation, a wide piece's buffer after the frame's full pass) is outside
+//! it; and a named tile the harvest left dirty is not picked (`scope_check_dirty`,
+//! which ordinary title stores also raise). What it catches is dirt lost before
+//! (a bit reset or a page left clean without its bytes going up) on a tile that
+//! is named again, and any fault of the copies or the mirror places.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -160,10 +166,13 @@ impl Spine {
         }
         for (t, m) in picks {
             // A view page whose other addresses include a card tile: its landing may store there (skipped).
+            // (The aliases first, the physical lock let go before any card shard is taken: the lock
+            // order is card, then physical.)
             let page = {
                 let p = self.physical_at(At::Gauges);
-                p.page_at(t as usize).map(|page| (page, p.aliases(page).iter().any(|&a| a as u64 != t && is_card(a as u64))))
+                p.page_at(t as usize).map(|page| (page, p.aliases(page).to_vec()))
             };
+            let page = page.map(|(page, aliases)| (page, aliases.iter().any(|&a| a as u64 != t && is_card(a as u64))));
             if page.is_some_and(|p| p.1) {
                 continue;
             }

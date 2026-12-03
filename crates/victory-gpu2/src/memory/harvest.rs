@@ -4574,6 +4574,30 @@ pub(crate) mod tests {
     /// A pre-round's dirty parts are the next harvest's too: their bytes go
     /// up and every subscriber gets them, exactly as if no pre-round had
     /// run; those nothing wrote again are named in `seen`.
+    /// The read scope (`super::scope`): parts a pre-round found (their write watch already reset) that a
+    /// scoped harvest does not want stay remembered and go with a later harvest that wants them.
+    #[test]
+    fn a_pre_rounds_parts_outside_a_scoped_harvest_wait_for_one_that_wants_them() {
+        use super::super::scope::{Tiles, Want};
+        let (s, mut os, ring, mut mem) = setup();
+        let base = 0x100_0000u64;
+        s.dir.add(base, 2 * TILE, RegionKind::Watched).unwrap();
+        s.dir.bind_mark(0, 2);
+        s.harvest(1, &mut os, &ring, &mut mem, || false);
+        os.write(base + 5000, &[1]);
+        os.write(base + TILE + 5000, &[2]);
+        let found = s.pre_watch(&mut os, &[(base, base + 2 * TILE)]);
+        assert_eq!(found.len(), 2);
+        assert!(os.watched.is_empty(), "the pre-round reset both");
+        s.set_want(Want::Tiles(Tiles::of(&s.dir, vec![(base, 1)])));
+        let plan = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        let got: Vec<u64> = plan.copies.iter().map(|c| c.mirror / TILE * TILE).collect();
+        assert_eq!(got, vec![s.dir.mirror_of(base).unwrap()]);
+        let plan = s.harvest(3, &mut os, &ring, &mut mem, || false);
+        let got: Vec<u64> = plan.copies.iter().map(|c| c.mirror / TILE * TILE).collect();
+        assert_eq!(got, vec![s.dir.mirror_of(base + TILE).unwrap()], "remembered for the next harvest");
+    }
+
     #[test]
     fn a_pre_rounds_parts_are_the_next_harvests_too() {
         let (s, mut os, ring, mut mem) = setup();

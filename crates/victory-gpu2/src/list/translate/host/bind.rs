@@ -181,7 +181,7 @@ impl Recorder {
         }
         if self.scope_on {
             for stage in &p.stages {
-                self.scope_stage(compute, stage);
+                self.scope_stage(compute, stage, &p.name);
             }
         }
         for stage in &p.stages {
@@ -372,7 +372,12 @@ impl Recorder {
     /// views from the heap by a computed index (the strides table), reads
     /// title memory by address, or picks a table view by a root constant:
     /// what it reads then cannot be named here.
-    fn scope_stage(&mut self, compute: bool, stage: &crate::pipeline::host::Stage) {
+    ///
+    /// With the view check on (`VICTORY_VIEW_CHECK=1`, diagnostics builds), every such view is kept
+    /// with its slot and read again at each send (`list::probe::views_sent`): a differing address is
+    /// a named range that is not what the card will read (review: table views are resolved here,
+    /// once, and a recording may be sent again).
+    fn scope_stage(&mut self, compute: bool, stage: &crate::pipeline::host::Stage, name: &str) {
         use victory_shader::ResourceType;
         let tr = stage.translated();
         let heap = stage.root_srvs.iter().any(|&(slot, _)| slot == SLOT_STRIDES);
@@ -380,8 +385,17 @@ impl Recorder {
         let indexed = !tr.host.root_indexed_views.is_empty() || tr.tables.groups.iter().any(|g| !g.indexed.is_empty());
         self.scope_wide |= heap || by_address || indexed;
         let mut found: Vec<(u64, u64)> = Vec::new();
+        #[cfg(feature = "diagnostics")]
+        let (check, list_id, recording) = (crate::list::probe::view_check_on(), self.list_id, self.marks.0);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = name;
         let mut view = |handle: u64| {
-            if let Some((address, bytes, _)) = crate::descriptor::buffer_view(handle)
+            let v = crate::descriptor::buffer_view(handle);
+            #[cfg(feature = "diagnostics")]
+            if check {
+                crate::list::probe::view_taken(list_id, recording, handle, v.map(|(a, _, _)| a), false, name);
+            }
+            if let Some((address, bytes, _)) = v
                 && let Some(r) = crate::memory::locate_clipped(address, bytes)
             {
                 found.push((address, r.len));

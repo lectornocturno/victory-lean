@@ -1439,6 +1439,26 @@ pub(crate) mod tests {
         assert!(w.audit_copies().is_empty());
     }
 
+    /// The read scope (`memory::scope`): a tile the checking harvest did not look at may be dirty unseen,
+    /// so a suspect there is void, not an error; once a harvest looks at it again, it is checked.
+    #[test]
+    fn the_audit_voids_a_tile_a_scoped_harvest_did_not_look_at() {
+        use crate::memory::scope::{Tiles, Want};
+        let mut w = World::new(1, 64);
+        w.s.set_audit(1);
+        let m = w.s.dir.mirror_of(BASE).unwrap() as usize;
+        w.card.mirror[m + 9] ^= 0x40;
+        w.card.twin[9] ^= 0x40;
+        let copies = w.audit_copies();
+        w.audit_round(copies);
+        assert_eq!(w.s.audit_counts(), (0, 0, 0), "a suspect only");
+        // The next harvest wants other memory only: void.
+        w.s.set_want(Want::Tiles(Tiles::of(&w.s.dir, vec![(0x7000_0000, 1)])));
+        let p = w.harvest();
+        w.sync(&p);
+        assert_eq!(w.s.audit_counts(), (0, 0, 1), "not looked at: void");
+    }
+
     /// The audit on today's path (the compare on, merge mode off): a card tile's slot of the reference in
     /// place of the base. At rest it is clean; a card write no range declared shows as the mirror off the
     /// slot, as in merge mode.
