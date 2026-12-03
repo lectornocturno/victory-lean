@@ -276,6 +276,20 @@ pub fn view_heap_fold() -> Option<HeapFold> {
     *FOLD.read().unwrap_or_else(|e| e.into_inner())
 }
 
+static NO_ALARMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the hole alarms are left out of translations (`Lower::hole_alarm`): the fold's
+/// indices into a hole still read the sink, nothing counts them. Off by default (alarms placed).
+/// In the translation cache's key (`host_settings`).
+pub fn set_no_hole_alarms(off: bool) {
+    NO_ALARMS.store(off, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_no_hole_alarms`].
+pub fn no_hole_alarms() -> bool {
+    NO_ALARMS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

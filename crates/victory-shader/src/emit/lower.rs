@@ -1128,7 +1128,7 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
 /// wave, the view heap's limit, where the raw twins of its views start, what
 /// it writes for the console's own hardware, and whether constant buffers are
 /// raw views (`shader::RAW_CONSTANTS`), and the view heap's fold (D2, 0: none).
-pub fn host_settings() -> [u32; 6] {
+pub fn host_settings() -> [u32; 7] {
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
@@ -1136,6 +1136,7 @@ pub fn host_settings() -> [u32; 6] {
         host_rdna(),
         u32::from(super::shader::raw_constants()),
         super::fold::view_heap_fold().map_or(0, |f| f.word()),
+        u32::from(super::fold::no_hole_alarms()),
     ]
 }
 
@@ -7277,6 +7278,9 @@ impl<'a> Lower<'a> {
     /// at the next instruction boundary ([`Lower::place_alarms`]).
     fn hole_alarm(&mut self, src: &Source, index: V, sampler: bool) {
         let Some(f) = super::fold::view_heap_fold() else { return };
+        if super::fold::no_hole_alarms() {
+            return;
+        }
         let heap = |leaf: &&Source| {
             let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else { return false };
             self.scalar

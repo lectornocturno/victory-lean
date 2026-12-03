@@ -123,7 +123,7 @@ pub use lower::{
     OFF_BIAS, OFF_CLAMPS, OFF_GUARDS, OFF_LOOPS, OFF_SPLIT, OFF_STRIDES, host_settings, set_host_max_wave, set_host_rdna,
     set_knockout,
 };
-pub use fold::{HeapFold, Move as FoldMove, Table as FoldTable, set_view_heap_fold, take_fold_stats, view_heap_fold};
+pub use fold::{HeapFold, Move as FoldMove, Table as FoldTable, no_hole_alarms, set_no_hole_alarms, set_view_heap_fold, take_fold_stats, view_heap_fold};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_HEAP_GUARD, SLOT_MEMORY, SLOT_STRIDES,
