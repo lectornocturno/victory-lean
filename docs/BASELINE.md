@@ -8,6 +8,8 @@ A result is a difference from this page's numbers, taken the way this page says.
 - **The code's defaults are the reference.** A run needs no `VICTORY_` switch. Since 2026-12-03 translation, the
   card-side compare (and with it merge mode), sealing and texture views are on by default; the read scope is
   `wide-all`; the fold's hole alarms are off.
+- The card proofs (`scripts/p2/selftest.sh`) and the native tests read the same defaults: with no switch they run
+  the reference configuration. The paths from before need their switch set to 0.
 - **A switch on the run line is the one thing under test.** If a run needs two, it is two experiments.
 - The scene: the house, headless (`--headless lean-house`), fresh state `frozen-house1`, config `LEAN3`, the
   Series X profile, 300 s. Numbers are medians over t >= 120 s.
@@ -29,7 +31,51 @@ scripts/newcore.sh numbers <run-name>                # each layer's own numbers
 
 ## The numbers
 
-<!-- NUMBERS -->
+The house, release build of `main` at 2026-12-03 with the new core, no switches, per frame, medians over
+t >= 120 s. Three runs (`base-ref-a`, `-b`, `-c`; `-b` with `VICTORY_CARD_STAMPS=1` for the card's time; `-a`
+crashed at 172 s, see below, so its figures cover 47 s). The range is the three runs.
+
+| The memory layer's worker (one thread; every submission waits on it) | ms a frame |
+|---|---|
+| **serial work in all** | **55.6 - 58.2** |
+| waiting on descriptor and texture work | 14.4 - 15.9 |
+| scan: which pages were written | 8.4 - 8.8 |
+| scan: shared-page protection | 8.3 - 9.1 |
+| reading and copying: card-writable tiles | 5.1 - 5.5 |
+| reading and copying: other tiles | 2.7 - 2.8 |
+| queueing the fetch of results | 8.1 - 8.9 |
+| passes a frame | 32 |
+| the longest pass of a frame | 14.4 - 16.2 |
+
+| The memory layer on other threads | ms a frame |
+|---|---|
+| descriptor and texture work, alongside the worker | 20.1 - 21.6 |
+| storing the card's results into title memory | 28.0 - 30.5 |
+| title threads waiting on the layer's locks | 14.2 - 15.6 |
+
+| The card | ms a frame |
+|---|---|
+| **card time in all** (one run, with stamps) | **32.8** |
+| the title's own lists | 24.4 |
+| the layer's passes, with the indirect clamps | 7.9 - 8.3 |
+| of them: finding what the card wrote / copying results out / page copies / merge / ack | 2.8 / 1.3 - 1.8 / 0.7 / 0.35 / 0.12 |
+| of them: indirect clamps (not the memory layer's) | 2.2 - 2.4 |
+
+| Other | |
+|---|---|
+| submit thread | 1.5 - 2.0 ms |
+| result blocks found a frame | 21.3k - 22.0k |
+| MB sent to the card a frame | 86 - 87 |
+| card memory used at the end, of the system's budget | 10.0 - 10.3 of 10.75 GB |
+| the frame (not a layer's number) | 61.5 - 64.0 ms |
+
+The target is 33 ms for each layer. The old core's memory path does the same job in 42-45 ms.
+
+**A known rare crash.** About one reference run in forty ends in a title crash (an access violation on a store
+to an address that was reserved and never committed; `crashes.log`). It was seen on 2026-12-02 and 2026-12-03,
+with and without other switches, and is not explained. A run that ends that way is void: run it again, and say so.
+
+To take these again: `scripts/newcore.sh numbers <run> [<run> ...]` prints the same rows, a column a run.
 
 ## Rules for a comparison
 
