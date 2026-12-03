@@ -1,6 +1,6 @@
 //! Quiet chunks (`VICTORY_QUIET=1`, off unless set; the time-complexity review, digest 63): step 1 asks write
 //! watching about every watched page at every harvest (~13 GB a frame at the house) to find ~1,800 written pages,
-//! ~125 MB of 2 MiB chunks. A chunk of private watched memory that every look found clean for [`CLEAN_SCANS`]
+//! ~125 MB of 2 MiB chunks. A chunk of private watched memory that every look found clean for [`clean_scans`]
 //! harvests in a row is made **quiet**: read-only, and left out of step 1. The title's first write to it faults;
 //! the handler wakes it (read-write, back in step 1) and the write goes again, setting its write-watch bit, so
 //! the next harvest's step 1 finds the page as before. Step 1's cost goes from the watched extent to the hot one.
@@ -31,8 +31,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// The chunk: 2 MiB of title address, aligned.
 pub(crate) const CHUNK: u64 = 2 << 20;
 
-/// Harvests in a row that must find a chunk clean (looked at whole) before it is made quiet (~2 frames).
-pub(crate) const CLEAN_SCANS: u16 = 64;
+/// Harvests in a row that must find a chunk clean (looked at whole) before it is made quiet: `VICTORY_QUIET_AFTER`
+/// (1-1000), else 8 (~1/4 frame at the house). At 64 (~2 frames) almost nothing went quiet after the house's load:
+/// its writes come round to ~140 chunks every couple of frames (run `tc-qc2-on-a`); a chunk made quiet and
+/// written again costs one fault and one protection (digest 63).
+pub(crate) fn clean_scans() -> u16 {
+    #[cfg(test)]
+    if let Some(v) = TEST_AFTER.with(|c| c.get()) {
+        return v;
+    }
+    static N: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_QUIET_AFTER").ok().and_then(|v| v.trim().parse::<u16>().ok()).filter(|n| (1..=1000).contains(n)).unwrap_or(8))
+}
 
 /// Harvests between two safety-net looks at the quiet chunks.
 pub(crate) const NET_EVERY: u64 = 256;
@@ -51,6 +61,8 @@ pub(crate) fn on() -> bool {
 std::thread_local! {
     /// A test's choice of [`on`] on this thread (None: the setting).
     pub(crate) static TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice of [`clean_scans`] on this thread (None: the setting).
+    pub(crate) static TEST_AFTER: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
 }
 
 /// The quiet set and the clean streaks. A leaf lock: nothing else is taken while it is held but the platform's
@@ -68,7 +80,7 @@ struct Map {
     quiet: HashSet<u64>,
     /// Hot chunks' clean looks in a row.
     clean: HashMap<u64, u16>,
-    /// Chunks that reached [`CLEAN_SCANS`] this harvest, to be made quiet after step 1.
+    /// Chunks that reached [`clean_scans`] this harvest, to be made quiet after step 1.
     due: Vec<u64>,
 }
 
@@ -118,7 +130,7 @@ impl Quiet {
         }
         let n = m.clean.entry(c).or_insert(0);
         *n = n.saturating_add(1);
-        if *n == CLEAN_SCANS {
+        if *n == clean_scans() {
             m.due.push(c);
         }
     }
@@ -209,7 +221,11 @@ mod tests {
     /// nothing.
     #[test]
     fn every_write_is_found_with_quiet_chunks() {
-        every_write_is_found_with_quiet_chunks_in(false);
+        for after in [8, 64] {
+            TEST_AFTER.with(|c| c.set(Some(after)));
+            every_write_is_found_with_quiet_chunks_in(false);
+        }
+        TEST_AFTER.with(|c| c.set(None));
     }
 
     /// The same with gaps in what is bound (6 tiles of every 8): no write-watch call covers a chunk whole, the
@@ -217,7 +233,11 @@ mod tests {
     /// there).
     #[test]
     fn every_write_is_found_with_quiet_chunks_and_gaps() {
-        every_write_is_found_with_quiet_chunks_in(true);
+        for after in [8, 64] {
+            TEST_AFTER.with(|c| c.set(Some(after)));
+            every_write_is_found_with_quiet_chunks_in(true);
+        }
+        TEST_AFTER.with(|c| c.set(None));
     }
 
     fn every_write_is_found_with_quiet_chunks_in(gaps: bool) {
@@ -301,7 +321,7 @@ mod tests {
         s.dir.add(base, 2 * CHUNK, RegionKind::Watched).unwrap();
         s.dir.bind_mark(0, 2 * CHUNK / TILE);
         s.card_writes(base + CHUNK + TILE, TILE);
-        for epoch in 1..=u64::from(CLEAN_SCANS) + 2 {
+        for epoch in 1..=u64::from(clean_scans()) + 2 {
             s.harvest(epoch, &mut os, &ring, &mut mem, || false);
         }
         assert!(s.quiet.holds(base) && !s.quiet.holds(base + CHUNK), "the chunk with a card tile stays hot");
