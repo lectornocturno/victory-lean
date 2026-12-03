@@ -94,7 +94,14 @@ enum What {
     Submit(Vec<Arc<Recorded>>),
     /// One piece of a list: its host list and its landing. `keep` holds the
     /// recording (its host lists and readback entries) until the batch lands.
-    Piece { host: Option<Arc<super::HostList>>, landing: Vec<Landing>, keep: Arc<Recorded>, written: Arc<Vec<(u64, u64)>> },
+    /// `reads`: what it names (`memory::scope`): its harvest looks at least at that.
+    Piece {
+        host: Option<Arc<super::HostList>>,
+        landing: Vec<Landing>,
+        keep: Arc<Recorded>,
+        written: Arc<Vec<(u64, u64)>>,
+        reads: Arc<crate::memory::scope::Reads>,
+    },
     /// A queue's signal: landing only, behind the queue's earlier work.
     Signal(Landing),
     /// A frame to show.
@@ -866,7 +873,7 @@ impl State {
                         let mut e = Entry::new(
                             seq,
                             p.gates.clone(),
-                            What::Piece { host: p.host.clone(), landing: p.landing.clone(), keep: r.clone(), written: p.written.clone() },
+                            What::Piece { host: p.host.clone(), landing: p.landing.clone(), keep: r.clone(), written: p.written.clone(), reads: p.reads.clone() },
                         );
                         e.pre_met = e.gates.iter().filter(|g| self.met(g)).copied().collect();
                         pieces.push(e);
@@ -875,7 +882,7 @@ impl State {
                 if pieces.is_empty() {
                     let keep = lists.first().cloned();
                     if let Some(keep) = keep {
-                        pieces.push(Entry::new(seq, Vec::new(), What::Piece { host: None, landing: Vec::new(), keep, written: Arc::default() }));
+                        pieces.push(Entry::new(seq, Vec::new(), What::Piece { host: None, landing: Vec::new(), keep, written: Arc::default(), reads: Arc::default() }));
                     }
                 }
                 if !pieces.is_empty() {
@@ -892,7 +899,9 @@ impl State {
                     let why = AskWhy::unfold(class, crate::memory::begins() > need);
                     #[cfg(test)]
                     self.asked.push(why);
-                    let asked = crate::memory::request_harvest_why(why);
+                    // (What its pieces name: the harvest looks at least at that.)
+                    let reads = pieces.iter().filter_map(|e| if let What::Piece { reads, .. } = &e.what { Some(reads.clone()) } else { None }).collect();
+                    let asked = crate::memory::request_harvest_scoped(why, crate::memory::scope::Ask::Reads(reads));
                     for e in &mut pieces {
                         e.submission_harvest = Some(asked);
                     }
@@ -964,7 +973,13 @@ impl State {
             // brings it (the harvest is the last gate).
             let epoch = match e.submission_harvest {
                 Some(asked) if !seen => asked,
-                _ => crate::memory::request_harvest_why(why.unwrap_or(AskWhy::Other)),
+                _ => {
+                    let ask = match &e.what {
+                        What::Piece { reads, .. } => crate::memory::scope::Ask::Reads(vec![reads.clone()]),
+                        _ => crate::memory::scope::Ask::All,
+                    };
+                    crate::memory::request_harvest_scoped(why.unwrap_or(AskWhy::Other), ask)
+                }
             };
             e.harvest = Some(epoch);
             e.gates.push(Gate::Harvest(epoch));
@@ -998,7 +1013,7 @@ impl State {
             }
         }
         match e.what {
-            What::Piece { host, landing, keep, written } => Step::Piece { host, landing, keep, harvest: e.harvest, written },
+            What::Piece { host, landing, keep, written, .. } => Step::Piece { host, landing, keep, harvest: e.harvest, written },
             What::Signal(l) => Step::Signal(l),
             What::Present(job) => Step::Present(job),
             What::Wait => {

@@ -326,6 +326,15 @@ impl Physical {
     /// that could not be guarded, stay dirty for the next harvest (and are
     /// handed out now as well).
     pub fn take_dirty(&mut self, os: &mut impl Protect, want: impl Fn(usize) -> bool) -> Vec<(Page, Vec<usize>)> {
+        self.take_dirty_in(os, want, |_| true)
+    }
+
+    /// [`take_dirty`](Self::take_dirty) for a scoped harvest (`memory::scope`):
+    /// only pages one of whose `want` addresses `take` names are guarded and
+    /// handed out (with every `want` address that shows them, so no address
+    /// of a taken page is left stale). The others stay dirty and unguarded
+    /// (no fault for nothing) until a harvest takes them.
+    pub fn take_dirty_in(&mut self, os: &mut impl Protect, want: impl Fn(usize) -> bool, take: impl Fn(usize) -> bool) -> Vec<(Page, Vec<usize>)> {
         let mut out = Vec::new();
         let dirty: Vec<Page> = self.dirty.drain().collect();
         let mut again = Vec::new();
@@ -344,6 +353,11 @@ impl Physical {
             if wanted.is_empty() {
                 // No mirror tile holds it: not guarded (no faults for nothing),
                 // and not dirty (binding a tile marks its pages dirty again).
+                continue;
+            }
+            if !wanted.iter().any(|&a| take(a)) {
+                // Not this harvest's: dirty, open, for one that wants it.
+                again.push(page);
                 continue;
             }
             let held = addrs.iter().any(|&a| self.kernel.iter().any(|&(k0, k1)| k0 < a + TILE as usize && a < k1));
@@ -473,6 +487,11 @@ impl Physical {
 
     pub fn is_guarded(&self, page: Page) -> bool {
         self.guarded.contains(&page)
+    }
+
+    /// Whether `page` is dirty (written since the harvest that last guarded it).
+    pub fn is_dirty(&self, page: Page) -> bool {
+        self.dirty.contains(&page)
     }
 
     pub fn dirty_count(&self) -> usize {
@@ -711,5 +730,26 @@ mod tests {
         let d = p.take_dirty(&mut os, |a| a == 0x200_0000);
         assert_eq!(d, vec![((1, 0), vec![0x200_0000])]);
         assert!(os.readonly.contains(&0x100_0000), "guarded at every address all the same");
+    }
+
+    /// The read scope (`memory::scope`): a page no address of which the
+    /// harvest takes stays dirty and open; once one is taken, the page goes
+    /// out with every bound address that shows it (staleness per address).
+    #[test]
+    fn a_scoped_take_leaves_other_pages_dirty_and_open() {
+        let (mut p, mut os) = (Physical::default(), Fake::default());
+        p.view(0x100_0000, T, 1, 0);
+        p.view(0x200_0000, T, 1, 0); // page (1, 0) at two addresses
+        p.view(0x300_0000, T, 2, 0); // page (2, 0)
+        let d = p.take_dirty_in(&mut os, |_| true, |a| a == 0x300_0000);
+        assert_eq!(d, vec![((2, 0), vec![0x300_0000])]);
+        assert!(!os.readonly.contains(&0x100_0000) && !os.readonly.contains(&0x200_0000), "not guarded: no fault for nothing");
+        assert_eq!(p.dirty_count(), 1, "page (1, 0) stays dirty");
+        assert!(p.take_dirty_in(&mut os, |_| true, |a| a == 0x300_0000).is_empty(), "still not wanted, still not taken");
+        let mut d = p.take_dirty_in(&mut os, |_| true, |a| a == 0x200_0000);
+        d[0].1.sort();
+        assert_eq!(d, vec![((1, 0), vec![0x100_0000, 0x200_0000])], "taken for one address, out at both");
+        assert!(os.readonly.contains(&0x100_0000) && os.readonly.contains(&0x200_0000));
+        assert_eq!(p.dirty_count(), 0);
     }
 }

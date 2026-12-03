@@ -517,6 +517,20 @@ pub(crate) struct AuditPick {
     generation: u64,
 }
 
+impl AuditPick {
+    /// No base slot: the scope check's pick (`check`), only its mirror tile copied back.
+    pub(crate) const MIRROR_ONLY: u32 = u32::MAX;
+
+    /// The scope check's pick of `tile` (mirror place `mirror`) at harvest `epoch`.
+    pub(super) fn mirror_only(tile: u64, mirror: u64, epoch: u64) -> AuditPick {
+        AuditPick { tile, mirror, slot: Self::MIRROR_ONLY, generation: epoch }
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 /// A picked tile's mirror tile and base slot as the card held them when the audit's list ran.
 pub(crate) struct AuditCopy {
     pub pick: AuditPick,
@@ -590,7 +604,7 @@ impl Spine {
     }
 
     /// Tiles with a written range handed over or in flight (its find not landed).
-    fn audit_busy(&self) -> std::collections::HashSet<u64> {
+    pub(super) fn audit_busy(&self) -> std::collections::HashSet<u64> {
         let mut b = self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).tiles();
         // (The hand-over is the process's: the native tests' spines share it with other tests.)
         #[cfg(not(test))]
@@ -600,12 +614,20 @@ impl Spine {
 
     /// An audit's copies came back (its list ran: the card side, at the landing of its harvest).
     pub(crate) fn audit_arrived(&self, copies: Vec<AuditCopy>) {
-        self.audit.lock().unwrap_or_else(|e| e.into_inner()).arrived.extend(copies);
+        // (The scope check's picks are checked now: against the title bytes kept at the pick.)
+        let (checks, copies): (Vec<AuditCopy>, Vec<AuditCopy>) = copies.into_iter().partition(|c| c.pick.slot == AuditPick::MIRROR_ONLY);
+        for c in checks {
+            self.check_arrived(c.pick, &c.mirror);
+        }
+        if !copies.is_empty() {
+            self.audit.lock().unwrap_or_else(|e| e.into_inner()).arrived.extend(copies);
+        }
     }
 
     /// The audit's check, in a harvest once its dirty tiles (`dirty`) are known, before any tile is
-    /// visited: see [`Audit`].
-    pub(super) fn audit_check(&self, dirty: &BTreeMap<u64, u16>, os: &mut impl Os) {
+    /// visited: see [`Audit`]. `wanted`: the tiles the harvest looked at (`memory::scope`); one it
+    /// did not look at may be dirty unseen, so its audit is void.
+    pub(super) fn audit_check(&self, dirty: &BTreeMap<u64, u16>, os: &mut impl Os, wanted: &dyn Fn(u64) -> bool) {
         let (arrived, suspects) = {
             let mut a = self.audit.lock().unwrap_or_else(|e| e.into_inner());
             if a.arrived.is_empty() && a.suspects.is_empty() {
@@ -616,7 +638,7 @@ impl Spine {
         let busy = &self.audit_busy();
         // Whether the tile is as it was picked and nothing is on its way to it.
         let still = |p: &AuditPick| {
-            if dirty.contains_key(&p.tile) || busy.contains(&p.tile) {
+            if dirty.contains_key(&p.tile) || busy.contains(&p.tile) || !wanted(p.tile) {
                 return false;
             }
             let c = self.card.lock(p.tile, At::Gauges);

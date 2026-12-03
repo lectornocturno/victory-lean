@@ -61,6 +61,7 @@ use super::instr::{self, By, Src};
 use super::physical::{Physical, Protect};
 use super::{PAGE, PageRun, TILE, TileParts};
 
+mod check;
 mod seal;
 mod slim;
 pub(crate) use slim::{Run, Store};
@@ -95,6 +96,12 @@ pub(crate) trait Os: Protect {
     /// hold memory that is not there (what cannot be read reads as zeros);
     /// else it is known present (pages found written). Whether all could.
     fn read(&mut self, at: usize, dst: &mut [u8], checked: bool) -> bool;
+    /// Whether `[at, at + len)` was written since its write watch was last
+    /// reset, without resetting it (the scope check). None: not known.
+    fn written(&mut self, at: usize, len: usize) -> Option<bool> {
+        let _ = (at, len);
+        None
+    }
     /// Write watching failed for `[at, at + len)` (diagnostics only).
     fn unwatched(&mut self, at: usize, len: usize) {
         let _ = (at, len);
@@ -539,6 +546,11 @@ pub(crate) struct Spine {
     pub(crate) merge_refound: std::sync::atomic::AtomicU64,
     /// Merge mode's audit ([`merge::Audit`], `VICTORY_MERGE_AUDIT`).
     audit: Mutex<merge::Audit>,
+    /// What the next harvest looks at ([`super::scope`]; [`set_want`](Self::set_want)): taken by
+    /// it, everything when none was set.
+    want: Mutex<super::scope::Want>,
+    /// The scope check ([`check`], `VICTORY_SCOPE_CHECK`).
+    check: Mutex<check::Check>,
 }
 
 /// The card lock's settings (2.8h). The small fixes are on by default (the
@@ -620,6 +632,8 @@ impl Spine {
             merge_kept: std::sync::atomic::AtomicU64::new(0),
             merge_refound: std::sync::atomic::AtomicU64::new(0),
             audit: Mutex::new(merge::Audit::default()),
+            want: Mutex::new(super::scope::Want::All),
+            check: Mutex::new(check::Check::default()),
             forced: Mutex::new(BTreeMap::new()),
             card: Cards::new(cards::from_env()),
             tracked: Mutex::new(HashMap::new()),
@@ -642,6 +656,13 @@ impl Spine {
             card_lock: std::sync::atomic::AtomicU8::new(card_lock::from_env()),
         }
         .timing()
+        .checking()
+    }
+
+    /// The scope check from the environment (`VICTORY_SCOPE_CHECK`).
+    fn checking(self) -> Spine {
+        self.set_scope_check(check::every_from_env());
+        self
     }
 
     /// Lock waits are timed when a card-lock setting is on (2.8h, `held`),
@@ -652,6 +673,11 @@ impl Spine {
             super::held::time_waits(true);
         }
         self
+    }
+
+    /// What the next harvest looks at ([`super::scope`]).
+    pub(crate) fn set_want(&self, want: super::scope::Want) {
+        *self.want.lock().unwrap_or_else(|e| e.into_inner()) = want;
     }
 
     /// The card lock's settings ([`card_lock`]), as bits.
@@ -868,6 +894,7 @@ impl Spine {
     ///   harvest nobody took for a long time), the log cannot be unwound in
     ///   order: "last sent" is dropped, and the tile goes up whole.
     pub fn sync_unsent(&self, epoch: u64) {
+        self.check_unsent(epoch);
         let mut again = Vec::new();
         // (Shard by shard: what it does is per tile.)
         for i in 0..self.card.n() {
@@ -1840,6 +1867,7 @@ impl Spine {
     /// from their undo logs, so the next harvest sends exactly those bytes
     /// again (no whole send over card results that have not landed yet).
     pub fn put_back(&self, plan: &Plan) {
+        self.check_unsent(plan.epoch);
         // (One take a shard: at one shard, one take.)
         self.card.each(&plan.touched, At::PutBack, |c, t| undo_epoch(c, t, plan.epoch));
         for &t in &plan.touched {
@@ -2108,6 +2136,11 @@ impl Spine {
         };
         // (Instruments: this harvest's stamp for the "both" set.)
         let seq = (self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1) as u32;
+        // What this harvest looks at (`super::scope`): everything, or the
+        // tiles its asks named. A tile outside keeps its dirt (the kernel's
+        // bit, a view page's mark) for a harvest that wants it.
+        let want = std::mem::take(&mut *self.want.lock().unwrap_or_else(|e| e.into_inner()));
+        let wanted = |t: u64| want.title(&self.dir, t);
         // Once `room` says no, the ring stays full for this harvest: every
         // later tile that does not fit is put back at once. (Before, each one
         // asked again, and the caller slept a millisecond per ask: with tens
@@ -2140,13 +2173,14 @@ impl Spine {
             }
             let (m0, m1) = (r.mirror / TILE, r.mirror_of(r.end()) / TILE);
             let mut t = m0;
+            let looked = |t: u64| self.dir.is_watched(t) && want.mirror_tile(&self.dir, t);
             while t < m1 {
-                if !self.dir.is_watched(t) {
+                if !looked(t) {
                     t += 1;
                     continue;
                 }
                 let s = t;
-                while t < m1 && self.dir.is_watched(t) {
+                while t < m1 && looked(t) {
                     t += 1;
                 }
                 let at = r.start + (s - m0) * TILE;
@@ -2186,7 +2220,16 @@ impl Spine {
         // took are merged after step 3, which tells whether anything else
         // names them. (Collected after this harvest's own write watch, under
         // the lock a pre-round holds over its reset and its note.)
-        let early = std::mem::take(&mut *self.early.lock().unwrap_or_else(|e| e.into_inner()));
+        let early = {
+            let mut e = self.early.lock().unwrap_or_else(|e| e.into_inner());
+            let mut early = std::mem::take(&mut *e);
+            if !want.is_all() {
+                // Parts outside the want stay remembered for a harvest that wants them.
+                e.unseen = early.unseen.extract_if(.., |&t, _| !wanted(t)).collect();
+                e.seen = early.seen.extract_if(.., |&t, _| !wanted(t)).collect();
+            }
+            early
+        };
         for (&t, &m) in &early.unseen {
             *tiles.entry(t).or_default() |= m;
         }
@@ -2195,7 +2238,7 @@ impl Spine {
         let views_started = std::time::Instant::now();
         let views = {
             let mut p = self.physical_at(At::HarvestViews);
-            p.take_dirty(os, |a| self.watched(a as u64))
+            p.take_dirty_in(os, |a| self.watched(a as u64), |a| wanted(a as u64))
         };
         crate::budget::add_since(crate::budget::Counter::HarvestViewsNs, views_started);
         let mut whole_views = 0u64;
@@ -2273,7 +2316,9 @@ impl Spine {
         };
         // Merge mode's audit: the copies that came back, checked against title memory now that this
         // harvest's dirty tiles are known.
-        self.audit_check(&tiles, os);
+        self.audit_check(&tiles, os, &wanted);
+        // The scope check: picks this harvest takes again are void.
+        self.check_moved(&tiles);
         // Lanes (2.8g): more than two threads, and a platform that reads and
         // writes the ring from several threads.
         // SAFETY (both `shared` calls): the handle is used only inside this
@@ -2944,6 +2989,10 @@ impl Spine {
             }
         }
         plan.seen = seen;
+        // The scope check (`check`): a scoped harvest's picks, after its reads.
+        if let super::scope::Want::Tiles(t) = &want {
+            self.check_pick(epoch, crate::frame::current(), &t.ranges, &tiles, os);
+        }
         plan
     }
 
@@ -3523,6 +3572,10 @@ pub(crate) mod tests {
     }
 
     impl Os for FakeOs {
+        fn written(&mut self, at: usize, len: usize) -> Option<bool> {
+            let (a, b) = (at as u64, (at + len) as u64);
+            Some(self.watched.iter().any(|p| (a..b).contains(p)))
+        }
         fn write_watch(&mut self, at: usize, len: usize, out: &mut Vec<usize>) -> bool {
             let (a, b) = (at as u64, (at + len) as u64);
             if self.unwatchable.iter().any(|&(u0, u1)| u0 < b && a < u1) {
@@ -4366,6 +4419,58 @@ pub(crate) mod tests {
         assert!(s.physical().write_fault(base as usize, &mut os));
         s.harvest(2, &mut os, &ring, &mut mem, || false);
         assert_eq!(s.both().sets, [2 * TILE, 2 * PAGE, 2 * TILE, 2 * PAGE], "both aliases: 16 parts dirty, one changed");
+    }
+
+    /// The read scope (`super::scope`): a scoped harvest takes only what it
+    /// wants; private pages keep their write-watch bit and view pages their
+    /// mark until a harvest wants them, and a view page taken for one address
+    /// goes up at every bound address that shows it.
+    #[test]
+    fn a_scoped_harvest_leaves_the_rest_dirty_for_a_later_one() {
+        use super::super::scope::{Tiles, Want};
+        let (s, mut os, ring, mut mem) = setup();
+        let private = 0x100_0000u64;
+        let pool = 0x200_0000u64;
+        s.dir.add(private, 4 * TILE, RegionKind::Watched).unwrap();
+        s.dir.add(pool, 2 * TILE, RegionKind::Pool).unwrap();
+        s.dir.bind_mark(0, 6);
+        {
+            // One page shown at both pool tiles.
+            let mut p = s.physical();
+            p.view(pool as usize, TILE as usize, 7, 0);
+            p.view((pool + TILE) as usize, TILE as usize, 7, 0);
+        }
+        // The first harvest takes the binds (everything forced and dirty).
+        s.harvest(1, &mut os, &ring, &mut mem, || false);
+        let mirror = |t: u64| s.dir.mirror_of(t).unwrap();
+        let want = |ranges: &[(u64, u64)]| Want::Tiles(Tiles::of(&s.dir, ranges.to_vec()));
+        os.write(private + 100, &[1]);
+        os.write(private + 2 * TILE + 100, &[2]);
+        os.write(pool + 5, &[3]);
+        assert!(s.physical().write_fault(pool as usize, &mut os));
+        // Wants private tile 0 only.
+        s.set_want(want(&[(private + 8, 4)]));
+        let plan = s.harvest(2, &mut os, &ring, &mut mem, || false);
+        let got: Vec<u64> = plan.copies.iter().map(|c| c.mirror / TILE * TILE).collect();
+        assert_eq!(got, vec![mirror(private)]);
+        assert!(!os.readonly.contains(&(pool as usize)), "the view page stays open");
+        // Everything again: what the scoped one left goes now, the view page at both addresses.
+        let plan = s.harvest(3, &mut os, &ring, &mut mem, || false);
+        let mut got: Vec<u64> = plan.copies.iter().map(|c| c.mirror / TILE * TILE).collect();
+        got.dedup();
+        assert_eq!(got, vec![mirror(private + 2 * TILE), mirror(pool), mirror(pool + TILE)]);
+        // A view page wanted through one address goes up at both.
+        os.write(pool + TILE + 9, &[4]);
+        assert!(s.physical().write_fault((pool + TILE) as usize, &mut os));
+        s.set_want(want(&[(pool + TILE, 1)]));
+        let plan = s.harvest(4, &mut os, &ring, &mut mem, || false);
+        let mut got: Vec<u64> = plan.copies.iter().map(|c| c.mirror / TILE * TILE).collect();
+        got.dedup();
+        assert_eq!(got, vec![mirror(pool), mirror(pool + TILE)]);
+        // A want is one harvest's: the next looks at everything.
+        os.write(private + 3 * TILE, &[5]);
+        let plan = s.harvest(5, &mut os, &ring, &mut mem, || false);
+        assert_eq!(plan.copies.len(), 1);
     }
 
     #[test]

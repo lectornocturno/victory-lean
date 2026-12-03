@@ -179,6 +179,11 @@ impl Recorder {
             unsafe { l.SetPipelineState(&p.pso) };
             self.set.pso = p.pso.as_raw() as usize;
         }
+        if self.scope_on {
+            for stage in &p.stages {
+                self.scope_stage(compute, stage);
+            }
+        }
         for stage in &p.stages {
             let tr = stage.translated();
             let stores = tr.stores;
@@ -359,6 +364,44 @@ impl Recorder {
             }
         }
         Some((l, p))
+    }
+
+    /// The read scope (`memory::scope`): the buffer and constant views at the
+    /// stage's table entries (and those whose address it takes as a word) go
+    /// to the piece's reads; the piece is wide when the stage picks buffer
+    /// views from the heap by a computed index (the strides table), reads
+    /// title memory by address, or picks a table view by a root constant:
+    /// what it reads then cannot be named here.
+    fn scope_stage(&mut self, compute: bool, stage: &crate::pipeline::host::Stage) {
+        use victory_shader::ResourceType;
+        let tr = stage.translated();
+        let heap = stage.root_srvs.iter().any(|&(slot, _)| slot == SLOT_STRIDES);
+        let by_address = stage.root_srvs.iter().any(|&(slot, _)| slot == SLOT_MEMORY) || stage.root_uavs.iter().any(|&(slot, _)| slot == SLOT_FAULTS);
+        let indexed = !tr.host.root_indexed_views.is_empty() || tr.tables.groups.iter().any(|g| !g.indexed.is_empty());
+        self.scope_wide |= heap || by_address || indexed;
+        let mut found: Vec<(u64, u64)> = Vec::new();
+        let mut view = |handle: u64| {
+            if let Some((address, bytes, _)) = crate::descriptor::buffer_view(handle)
+                && let Some(r) = crate::memory::locate_clipped(address, bytes)
+            {
+                found.push((address, r.len));
+            }
+        };
+        for group in &tr.tables.groups {
+            let Root::Table(table) = self.t.root(compute, group.slot) else { continue };
+            let table = *table;
+            for u in group.entries.iter().filter(|u| u.kind != ResourceType::Sampler) {
+                view(table + u64::from(u.table_offset_dwords) * 4);
+            }
+        }
+        for u in tr.host.user_data.iter().filter(|u| u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS)) {
+            if let Root::Table(table) = self.t.root(compute, u.slot) {
+                view(table + u64::from(u.dword) * 4);
+            }
+        }
+        if !found.is_empty() {
+            self.scope_reads.get_mut().unwrap_or_else(|e| e.into_inner()).append(&mut found);
+        }
     }
 
     /// For a stage that reads title memory by address (old core `draw.rs`

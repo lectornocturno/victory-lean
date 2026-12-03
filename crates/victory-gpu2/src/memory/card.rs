@@ -1061,10 +1061,13 @@ impl Card {
                 }
             }
         }
-        let audit: Vec<super::harvest::AuditPick> = match self.compare.get() {
-            Some(c) => audit.iter().copied().filter(|p| super::inside(p.mirror, TILE, self.capacity) && c.inside(false, u64::from(p.slot) * TILE, TILE)).collect(),
-            _ => Vec::new(),
-        };
+        // (The scope check's picks have no slot: their mirror tile alone is copied.)
+        let mirror_only = |p: &super::harvest::AuditPick| p.slot == super::harvest::AuditPick::MIRROR_ONLY;
+        let audit: Vec<super::harvest::AuditPick> = audit
+            .iter()
+            .copied()
+            .filter(|p| super::inside(p.mirror, TILE, self.capacity) && (mirror_only(p) || self.compare.get().is_some_and(|c| c.inside(false, u64::from(p.slot) * TILE, TILE))))
+            .collect();
         let audit_len = 2 * TILE * audit.len() as u64;
         let mut audit_room = if audit.is_empty() {
             None
@@ -1137,13 +1140,14 @@ impl Card {
         // The audit's copies, where the mirror is a copy source: its tiles, then (between barriers of
         // its own: `R` is at rest in every list here by then) their base slots.
         let audit_copies = |list: &ID3D12GraphicsCommandList| -> R<()> {
-            let (Some(room), Some(cmp)) = (&audit_room, self.compare.get()) else { return Ok(()) };
+            let Some(room) = &audit_room else { return Ok(()) };
             for (k, p) in audit.iter().enumerate() {
                 // SAFETY: ranges inside both buffers (checked where the picks were taken in).
                 unsafe { list.CopyBufferRegion(&self.rb_res, room.1 + 2 * k as u64 * TILE, &self.mirror, p.mirror, TILE) };
             }
+            let Some(cmp) = self.compare.get().filter(|_| audit.iter().any(|p| !mirror_only(p))) else { return Ok(()) };
             before_copy(list, cmp.reference())?;
-            for (k, p) in audit.iter().enumerate() {
+            for (k, p) in audit.iter().enumerate().filter(|(_, p)| !mirror_only(p)) {
                 // SAFETY: as above; a slot inside `R`.
                 unsafe { list.CopyBufferRegion(&self.rb_res, room.1 + (2 * k as u64 + 1) * TILE, cmp.reference(), u64::from(p.slot) * TILE, TILE) };
             }

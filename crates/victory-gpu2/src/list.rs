@@ -233,6 +233,9 @@ pub struct Piece {
     /// the spine when the piece is sent, read back by the next harvest
     /// (`memory::narrow`).
     pub written: Arc<Vec<(u64, u64)>>,
+    /// The title memory its host list names (`memory::scope`): the harvest
+    /// it waits for looks at least at that.
+    pub reads: Arc<crate::memory::scope::Reads>,
 }
 
 #[repr(C)]

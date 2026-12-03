@@ -23,6 +23,8 @@ impl Recorder {
         let Some(l) = self.list() else { return };
         // (A copy from or to a descriptor heap's own memory: counted.)
         crate::descriptor::count_over_heap_copy(dst, src, len);
+        // (The read scope: the source is read by the card.)
+        self.scope_read(src, len);
         match card.record_copy(&l, dst, src, len) {
             Ok(route) => self.routed(dst, len, route),
             Err(e) => once!(%e, "translate: a title copy could not be recorded"),
@@ -216,6 +218,8 @@ impl Recorder {
         let Some(card) = self.card else { return };
         let from = Footprint::parse(w, 8);
         let Some((_, at, len)) = self.footprint_in(w.get(8).copied().unwrap_or(0), &from) else { return };
+        // (The read scope: the footprint is read by the card.)
+        self.scope_read(at, len);
         let Some(d) = self.texture(dst, Ask::ListCopy) else {
             left_out(C::BtOther);
             return;

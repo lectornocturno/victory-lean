@@ -268,6 +268,8 @@ pub(crate) struct PieceEnd {
     pub host: Option<Arc<crate::line::HostList>>,
     pub landing: Vec<Landing>,
     pub written: Arc<Vec<(u64, u64)>>,
+    /// What the piece names (`memory::scope`).
+    pub reads: Arc<crate::memory::scope::Reads>,
 }
 
 /// No host lists (native builds and tests).
@@ -312,9 +314,10 @@ pub(crate) fn cut(recorded: &Recorded, mut sink: Box<dyn Sink>) -> Translated {
     let mut pieces = vec![Piece::default()];
     // A piece's end: its host list, its readbacks first in its landing.
     let end = |sink: &mut Box<dyn Sink>, p: &mut Piece| {
-        let PieceEnd { host, landing: readbacks, written } = sink.end_piece();
+        let PieceEnd { host, landing: readbacks, written, reads } = sink.end_piece();
         p.host = host;
         p.written = written;
+        p.reads = reads;
         if !readbacks.is_empty() {
             p.landing.splice(0..0, readbacks);
         }
@@ -440,6 +443,7 @@ mod tests {
                 host: None,
                 landing: vec![Landing::Readback(crate::memory::ReadbackIndex(300 + self.pieces), crate::memory::HarvestEpoch(0))],
                 written: Arc::new(vec![(0x1000 * u64::from(self.pieces), 4)]),
+                reads: Arc::default(),
             }
         }
         fn finish(self: Box<Self>, t: &mut Translated) {

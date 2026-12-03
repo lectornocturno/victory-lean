@@ -435,6 +435,12 @@ pub(crate) struct Recorder {
     /// piece's stamps, and the kind and pipeline of the call being recorded.
     prof: Option<crate::list::profile::Piece>,
     prof_key: (u8, u64),
+    /// The read scope (`memory::scope`; on unless `VICTORY_SCOPE` is `all`):
+    /// the title memory the open piece names (`mirror` takes `&self`), and
+    /// whether it holds a program whose reads cannot be named.
+    scope_on: bool,
+    scope_reads: std::sync::Mutex<Vec<(u64, u64)>>,
+    scope_wide: bool,
     /// Dispatch marks (2.8e, diagnostics): the recording's number and its
     /// dispatches so far.
     #[cfg(feature = "diagnostics")]
@@ -483,6 +489,9 @@ impl Recorder {
             waits: Vec::new(),
             prof: None,
             prof_key: (crate::list::profile::SETUP, crate::list::profile::NONE),
+            scope_on: crate::memory::scope::recording(),
+            scope_reads: std::sync::Mutex::new(Vec::new()),
+            scope_wide: false,
             #[cfg(feature = "diagnostics")]
             marks: (recorded.number, 0),
             #[cfg(feature = "diagnostics")]
@@ -570,6 +579,9 @@ impl Recorder {
             return None;
         }
         let len = want.min(crate::memory::region_rest(address)?);
+        // (The read scope: every root, vertex and index view, indirect
+        // argument and rect comes through here.)
+        self.scope_read(address, len);
         // (A reader of a descriptor heap's own bytes on the card, if this is
         // heap memory: counted. One load while no placed heap is noted,
         // three for memory outside every heap's span.)
@@ -810,6 +822,13 @@ impl Sink for Recorder {
 
     fn end_piece(&mut self) -> super::PieceEnd {
         count(C::Pieces, 1);
+        // What the piece names (`memory::scope`), for the harvest it waits for.
+        let reads = if self.scope_on {
+            let ranges = std::mem::take(&mut *self.scope_reads.lock().unwrap_or_else(|e| e.into_inner()));
+            Arc::new(crate::memory::scope::Reads::new(ranges, std::mem::take(&mut self.scope_wide)))
+        } else {
+            Arc::default()
+        };
         // What the piece writes, merged (card-route copy destinations too):
         // read back once per harvest after the piece is sent
         // (`memory::narrow`), not here.
@@ -845,7 +864,7 @@ impl Sink for Recorder {
             // Nothing was recorded: nothing written, nothing to read back
             // but the copies' own entries (CPU copies).
             let landing = self.piece.drain(..).map(|i| Landing::Readback(i, HarvestEpoch(0))).collect();
-            return super::PieceEnd { host: None, landing, written: Arc::new(written) };
+            return super::PieceEnd { host: None, landing, written: Arc::new(written), reads };
         };
         let l = o.list.clone();
         // (Card profile: what follows is the piece's end.)
@@ -880,13 +899,13 @@ impl Sink for Recorder {
                     crate::memory::resend_from(crate::memory::instr::Src::ListFailed, address, len);
                 }
                 self.set = Set::default();
-                return super::PieceEnd { host: None, landing: Vec::new(), written: Arc::default() };
+                return super::PieceEnd { host: None, landing: Vec::new(), written: Arc::default(), reads };
             }
         };
         self.set = Set::default();
         let mut landing: Vec<Landing> = self.piece.drain(..).map(|i| Landing::Readback(i, HarvestEpoch(0))).collect();
         landing.extend(clamps);
-        super::PieceEnd { host, landing, written: Arc::new(written) }
+        super::PieceEnd { host, landing, written: Arc::new(written), reads }
     }
 
     fn finish(self: Box<Self>, t: &mut Translated) {
@@ -899,6 +918,16 @@ impl Sink for Recorder {
         me.kept.extend(me.textures.drain().map(|(_, t)| Box::new(t) as Box<dyn std::any::Any + Send + Sync>));
         t.kept.0.append(&mut me.kept);
         line();
+    }
+}
+
+impl Recorder {
+    /// The read scope (`memory::scope`): the open piece reads title memory
+    /// `[address, address + len)`.
+    pub(super) fn scope_read(&self, address: u64, len: u64) {
+        if self.scope_on && len != 0 {
+            self.scope_reads.lock().unwrap_or_else(|e| e.into_inner()).push((address, len));
+        }
     }
 }
 

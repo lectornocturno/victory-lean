@@ -77,6 +77,7 @@ mod physical;
 #[cfg(windows)]
 pub mod readback;
 pub mod scatter;
+pub mod scope;
 pub mod trace;
 #[cfg_attr(not(windows), allow(dead_code))]
 #[cfg(any(windows, all(test, target_os = "linux", target_arch = "x86_64")))]
@@ -231,6 +232,12 @@ pub trait DirtySubscriber: Send + Sync {
     fn early_ranges(&self) -> Vec<(u64, u64)> {
         Vec::new()
     }
+    /// Title memory (`(address, len)`) a harvest looks at whatever its
+    /// submissions read ([`scope`]): what this subscriber reads from the
+    /// harvest's runs. None by default (tracked tiles are always looked at).
+    fn always_ranges(&self) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
     /// A pre-round: `parts` are the dirty parts found under the
     /// [`early_ranges`](Self::early_ranges) of every subscriber since the
     /// last pre-round or harvest (their write watch is reset; read the pages
@@ -333,10 +340,13 @@ struct Harvests {
     /// (2.8j census) The reasons ([`instr::AskWhy`] bits) of the asks since
     /// the worker last began a harvest.
     mask: u32,
+    /// What the asks since the worker last began a harvest read
+    /// ([`scope`]): taken with them, under this lock.
+    scope: Option<scope::Acc>,
 }
 
 static HARVESTS: (Mutex<Harvests>, Condvar) =
-    (Mutex::new(Harvests { asked: 0, done: 0, ready: BTreeMap::new(), started: false, taken: 0, mask: 0 }), Condvar::new());
+    (Mutex::new(Harvests { asked: 0, done: 0, ready: BTreeMap::new(), started: false, taken: 0, mask: 0, scope: None }), Condvar::new());
 
 /// (2.8j census) Harvests begun so far: the worker adds one where it takes
 /// the asks a harvest serves (under the harvests' lock). The line reads it
@@ -375,9 +385,23 @@ pub fn request_harvest() -> HarvestEpoch {
 /// [`request_harvest`], saying why (the line's paths; the 2.8j census:
 /// counted, nothing else changes).
 pub(crate) fn request_harvest_why(why: instr::AskWhy) -> HarvestEpoch {
+    // (A harvest asked behind a batch that wrote, or for carried ranges, is
+    // there to read results back: it serves no reader. Any other ask that
+    // does not say what it reads brings everything.)
+    let ask = match why {
+        instr::AskWhy::Flush | instr::AskWhy::Carried => scope::Ask::Nothing,
+        _ => scope::Ask::All,
+    };
+    request_harvest_scoped(why, ask)
+}
+
+/// [`request_harvest_why`], saying what the ask serves reads ([`scope`]):
+/// the harvest it waits for looks at least at that.
+pub(crate) fn request_harvest_scoped(why: instr::AskWhy, ask: scope::Ask) -> HarvestEpoch {
     instr::add(instr::N::Asks, 1);
     instr::asked(why);
     let mut h = harvests();
+    h.scope.get_or_insert_with(Default::default).add(ask);
     h.mask |= why.bit();
     h.asked += 1;
     let epoch = h.asked;
@@ -741,15 +765,16 @@ fn worker() {
     let mut os = win::Win::new();
     #[cfg(not(windows))]
     let mut os = NoOs;
+    let mut rule = scope::Rule::default();
     loop {
-        let (upto, mask) = {
+        let (upto, mask, acc) = {
             let mut h = harvests();
             loop {
                 if h.asked != h.done {
                     // (2.8j census) The reasons of the asks this harvest
                     // serves; one more harvest begun.
                     BEGINS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    break (h.asked, std::mem::take(&mut h.mask));
+                    break (h.asked, std::mem::take(&mut h.mask), h.scope.take().unwrap_or_default());
                 }
                 // Idle: an untimed wait when pre-rounds are off or nobody
                 // wants one, else a timed one until the next is due. The
@@ -779,6 +804,13 @@ fn worker() {
         // The worker's wall from here to its next idle wait: its load, since
         // every batch waits on this one thread (`harvest_busy_ms`, 2.8f).
         let busy = std::time::Instant::now();
+        // What this harvest looks at (`scope`): the asks' reads, the
+        // subscribers' memory, or everything.
+        let want = scope::begin(&mut rule, &spine().dir, acc, crate::frame::current(), || {
+            let subscribers: Vec<&'static dyn DirtySubscriber> = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            subscribers.iter().flat_map(|sub| sub.always_ranges()).collect()
+        });
+        spine().set_want(want);
         let first = harvests().done + 1;
         instr::harvest_mask(mask, (upto + 1).saturating_sub(first));
         let mut out = Harvest { epoch: HarvestEpoch(first), ..Harvest::default() };
@@ -1944,7 +1976,10 @@ fn readback_record(
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList> {
     let s = spine();
     // (Merge mode's audit: its tiles are picked before the step splits its ranges.)
-    let mut stage = CardStage { card: c, list: None, audit: s.audit_pick(epoch, harvest::AUDIT_TILES) };
+    let mut audit = s.audit_pick(epoch, harvest::AUDIT_TILES);
+    // (The scope check's picks ride the same list: mirror tiles only.)
+    audit.extend(s.check_take());
+    let mut stage = CardStage { card: c, list: None, audit };
     let before = out.len();
     let narrow::Step { carried, lost } = narrow::read_back(s, epoch, ranges, &mut stage, out, taken);
     if !carried.is_empty() {

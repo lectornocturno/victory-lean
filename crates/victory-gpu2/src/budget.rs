@@ -344,9 +344,21 @@ pub enum Counter {
     FindKeyed,
     FindOutBytes,
     ClampStampedPasses,
+    /// The read scope (`memory::scope`, `VICTORY_SCOPE`): harvests that looked at everything, scoped
+    /// ones, the bytes of the mirror tiles the scoped ones wanted, harvests that served a wide piece;
+    /// the scope check's tiles, its bytes off (any is an error), its void picks, and tiles dirty at a
+    /// pick (`memory::scope::Check`).
+    ScopeAllHarvests,
+    ScopeHarvests,
+    ScopeBytes,
+    ScopeWideHarvests,
+    ScopeCheckTiles,
+    ScopeCheckBadBytes,
+    ScopeCheckVoid,
+    ScopeCheckDirty,
 }
 
-const COUNT: usize = Counter::ClampStampedPasses as usize + 1;
+const COUNT: usize = Counter::ScopeCheckDirty as usize + 1;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -480,6 +492,14 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::FindKeyed, "find_keyed", Kind::Info, Unit::N),
     (Counter::FindOutBytes, "find_out_mb", Kind::Info, Unit::Mb),
     (Counter::ClampStampedPasses, "clamp_stamped_passes", Kind::Info, Unit::N),
+    (Counter::ScopeAllHarvests, "scope_all_harvests", Kind::Info, Unit::N),
+    (Counter::ScopeHarvests, "scope_harvests", Kind::Info, Unit::N),
+    (Counter::ScopeBytes, "scope_mb", Kind::Info, Unit::Mb),
+    (Counter::ScopeWideHarvests, "scope_wide_harvests", Kind::Info, Unit::N),
+    (Counter::ScopeCheckTiles, "scope_check_tiles", Kind::Total, Unit::N),
+    (Counter::ScopeCheckBadBytes, "scope_check_bad_bytes", Kind::Total, Unit::Bytes),
+    (Counter::ScopeCheckVoid, "scope_check_void", Kind::Total, Unit::N),
+    (Counter::ScopeCheckDirty, "scope_check_dirty", Kind::Total, Unit::N),
 ];
 const _: () = {
     let mut i = 0;

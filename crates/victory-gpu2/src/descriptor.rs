@@ -369,6 +369,13 @@ impl crate::memory::DirtySubscriber for DiffWorker {
             .collect()
     }
 
+    /// Every heap's memory: the sync reads its records from the harvest's
+    /// runs, so a scoped harvest looks at them whatever its submissions read
+    /// (`memory::scope`).
+    fn always_ranges(&self) -> Vec<(u64, u64)> {
+        heap::visible_heaps().iter().map(|h| (h.start, h.end() - h.start)).collect()
+    }
+
     /// A pre-round's part of the sync: the compare and make of the records
     /// in `parts` and of the API-asked slots so far, in short jobs that look
     /// at `stop`. What it does not get to stays in the heaps' `left` ranges

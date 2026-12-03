@@ -115,6 +115,16 @@ impl Os for Win {
         unsafe { windows_sys::Win32::System::Memory::VirtualProtect(at as *const _, len, PAGE_READWRITE, &mut old) != 0 }
     }
 
+    fn written(&mut self, at: usize, len: usize) -> Option<bool> {
+        // One answer is enough: whether any page was written (no reset).
+        let mut one = [0usize; 1];
+        let mut count = 1usize;
+        let mut granularity = 0;
+        // SAFETY: the answer buffer holds `count` entries.
+        let failed = unsafe { GetWriteWatch(0, at as *const _, len, one.as_mut_ptr().cast(), &mut count, &mut granularity) } != 0;
+        (!failed).then_some(count != 0)
+    }
+
     fn write_watch(&mut self, at: usize, len: usize, out: &mut Vec<usize>) -> bool {
         if self.watch_one(at, len, out) {
             return true;
