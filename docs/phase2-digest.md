@@ -4859,7 +4859,8 @@ card scan (`rv_cardscan_ms`, `_tiles` looked at, `_hits`, `_miss`), `rv_snap`, `
 - **The in-flight set** made only when read: built here as a fourth lever after the runs; dropped at the rebase for
   section 62's form, which is on `main` (SW measured −4.0 ms of worker).
 
-**Exactness (M).** Native: 464 pass with the levers off and 464 with them on (`VICTORY_REVIEW_LEVERS=1` for the whole
+**Exactness (M).** After the rebase onto section 62: 466 pass with the levers off and 466 with them on (the Windows
+build of the rebased tree was not made here; the measured build was `35a4a4a`). Before it: 464 pass with the levers off and 464 with them on (`VICTORY_REVIEW_LEVERS=1` for the whole
 suite, the card candidates' cross-check at every pass). Counted stress, 8 rounds (576 runs a mode), optimized with
 debug assertions: merge mode (the default) 0 failed off and 0 on; with merge mode off 1 failed off and 1 on, both of
 the kind already on `main` (digest 47; different seeds). Two lock-pattern tests now pin the levers off (they describe
