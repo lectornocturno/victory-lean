@@ -93,7 +93,8 @@ impl Spine {
 
     /// Harvest `epoch`'s sync list never goes: its picks are void.
     pub(super) fn check_unsent(&self, epoch: u64) {
-        let mut c = self.check.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.check.lock().unwrap_or_else(|e| e.into_inner());
+        let c = &mut *g;
         for (k, p) in c.pending.iter_mut().chain(c.out.iter_mut()) {
             p.moved |= k.1 == epoch;
         }
