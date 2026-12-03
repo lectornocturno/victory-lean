@@ -2630,7 +2630,18 @@ pub(crate) fn force_from(why: Src, address: u64, len: u64) {
 /// stale. List translation tells it (`list::translate`): root UAVs, unordered
 /// buffer views in tables, copy destinations (`Card::record_copy`).
 pub fn card_writes(address: u64, len: u64) {
+    // (A quiet chunk holds no card tile: one declared card-written wakes it first, `harvest::quiet`.)
+    #[cfg(windows)]
+    spine().quiet_wake(address, len, &mut protect());
     spine().card_writes(address, len);
+}
+
+/// Quiet chunks over `[at, at + len)` leave the set with no protection change (`harvest::quiet`): the mapping
+/// there changed (a view's protection is the guards').
+fn quiet_drop(at: usize, len: usize) {
+    let s = spine();
+    s.quiet.wake(at as u64, len as u64, |_, _| true);
+    s.quiet.forget(at as u64, len as u64);
 }
 
 /// Whether the card writes any tile of `[address, address + len)` (a list
@@ -2810,6 +2821,7 @@ pub fn title_memory_reading() -> Reading {
 /// The title allocated graphics memory: a mirror region (bound when
 /// resources and views there ask).
 pub fn title_memory_allocated(at: usize, len: usize) {
+    quiet_drop(at, len);
     asks::title(asks::Title::Allocs, 1);
     asks::title(asks::Title::AllocBytes, len as u64);
     match spine().dir.add(at as u64, len as u64, RegionKind::Watched) {
@@ -2842,6 +2854,10 @@ pub fn title_memory_freed(at: usize, len: usize) {
     };
     asks::title(asks::Title::Frees, 1);
     asks::title(asks::Title::FreedBytes, len);
+    // Quiet chunks over it are opened before it goes (`harvest::quiet`; a call on memory gone fails harmlessly).
+    #[cfg(windows)]
+    s.quiet_wake(at as u64, len, &mut protect());
+    s.quiet.forget(at as u64, len);
     // (C5: a water read back over this memory no longer lands.)
     #[cfg(windows)]
     crate::texback::replaced(at as u64, len);
@@ -2874,6 +2890,7 @@ pub fn title_memory_freeing(at: usize, len: usize) {
 /// Title memory now shows other pages (a view follows): its tiles take
 /// them whole at the next harvest.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    quiet_drop(at, len);
     asks::title(asks::Title::Remaps, 1);
     asks::title(asks::Title::RemapBytes, len as u64);
     // (C5: a water read back over this memory no longer lands.)
@@ -2889,6 +2906,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 
 /// Title memory is about to be unmapped: it shows nothing from now on.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    quiet_drop(at, len);
     asks::title(asks::Title::Unmaps, 1);
     asks::title(asks::Title::UnmapBytes, len as u64);
     // A sealed tile's bytes live only in the mirror: fetched while its
@@ -2962,6 +2980,9 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// see (`pages`: a DMA into physical pages).
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     let _ = pages;
+    // (A DMA that did not fault: its chunks back in step 1, `harvest::quiet`; the range is forced below too.)
+    #[cfg(windows)]
+    spine().quiet_wake(at as u64, len as u64, &mut protect());
     // Written already (a DMA that does not fault): a sealed tile is
     // fetched with the written bytes kept (offsets in its page, whichever
     // address the DMA went through), which then go up as a title store
@@ -3003,6 +3024,9 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
 /// The kernel is about to write title memory for the title: until the guard
 /// drops, its view pages are open (the kernel does not fault into us).
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    // (Quiet chunks opened first: the kernel does not fault into us, `harvest::quiet`.)
+    #[cfg(windows)]
+    spine().quiet_wake(at as u64, len as u64, &mut protect());
     fetch_range(at as u64, len as u64, FetchWhy::Kernel);
     #[cfg(windows)]
     spine().physical().kernel_begin(at, len, &mut protect());
@@ -3011,6 +3035,8 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
 
 /// The kernel will write title memory (no guard): its view pages are opened.
 pub fn writing(at: usize, len: usize) {
+    #[cfg(windows)]
+    spine().quiet_wake(at as u64, len as u64, &mut protect());
     fetch_range(at as u64, len as u64, FetchWhy::Kernel);
     #[cfg(windows)]
     spine().physical().written(at, len, &mut protect());

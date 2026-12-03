@@ -407,9 +407,16 @@ pub enum Counter {
     RvDescTouches,
     RvDescReadNs,
     RvDescCmpNs,
+    RvQuietSkippedBytes,
+    RvQuietMade,
+    RvQuietRefused,
+    RvQuietWoken,
+    RvQuietMiss,
+    RvQuietNs,
+    RvQuietChunks,
 }
 
-const COUNT: usize = Counter::RvDescCmpNs as usize + 1;
+const COUNT: usize = Counter::RvQuietChunks as usize + 1;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -596,6 +603,13 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::RvDescTouches, "rv_desc_touches", Kind::Info, Unit::N),
     (Counter::RvDescReadNs, "rv_desc_read_ms", Kind::Info, Unit::Ns),
     (Counter::RvDescCmpNs, "rv_desc_cmp_ms", Kind::Info, Unit::Ns),
+    (Counter::RvQuietSkippedBytes, "rv_quiet_skipped_mb", Kind::Info, Unit::Mb),
+    (Counter::RvQuietMade, "rv_quiet_made", Kind::Info, Unit::N),
+    (Counter::RvQuietRefused, "rv_quiet_refused", Kind::Info, Unit::N),
+    (Counter::RvQuietWoken, "rv_quiet_woken", Kind::Info, Unit::N),
+    (Counter::RvQuietMiss, "rv_quiet_miss", Kind::Info, Unit::N),
+    (Counter::RvQuietNs, "rv_quiet_ms", Kind::Info, Unit::Ns),
+    (Counter::RvQuietChunks, "rv_quiet_chunks", Kind::Info, Unit::N),
 ];
 const _: () = {
     let mut i = 0;

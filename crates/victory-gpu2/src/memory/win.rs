@@ -103,10 +103,13 @@ impl Protect for Win {
     }
 }
 
-impl Os for Win {
-    fn seal_private(&mut self, at: usize, len: usize) -> super::harvest::PrivateSeal {
+impl Win {
+    /// Committed read-write private memory `[at, at + len)`, all of it, given protection `to`, then its write
+    /// watch asked **without reset**: a store made before the protection and not harvested yet opens it again
+    /// (`Dirty`). A sealed private tile (no-access) and a quiet chunk (read-only, `harvest::quiet`).
+    fn protect_private(&mut self, at: usize, len: usize, to: u32) -> super::harvest::PrivateSeal {
         use super::harvest::PrivateSeal;
-        use windows_sys::Win32::System::Memory::{MEM_PRIVATE, PAGE_NOACCESS, VirtualProtect, VirtualQuery};
+        use windows_sys::Win32::System::Memory::{MEM_PRIVATE, VirtualProtect, VirtualQuery};
         if crate::native::query(at).is_some() {
             return PrivateSeal::Failed;
         }
@@ -120,7 +123,7 @@ impl Os for Win {
         }
         let mut old = 0;
         // SAFETY: committed title memory; only its protection changes.
-        if unsafe { VirtualProtect(at as *const _, len, PAGE_NOACCESS, &mut old) } == 0 {
+        if unsafe { VirtualProtect(at as *const _, len, to, &mut old) } == 0 {
             return PrivateSeal::Failed;
         }
         // Write watching without reset: a store made before the protection
@@ -139,10 +142,20 @@ impl Os for Win {
         }
         PrivateSeal::Sealed
     }
+}
+
+impl Os for Win {
+    fn seal_private(&mut self, at: usize, len: usize) -> super::harvest::PrivateSeal {
+        self.protect_private(at, len, windows_sys::Win32::System::Memory::PAGE_NOACCESS)
+    }
+
+    fn quiet_private(&mut self, at: usize, len: usize) -> super::harvest::PrivateSeal {
+        self.protect_private(at, len, PAGE_READONLY)
+    }
 
     fn unseal_private(&mut self, at: usize, len: usize) -> bool {
         let mut old = 0;
-        // SAFETY: a sealed private tile (committed title memory).
+        // SAFETY: a sealed private tile or a quiet chunk (committed title memory).
         unsafe { windows_sys::Win32::System::Memory::VirtualProtect(at as *const _, len, PAGE_READWRITE, &mut old) != 0 }
     }
 
@@ -365,6 +378,16 @@ pub(crate) fn install() {
         let Some(spine) = super::spine_if_made() else {
             return EXCEPTION_CONTINUE_SEARCH;
         };
+        // A quiet chunk (`harvest::quiet`): woken (read-write, back in step 1) and the write goes again; or woken
+        // by another thread since this one faulted (writable now, in private watched memory): go again.
+        if super::harvest::quiet::on() {
+            if spine.quiet_wake(at as u64, 1, &mut WinProtect) != 0 {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if spine.watched_private(at as u64) && writable(at) {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
         let mut p = spine.physical_at(super::held::At::Fault);
         if p.write_fault(at, &mut WinProtect) {
             return EXCEPTION_CONTINUE_EXECUTION;

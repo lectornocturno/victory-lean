@@ -68,6 +68,7 @@ pub(crate) use slim::{Run, Store};
 mod cards;
 pub(crate) mod landsplit;
 mod merge;
+pub(crate) mod quiet;
 pub(crate) use merge::{ACK_BYTES, AUDIT_TILES, AckPiece, AuditCopy, AuditPick, MergeCopy};
 #[cfg(test)]
 pub(crate) use merge::{ack_apply, merge_apply};
@@ -112,6 +113,14 @@ pub(crate) trait Os: Protect {
     fn seal_private(&mut self, at: usize, len: usize) -> PrivateSeal;
     /// Opens a sealed private tile again (read-write); whether done.
     fn unseal_private(&mut self, at: usize, len: usize) -> bool;
+    /// Makes private chunk `[at, at + len)` read-only for [`quiet`]: committed read-write private memory, all
+    /// of it, made read-only, then its write watch asked **without reset**; a store not yet harvested opens it
+    /// again (`Dirty`). As [`seal_private`](Self::seal_private) with read-only for no-access. Opened again by
+    /// [`unseal_private`](Self::unseal_private).
+    fn quiet_private(&mut self, at: usize, len: usize) -> PrivateSeal {
+        let _ = (at, len);
+        PrivateSeal::Failed
+    }
     /// [`read`](Self::read) for several threads at once (step 4's plain
     /// lanes, 2.8g). None: this platform reads on one thread only (the
     /// harvest then takes no lanes).
@@ -543,6 +552,8 @@ pub(crate) struct Spine {
     /// sent"), added with its shard held wherever a tile can come to that ([`Spine::soon`]); the scan
     /// looks at these instead of every card tile. A leaf lock: nothing is taken while it is held.
     visit_soon: Mutex<std::collections::HashSet<u64>>,
+    /// The quiet chunks ([`quiet`], `VICTORY_QUIET=1`).
+    pub(crate) quiet: quiet::Quiet,
     /// Merge mode ([`merge`]; [`set_merge`](Self::set_merge), `VICTORY_MERGE`): card tiles with a slot of
     /// the reference keep no "last sent"; the slot is their base.
     merge: std::sync::atomic::AtomicBool,
@@ -634,6 +645,7 @@ impl Spine {
             aliased_n,
             seals_created: std::sync::atomic::AtomicU64::new(0),
             visit_soon: Mutex::new(std::collections::HashSet::new()),
+            quiet: quiet::Quiet::default(),
             merge: std::sync::atomic::AtomicBool::new(false),
             merge_kept: std::sync::atomic::AtomicU64::new(0),
             merge_refound: std::sync::atomic::AtomicU64::new(0),
@@ -1888,6 +1900,59 @@ impl Spine {
     /// are forced, and what it changed in card tiles' "last sent" is undone
     /// from their undo logs, so the next harvest sends exactly those bytes
     /// again (no whole send over card results that have not landed yet).
+    /// Makes the chunks step 1 found clean long enough quiet ([`quiet`]): a chunk inside one watched region,
+    /// holding no card tile (a seal of a private tile is a protection of its own), that the platform can make
+    /// read-only with nothing unharvested in it.
+    fn quiet_make_due(&self, os: &mut impl Os) {
+        let started = std::time::Instant::now();
+        for c in self.quiet.take_due() {
+            let (at, end) = (c * quiet::CHUNK, (c + 1) * quiet::CHUNK);
+            let one_region = self.dir.live_in(at, end).iter().filter(|r| r.kind == RegionKind::Watched).any(|r| r.start <= at && r.end() >= end);
+            let card_tile = (at / TILE..end / TILE).any(|t| self.card.lock(t * TILE, At::HarvestScan).contains_key(&(t * TILE)));
+            if !one_region || card_tile {
+                crate::budget::add(crate::budget::Counter::RvQuietRefused, 1);
+                continue;
+            }
+            if self.quiet.make(c, |a, l| os.quiet_private(a as usize, l as usize)) {
+                crate::budget::add(crate::budget::Counter::RvQuietMade, 1);
+            } else {
+                crate::budget::add(crate::budget::Counter::RvQuietRefused, 1);
+            }
+        }
+        crate::budget::add_since(crate::budget::Counter::RvQuietNs, started);
+    }
+
+    /// The safety net ([`quiet`]): every quiet chunk's write watch asked, no reset; one written was missed
+    /// (counted) and is woken, so this harvest's step 1 takes it.
+    fn quiet_net(&self, os: &mut impl Os) {
+        let started = std::time::Instant::now();
+        for c in self.quiet.all() {
+            let at = c * quiet::CHUNK;
+            if os.written(at as usize, quiet::CHUNK as usize) == Some(true) {
+                crate::budget::add(crate::budget::Counter::RvQuietMiss, 1);
+                QUIET_MISSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.quiet.wake(at, quiet::CHUNK, |a, l| os.unseal_private(a as usize, l as usize));
+            }
+        }
+        crate::budget::add_since(crate::budget::Counter::RvQuietNs, started);
+    }
+
+    /// Whether title address `at` is in a write-watched (private) region (no lock).
+    pub(crate) fn watched_private(&self, at: u64) -> bool {
+        self.dir.lookup(at).is_some_and(|(_, r)| r.kind == RegionKind::Watched)
+    }
+
+    /// Wakes the quiet chunks `[at, at + len)` meets (read-write again, back in step 1): a write that does not
+    /// fault into us is coming (the kernel's, a card-written tile's, the mapping about to change), or one
+    /// faulted (the handler). How many.
+    pub(crate) fn quiet_wake(&self, at: u64, len: u64, os: &mut impl Protect) -> u64 {
+        let n = self.quiet.wake(at, len, |a, l| os.protect(a as usize, l as usize, false));
+        if n != 0 {
+            crate::budget::add(crate::budget::Counter::RvQuietWoken, n);
+        }
+        n
+    }
+
     /// Card tile `tile` may need a visit whatever the title writes ([`Self::visit_soon`]); called with
     /// its shard held. Nothing unless the review's card candidates are on.
     fn soon(&self, tile: u64) {
@@ -2205,6 +2270,13 @@ impl Spine {
         // finds).
         let watch_started = std::time::Instant::now();
         let mut pages = Vec::new();
+        let quiet_on = quiet::on();
+        if quiet_on && epoch % quiet::NET_EVERY == 0 {
+            self.quiet_net(os);
+        }
+        if quiet_on {
+            crate::budget::add(crate::budget::Counter::RvQuietChunks, self.quiet.count() as u64);
+        }
         for r in self.dir.live() {
             if r.kind != RegionKind::Watched {
                 continue;
@@ -2232,58 +2304,68 @@ impl Spine {
                 }
             }
             for (s, t) in looked_runs {
-                let at = r.start + (s - m0) * TILE;
-                let len = (t - s) * TILE;
-                crate::budget::add(crate::budget::Counter::WatchBytes, len);
+                let (run_at, run_len) = (r.start + (s - m0) * TILE, (t - s) * TILE);
                 crate::budget::add(crate::budget::Counter::WatchTrackedBytes, self.dir.tracked_count(s, t) * TILE);
-                pages.clear();
-                let os_started = std::time::Instant::now();
-                let watched_ok = os.write_watch(at as usize, len as usize, &mut pages);
-                crate::budget::add_since(crate::budget::Counter::RvWatchOsNs, os_started);
-                crate::budget::add(crate::budget::Counter::RvWatchCalls, 1);
-                crate::budget::add(crate::budget::Counter::RvWatchFound, pages.len() as u64);
-                // (The review: the extent a scan of hot memory only would walk: the 2 MiB chunks of the
-                // range holding a page found written. Pages come back ascending.)
-                {
-                    const CHUNK: u64 = 2 << 20;
-                    let (lo, hi) = (at, at + len);
-                    let mut last = u64::MAX;
-                    let mut hot = 0u64;
-                    for &p in &pages {
-                        let c = p as u64 / CHUNK;
-                        if c != last {
-                            last = c;
-                            hot += ((c + 1) * CHUNK).min(hi) - (c * CHUNK).max(lo);
+                // Quiet chunks (`quiet`, `VICTORY_QUIET=1`) are left out: their pages fault before a write lands.
+                let pieces = if quiet_on { self.quiet.pieces(run_at, run_len) } else { vec![(run_at, run_len)] };
+                crate::budget::add(crate::budget::Counter::RvQuietSkippedBytes, run_len - pieces.iter().map(|p| p.1).sum::<u64>());
+                for (at, len) in pieces {
+                crate::budget::add(crate::budget::Counter::WatchBytes, len);
+                    pages.clear();
+                    let os_started = std::time::Instant::now();
+                    let watched_ok = os.write_watch(at as usize, len as usize, &mut pages);
+                    crate::budget::add_since(crate::budget::Counter::RvWatchOsNs, os_started);
+                    crate::budget::add(crate::budget::Counter::RvWatchCalls, 1);
+                    crate::budget::add(crate::budget::Counter::RvWatchFound, pages.len() as u64);
+                    // (The review: the extent a scan of hot memory only would walk: the 2 MiB chunks of the
+                    // range holding a page found written. Pages come back ascending.)
+                    {
+                        const CHUNK: u64 = 2 << 20;
+                        let (lo, hi) = (at, at + len);
+                        let mut last = u64::MAX;
+                        let mut hot = 0u64;
+                        for &p in &pages {
+                            let c = p as u64 / CHUNK;
+                            if c != last {
+                                last = c;
+                                hot += ((c + 1) * CHUNK).min(hi) - (c * CHUNK).max(lo);
+                            }
+                        }
+                        crate::budget::add(crate::budget::Counter::RvWatchHotBytes, hot);
+                    }
+                    if watched_ok {
+                        for &p in &pages {
+                            let p = p as u64;
+                            *tiles.entry(p / TILE * TILE).or_default() |= 1 << ((p % TILE) / PAGE);
+                        }
+                    } else {
+                        // Write watching cannot see this range. Tiles that show a
+                        // view's page are the guards' (step 2: a write faults and
+                        // marks the page dirty; mapped memory cannot be
+                        // write-watched at all), so they are left to them; only
+                        // the rest goes up whole. (Before, a 194 MB mapped range
+                        // at the house went up whole at every harvest: ~2,960
+                        // tiles, 4-6 GB a frame.)
+                        os.unwatched(at as usize, len as usize);
+                        let p = self.physical_at(At::HarvestUnwatched);
+                        for k in 0..len / TILE {
+                            let t = at + k * TILE;
+                            if p.page_at(t as usize).is_some() {
+                                continue;
+                            }
+                            whole_unwatched += 1;
+                            tiles.insert(t, WHOLE);
+                            unwatched.insert(t);
                         }
                     }
-                    crate::budget::add(crate::budget::Counter::RvWatchHotBytes, hot);
+                if quiet_on && watched_ok {
+                    self.quiet.note(at, len, &pages);
                 }
-                if watched_ok {
-                    for &p in &pages {
-                        let p = p as u64;
-                        *tiles.entry(p / TILE * TILE).or_default() |= 1 << ((p % TILE) / PAGE);
-                    }
-                } else {
-                    // Write watching cannot see this range. Tiles that show a
-                    // view's page are the guards' (step 2: a write faults and
-                    // marks the page dirty; mapped memory cannot be
-                    // write-watched at all), so they are left to them; only
-                    // the rest goes up whole. (Before, a 194 MB mapped range
-                    // at the house went up whole at every harvest: ~2,960
-                    // tiles, 4-6 GB a frame.)
-                    os.unwatched(at as usize, len as usize);
-                    let p = self.physical_at(At::HarvestUnwatched);
-                    for k in 0..len / TILE {
-                        let t = at + k * TILE;
-                        if p.page_at(t as usize).is_some() {
-                            continue;
-                        }
-                        whole_unwatched += 1;
-                        tiles.insert(t, WHOLE);
-                        unwatched.insert(t);
-                    }
                 }
             }
+        }
+        if quiet_on {
+            self.quiet_make_due(os);
         }
         crate::budget::add_since(crate::budget::Counter::HarvestWatchNs, watch_started);
         // 1b. What pre-rounds found since the last harvest (their write
@@ -3503,6 +3585,9 @@ struct LandScratch {
 /// Card tiles the review's candidates missed, since the start (the cross-check; must stay 0; tests read it).
 pub(crate) static CARD_SCAN_MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Writes the quiet chunks' safety net found (`quiet`; must stay 0; tests read it).
+pub(crate) static QUIET_MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The runs `[s, e)` of set bits in tiles `[from, to)` of the bitmap whose word `w` (tiles
 /// `[64 w, 64 w + 64)`) is `word(w)`, rising; each word is read once a boundary it holds (the review's
 /// word walk: the tile-by-tile walk's runs, 64 tiles a step).
@@ -3838,11 +3923,15 @@ pub(crate) mod tests {
         /// Reads from several threads (step 4's lanes, 2.8g): a test of the
         /// lanes turns it on (off: the harvest takes no lanes).
         pub shared: bool,
+        /// Tiles of quiet chunks (read-only, `quiet`): a title write must wake its chunk first (the test plays
+        /// the fault handler).
+        pub quiet_ro: HashSet<u64>,
     }
 
     impl FakeOs {
         pub fn write(&mut self, at: u64, bytes: &[u8]) {
             assert!(!self.noaccess.contains(&(at / TILE * TILE)), "a title write to a sealed tile at {at:#x} (fetch first)");
+            assert!(!self.quiet_ro.contains(&(at / TILE * TILE)), "a title write to a quiet chunk at {at:#x} (wake first)");
             for (i, b) in bytes.iter().enumerate() {
                 let a = at + i as u64;
                 self.mem.entry(a / TILE * TILE).or_insert_with(|| vec![0; TILE as usize])[(a % TILE) as usize] = *b;
@@ -3865,6 +3954,7 @@ pub(crate) mod tests {
                     self.readonly.insert(at);
                 } else {
                     self.readonly.remove(&at);
+                    self.quiet_ro.remove(&(at as u64));
                 }
             }
             true
@@ -3896,9 +3986,22 @@ pub(crate) mod tests {
             self.noaccess.insert(t);
             PrivateSeal::Sealed
         }
-        fn unseal_private(&mut self, at: usize, _len: usize) -> bool {
+        fn unseal_private(&mut self, at: usize, len: usize) -> bool {
             self.noaccess.remove(&(at as u64));
+            for t in (at as u64..(at + len) as u64).step_by(TILE as usize) {
+                self.quiet_ro.remove(&t);
+            }
             true
+        }
+        fn quiet_private(&mut self, at: usize, len: usize) -> PrivateSeal {
+            let (a, b) = (at as u64, (at + len) as u64);
+            if self.watched.iter().any(|p| (a..b).contains(p)) {
+                return PrivateSeal::Dirty;
+            }
+            for t in (a..b).step_by(TILE as usize) {
+                self.quiet_ro.insert(t);
+            }
+            PrivateSeal::Sealed
         }
         fn read(&mut self, at: usize, dst: &mut [u8], _checked: bool) -> bool {
             assert!(self.panic_read != Some(at as u64 / TILE * TILE), "the test's read fault");
