@@ -4988,10 +4988,28 @@ them (~32 ns a record, thread time over the pool); touches are 26k a frame, so n
 there (I): a compare that tests 64 records' "unchanged and keeps nothing" a word at a time, ~1 ms of the worker's wait
 (the compare is ~1/7 of the sync's thread time and the sync runs on ~7 threads).
 
-**Quiet chunks (built, off by default, not run yet; `harvest/quiet.rs`).** The hot-memory scan of the proposal above:
-`VICTORY_QUIET=1`; native tests (every write found over 400 harvests of random writes with chunks going quiet and
-waking; a dirty chunk and one with a card tile stay hot), 469 pass with it off and on; Windows type check clean.
-Counters `rv_quiet_skipped_mb`, `_made`, `_refused`, `_woken`, `_miss` (must stay 0), `_ms`, `_chunks`.
+**Quiet chunks: exact, but no gain at the house; stays off (`VICTORY_QUIET=1`; `harvest/quiet.rs`).** The hot-memory
+scan of the proposal above, built and run in three forms (7 runs, none void, every one to time, `rv_quiet_miss` 0 on
+every line of every run):
+
+| Form | Runs | Scan quiet | Made / woken / refused a frame | Step 1 (`harvest_watch_ms`) | Worker |
+|---|---|---|---|---|---|
+| clean = one call covers the chunk whole, after 64 passes | `tc-qc-*` (2+2 and a check) | ~25 % | 0 / 0 / 0 | 5.9-6.7 on, 7.3 off | 42.6, 43.1 on; 43.2, 43.7 off |
+| clean = a pass's looks together, after 64 | `tc-qc2-on-a` | 28 % | 0 / 0 / 1-2 | 7.1 | 44.6 |
+| the same after 8 (`VICTORY_QUIET_AFTER`) | `tc-qc3-on-a` | 29 % | 9 / 9 / 92 | 8.8 (1.9 of it the refusals) | 45.0 |
+
+- **Exact (M):** check run `tc-qc-check`: merge audit 0 bytes off in 26,224 tile audits, scope check 0 in 4,228; the
+  safety net never found a write.
+- **No gain (M):** the quiet extent settles at ~28 % of what step 1 asks (~3.5-4 GB of ~13.5 GB a frame) whatever the
+  rule. The kernel's part falls ~0.7 ms with it (5.9 to 5.1-5.3), the first form's worker ~0.6 ms within the pair's
+  spread, and the 8-pass form costs more in refusals than it saves.
+- **Why (I, not split):** the other ~70 % never qualifies. After the house's load the title's writes come round to the
+  remaining chunks within a quarter frame, or a chunk holds a card tile (13.6k of them over ~5 GB of watched memory), or
+  the platform refuses it (`rv_quiet_refused` lumps the card-tile rule and `quiet_private` failing). Which share is
+  which is not measured: counters for the reasons and one run would tell, and only a tile-grained form (quiet runs of
+  tiles around card tiles) could get past the card-tile rule.
+- Native: 470 pass with it off and on (with tests at 8 and 64 passes, with gaps in what is bound); Windows type check
+  clean. The code is on `main`, off by default; the handler, the hooks and step 1 cost nothing with it off.
 
 Section 62 hands this session a card-side lead: a UAV barrier between the find's window dispatches (`compare.rs`)
 that looks unneeded for the counter it guards (0.02-0.2 ms of card, I). Not looked at here.

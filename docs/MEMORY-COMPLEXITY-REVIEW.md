@@ -13,7 +13,15 @@ LAYER rows). M = measured, I = inferred. Six house runs; the detail is in `docs/
 - Storing the card's results also fell 2-3 ms (M).
 - **Your decision:** on by default, merged to `main`. `VICTORY_REVIEW_LEVERS=0` turns all three off, and each also has
   its own `=0` setting.
-- **Open:** decisions 2 and 3 below.
+- **Round 2 (the three you picked):**
+  - **Skip settled labels:** built as a back-off for seal tries that keep failing. **−2.5 ms** (M, two runs a side),
+    on by default. The worker is at **42.6-43.5 ms**.
+  - **Descriptor sync on written parts:** measured first: **no lever**. The written parts give exactly the same
+    records as whole tiles (349k a frame each), because dirty descriptor pages always come whole. Not built.
+  - **Hot-memory scan:** built and run in three forms. **Exact, but no gain at the house.** Only ~28 % of the scan
+    ever goes quiet, because the title's writes come back round to the rest within a fraction of a frame, or the
+    memory holds card-written tiles. It stays off by default. Finding which reason dominates would take one more
+    diagnostic run; getting past card tiles would need a finer-grained version.
 
 ## The short answer
 
