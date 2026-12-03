@@ -222,10 +222,10 @@ fn cases(gpu: &Gpu, r: &mut Report) -> R<()> {
     let jobs: Vec<(Rec, u32)> = recs[..12].iter().enumerate().map(|(i, x)| (*x, if i == 10 { 2 } else { 1 })).collect();
     gpu.run(LIMIT, |l| {
         // SAFETY: an open list; our chunk.
-        unsafe { bed.arena.record_pass(&bed.pass, l, (chunk, chunk, true), STATE_REST, bed.sources) };
+        unsafe { bed.arena.record_pass(&bed.pass, l, (chunk, chunk, true), STATE_REST, bed.sources, true) };
         bed.copy_out(l, chunk, 0);
         // SAFETY: as above.
-        unsafe { bed.arena.end(l, &[chunk], chunk) };
+        unsafe { bed.arena.end(l, &[chunk], chunk, true) };
         Ok(())
     })?;
     let (got, budget) = bed.read(chunk, 0, &places[..12])?;
@@ -252,10 +252,10 @@ fn cases(gpu: &Gpu, r: &mut Report) -> R<()> {
     let places = bed.fill(&mut table, &recs);
     gpu.run(LIMIT, |l| {
         // SAFETY: as above.
-        unsafe { bed.arena.record_pass(&bed.pass, l, (chunk, chunk, true), STATE_REST, bed.sources) };
+        unsafe { bed.arena.record_pass(&bed.pass, l, (chunk, chunk, true), STATE_REST, bed.sources, true) };
         bed.copy_out(l, chunk, 0);
         // SAFETY: as above.
-        unsafe { bed.arena.end(l, &[chunk], chunk) };
+        unsafe { bed.arena.end(l, &[chunk], chunk, true) };
         Ok(())
     })?;
     let (got, budget) = bed.read(chunk, 0, &places)?;
@@ -281,14 +281,14 @@ fn cases(gpu: &Gpu, r: &mut Report) -> R<()> {
     let list: ID3D12GraphicsCommandList = unsafe { gpu.dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.map_err(err)?;
     // SAFETY: an open list; our chunks.
     unsafe {
-        bed.arena.record_pass(&bed.pass, &list, (c1, c1, true), STATE_REST, bed.sources);
-        bed.arena.record_pass(&bed.pass, &list, (c2, c1, false), STATE_INDIRECT, bed.sources);
+        bed.arena.record_pass(&bed.pass, &list, (c1, c1, true), STATE_REST, bed.sources, true);
+        bed.arena.record_pass(&bed.pass, &list, (c2, c1, false), STATE_INDIRECT, bed.sources, true);
     }
     bed.copy_out(&list, c1, 0);
     bed.copy_out(&list, c2, CHUNK);
     // SAFETY: as above.
     unsafe {
-        bed.arena.end(&list, &[c1, c2], c1);
+        bed.arena.end(&list, &[c1, c2], c1, true);
         list.Close().map_err(err)?;
     }
     let cost = a[0] * a[1] * 64;
@@ -324,7 +324,7 @@ fn cases(gpu: &Gpu, r: &mut Report) -> R<()> {
     gpu.run(LIMIT, |l| {
         // SAFETY: an open list; our chunk, programs and buffers.
         unsafe {
-            bed.arena.record_pass(&bed.pass, l, (chunk, chunk, true), STATE_REST, bed.sources);
+            bed.arena.record_pass(&bed.pass, l, (chunk, chunk, true), STATE_REST, bed.sources, true);
             l.SetComputeRootSignature(&root);
             l.SetPipelineState(&pso);
             l.SetComputeRootUnorderedAccessView(0, hits_va);
@@ -332,7 +332,7 @@ fn cases(gpu: &Gpu, r: &mut Report) -> R<()> {
                 l.ExecuteIndirect(&sig, 1, bed.arena.scratch(), u64::from(place), None, 0);
             }
             l.ExecuteIndirect(&sig, 3, bed.arena.scratch(), u64::from(run3), None, 0);
-            bed.arena.end(l, &[chunk], chunk);
+            bed.arena.end(l, &[chunk], chunk, true);
             l.ResourceBarrier(&[transition(&hits, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             l.CopyBufferRegion(&rb, 0, &hits, 0, 4);
             l.ResourceBarrier(&[transition(&hits, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);

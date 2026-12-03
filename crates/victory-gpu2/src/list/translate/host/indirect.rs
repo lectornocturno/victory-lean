@@ -38,6 +38,8 @@ pub(super) struct Ind {
     budget: Option<u32>,
     /// The scratch buffer is readable as arguments in the open piece.
     readable: bool,
+    /// Whether the open piece's passes are stamped (`crate::indirect::stamp_list`, at its first pass).
+    stamped: Option<bool>,
 }
 
 /// Chunks of the arena held by a piece being recorded: given back when
@@ -257,12 +259,13 @@ impl Recorder {
         self.ind.chunks.0.push(chunk);
         let first = self.ind.budget.is_none();
         let budget = *self.ind.budget.get_or_insert(chunk);
+        let stamped = *self.ind.stamped.get_or_insert_with(crate::indirect::stamp_list);
         let before = if self.ind.readable { STATE_INDIRECT } else { STATE_REST };
         // SAFETY: our chunks; the table's lists before have landed (a chunk
         // is free only then); an open list.
         unsafe {
             self.ind.table = Some(core.arena.table(chunk));
-            core.arena.record_pass(&core.pass, l, (chunk, budget, first), before, core.sources);
+            core.arena.record_pass(&core.pass, l, (chunk, budget, first), before, core.sources, stamped);
         }
         self.ind.readable = true;
         self.ind.batching.opened();
@@ -280,12 +283,13 @@ impl Recorder {
         self.ind.batching.close();
         self.ind.table = None;
         self.ind.readable = false;
+        let stamped = self.ind.stamped.take().unwrap_or(false);
         let budget = self.ind.budget.take()?;
         let chunks = std::mem::take(&mut self.ind.chunks.0);
         let core = crate::indirect::core()?;
         // SAFETY: an open list; our chunks.
-        unsafe { core.arena.end(l, &chunks, budget) };
-        let (id, lease) = crate::indirect::register(chunks, budget);
+        unsafe { core.arena.end(l, &chunks, budget, stamped) };
+        let (id, lease) = crate::indirect::register(chunks, budget, stamped);
         self.kept.push(Box::new(lease));
         Some(Landing::Clamps(id))
     }

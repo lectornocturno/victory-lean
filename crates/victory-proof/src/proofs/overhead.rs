@@ -335,10 +335,10 @@ fn clamps(gpu: &Gpu, r: &mut Report) -> R<()> {
         let us = time(gpu, PASSES, |l| {
             for (i, &c) in chunks.iter().enumerate() {
                 // SAFETY: an open list; our chunks.
-                unsafe { arena.record_pass(&pass, l, (c, chunks[0], i == 0), if i == 0 { STATE_REST } else { STATE_INDIRECT }, sources) };
+                unsafe { arena.record_pass(&pass, l, (c, chunks[0], i == 0), if i == 0 { STATE_REST } else { STATE_INDIRECT }, sources, true) };
             }
             // SAFETY: as above.
-            unsafe { arena.end(l, &chunks, chunks[0]) };
+            unsafe { arena.end(l, &chunks, chunks[0], true) };
             Ok(())
         })?;
         let (pass_ns, drain_ns, _) = arena.read(&chunks, chunks[0]);

@@ -343,9 +343,10 @@ pub enum Counter {
     MergeAuditBadBytes,
     FindKeyed,
     FindOutBytes,
+    ClampStampedPasses,
 }
 
-const COUNT: usize = Counter::FindOutBytes as usize + 1;
+const COUNT: usize = Counter::ClampStampedPasses as usize + 1;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -478,6 +479,7 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::MergeAuditBadBytes, "merge_audit_bad_bytes", Kind::Total, Unit::Bytes),
     (Counter::FindKeyed, "find_keyed", Kind::Info, Unit::N),
     (Counter::FindOutBytes, "find_out_mb", Kind::Info, Unit::Mb),
+    (Counter::ClampStampedPasses, "clamp_stamped_passes", Kind::Info, Unit::N),
 ];
 const _: () = {
     let mut i = 0;

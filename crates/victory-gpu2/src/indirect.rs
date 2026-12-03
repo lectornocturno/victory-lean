@@ -498,7 +498,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 #[cfg(windows)]
 pub use card::{Arena, CHUNK, Notes, Pass, STATE_INDIRECT, STATE_REST};
 #[cfg(windows)]
-pub(crate) use card::{Core, core, land, register};
+pub(crate) use card::{Core, core, land, register, stamp_list};
 
 #[cfg(windows)]
 mod card {
@@ -774,7 +774,9 @@ mod card {
         /// `budget_chunk` (zeroed first when `first`), and leaves the scratch
         /// buffer readable as arguments. `before`: the scratch buffer's state
         /// in `l` now ([`STATE_REST`] or [`STATE_INDIRECT`]). Replaces the
-        /// list's compute root signature and pipeline.
+        /// list's compute root signature and pipeline. `stamped`: its three
+        /// timestamps are written (a timestamp costs the card ~1.7 us, about
+        /// as much as the pass: [`stamp_list`]).
         ///
         /// # Safety
         /// `l` is open; the caller holds both chunks.
@@ -785,6 +787,7 @@ mod card {
             (chunk, budget_chunk, first): (u32, u32, bool),
             before: D3D12_RESOURCE_STATES,
             sources: [u64; WINDOWS],
+            stamped: bool,
         ) {
             let stamp = chunk * STAMPS;
             let table = self.tables_va + u64::from(chunk) * TABLE_BYTES;
@@ -794,12 +797,16 @@ mod card {
             // buffers; the sources are mirror addresses, read in the common
             // state (promoted), as the title's root views read them.
             unsafe {
-                l.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, stamp);
+                if stamped {
+                    l.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, stamp);
+                }
                 // Earlier shader writes (the title's argument passes) first;
                 // the move out of "arguments" orders this pass's writes after
                 // every earlier execution's reads of the scratch buffer.
                 l.ResourceBarrier(&[uav_barrier(), transition(&self.scratch, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
-                l.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, stamp + 1);
+                if stamped {
+                    l.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, stamp + 1);
+                }
                 l.SetComputeRootSignature(&pass.root);
                 l.SetPipelineState(&pass.pso);
                 l.SetComputeRoot32BitConstants(0, 1, flags.as_ptr().cast(), 0);
@@ -811,25 +818,27 @@ mod card {
                 l.SetComputeRootUnorderedAccessView(3 + WINDOWS as u32, budget);
                 l.Dispatch(1, 1, 1);
                 l.ResourceBarrier(&[uav_barrier(), transition(&self.scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, STATE_INDIRECT)]);
-                l.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, stamp + 2);
+                if stamped {
+                    l.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, stamp + 2);
+                }
             }
         }
 
         /// Records, at the end of a list whose passes used `chunks` (the
         /// budget in `budget_chunk`; the scratch buffer readable as
         /// arguments), the copy of the budget's words and the resolve of the
-        /// passes' timestamps for [`Arena::read`], and puts the scratch buffer
-        /// back at rest.
+        /// passes' timestamps for [`Arena::read`] (when `stamped`: the passes
+        /// were recorded so), and puts the scratch buffer back at rest.
         ///
         /// # Safety
         /// `l` is open; the caller holds the chunks.
-        pub unsafe fn end(&self, l: &ID3D12GraphicsCommandList, chunks: &[u32], budget_chunk: u32) {
+        pub unsafe fn end(&self, l: &ID3D12GraphicsCommandList, chunks: &[u32], budget_chunk: u32, stamped: bool) {
             // SAFETY: an open list (the caller's); our buffers and heap.
             unsafe {
                 l.ResourceBarrier(&[transition(&self.scratch, STATE_INDIRECT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 l.CopyBufferRegion(&self.read, u64::from(budget_chunk) * READ + 24, &self.scratch, u64::from(budget_chunk) * CHUNK + BUDGET_AT, 20);
                 l.ResourceBarrier(&[transition(&self.scratch, D3D12_RESOURCE_STATE_COPY_SOURCE, STATE_REST)]);
-                for &c in chunks {
+                for &c in chunks.iter().filter(|_| stamped) {
                     l.ResolveQueryData(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, c * STAMPS, STAMPS, &self.read, u64::from(c) * READ);
                 }
             }
@@ -874,6 +883,22 @@ mod card {
     /// tables 8.1 MiB of upload memory).
     fn chunks() -> u32 {
         std::env::var("VICTORY_INDIRECT_CHUNKS").ok().and_then(|v| v.parse().ok()).filter(|&n: &u32| n > 0).unwrap_or(8192)
+    }
+
+    /// Every how many lists with passes one has its passes stamped:
+    /// `VICTORY_CLAMP_STAMPS`, default 16 (1: every list, as before). A
+    /// timestamp costs the card about 1.7 us (`overhead` proof: 1.81 us for a
+    /// dispatch and a stamp against 0.10 for the dispatch alone), and three a
+    /// pass made a pass of 3.8 us cost 7.0.
+    pub(crate) fn stamp_every() -> u64 {
+        static N: OnceLock<u64> = OnceLock::new();
+        *N.get_or_init(|| std::env::var("VICTORY_CLAMP_STAMPS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0).unwrap_or(16))
+    }
+
+    /// Whether the next list with passes is stamped (one in [`stamp_every`]).
+    pub(crate) fn stamp_list() -> bool {
+        static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        AT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(stamp_every())
     }
 
     pub(crate) fn core() -> Option<&'static Core> {
@@ -924,7 +949,7 @@ mod card {
 
     /// The chunks of host lists that ran passes, by landing id (`Landing::Clamps`).
     struct Lists {
-        by_id: Vec<Option<(Vec<u32>, u32)>>,
+        by_id: Vec<Option<(Vec<u32>, u32, bool)>>,
         free: Vec<u32>,
     }
 
@@ -938,7 +963,7 @@ mod card {
     impl Drop for Lease {
         fn drop(&mut self) {
             let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((chunks, _)) = lists.by_id.get_mut(self.0 as usize).and_then(Option::take) {
+            if let Some((chunks, ..)) = lists.by_id.get_mut(self.0 as usize).and_then(Option::take) {
                 lists.free.push(self.0);
                 drop(lists);
                 if let Some(c) = core() {
@@ -948,17 +973,18 @@ mod card {
         }
     }
 
-    /// Registers a closed list's `chunks` (its budget in `budget_chunk`):
-    /// the id its landing names, and the lease that keeps them.
-    pub(crate) fn register(chunks: Vec<u32>, budget_chunk: u32) -> (u32, Lease) {
+    /// Registers a closed list's `chunks` (its budget in `budget_chunk`;
+    /// `stamped`: its passes were stamped): the id its landing names, and the
+    /// lease that keeps them.
+    pub(crate) fn register(chunks: Vec<u32>, budget_chunk: u32, stamped: bool) -> (u32, Lease) {
         let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
         let id = match lists.free.pop() {
             Some(id) => {
-                lists.by_id[id as usize] = Some((chunks, budget_chunk));
+                lists.by_id[id as usize] = Some((chunks, budget_chunk, stamped));
                 id
             }
             None => {
-                lists.by_id.push(Some((chunks, budget_chunk)));
+                lists.by_id.push(Some((chunks, budget_chunk, stamped)));
                 (lists.by_id.len() - 1) as u32
             }
         };
@@ -967,20 +993,26 @@ mod card {
 
     /// A list with passes has run (`Landing::Clamps`): their card time on the
     /// budget line (`clamp_ms`, in `card_ms`; the opening barriers'
-    /// `clamp_drain_ms`), the passes counted, and records its budget emptied.
+    /// `clamp_drain_ms`; from the stamped lists only, times the sampling
+    /// rate [`stamp_every`]: an estimate), the passes counted, and records
+    /// its budget emptied.
     /// (A list sent again before this landing ran may have stamped its
     /// passes anew; a run is then read twice or not at all: timing only.)
     pub(crate) fn land(id: u32) {
         use crate::budget::{Counter, add};
         let Some(c) = core() else { return };
         let lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(Some((chunks, budget_chunk))) = lists.by_id.get(id as usize) else { return };
+        let Some(Some((chunks, budget_chunk, stamped))) = lists.by_id.get(id as usize) else { return };
         let (pass, drain, notes) = c.arena.read(chunks, *budget_chunk);
-        let passes = chunks.len() as u64;
+        let (passes, stamped) = (chunks.len() as u64, *stamped);
         drop(lists);
-        add(Counter::ClampNs, pass);
-        add(Counter::CardNs, pass);
-        add(Counter::ClampDrainNs, drain);
+        if stamped {
+            let k = stamp_every();
+            add(Counter::ClampNs, pass * k);
+            add(Counter::CardNs, pass * k);
+            add(Counter::ClampDrainNs, drain * k);
+            add(Counter::ClampStampedPasses, passes);
+        }
         add(Counter::ClampPasses, passes);
         add(Counter::ClampRefused, u64::from(notes.refused));
         if notes.refused > 0 {
