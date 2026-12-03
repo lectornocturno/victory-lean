@@ -3576,6 +3576,21 @@ pub(crate) mod levers {
     lever!(card_candidates, "VICTORY_CARD_CANDIDATES");
     // Step 2's guards, one protect call per run of adjacent addresses.
     lever!(guard_runs, "VICTORY_GUARD_RUNS");
+    // The labels: seal tries that fail on an alias back off (not one of the three; off unless 1).
+    pub(crate) fn label_backoff() -> bool {
+        #[cfg(test)]
+        if let Some(v) = TEST_LABEL.with(|c| c.get()) {
+            return v;
+        }
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_LABEL_BACKOFF").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    #[cfg(test)]
+    std::thread_local! {
+        /// A test's choice of [`label_backoff`] on this thread (None: the setting).
+        pub(crate) static TEST_LABEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
 }
 
 /// A card-written tile: "last sent", and what harvests changed in it since
@@ -3616,6 +3631,9 @@ struct CardTile {
     audits: (u32, u32),
     /// Merge mode: the blocks the last find that found any here found (the next find's size).
     found_last: u16,
+    /// Seal tries in a row that failed because its page is shown at another mirror tile (the label
+    /// back-off, [`levers::label_backoff`]).
+    alias_fails: u8,
 }
 
 /// Per 4 KiB part of a card tile, the harvest (the spine's count of them,
@@ -3973,7 +3991,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn setup() -> (Spine, FakeOs, Mutex<Ring>, Vec<u8>) {
+    pub(crate) fn setup() -> (Spine, FakeOs, Mutex<Ring>, Vec<u8>) {
         setup_in(false)
     }
 

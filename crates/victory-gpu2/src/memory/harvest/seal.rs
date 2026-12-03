@@ -163,8 +163,13 @@ impl Spine {
     /// physical lock after it, the landing's order). Whether it is sealed,
     /// and whether it was tried (past the retry gate).
     fn try_seal(&self, tile: u64, ct: &mut CardTile, os: &mut impl Os, listed: &dyn Fn(u64) -> bool, seq: u32) -> (bool, bool) {
+        let started = std::time::Instant::now();
         let sealed = self.try_seal_at(tile, ct, os, listed, seq);
-        (sealed, ct.tried == seq.max(1))
+        let tried = ct.tried == seq.max(1);
+        if tried {
+            crate::budget::add_since(crate::budget::Counter::RvSealTryNs, started);
+        }
+        (sealed, tried)
     }
 
     fn try_seal_at(&self, tile: u64, ct: &mut CardTile, os: &mut impl Os, listed: &dyn Fn(u64) -> bool, seq: u32) -> bool {
@@ -172,11 +177,16 @@ impl Spine {
         // A tile that could not be sealed is asked again a frame or so
         // later, not at every harvest (2.8d run m1-seal1: 80k tries a second,
         // nearly all aliases).
-        if ct.tried != 0 && seq.wrapping_sub(ct.tried) < RETRY {
+        // (The label back-off, `VICTORY_LABEL_BACKOFF`: a tile whose last tries failed because its page is
+        // shown at another mirror tile, a fact of the mapping that rarely changes, waits twice as long
+        // after each, up to 32 times RETRY (~30 frames). Sealing only saves work: a later seal is exact.)
+        let wait = if super::levers::label_backoff() { RETRY << ct.alias_fails.min(5) } else { RETRY };
+        if ct.tried != 0 && seq.wrapping_sub(ct.tried) < wait {
             return false;
         }
         ct.tried = seq.max(1);
         add(N::SealTries, 1);
+        let alias_fails = std::mem::take(&mut ct.alias_fails);
         if listed(tile) {
             ct.label = Label::Listed;
             add(N::SealListed, 1);
@@ -235,6 +245,7 @@ impl Spine {
                 }
                 Err(super::super::physical::NoSeal::Alias) => {
                     add(N::SealAlias, 1);
+                    ct.alias_fails = alias_fails.saturating_add(1);
                     return undo();
                 }
                 Err(super::super::physical::NoSeal::Busy) => {
@@ -667,6 +678,50 @@ mod tests {
         assert_eq!(card.mirror[0..4], [0; 4], "the title's reset reaches the mirror, {mode:?}");
         // Shared from now on: read back again.
         assert_eq!(s.label(&[(T, TILE)], &mut os, &|_| false), vec![(T, TILE)]);
+    }
+
+    /// The label back-off (`VICTORY_LABEL_BACKOFF`): a card tile whose page is shown at another bound
+    /// tile fails every seal try on the alias; with the back-off its tries come at most every 1,024
+    /// harvests after a few failures (32, 64, ... 1,024), without it every 32; never sealed either way.
+    #[test]
+    fn an_aliased_tile_is_tried_less_and_less_often_with_the_back_off() {
+        use super::super::tests::setup;
+        for backoff in [false, true] {
+            super::super::levers::TEST_LABEL.with(|c| c.set(Some(backoff)));
+            let (s, mut os, ring, mut mem) = setup();
+            let base = 0x200_0000u64;
+            s.dir.add(base, 2 * TILE, RegionKind::Pool).unwrap();
+            s.dir.bind_mark(0, 2);
+            {
+                let mut p = s.physical();
+                p.view(base as usize, TILE as usize, 5, 0);
+                p.view((base + TILE) as usize, TILE as usize, 5, 0);
+            }
+            s.card_writes(base, TILE);
+            s.harvest(1, &mut os, &ring, &mut mem, || false);
+            s.landed(1);
+            // Past the "recent" window of the first harvest's whole send.
+            s.seq.fetch_add(400, std::sync::atomic::Ordering::Relaxed);
+            let tried = |s: &Spine| s.card.lock(base, At::Test).get(&base).map(|ct| ct.tried).unwrap();
+            let mut tries: Vec<u32> = Vec::new();
+            for _ in 0..3000 {
+                s.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let before = tried(&s);
+                assert_eq!(s.label(&[(base, TILE)], &mut os, &|_| false), vec![(base, TILE)], "never sealed: read back");
+                let after = tried(&s);
+                if after != before {
+                    tries.push(after);
+                }
+            }
+            let gaps: Vec<u32> = tries.windows(2).map(|w| w[1] - w[0]).collect();
+            if backoff {
+                assert_eq!(&gaps[..5], &[64, 128, 256, 512, 1024], "back-off {gaps:?}");
+                assert!(gaps[5..].iter().all(|&g| g == 1024), "at most every 1,024 harvests: {gaps:?}");
+            } else {
+                assert!(gaps.iter().all(|&g| g == RETRY), "every 32 without it: {gaps:?}");
+            }
+        }
+        super::super::levers::TEST_LABEL.with(|c| c.set(None));
     }
 
     /// 2.8h: the labels take the card lock once a tile by default (as
