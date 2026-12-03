@@ -70,7 +70,8 @@
 //! part; title memory that cannot be read at a landing gives the tile's card results up (a resend); a mark
 //! is a 64-bit hash of its pair (a different pair with the same hash stays hidden until the block's mark is
 //! next cleared); a card-route title copy has no readback of its own in merge mode (`Card::onto_mirror`);
-//! a find's out buffer is sized by what the last finds found on its tiles (`Spine::compare_set`), and one that
+//! a find's out buffer is sized by what the last two finds of the same written ranges found, or for ranges
+//! not seen yet by what the last finds found on its tiles (`Spine::compare_set`), and one that
 //! overflows is carried as a compare's is.
 
 use super::slim::nonzero_bytes;
@@ -1061,7 +1062,7 @@ pub(crate) mod tests {
     /// Sequence 7: a find that overflows. A find's out buffer is sized by what the last finds found on its
     /// tiles (64 blocks with nothing known). Blocks past the cap are not taken and not marked; the ranges
     /// are compared again, with a cap of at least what the card counted, and the rest is found then, the
-    /// blocks already taken left out. After the landing the tiles' counts size the next find.
+    /// blocks already taken left out. After the landing the last two finds of the same ranges size the next.
     #[test]
     fn an_overflowing_find_leaves_the_rest_for_the_next_one() {
         let mut w = World::new(2, 64);
@@ -1085,15 +1086,59 @@ pub(crate) mod tests {
         for k in 0..n {
             assert_eq!(w.title(BASE + k * compare::BLOCK + 8, 1), [0xD0 | (k % 16) as u8], "block {k}");
         }
-        // The same writes again: the find is sized by the tiles' last counts (192 and 44 at the second
-        // landing: 236), half as much again and 64, and takes all 300 at once.
+        // The same writes again. The find is sized by the last two finds of the same ranges (the key), not
+        // by the tiles' last counts (236): the harvests between found nothing there, so it is at the floor
+        // and overflows, and the next takes the rest, as above.
         for k in 0..n {
             w.card_write(BASE + k * compare::BLOCK + 8, &[0x10 | (k % 16) as u8]);
         }
         let third = w.find();
-        assert_eq!((d(&third).count, d(&third).overflow(), cap(&third)), (300, false, 418), "sized by the tiles' last finds");
-        w.land(&third);
+        assert_eq!((d(&third).count, d(&third).overflow(), cap(&third)), (300, true, 64), "sized by the key's last finds");
+        w.s.compare_owes(d(&third).count);
+        let p = w.harvest();
+        w.sync(&p);
+        let fourth = w.find();
+        assert_eq!((d(&fourth).count, d(&fourth).overflow(), cap(&fourth)), (236, false, 300));
+        assert_eq!(w.land(&third) + w.land(&fourth), n);
         w.settle("sized");
+    }
+
+    /// The find's size by key: a find of written ranges seen before is sized by what the last two
+    /// finds of the same ranges found (half as much again and 64), not by the tiles' last counts,
+    /// which stand until a find finds blocks on the tile again.
+    #[test]
+    fn a_find_is_sized_by_the_last_two_finds_of_its_ranges() {
+        let mut w = World::new(4, 64);
+        let cap = |b: &(Back, u64)| b.0.set.as_ref().unwrap().0.cap;
+        let key = |b: &(Back, u64)| b.0.set.as_ref().unwrap().0.key;
+        let count = |b: &(Back, u64)| b.0.set.as_ref().map(|(set, out)| compare::decode(set, out, |_, _| {}).unwrap().count).unwrap();
+        let write = |w: &mut World, n: u64, v: u8| {
+            for k in 0..n {
+                w.card_write(BASE + k * compare::BLOCK + 8, &[v ^ (k % 16) as u8]);
+            }
+        };
+        let mut round = |w: &mut World, n: u64, v: u8| {
+            write(w, n, v);
+            let b = w.find();
+            w.land(&b);
+            let p = w.harvest();
+            w.sync(&p);
+            w.s.landed(w.epoch);
+            (cap(&b), count(&b), key(&b))
+        };
+        let (c1, n1, k1) = round(&mut w, 40, 0xA0);
+        assert_eq!((c1, n1), (64, 40), "a key not seen: the tiles' counts (none yet), the floor");
+        assert_ne!(k1, 0);
+        let (c2, n2, k2) = round(&mut w, 10, 0xB0);
+        assert_eq!(k2, k1, "the same ranges, the same key");
+        assert_eq!((c2, n2), (40 + 20 + 64, 10), "sized by the last find of the key");
+        let (c3, n3, _) = round(&mut w, 0, 0);
+        assert_eq!((c3, n3), (40 + 20 + 64, 0), "the larger of the last two");
+        let (c4, _, _) = round(&mut w, 0, 0);
+        assert_eq!(c4, 10 + 5 + 64, "the last two were 10 and 0");
+        let (c5, _, _) = round(&mut w, 0, 0);
+        assert_eq!(c5, 64, "two finds of nothing: the floor (the tiles' counts would still say 10)");
+        w.settle("keyed");
     }
 
     /// Sequence 8: a card-side title copy into a tile with a base is a card write like any other: found

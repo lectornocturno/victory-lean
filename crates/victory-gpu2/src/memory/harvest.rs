@@ -493,6 +493,9 @@ pub(crate) struct Spine {
     refs: Mutex<Option<compare::Slots>>,
     /// The compare's cap rule (what the last compares found).
     caps: Mutex<compare::Caps>,
+    /// Merge mode: per key of written ranges ([`compare::ranges_key`]), the blocks the last two
+    /// finds of that key found (the next find's size; [`compare_set`](Self::compare_set)).
+    found_by_key: Mutex<std::collections::HashMap<u64, (u32, u32)>>,
     /// Compare sets made so far: the turn of the next one's dispatch order.
     compare_turn: std::sync::atomic::AtomicU64,
     /// Whole sends that found the compare's reference full
@@ -625,6 +628,7 @@ impl Spine {
             scatter: std::sync::atomic::AtomicBool::new(false),
             refs: Mutex::new(None),
             caps: Mutex::new(compare::Caps::new(compare::CAP_MAX)),
+            found_by_key: Mutex::new(std::collections::HashMap::new()),
             compare_turn: std::sync::atomic::AtomicU64::new(0),
             ref_full: std::sync::atomic::AtomicU64::new(0),
             compared: Mutex::new((0, std::collections::HashSet::new())),
@@ -782,11 +786,37 @@ impl Spine {
             return compare::Set::rotated(pieces, ranges, turn, |blocks| self.compare_cap(blocks));
         }
         // Merge mode: every tile with a ready slot is a base tile, and the compare is a find. Its out
-        // buffer (what the list copies to staging) is sized by what the last finds found on these tiles.
-        let (expect, most) = (self.expected_found(pieces), (self.caps.lock().unwrap_or_else(|e| e.into_inner()).max() / 2).max(compare::CAP_MIN));
+        // buffer (what the list copies to staging) is sized by what the last two finds of the same
+        // written ranges found (the same pieces hand the same ranges harvest after harvest); a key
+        // not seen yet by what the last finds found on these tiles. A find over its size overflows
+        // and its ranges are carried, as ever: the size moves card time, never what lands.
+        let key = compare::ranges_key(&ranges);
+        let known = self.found_by_key.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|&(a, b)| u64::from(a.max(b)));
+        if known.is_some() {
+            crate::budget::add(crate::budget::Counter::FindKeyed, 1);
+        }
+        let expect = known.unwrap_or_else(|| self.expected_found(pieces));
+        let most = (self.caps.lock().unwrap_or_else(|e| e.into_inner()).max() / 2).max(compare::CAP_MIN);
         let mut set = compare::Set::rotated(pieces, ranges, turn, |blocks| self.caps.lock().unwrap_or_else(|e| e.into_inner()).cap_sized(blocks, expect, most));
         set.pairs = true;
+        set.key = key;
+        crate::budget::add(crate::budget::Counter::FindOutBytes, set.out_len());
         set
+    }
+
+    /// Merge mode: the find of `set` found `count` blocks (all of them, taken or not): the size of
+    /// the next find of its key. (The map is emptied past 65,536 keys: a key then starts again
+    /// from the tiles' counts.)
+    pub fn found_for_key(&self, set: &compare::Set, count: u32) {
+        if set.key == 0 {
+            return;
+        }
+        let mut m = self.found_by_key.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() >= 1 << 16 && !m.contains_key(&set.key) {
+            m.clear();
+        }
+        let e = m.entry(set.key).or_insert((count, count));
+        *e = (e.1, count);
     }
 
     /// Merge mode: the blocks the last find over each tile of `pieces` found there (a tile once).
@@ -965,6 +995,7 @@ impl Spine {
         crate::budget::add(crate::budget::Counter::LandBlocks, blocks);
         let decoded = decoded?;
         self.caps.lock().unwrap_or_else(|e| e.into_inner()).saw(decoded.count);
+        self.found_for_key(set, decoded.count);
         Ok(Compared { decoded, landing })
     }
 

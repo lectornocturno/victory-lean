@@ -312,6 +312,24 @@ pub struct Set {
     /// comes back as the mirror's bytes and then the base's ([`PAIR`] bytes),
     /// and the card leaves the base as it is.
     pub pairs: bool,
+    /// Merge mode: the key of the written ranges the set was made for ([`ranges_key`]); a find's
+    /// size comes from what the last find of the same key found (`Spine::compare_set`). 0: none.
+    pub key: u64,
+}
+
+/// A key of written ranges, whatever their order: the same pieces hand the same ranges harvest
+/// after harvest, so a find of the same key covers the same writes (`Spine::compare_set`). Never 0.
+pub fn ranges_key(ranges: &[(u64, u64)]) -> u64 {
+    let mut r = ranges.to_vec();
+    r.sort_unstable();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (a, n) in r {
+        for x in [a, n] {
+            h = (h ^ x).wrapping_mul(0x0000_0100_0000_01b3);
+            h ^= h >> 29;
+        }
+    }
+    h.max(1)
 }
 
 impl Set {
@@ -2027,6 +2045,17 @@ mod tests {
             }
         }
         assert_eq!(taken_at, Some(3), "the set that begins the window at its fourth entry");
+    }
+
+    #[test]
+    fn a_ranges_key_ignores_their_order_and_is_never_zero() {
+        use super::ranges_key;
+        let a = [(0x1000u64, 64u64), (0x9000, 4096), (0x5000, 8)];
+        let b = [(0x9000u64, 4096u64), (0x5000, 8), (0x1000, 64)];
+        assert_eq!(ranges_key(&a), ranges_key(&b));
+        assert_ne!(ranges_key(&a), ranges_key(&a[..2]));
+        assert_ne!(ranges_key(&[(0x1000, 64)]), ranges_key(&[(0x1000, 65)]));
+        assert_ne!(ranges_key(&[]), 0);
     }
 
     #[test]
