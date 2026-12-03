@@ -98,7 +98,7 @@ cmd_check() {
     for c in "${crates[@]}"; do
         log="$CHECK_DIR/$name-test-$c.log"
         rc=0
-        # tool class: a queued run may take the card right after the build, and only a tool job may run beside it.
+        # heavy holds the run lock shared (as the build did): the tests wait for a run on the card, and a run for them.
         scripts/heavy.sh --wait 1800 tool -- cargo test --no-fail-fast -p "$c" >"$log" 2>&1 || rc=$?
         if [[ $rc == 0 ]]; then
             echo "check: test $c PASS"
