@@ -480,9 +480,9 @@ mod tests {
         assert_eq!(l.pass(5, 1, false), None);
         assert_eq!(l.pass(9, 1, false), None);
         assert_eq!(l.pass(2, 1, false), None);
-        assert_eq!(l.pass(4, 2, true), Some(9), "frame 1's longest");
-        assert_eq!(l.pass(1, 3, true), Some(4));
-        assert_eq!((l.all.n, l.settled.n), (2, 1), "only frame 2 closed past the first 120 s");
+        assert_eq!(l.pass(4, 2, false), Some(9), "frame 1's longest, closed before 120 s");
+        assert_eq!(l.pass(1, 3, true), Some(4), "frame 2's, closed after");
+        assert_eq!((l.all.n, l.settled.n), (2, 1));
     }
 
     #[test]
