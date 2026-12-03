@@ -4796,3 +4796,140 @@ frame's limit.
   guards (R, needs a review): 0.02-0.2 ms of card (I). It is the algorithms session's.
 
 **Merged** (see the report): the five changes and the docs.
+
+## 63. Session TC: the memory layer's time complexity (2026-12-03). A review with measurements: where the work grows with what is watched rather than with what changed. Three exact levers built behind settings, **off by default** (`VICTORY_REVIEW_LEVERS=1` turns on all): −8.0 ms of the worker's serial work on their own steps (M, 2 runs a side, before section 62's changes; about −7.7 on top of today's `main`, I); a fourth, the in-flight set, is section 62's, on `main`; the largest growth lever left, the kernel scan, changes how writes are caught and is proposed, not built
+
+The PM's question: "DSA and algorithm time complexity. Review of our memory layer for any big time complexity
+levers. Can we get O(n) time and O(n) space to O(1) time and O(n) space?" Branch `tc-review` (opti). M measured, I
+inferred, R read from the code. House, release, LEAN3, `frozen-house1`, 300 s, medians over t >= 120 s.
+
+**Ran beside section 62 (session SW), on `9b2290b`; rebased onto its changes at the close.** Its in-flight snapshot
+(5.1-5.2 ms in these runs, `rv_step3_busy_ms`) is the fourth lever this session found and built; SW's form is on
+`main` (unconditional), so this branch drops its own. SW's popcount of `watch_tracked_mb` is part of what the word
+walk below took off (SW: 0.2-0.3 ms, I). The figures below are of builds without SW's changes.
+
+**Runs (6).** `tc-rv1-a` (counters only, the reference configuration); `tc-rv2-off-a`, `-off-b` (counters, no
+switch); `tc-rv2-on-a`, `-on-b` (`VICTORY_REVIEW_LEVERS=1`); `tc-rv2-check` (the levers with `VICTORY_MERGE_AUDIT=30`
+and `VICTORY_SCOPE_CHECK=30`). All ran to time; none void.
+
+### Instruments (on the budget line, `rv_*`, info only; in `main` if merged)
+
+The worker's serial wall cut into every segment (they sum to `harvest_busy_ms` within 0.3 ms in `tc-rv1-a`):
+`rv_begin`, `rv_mapping`, `rv_rbranges` (the readback step's worker part, labels in it), `rv_fetch_sealed`, step 1
+(`harvest_watch_ms`) with `rv_watch_os_ms` (inside `GetWriteWatch`), `rv_watch_calls`, `rv_watch_found` (pages found
+written), `rv_watch_walk_tiles` (mirror tiles the walk visits), `rv_watch_hot_mb` (bytes of the 2 MiB chunks holding
+a page found written: the extent a scan of hot memory alone would walk); step 2 with `rv_views_dirty`, `rv_views_out`,
+`rv_views_protects` (addresses), `rv_views_protect_ms`, `rv_views_protect_runs` (runs of adjacent addresses; with
+the guard runs on, the calls made); `rv_rbjoin`, step 3 (`rv_step3_ms`, split `_forced`, `_beside`, `_busy`), the
+card scan (`rv_cardscan_ms`, `_tiles` looked at, `_hits`, `_miss`), `rv_snap`, `rv_dirty_tiles`, `rv_tail`,
+`rv_besidejoin` (the wait for the descriptor and texture subscribers), `rv_stats`, `rv_after`; the landing's
+`rv_land_open_ms` (the pre-open of a tile) and `rv_land_tile_ms` (its blocks under the shard).
+
+### The layer's work, by growth (M, `tc-rv1-a` and `tc-rv2-off-*`, per frame; 31-33 passes)
+
+| Work | n (what it counts) | Grows with | n at the house | ms | Best growth | What it takes |
+|---|---|---|---|---|---|---|
+| Wait for descriptor + texture subscribers | records in dirty heap tiles; descriptors made | records looked (whole 64 KiB tiles) + made | 340k looked, 112k made | 13-14 | O(records in dirty 4 KiB parts) for the compare; made is real change | descriptor sync on dirty parts always (R: whole tiles when slots keep textures) and a texture touched once a pass, not once a record |
+| Step 4: reading + copying dirty tiles | dirty tiles (and their parts) | O(dirty bytes) | 1.6-1.7k tiles, 85-93 MB | 9-12 (of it waiting on the landing's shards 3.4-8) | already O(changes) | the shard wait follows the landing |
+| Step 2: shared-page guards | dirty view pages × addresses | O(pages × aliases) protect calls, ~2.9 us each | 920-980 pages, 2.8k addresses, 1.16k runs | 8.8-9.3 (calls 7.7-8.0) | O(runs) calls | **built: guard runs** |
+| Step 1: kernel write-watch scan | watched extent | O(extent) | 12.6-13.1 GB scanned, 1.7-1.9k pages found, hot extent 121-133 MB (~1 %) | 5.9-6.0 | O(hot extent) | the quiet 99 % guarded instead of scanned (proposed, below) |
+| Step 1: our walk of the region bitmaps | mirror tiles of watched regions | O(tiles), ~1.2 ns a tile | 2.4-2.6 M tiles | 2.8-2.9 | O(tiles / 64) | **built: word walk** |
+| Labels (readback step, worker) | tiles of the written ranges | O(written tiles), a shard take + hash + seal try a tile | 16.5k tiles | 6.0-8.4 | O(tiles whose label can change) | settled tiles skipped by a lock-free bit (not built; I 2-4 ms) |
+| Step 3: the in-flight set | tiles of every live translation's and handed range | O(in-flight tiles), a HashSet built a pass | (not counted) | 5.1-5.2 | O(1) | made only when read: section 62's, on `main` |
+| The card scan | every card tile | O(card tiles) a pass | 13.7k tiles × 32 = 430k looks, 180-200 hits | 3.1-3.5 | O(tiles that changed state) | **built: card candidates** |
+| Readback join, record, snapshot, the rest | | | | ~3 | | |
+| Landing (other thread) | found blocks | O(blocks) + a pre-open a tile (protect + physical lock) | 21-37k blocks, 313 tiles | 27-41 (open 10-13.6, blocks 15-26) | already O(changes) | the open waits on the worker's guard step (guard runs cut it, I) |
+| Title threads on the layer's locks | | | | 14-22 | | follows the landing's holds |
+
+### The levers (built: exact, behind settings, off by default)
+
+- **Guard runs** (`VICTORY_GUARD_RUNS`, `physical::guard_in_runs`): the pages to guard are collected and their
+  addresses protected one call per run of adjacent addresses; a run whose call fails is done address by address, and
+  a page any of whose addresses failed gets all of them read-write again, as before. Same end state (native test
+  against the per-page walk, both failure models). Memory: one Vec of addresses a pass.
+- **Word walk** (`VICTORY_WATCH_WORDS`, `harvest::set_runs`): step 1's runs found 64 tiles a step over the same
+  bitmaps. Same runs (native test, 2,000 random bitmaps). Each word is read once per run boundary (the tile walk read
+  each bit once): both race with a bind the same way, and a bind forces its tiles.
+- **Card candidates** (`VICTORY_CARD_CANDIDATES`, `Spine::visit_soon`): the tiles that may need a visit whatever the
+  title wrote, added with their shard held at every place a tile can come to that (made by `card_writes`, a landing's
+  acks, forgotten, an unsent harvest's undo, a base given up in step 4); the scan looks only at those. With lanes the
+  full scan stays. Once a frame (every 32nd pass) every card tile is looked at too: a tile that needs a visit the
+  candidates did not name is counted (`rv_cardscan_miss`) and taken. In native tests the cross-check runs every pass
+  and a miss fails the test. Memory: a HashSet of ~20 tiles.
+- **The in-flight set** made only when read: built here as a fourth lever after the runs; dropped at the rebase for
+  section 62's form, which is on `main` (SW measured −4.0 ms of worker).
+
+**Exactness (M).** Native: 464 pass with the levers off and 464 with them on (`VICTORY_REVIEW_LEVERS=1` for the whole
+suite, the card candidates' cross-check at every pass). Counted stress, 8 rounds (576 runs a mode), optimized with
+debug assertions: merge mode (the default) 0 failed off and 0 on; with merge mode off 1 failed off and 1 on, both of
+the kind already on `main` (digest 47; different seeds). Two lock-pattern tests now pin the levers off (they describe
+today's lock takes); four test fakes protect whole ranges, as Wine and the helper do. House check run
+(`tc-rv2-check`): merge audit 0 bytes off in 21,245 tile audits, scope check 0 bytes off in 3,585 tiles (267 void),
+`rv_cardscan_miss` 0 in every lever run.
+
+### The numbers (M, one build `tc-rv2`, per frame)
+
+| | off-a | off-b | on-a | on-b | check (on) |
+|---|---|---|---|---|---|
+| serial work in all | 64.9 | 63.7 | 52.5 | 50.8 | 52.7 |
+| scan: which pages were written | 8.9 | 9.0 | 6.9 | 7.0 | 6.9 |
+| ... of it inside `GetWriteWatch` | 6.03 | 6.02 | 5.88 | 5.93 | 5.80 |
+| scan: shared-page protection | 8.8 | 9.3 | 5.7 | 5.7 | 5.6 |
+| ... protect calls | 7.70 | 7.99 | 4.73 | 4.76 | 4.67 |
+| card scan (`rv_cardscan_ms`) | 3.45 | 3.41 | 0.83 | 0.82 | 0.81 |
+| in-flight set (`rv_step3_busy_ms`; lever not in this build) | 5.16 | 5.14 | 5.24 | 5.23 | 5.81 |
+| waiting on descriptor and texture work | 14.8 | 14.5 | 15.3 | 14.4 | 15.6 |
+| storing the card's results | 41.4 | 39.6 | 27.3 | 26.6 | 26.9 |
+| result blocks found a frame | **37,277** | **32,855** | 21,377 | 21,182 | 20,937 |
+
+- **The levers' own segments, content aside:** −2.0 (the walk; the kernel's part does not move; ~0.3 of it is SW's
+  popcount, on `main`), −3.4 (guards), −2.6 (card scan): **−8.0 ms** of worker, two runs a side.
+- **The whole worker is not paired cleanly.** Both off runs landed in the heavy content class (33-37k blocks), all
+  three lever runs in the usual one (21k), and BASELINE rule 3 says not to pair them: their −12.6 ms mixes the
+  levers with the landing's content (the worker's wait on the landing's shards was 6.9-8.1 off, 3.4 on). Against
+  `main`'s reference runs of the morning in the usual class (`base-ref-b`, `-c`, 21-22k blocks, another build of the
+  same day): 55.7-57.7 → 50.8-52.7, **about −5 ms**; the counter build's labels read ~1 ms above `main`'s (5.0-5.1
+  against 6.0-6.2 at the same content), so the instruments themselves cost about that (I).
+- **An open question for BASELINE rule 3** (section 62 reads the other way: there more passes found more blocks): today 3 of 3 runs of the counter build without the levers were heavier
+  than usual (27.8k, 37.3k, 32.9k) and 3 of 3 with them were usual, while `main`'s three reference runs were usual.
+  At one run in twenty, three heavy runs in a row is unlikely by chance. Found blocks may follow how fast the layer
+  runs (the landing, the frame) rather than the scene alone. Not resolved here (it would take more runs).
+- **On today's `main`** (worker 51.3-51.6, section 62): the three levers' segments less what SW's popcount already
+  took (~0.3): about −7.7 ms, the worker at about **44 ms** at the house, usual content (I; not run on the rebased tree).
+
+### Proposed, not built (it changes how CPU writes are caught)
+
+**Scan only the hot memory.** 121-133 MB a frame of the ~13 GB step 1 scans lies in 2 MiB chunks that held a written
+page (~1 %). A chunk with nothing written for K passes would be protected read-only and dropped from the scan; the
+title's first write to it faults, the handler opens it and puts it back in the scan (its write-watch bit still set,
+so the next pass finds the page). The kernel scan goes from O(watched extent) to O(hot extent): up to ~5.5 of the 5.9
+ms (I), against one fault a chunk that wakes (~2.4 us of the title's time, digest 47's measure for guarded views) and
+the protect calls of the changes. What it puts at risk: a new fault path for private memory (the guards today cover
+view memory only); kernel writes into a quiet chunk (they fail instead of faulting: the `kernel_writing` notes must
+open it first, as they do for view pages); our own stores (landings, CPU copies) must open a quiet chunk before they
+store, or `safe::store` drops them; a seal of a quiet tile. Size: medium-large (physical-style state for private
+memory, the fault handler, the landing's opener, tests); the stress harness would need quiet chunks in its fake.
+
+### Not built, named
+
+- **Descriptor compare on dirty parts** (R, the subscribers' map): with slots that keep textures the sync compares
+  every record of a dirty 64 KiB tile (340k looked at a frame, 41 ns each, 14 thread-ms), and each unchanged record
+  that keeps a texture takes a shard lock and a hash lookup. On dirty 4 KiB parts and one touch a texture a pass the
+  compare would fall by roughly the share of clean parts (6.4 dirty parts of 16, MEMORY-FACTS 2): I 0-5 ms of the
+  worker's 13-14 ms wait, which also holds the subscribers' make (112k descriptors, ~70 thread-ms over ~8 jobs).
+- **Labels:** 16.5k tiles a frame at ~360-500 ns (a shard take every 16 tiles, a hash, a seal try a frame for each
+  new tile); a lock-free settled bit (as the sealed bit) would skip most: I 2-4 ms.
+- Texture subscriber (R): `filled_in` scans every texture in a window as wide as the largest texture ever made; a
+  touched texture is read whole (`scratch` zero-filled to its layout) whatever part is dirty; `unshow_textures` walks
+  every slot on a texture's change. Their time is not split from `harvest_beside_ms` (20 ms of a helper).
+- `native::query` walks block by block to the next protection change to fill `old`, which the guards ignore (R): short
+  at the house (views average ~83 KB), not a lever there.
+
+### For the PM
+
+The three levers are exact by every check run here and wait for the PM's word to go on by default (a setting each,
+`VICTORY_REVIEW_LEVERS=1` for all). A confirmation pair on today's `main` (two runs a side, usual content) would make
+the whole-worker figure a clean result.
+
+Section 62 hands this session a card-side lead: a UAV barrier between the find's window dispatches (`compare.rs`)
+that looks unneeded for the counter it guards (0.02-0.2 ms of card, I). Not looked at here.
