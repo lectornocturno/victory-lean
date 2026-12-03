@@ -510,7 +510,7 @@ pub(crate) struct Spine {
     ref_full: std::sync::atomic::AtomicU64,
     /// The tiles the last harvest that compared looked at, and that
     /// harvest's epoch (count only: [`compared_tiles`](Self::compared_tiles)).
-    compared: Mutex<(u64, std::collections::HashSet<u64>)>,
+    compared: Mutex<(u64, Vec<u64>)>,
     /// The record buffers of the harvest (one harvest at a time; kept
     /// between harvests so that millions of records a second allocate
     /// nothing).
@@ -645,7 +645,7 @@ impl Spine {
             found_by_key: Mutex::new(std::collections::HashMap::new()),
             compare_turn: std::sync::atomic::AtomicU64::new(0),
             ref_full: std::sync::atomic::AtomicU64::new(0),
-            compared: Mutex::new((0, std::collections::HashSet::new())),
+            compared: Mutex::new((0, Vec::new())),
             scatter_bufs: Mutex::new(ScatterBufs::default()),
             landed_after: std::sync::atomic::AtomicU64::new(0),
             seq: std::sync::atomic::AtomicU64::new(0),
@@ -789,9 +789,12 @@ impl Spine {
     /// looks at, and how many of them the harvest numbered just below it
     /// compared too. Count only.
     pub fn compared_tiles(&self, epoch: u64, set: &compare::Set) -> (u64, u64) {
-        let tiles: std::collections::HashSet<u64> = set.tiles.iter().copied().collect();
+        // (Sorted and deduplicated, not a hashed set: the same two counts at a fraction of the cost.)
+        let mut tiles = set.tiles.clone();
+        tiles.sort_unstable();
+        tiles.dedup();
         let mut last = self.compared.lock().unwrap_or_else(|e| e.into_inner());
-        let again = if last.0 + 1 == epoch { tiles.iter().filter(|t| last.1.contains(t)).count() as u64 } else { 0 };
+        let again = if last.0 + 1 == epoch { sorted_common(&tiles, &last.1) } else { 0 };
         let n = tiles.len() as u64;
         *last = (epoch, tiles);
         (n, again)
@@ -955,16 +958,17 @@ impl Spine {
         while a < end {
             let tile = a / TILE * TILE;
             let to = (tile + TILE).min(end);
+            // (One look up a tile: merge mode's audit counts that a find is about to look at it.)
             let ready = c
                 .tile(tile)
-                .get(&tile)
+                .get_mut(&tile)
+                .map(|ct| {
+                    ct.moved += 1;
+                    &*ct
+                })
                 .filter(|ct| ct.sent.is_some() || ct.base)
                 .and_then(|ct| ct.place.ready(epoch))
                 .and_then(|slot| self.bound_mirror(tile).map(|m| (slot, m)));
-            // (Merge mode's audit: a find is about to look at the tile.)
-            if let Some(ct) = c.tile(tile).get_mut(&tile) {
-                ct.moved += 1;
-            }
             match ready {
                 Some((slot, mirror)) => {
                     pieces.push(compare::Piece { tile, mirror, slot, from: (a - tile) as u32, to: (to - tile) as u32 });
@@ -2186,7 +2190,7 @@ impl Spine {
                 let at = r.start + (s - m0) * TILE;
                 let len = (t - s) * TILE;
                 crate::budget::add(crate::budget::Counter::WatchBytes, len);
-                crate::budget::add(crate::budget::Counter::WatchTrackedBytes, (s..t).filter(|&k| self.dir.is_tracked(k)).count() as u64 * TILE);
+                crate::budget::add(crate::budget::Counter::WatchTrackedBytes, self.dir.tracked_count(s, t) * TILE);
                 pages.clear();
                 if os.write_watch(at as usize, len as usize, &mut pages) {
                     for &p in &pages {
@@ -2310,7 +2314,12 @@ impl Spine {
         // alive then, so its translation is counted). Taken before the card
         // lock, and the in-flight lock let go at once: translations and
         // landings never wait on a harvest's reads or ring room.
-        let busy: std::collections::HashSet<u64> = {
+        // Read only by the gap join (`VICTORY_SYNC_JOIN=1`, off by default): without it the snapshot is
+        // not taken at all (it was every harvest's walk of every in-flight and handed tile, under the
+        // in-flight lock, for nothing).
+        let busy: std::collections::HashSet<u64> = if !self.join_gaps {
+            std::collections::HashSet::new()
+        } else {
             let f = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             let mut b = f.tiles();
             b.extend(super::narrow::pending_tiles());
@@ -3172,6 +3181,23 @@ pub(crate) struct Landing {
 
 /// Undoes what harvest `epoch` changed in the "last sent" of card tile
 /// `tile` (from its undo log), as if the harvest had not visited it.
+/// How many values two sorted, deduplicated lists share.
+fn sorted_common(a: &[u64], b: &[u64]) -> u64 {
+    let (mut i, mut j, mut n) = (0, 0, 0u64);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                n += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    n
+}
+
 fn undo_epoch(card: &mut HashMap<u64, CardTile>, tile: u64, epoch: u64) {
     let Some(ct) = card.get_mut(&tile) else { return };
     // (Merge mode: a base tile's acks wait again; a first fill that never ran leaves no base.)

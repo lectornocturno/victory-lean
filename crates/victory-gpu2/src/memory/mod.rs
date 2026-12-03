@@ -2011,7 +2011,8 @@ fn readback_record(
         }
     }
     let must: Vec<(u64, u64)> = ranges.iter().copied().filter(|&(a, l)| must_read_back(a, l)).collect();
-    crate::list::translate::checks::report(crate::list::translate::checks::covered(&must, &joined));
+    // (`joined` is sorted and joined where pieces touch: the binary-search form of the check.)
+    crate::list::translate::checks::report(crate::list::translate::checks::covered_joined(&must, &joined));
     // Back into the hand-over before this harvest's own diff runs: their
     // tiles stay in flight (`narrow::pending_tiles`).
     narrow::carry(carried);

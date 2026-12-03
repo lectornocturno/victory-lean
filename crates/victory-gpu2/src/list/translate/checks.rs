@@ -121,6 +121,23 @@ pub fn covered(written: &[(u64, u64)], entries: &[(u64, u64)]) -> Result<(), Vio
     Ok(())
 }
 
+/// [`covered`] where `entries` is sorted by start and joined (no two touch or overlap): the one entry
+/// that can hold a range is the last that starts at or before it, found by a binary search (the
+/// harvest's check, every harvest: the linear search was ranges x entries).
+pub fn covered_joined(written: &[(u64, u64)], entries: &[(u64, u64)]) -> Result<(), Violation> {
+    for &(a, len) in written {
+        let end = a + len;
+        let i = entries.partition_point(|&(e, _)| e <= a);
+        if i == 0 || {
+            let (e, elen) = entries[i - 1];
+            end > e + elen
+        } {
+            return Err(Violation::WrittenWithoutEntry);
+        }
+    }
+    Ok(())
+}
+
 static PROTOCOL: Mutex<Option<Protocol>> = Mutex::new(None);
 static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 
@@ -187,6 +204,29 @@ pub fn released(entry: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_joined_search_says_what_the_linear_one_says() {
+        // Random sorted, joined entries and random written ranges (some empty): both forms agree.
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut r = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for _ in 0..2000 {
+            let mut entries = Vec::new();
+            let mut at = r(64);
+            for _ in 0..r(8) {
+                let len = 1 + r(64);
+                entries.push((at, len));
+                at += len + 1 + r(64);
+            }
+            let written: Vec<(u64, u64)> = (0..r(6)).map(|_| (r(at + 64), r(80))).collect();
+            assert_eq!(covered_joined(&written, &entries), covered(&written, &entries), "{entries:?} {written:?}");
+        }
+    }
 
     #[test]
     fn a_clean_protocol_passes() {

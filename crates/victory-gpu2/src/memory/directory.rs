@@ -362,6 +362,22 @@ impl Directory {
         self.tracked.get((mirror_tile / 64) as usize).is_some_and(|w| w.load(Ordering::Acquire) & 1 << (mirror_tile % 64) != 0)
     }
 
+    /// How many of mirror tiles `[from, to)` are tracked (a count, word by word: as many as
+    /// [`is_tracked`](Self::is_tracked) says yes to; tiles past the directory count none).
+    pub fn tracked_count(&self, from: u64, to: u64) -> u64 {
+        let mut n = 0u64;
+        let mut t = from;
+        while t < to {
+            let (w, bit) = ((t / 64) as usize, t % 64);
+            let span = (64 - bit).min(to - t);
+            let Some(word) = self.tracked.get(w) else { break };
+            let mask = if span == 64 { u64::MAX } else { ((1u64 << span) - 1) << bit };
+            n += u64::from((word.load(Ordering::Acquire) & mask).count_ones());
+            t += span;
+        }
+        n
+    }
+
     /// Whether the harvest looks at mirror tile `mirror_tile`: bound or tracked.
     pub fn is_watched(&self, mirror_tile: u64) -> bool {
         self.is_bound(mirror_tile) || self.is_tracked(mirror_tile)
@@ -432,6 +448,28 @@ mod tests {
     use super::*;
 
     const G: u64 = 1 << 30;
+
+    #[test]
+    fn the_tracked_count_is_the_tiles_is_tracked_says_yes_to() {
+        let d = Directory::new(G / 4);
+        let tiles = G / 4 / TILE;
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut r = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for _ in 0..600 {
+            d.set_tracked(r(tiles), r(3) != 0);
+        }
+        for _ in 0..3000 {
+            let from = r(tiles + 70);
+            let to = from + r(300);
+            let want = (from..to).filter(|&k| d.is_tracked(k)).count() as u64;
+            assert_eq!(d.tracked_count(from, to), want, "[{from}, {to})");
+        }
+    }
 
     #[test]
     fn a_region_is_contiguous_in_the_mirror_and_located_once_bound() {
