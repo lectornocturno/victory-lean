@@ -7,8 +7,8 @@ A result is a difference from this page's numbers, taken the way this page says.
 
 - **The code's defaults are the reference.** A run needs no `VICTORY_` switch. Since 2026-12-03 translation, the
   card-side compare (and with it merge mode), sealing and texture views are on by default; the read scope is
-  `wide-all`; the fold's hole alarms are off. The time-complexity review's three levers (guard runs, the word walk, the card
-  candidates) are on by default since the same day's evening.
+  `wide-all`; the fold's hole alarms are off. The time-complexity review's levers (guard runs, the word walk, the card
+  candidates, the label back-off) are on by default since the same day's evening.
 - The card proofs (`scripts/p2/selftest.sh`) and the native tests read the same defaults: with no switch they run
   the reference configuration. The paths from before need their switch set to 0.
 - **A switch on the run line is the one thing under test.** If a run needs two, it is two experiments.
@@ -33,52 +33,49 @@ scripts/newcore.sh numbers <run-name>                # each layer's own numbers
 ## The numbers
 
 The house, release build of `main` at 2026-12-03 with the new core, after the time-complexity review (section 63 of
-`docs/phase2-digest.md`: guard runs, the word walk and the card candidates on by default), no switches, per frame,
-medians over t >= 120 s. Two runs (`tc-rv3-on-a`, `-on-b`, run with `VICTORY_REVIEW_LEVERS=1` on the build before the
-defaults changed: the same code). The column "before" is the same build without them (`tc-rv3-off-a/b`), and the
-column "earlier" today's reference before it (`sw1-a/b`, section 62). The card's total is from `base-ref-b`
-(`VICTORY_CARD_STAMPS=1`; neither review changed anything on the card).
+`docs/phase2-digest.md`: guard runs, the word walk, the card candidates and the label back-off on by default), no
+switches, per frame, medians over t >= 120 s. Two runs (`tc-lb-on-a`, `-on-b`, run with `VICTORY_LABEL_BACKOFF=1` on
+the build before that default changed: the same code). The column "before" is the same build without the back-off
+(`tc-lb-off-a/b`), and "earlier" the reference before the review's levers (`tc-rv3-off-a/b`). The card's total is
+from `base-ref-b` (`VICTORY_CARD_STAMPS=1`; neither review changed anything on the card).
 
 | The memory layer's worker (one thread; every submission waits on it) | ms a frame | before | earlier |
 |---|---|---|---|
-| **serial work in all** | **46.1 - 46.7** | 53.7 - 54.4 | 51.3 - 51.6 |
-| waiting on descriptor and texture work | 13.8 - 14.1 | 14.7 - 15.4 | 13.6 - 14.2 |
-| scan: which pages were written | 7.0 - 7.1 | 8.7 | 8.6 |
-| scan: shared-page protection | 5.7 - 5.8 | 9.4 - 9.5 | 8.5 - 8.6 |
-| reading and copying: card-writable tiles | 5.4 - 5.7 | 5.3 - 5.5 | 5.4 |
-| reading and copying: other tiles | 3.1 | 3.0 - 3.1 | 2.8 - 3.1 |
-| queueing the fetch of results | 9.1 - 9.2 | 8.2 - 8.5 | 8.3 - 8.4 |
-| passes a frame | 35 | 33 - 34 | 33 |
-| the longest pass of a frame | 14.8 - 14.9 | 16.4 - 16.8 | 15.2 - 15.3 |
+| **serial work in all** | **42.6 - 43.5** | 45.2 - 45.9 | 53.7 - 54.4 |
+| waiting on descriptor and texture work | 14.4 - 14.7 | 14.1 - 15.6 | 14.7 - 15.4 |
+| scan: which pages were written | 7.2 - 7.3 | 7.0 | 8.7 |
+| scan: shared-page protection | 5.4 - 5.5 | 5.2 - 5.5 | 9.4 - 9.5 |
+| reading and copying: card-writable tiles | 5.3 - 5.5 | 5.2 - 5.4 | 5.3 - 5.5 |
+| reading and copying: other tiles | 2.9 - 3.0 | 2.7 - 2.8 | 3.0 - 3.1 |
+| queueing the fetch of results | 6.0 - 6.1 | 9.2 - 9.8 | 8.2 - 8.5 |
+| passes a frame | 35 - 36 | 35 | 33 - 34 |
+| the longest pass of a frame | 14.0 - 14.3 | 14.4 - 15.1 | 16.4 - 16.8 |
 
 | The memory layer on other threads | ms a frame | before | earlier |
 |---|---|---|---|
-| descriptor and texture work, alongside the worker | 18.8 - 19.0 | 20.6 - 21.1 | 19.0 - 19.7 |
-| storing the card's results into title memory | 28.2 - 29.0 | 30.7 - 32.0 | 29.7 - 30.6 |
-| title threads waiting on the layer's locks | 16.7 - 17.3 | 15.5 - 16.9 | 15.3 - 16.5 |
+| descriptor and texture work, alongside the worker | 18.9 - 19.5 | 18.6 - 20.5 | 20.6 - 21.1 |
+| storing the card's results into title memory | 26.3 - 27.7 | 25.9 - 26.5 | 30.7 - 32.0 |
+| title threads waiting on the layer's locks | 15.5 - 16.1 | 15.8 - 16.4 | 15.5 - 16.9 |
 
 | The card | ms a frame |
 |---|---|
 | **card time in all** (one run, with stamps, before both reviews) | **32.8** |
 | the title's own lists | 24.4 |
-| the layer's passes, with the indirect clamps | 8.2 - 8.4 |
-| of them: finding what the card wrote / copying results out / page copies / merge / ack | 2.8 / 1.6 - 1.8 / 0.7 / 0.36 / 0.12 |
-| of them: indirect clamps (not the memory layer's) | 2.5 |
+| the layer's passes, with the indirect clamps | 8.0 - 8.4 |
+| of them: finding what the card wrote / copying results out / page copies / merge / ack | 2.7 - 2.8 / 1.4 - 1.8 / 0.7 / 0.36 / 0.11 |
+| of them: indirect clamps (not the memory layer's) | 2.4 - 2.6 |
 
 | Other | |
 |---|---|
-| submit thread | 1.6 ms |
-| result blocks found a frame | 23.0k - 24.5k (before: 22.2k - 24.2k) |
-| MB sent to the card a frame | 88 - 89 |
-| card memory used at the end, of the system's budget | 10.2 - 10.5 of 10.68 GB |
-| the frame (not a layer's number) | 59.0 - 59.3 ms |
+| submit thread | 1.7 - 2.0 ms |
+| result blocks found a frame | 21.8k - 23.0k |
+| MB sent to the card a frame | 86 - 88 |
+| card memory used at the end, of the system's budget | 10.1 - 10.4 of 10.68 GB |
+| the frame (not a layer's number) | 58.0 - 59.4 ms |
 
 The worker's step 1 still asks the kernel about ~13 GB of watched memory a frame (`watch_mb`) to find ~1,800 written
 pages; only ~125 MB of it (`rv_watch_hot_mb`) lies in 2 MiB chunks that held one. The `rv_*` rows of the budget line
 cut the worker's serial time into its segments (section 63).
-
-"Before" reads 2-3 ms above "earlier" on the worker for the same code plus the review's counters (the `rv_*` rows;
-their clocks are a few per pass); within the 3-4 ms that runs of one build differ by, and not separated here.
 
 The target is 33 ms for each layer. The old core's memory path does the same job in 42-45 ms.
 
@@ -120,6 +117,7 @@ Turn a part of the reference off (for an A/B):
 | `VICTORY_WATCH_WORDS=0` | step 1's walk of the watch map a tile at a time, not 64 a step (~+1.7 ms worker) |
 | `VICTORY_CARD_CANDIDATES=0` | every card tile looked at every pass (~+2.6 ms worker) |
 | `VICTORY_REVIEW_LEVERS=0` | the three above at once (a lever's own setting wins) |
+| `VICTORY_LABEL_BACKOFF=0` | seal tries that fail on an alias come every frame again, not backing off (~+2.5 ms worker) |
 
 Checks and instruments, off by default:
 

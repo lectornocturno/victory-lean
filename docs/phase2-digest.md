@@ -4958,5 +4958,40 @@ runs interleaved, all in the usual content class (22.2-24.5k blocks), all to tim
 the path before). BASELINE's numbers are the two lever runs. Native: 466 pass at the new defaults and 466 with
 `VICTORY_REVIEW_LEVERS=0`. Merged to `main`.
 
+### Round 2 (the PM's word: the hot-memory scan, the descriptor sync on written parts, the labels)
+
+**The label back-off (built, measured, on by default).** The labels' cost was seal tries, not the walk: 81k tries a
+second, 90 % failing because the tile's page is shown at another mirror tile (a fact of the mapping), each retried
+every 32 passes (about once a frame) forever, each through the physical lock, a sealed-bit set and undo, and a
+release and retake of the shard (M, `memory instr` line; `rv_seal_try_ms` 2.8-3.0). With `VICTORY_LABEL_BACKOFF` a
+tile that fails on an alias waits twice as long after each such failure, up to 32x (1,024 passes, ~30 frames); any
+other outcome starts again at 32. Sealing only saves work, so a later seal is exact. Native test: the tries' spacing
+with and without (64, 128, ... 1,024). Runs (build `tc-lb`, interleaved, all usual content):
+
+| | off-a | off-b | on-a | on-b |
+|---|---|---|---|---|
+| serial work in all | 45.9 | 45.2 | **43.5** | **42.6** |
+| queueing the fetch of results (the labels in it) | 9.8 | 9.2 | 6.1 | 6.0 |
+| `harvest_label_ms` / `rv_seal_try_ms` | 6.68 / 3.04 | 6.28 / 2.77 | 3.04 / 0.29 | 2.97 / 0.28 |
+| seal tries a second / of them on an alias | 81k / 73k | 81k / 73k | 12.4k / 2.9k | 12.0k / 3.0k |
+| sealed bytes skipped a second; compare MB a frame | 10.1 G; 490 | 9.2 G; 482 | 9.2 G; 485 | 10.4 G; 491 |
+
+**Worker −2.5 ms (M, two runs a side, no overlap); sealing unchanged** (the skipped bytes and the compare read the
+same). Check run (`tc-lb-check`): merge audit 0 bytes off in 23,757 tile audits, scope check 0 in 4,727. **On by
+default** (`VICTORY_LABEL_BACKOFF=0` for the path before; the PM's word for the round). The lock-free skip of settled
+labels was not built: ~3.8k shard look-ups a frame (I ~0.4 ms) against a new bitmap kept exact across tile removal.
+
+**The descriptor sync on written parts: no lever (M).** Counters on one reference run (`tc-ds0-a`): the records the
+dirty parts give and those whole tiles give are the same, 348,900 a frame each (`rv_desc_parts`, `rv_desc_whole`):
+every dirty heap tile comes whole. Of the compare's time, 3.9 ms a frame is reading the records and 11.3 ms comparing
+them (~32 ns a record, thread time over the pool); touches are 26k a frame, so not its cost. Not built. What is left
+there (I): a compare that tests 64 records' "unchanged and keeps nothing" a word at a time, ~1 ms of the worker's wait
+(the compare is ~1/7 of the sync's thread time and the sync runs on ~7 threads).
+
+**Quiet chunks (built, off by default, not run yet; `harvest/quiet.rs`).** The hot-memory scan of the proposal above:
+`VICTORY_QUIET=1`; native tests (every write found over 400 harvests of random writes with chunks going quiet and
+waking; a dirty chunk and one with a card tile stay hot), 469 pass with it off and on; Windows type check clean.
+Counters `rv_quiet_skipped_mb`, `_made`, `_refused`, `_woken`, `_miss` (must stay 0), `_ms`, `_chunks`.
+
 Section 62 hands this session a card-side lead: a UAV barrier between the find's window dispatches (`compare.rs`)
 that looks unneeded for the counter it guards (0.02-0.2 ms of card, I). Not looked at here.

@@ -3661,14 +3661,15 @@ pub(crate) mod levers {
     lever!(card_candidates, "VICTORY_CARD_CANDIDATES");
     // Step 2's guards, one protect call per run of adjacent addresses.
     lever!(guard_runs, "VICTORY_GUARD_RUNS");
-    // The labels: seal tries that fail on an alias back off (not one of the three; off unless 1).
+    // The labels: seal tries that fail on an alias back off (not one of the three; on by default since its
+    // pair, digest 63: worker −2.5 ms; `VICTORY_LABEL_BACKOFF=0` for the path before).
     pub(crate) fn label_backoff() -> bool {
         #[cfg(test)]
         if let Some(v) = TEST_LABEL.with(|c| c.get()) {
             return v;
         }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("VICTORY_LABEL_BACKOFF").is_ok_and(|v| v.trim() == "1"))
+        *ON.get_or_init(|| std::env::var("VICTORY_LABEL_BACKOFF").map_or(true, |v| v.trim() != "0"))
     }
 
     #[cfg(test)]

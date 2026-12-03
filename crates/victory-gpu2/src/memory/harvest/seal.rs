@@ -177,7 +177,7 @@ impl Spine {
         // A tile that could not be sealed is asked again a frame or so
         // later, not at every harvest (2.8d run m1-seal1: 80k tries a second,
         // nearly all aliases).
-        // (The label back-off, `VICTORY_LABEL_BACKOFF`: a tile whose last tries failed because its page is
+        // (The label back-off, on unless `VICTORY_LABEL_BACKOFF=0`: a tile whose last tries failed because its page is
         // shown at another mirror tile, a fact of the mapping that rarely changes, waits twice as long
         // after each, up to 32 times RETRY (~30 frames). Sealing only saves work: a later seal is exact.)
         let wait = if super::levers::label_backoff() { RETRY << ct.alias_fails.min(5) } else { RETRY };
