@@ -119,12 +119,13 @@ impl Spine {
         let mut held = self.card.cursor(At::Seal);
         for &(a, len) in ranges {
             let end = a.saturating_add(len);
+            // (The review's count of tiles visited: one add a range.)
+            crate::budget::add(crate::budget::Counter::RvLabelTiles, end.div_ceil(TILE).saturating_sub(a / TILE));
             let mut at = a;
             let mut from: Option<u64> = None;
             while at < end {
                 let tile = at / TILE * TILE;
                 let to = (tile + TILE).min(end);
-                crate::budget::add(crate::budget::Counter::RvLabelTiles, 1);
                 let sealed = {
                     let (c, n) = held.visit(tile);
                     let (sealed, tried) = match c.get_mut(&tile) {
