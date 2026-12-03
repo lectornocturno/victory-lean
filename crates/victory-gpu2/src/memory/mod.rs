@@ -882,6 +882,7 @@ fn worker() {
         crate::line::order::wake();
         pre.harvested();
         crate::budget::add_since(crate::budget::Counter::HarvestBusyNs, busy);
+        scope::pass_done(busy.elapsed().as_nanos() as u64);
     }
 }
 

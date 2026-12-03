@@ -282,6 +282,105 @@ pub(crate) fn begin(rule: &mut Rule, dir: &Directory, acc: Acc, frame: u64, alwa
     want
 }
 
+/// The longest harvest of each frame (the harvest worker's wall, as `harvest_busy_ms`): with the
+/// scope, the once-a-frame full pass sends what scoped harvests left, so one harvest a frame may be
+/// long while the total falls. Each frame's longest goes to `harvest_longest_ms` on the budget line
+/// (summed: the line shows its mean a frame), and to a histogram whose percentiles a `memory:
+/// longest pass` line gives every 10 s, over the whole run and since 120 s after the first harvest.
+pub(crate) struct Longest {
+    frame: u64,
+    max_ns: u64,
+    all: Hist,
+    settled: Hist,
+    started: Option<std::time::Instant>,
+    said: Option<std::time::Instant>,
+}
+
+/// Frames by their longest pass, in 0.1 ms buckets up to 2 s (the last bucket holds the rest).
+pub(crate) struct Hist {
+    buckets: Vec<u32>,
+    n: u64,
+    max_ns: u64,
+}
+
+const BUCKET_NS: u64 = 100_000;
+const BUCKETS: usize = 20_000;
+
+impl Default for Hist {
+    fn default() -> Hist {
+        Hist { buckets: vec![0; BUCKETS], n: 0, max_ns: 0 }
+    }
+}
+
+impl Hist {
+    pub fn add(&mut self, ns: u64) {
+        self.buckets[((ns / BUCKET_NS) as usize).min(BUCKETS - 1)] += 1;
+        self.n += 1;
+        self.max_ns = self.max_ns.max(ns);
+    }
+
+    /// The `q`-quantile (0..=1), as the upper edge of its bucket, in ms (0 with nothing added).
+    pub fn quantile_ms(&self, q: f64) -> f64 {
+        if self.n == 0 {
+            return 0.0;
+        }
+        let want = ((q * self.n as f64).ceil() as u64).clamp(1, self.n);
+        let mut seen = 0u64;
+        for (i, &c) in self.buckets.iter().enumerate() {
+            seen += u64::from(c);
+            if seen >= want {
+                return ((i as u64 + 1) * BUCKET_NS) as f64 / 1e6;
+            }
+        }
+        self.max_ns as f64 / 1e6
+    }
+
+    fn said(&self) -> String {
+        format!("frames {} p50 {:.1} p90 {:.1} p99 {:.1} max {:.1}", self.n, self.quantile_ms(0.5), self.quantile_ms(0.9), self.quantile_ms(0.99), self.max_ns as f64 / 1e6)
+    }
+}
+
+impl Longest {
+    fn new() -> Longest {
+        Longest { frame: 0, max_ns: 0, all: Hist::default(), settled: Hist::default(), started: None, said: None }
+    }
+
+    /// A harvest of `ns` ended in `frame` (`settled`: past the first 120 s). Whether a frame closed.
+    pub fn pass(&mut self, ns: u64, frame: u64, settled: bool) -> Option<u64> {
+        let mut closed = None;
+        if frame != self.frame {
+            if self.max_ns != 0 {
+                self.all.add(self.max_ns);
+                if settled {
+                    self.settled.add(self.max_ns);
+                }
+                closed = Some(self.max_ns);
+            }
+            self.frame = frame;
+            self.max_ns = 0;
+        }
+        self.max_ns = self.max_ns.max(ns);
+        closed
+    }
+}
+
+/// The harvest worker ended a harvest of `ns` nanoseconds ([`Longest`]).
+pub(crate) fn pass_done(ns: u64) {
+    static L: std::sync::Mutex<Option<Longest>> = std::sync::Mutex::new(None);
+    let mut g = L.lock().unwrap_or_else(|e| e.into_inner());
+    let l = g.get_or_insert_with(Longest::new);
+    let now = std::time::Instant::now();
+    let started = *l.started.get_or_insert(now);
+    let settled = now.duration_since(started).as_secs() >= 120;
+    if let Some(longest) = l.pass(ns, crate::frame::current(), settled) {
+        crate::budget::add(crate::budget::Counter::HarvestLongestNs, longest);
+    }
+    if l.said.is_none_or(|s| now.duration_since(s).as_secs() >= 10) {
+        l.said = Some(now);
+        tracing::info!(target: "memory", "memory: longest pass a frame (ms): whole run {} | since 120 s {} | scope {}", l.all.said(), l.settled.said(), mode().name());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,5 +472,30 @@ mod tests {
         assert!(!w.title(&dir, 0x1000_0000 + 2 * TILE));
         dir.set_tracked(m, true);
         assert!(w.title(&dir, 0x1000_0000 + 2 * TILE));
+    }
+
+    #[test]
+    fn a_frames_longest_pass_is_counted_once_it_closes() {
+        let mut l = Longest::new();
+        assert_eq!(l.pass(5, 1, false), None);
+        assert_eq!(l.pass(9, 1, false), None);
+        assert_eq!(l.pass(2, 1, false), None);
+        assert_eq!(l.pass(4, 2, true), Some(9), "frame 1's longest");
+        assert_eq!(l.pass(1, 3, true), Some(4));
+        assert_eq!((l.all.n, l.settled.n), (2, 1), "only frame 2 closed past the first 120 s");
+    }
+
+    #[test]
+    fn quantiles_are_bucket_edges() {
+        let mut h = Hist::default();
+        assert_eq!(h.quantile_ms(0.99), 0.0);
+        for k in 0..100u64 {
+            h.add(k * 1_000_000 + 50_000); // 0.05, 1.05, ..., 99.05 ms
+        }
+        assert_eq!(h.quantile_ms(0.5), 49.1);
+        assert_eq!(h.quantile_ms(0.99), 98.1);
+        assert_eq!(h.quantile_ms(1.0), 99.1);
+        h.add(5_000_000_000);
+        assert_eq!(h.quantile_ms(1.0), 2000.0, "past the last edge: the last bucket");
     }
 }
