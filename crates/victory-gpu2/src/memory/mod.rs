@@ -2215,14 +2215,15 @@ pub fn compare_noref_bytes() -> u64 {
     instr::total(instr::N::RbNorefBytes)
 }
 
-/// Whether card tiles are labelled and sealed (2.8d): `VICTORY_SEAL=1`
-/// (off by default until the exit holds).
+/// Whether card tiles are labelled and sealed (2.8d): on by default since
+/// 2026-12-03 (the reference configuration, `docs/BASELINE.md`);
+/// `VICTORY_SEAL=0` turns it off.
 pub fn labels_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_SEAL").is_ok_and(|v| v == "1");
+        let on = !std::env::var("VICTORY_SEAL").is_ok_and(|v| v.trim() == "0");
         if on {
-            tracing::warn!(target: "memory", "memory: VICTORY_SEAL=1: card tiles the title does not touch are sealed (no readback, no compare; the first touch fetches)");
+            tracing::info!(target: "memory", "memory: sealing on (VICTORY_SEAL=0 turns it off): card tiles the title does not touch are sealed (no readback, no compare; the first touch fetches)");
         }
         on
     })

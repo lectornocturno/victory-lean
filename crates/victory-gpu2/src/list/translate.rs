@@ -283,7 +283,8 @@ impl Sink for NoHost {
     fn finish(self: Box<Self>, _: &mut Translated) {}
 }
 
-/// Whether lists are translated onto host lists (`VICTORY_TRANSLATE=1`).
+/// Whether lists are translated onto host lists: on by default (the reference configuration,
+/// `docs/BASELINE.md`, 2026-12-03); `VICTORY_TRANSLATE=0` turns it off.
 /// Off by default (taken overnight in 2.8, for the PM to confirm): with
 /// translation on, the house load sends 500k-1M sync copies a frame and
 /// hundreds of MB of readback (digest section 21) and the line stalls within
@@ -292,7 +293,7 @@ impl Sink for NoHost {
 pub(crate) fn translating() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_TRANSLATE").is_ok_and(|v| v == "1");
+        let on = !std::env::var("VICTORY_TRANSLATE").is_ok_and(|v| v.trim() == "0");
         tracing::info!(on, "list translation onto host lists (VICTORY_TRANSLATE)");
         on
     })

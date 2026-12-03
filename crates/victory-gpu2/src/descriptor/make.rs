@@ -72,7 +72,7 @@ pub(crate) fn make(device: &ID3D12Device, plan: &Plan, view: Option<&View>, at: 
             Made::View(None)
         }
         // shortcut: texture views are off by default (PM, 2026-11-30; ledger):
-        // `VICTORY_TEXTURE_VIEWS=1` turns them on. Made, a slot keeps no
+        // `VICTORY_TEXTURE_VIEWS=0` turns them off (on by default). Made, a slot keeps no
         // host texture; the budget policy (`texture::policy`) lets idle ones
         // go and nulls their slots until asked for again.
         Plan::Texture { unordered, dimension } => {

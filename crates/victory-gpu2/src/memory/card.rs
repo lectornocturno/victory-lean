@@ -583,8 +583,11 @@ impl Card {
     /// approved (`find_passes` counts it) and costs 13 ms of card time a
     /// frame at the house against 3 ms for all our passes (ledger:
     /// `Card::compare_asked`; the default is the PM's).
+    ///
+    /// On by default since 2026-12-03 (the reference configuration, `docs/BASELINE.md`: merge mode
+    /// rests on it); `VICTORY_COMPARE=0` turns it off.
     pub fn compare_asked() -> bool {
-        std::env::var("VICTORY_COMPARE").is_ok_and(|v| v.trim() == "1")
+        !std::env::var("VICTORY_COMPARE").is_ok_and(|v| v.trim() == "0")
     }
 
     /// How card results come back: `compare` (found on the card, changed

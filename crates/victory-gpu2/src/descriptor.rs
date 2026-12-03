@@ -354,7 +354,7 @@ impl crate::memory::DirtySubscriber for DiffWorker {
     /// (`sync`'s text). None: no pre-round runs.
     ///
     /// shortcut: none while texture views are on
-    /// (`VICTORY_TEXTURE_VIEWS=1`; off by default): making a texture's slot
+    /// (on by default; `VICTORY_TEXTURE_VIEWS=0` turns them off): making a texture's slot
     /// asks 2.5 for its host copy and waits for its upload, which stays the
     /// harvest's work, after the texture subscriber (ledger).
     fn early_ranges(&self) -> Vec<(u64, u64)> {

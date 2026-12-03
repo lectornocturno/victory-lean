@@ -43,11 +43,12 @@ fn view_format(view: u32, t: &HostTexture) -> u32 {
     view
 }
 
-/// Whether texture views are made (`VICTORY_TEXTURE_VIEWS=1`; off by default:
-/// see `make::make`).
+/// Whether texture views are made: on by default since 2026-12-03 (the
+/// reference configuration, `docs/BASELINE.md`); `VICTORY_TEXTURE_VIEWS=0`
+/// turns them off (see `make::make`).
 pub(crate) fn views_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_TEXTURE_VIEWS").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var("VICTORY_TEXTURE_VIEWS").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// What making a texture view came to.
