@@ -315,6 +315,9 @@ pub struct Set {
     /// Merge mode: the key of the written ranges the set was made for ([`ranges_key`]); a find's
     /// size comes from what the last find of the same key found (`Spine::compare_set`). 0: none.
     pub key: u64,
+    /// Merge mode: the size came from finds of the same key (counted `find_keyed` once the set has
+    /// its staging).
+    pub keyed: bool,
 }
 
 /// A key of written ranges, whatever their order: the same pieces hand the same ranges harvest

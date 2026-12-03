@@ -895,10 +895,15 @@ mod card {
         *N.get_or_init(|| std::env::var("VICTORY_CLAMP_STAMPS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0).unwrap_or(16))
     }
 
-    /// Whether the next list with passes is stamped (one in [`stamp_every`]).
+    /// Whether the next list with passes is stamped (about one in [`stamp_every`]). Picked by a
+    /// hash of the lists' count, not the count itself, so the pick does not line up with the
+    /// frame's own period of lists (a frame of 16 or 32 would stamp the same list every frame).
     pub(crate) fn stamp_list() -> bool {
         static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        AT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(stamp_every())
+        let mut x = AT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (x ^ (x >> 31)).is_multiple_of(stamp_every())
     }
 
     pub(crate) fn core() -> Option<&'static Core> {

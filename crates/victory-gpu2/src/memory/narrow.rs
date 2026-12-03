@@ -636,8 +636,14 @@ pub(super) fn read_back(
         let tiles = s.compared_tiles(epoch, &set);
         // (One dispatch a mirror window with entries: the find passes.)
         let passes = set.dispatches.iter().filter(|d| d.count != 0).count() as u64;
+        let (pairs, keyed) = (set.pairs, set.keyed);
         match stage.set_entry(set) {
             Some(i) => {
+                if pairs {
+                    // (Merge mode: the find's copy to staging, and whether its size came by key.)
+                    crate::budget::add(crate::budget::Counter::FindOutBytes, out);
+                    crate::budget::add(crate::budget::Counter::FindKeyed, u64::from(keyed));
+                }
                 taken.entries.push(i);
                 entries.push(i);
                 of.push(compared);

@@ -792,15 +792,12 @@ impl Spine {
         // and its ranges are carried, as ever: the size moves card time, never what lands.
         let key = compare::ranges_key(&ranges);
         let known = self.found_by_key.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|&(a, b)| u64::from(a.max(b)));
-        if known.is_some() {
-            crate::budget::add(crate::budget::Counter::FindKeyed, 1);
-        }
         let expect = known.unwrap_or_else(|| self.expected_found(pieces));
         let most = (self.caps.lock().unwrap_or_else(|e| e.into_inner()).max() / 2).max(compare::CAP_MIN);
         let mut set = compare::Set::rotated(pieces, ranges, turn, |blocks| self.caps.lock().unwrap_or_else(|e| e.into_inner()).cap_sized(blocks, expect, most));
         set.pairs = true;
         set.key = key;
-        crate::budget::add(crate::budget::Counter::FindOutBytes, set.out_len());
+        set.keyed = known.is_some();
         set
     }
 
@@ -3813,6 +3810,20 @@ pub(crate) mod tests {
     /// same, over random tiles (no "last sent", undo logs of runs and whole
     /// sends above and below `after`, sealed, fetched since, freed) and
     /// random blocks (duplicates included).
+    /// Merge mode's sizing by key: each key keeps its own last two counts; a new key does not
+    /// drop the others (the map is emptied only past 65,536 keys); a set with no key records nothing.
+    #[test]
+    fn finds_of_different_ranges_keep_their_own_counts() {
+        let s = Spine::new(64 * TILE);
+        let set = |key| compare::Set { key, ..compare::Set::default() };
+        s.found_for_key(&set(1), 10);
+        s.found_for_key(&set(2), 20);
+        s.found_for_key(&set(1), 30);
+        s.found_for_key(&set(0), 99);
+        let m = s.found_by_key.lock().unwrap();
+        assert_eq!((m.get(&1), m.get(&2), m.get(&0)), (Some(&(10, 30)), Some(&(20, 20)), None));
+    }
+
     #[test]
     fn a_compare_set_landed_tile_by_tile_stores_what_block_by_block_stores() {
         use std::collections::BTreeMap;
