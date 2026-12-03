@@ -104,25 +104,22 @@ impl Quiet {
         out
     }
 
-    /// Step 1 asked write watching about `[at, at + len)` (outside quiet chunks) and found `pages` written:
-    /// each chunk the range covers whole counts a clean look or starts again.
-    pub(crate) fn note(&self, at: u64, len: u64, pages: &[usize]) {
-        let (first, last) = (at.div_ceil(CHUNK), (at + len) / CHUNK);
-        if first >= last {
+    /// Step 1's look at chunk `c` this pass: `written` (a page found written, or write watching failed there)
+    /// starts its streak again; else `whole` (every watched tile of it looked at) counts a clean look; a look at
+    /// part of it leaves the streak as it was.
+    pub(crate) fn note_chunk(&self, c: u64, written: bool, whole: bool) {
+        if !written && !whole {
             return;
         }
-        let written: HashSet<u64> = pages.iter().map(|&p| p as u64 / CHUNK).collect();
         let mut m = self.map();
-        for c in first..last {
-            if written.contains(&c) {
-                m.clean.remove(&c);
-                continue;
-            }
-            let n = m.clean.entry(c).or_insert(0);
-            *n = n.saturating_add(1);
-            if *n == CLEAN_SCANS {
-                m.due.push(c);
-            }
+        if written {
+            m.clean.remove(&c);
+            return;
+        }
+        let n = m.clean.entry(c).or_insert(0);
+        *n = n.saturating_add(1);
+        if *n == CLEAN_SCANS {
+            m.due.push(c);
         }
     }
 
@@ -212,13 +209,32 @@ mod tests {
     /// nothing.
     #[test]
     fn every_write_is_found_with_quiet_chunks() {
+        every_write_is_found_with_quiet_chunks_in(false);
+    }
+
+    /// The same with gaps in what is bound (6 tiles of every 8): no write-watch call covers a chunk whole, the
+    /// pass's looks at a chunk are tallied together (the game's shape: the first form never made a chunk quiet
+    /// there).
+    #[test]
+    fn every_write_is_found_with_quiet_chunks_and_gaps() {
+        every_write_is_found_with_quiet_chunks_in(true);
+    }
+
+    fn every_write_is_found_with_quiet_chunks_in(gaps: bool) {
         TEST.with(|c| c.set(Some(true)));
         let chunks = 16u64;
         let s = Spine::new(chunks * CHUNK);
         let (mut os, ring, mut mem) = (FakeOs::default(), std::sync::Mutex::new(super::super::Ring::new(32 * TILE)), vec![0u8; 32 * TILE as usize]);
         let base = 0x4000_0000u64;
         s.dir.add(base, chunks * CHUNK, RegionKind::Watched).unwrap();
-        s.dir.bind_mark(0, chunks * CHUNK / TILE);
+        if gaps {
+            for k in (0..chunks * CHUNK / TILE).step_by(8) {
+                s.dir.bind_mark(k, 6);
+            }
+        } else {
+            s.dir.bind_mark(0, chunks * CHUNK / TILE);
+        }
+        let bound = |at: u64| !gaps || (at - base) / TILE % 8 < 6;
         let missed_before = super::super::QUIET_MISSED.load(Ordering::Relaxed);
         let mut seed = 0x51_u64;
         let mut rnd = |n: u64| {
@@ -238,7 +254,10 @@ mod tests {
                 };
                 let at = base + c * CHUNK + rnd(CHUNK / PAGE) * PAGE;
                 write(&s, &mut os, at, &mut faults);
-                written.insert(at);
+                // (A write to a tile nothing binds is nobody's: not harvested.)
+                if bound(at) {
+                    written.insert(at);
+                }
             }
             let p = s.harvest(epoch, &mut os, &ring, &mut mem, || false);
             for &at in &written {

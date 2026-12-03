@@ -2303,6 +2303,9 @@ impl Spine {
                     looked_runs.push((s, t));
                 }
             }
+            // (Quiet chunks: this pass's look at each chunk of the region, tiles looked at and whether a page was
+            // found written or a call failed; tallied below for the chunks the region holds whole.)
+            let mut chunk_looks: std::collections::BTreeMap<u64, (u64, bool)> = std::collections::BTreeMap::new();
             for (s, t) in looked_runs {
                 let (run_at, run_len) = (r.start + (s - m0) * TILE, (t - s) * TILE);
                 crate::budget::add(crate::budget::Counter::WatchTrackedBytes, self.dir.tracked_count(s, t) * TILE);
@@ -2358,10 +2361,35 @@ impl Spine {
                             unwatched.insert(t);
                         }
                     }
-                if quiet_on && watched_ok {
-                    self.quiet.note(at, len, &pages);
+                if quiet_on {
+                    let mut a = at;
+                    while a < at + len {
+                        let c = a / quiet::CHUNK;
+                        let to = ((c + 1) * quiet::CHUNK).min(at + len);
+                        let e = chunk_looks.entry(c).or_insert((0, false));
+                        e.0 += (to - a) / TILE;
+                        e.1 |= !watched_ok;
+                        a = to;
+                    }
+                    for &p in &pages {
+                        if let Some(e) = chunk_looks.get_mut(&(p as u64 / quiet::CHUNK)) {
+                            e.1 = true;
+                        }
+                    }
                 }
                 }
+            }
+            // A chunk the region holds whole is clean this pass if every watched tile of it was looked at and
+            // nothing was found written; found written, it starts again; looked at in part, it is left as it was.
+            for (c, (looked, written)) in chunk_looks {
+                let (at, end) = (c * quiet::CHUNK, (c + 1) * quiet::CHUNK);
+                if at < r.start || end > r.end() {
+                    continue;
+                }
+                let first = m0 + (at - r.start) / TILE;
+                let mut watched = 0u64;
+                set_runs(first, first + quiet::CHUNK / TILE, |w| self.dir.watched_word(w), |a, b| watched += b - a);
+                self.quiet.note_chunk(c, written, looked == watched);
             }
         }
         if quiet_on {
