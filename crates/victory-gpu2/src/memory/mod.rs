@@ -811,6 +811,7 @@ fn worker() {
             subscribers.iter().flat_map(|sub| sub.always_ranges()).collect()
         });
         spine().set_want(want);
+        crate::budget::add_since(crate::budget::Counter::RvBeginNs, busy);
         let first = harvests().done + 1;
         instr::harvest_mask(mask, (upto + 1).saturating_sub(first));
         let mut out = Harvest { epoch: HarvestEpoch(first), ..Harvest::default() };
@@ -845,6 +846,7 @@ fn worker() {
                 empty
             }
         };
+        let after_started = std::time::Instant::now();
         // C10: a harvest with no readback entry lands nothing of what it took
         // (its ranges were sealed, given up or carried, or it died): its
         // take lets go now, not at a landing that may never come.
@@ -881,6 +883,7 @@ fn worker() {
         // for the next title call (the house boot ran at one frame in 3 s).
         crate::line::order::wake();
         pre.harvested();
+        crate::budget::add_since(crate::budget::Counter::RvAfterNs, after_started);
         crate::budget::add_since(crate::budget::Counter::HarvestBusyNs, busy);
         scope::pass_done(busy.elapsed().as_nanos() as u64);
     }
@@ -1608,10 +1611,12 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
         let s = spine();
         // No remap while title memory is read.
         stage(1);
+        let mapping_started = std::time::Instant::now();
         let reading = {
             let _waiting = held::waiting(held::At::Mapping);
             title_memory_reading()
         };
+        crate::budget::add_since(crate::budget::Counter::RvMappingNs, mapping_started);
         stage(2);
         let mut os = win::Win::new();
         if let Some(c) = card::card() {
@@ -1631,15 +1636,18 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                 None
             };
             crate::budget::add_since(crate::budget::Counter::HarvestReadbackNs, readback_started);
+            crate::budget::add_since(crate::budget::Counter::RvRbRangesNs, readback_started);
             stage(2);
             let mut memory = c.ring_memory();
             let spine_started = std::time::Instant::now();
             // A tile forced at an address that shows a page sealed for
             // another tile (a bind there): that tile is fetched first, so
             // the read below sees the card's bytes (2.8d review).
+            let fetch_started = std::time::Instant::now();
             for t in s.sealed_behind_forced() {
                 fetch(t, FetchWhy::Track);
             }
+            crate::budget::add_since(crate::budget::Counter::RvFetchSealedNs, fetch_started);
             let mut readback_job = beside_ranges.map(|r| {
                 taken.ranges.clear();
                 ReadbackJob::start(s, c, epoch, r)
@@ -1660,7 +1668,9 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                 true
             }, || {
                 if let Some(j) = readback_job.take() {
+                    let joined = std::time::Instant::now();
                     j.join(out, taken);
+                    crate::budget::add_since(crate::budget::Counter::RvRbJoinNs, joined);
                     // Its resends forced tiles after the look above: one
                     // that shows a page sealed for another tile is fetched
                     // first here too (2.8d review).
@@ -1733,11 +1743,15 @@ fn harvest_staged(epoch: u64, out: &mut Harvest, taken: &mut Taken) {
                 drop(reading);
                 subscribers_beside = true;
                 stage(9);
+                let joined = std::time::Instant::now();
                 job.join(&mut out.work);
+                crate::budget::add_since(crate::budget::Counter::RvBesideJoinNs, joined);
             } else {
                 drop(reading);
             }
+            let stats_started = std::time::Instant::now();
             stats(&plan);
+            crate::budget::add_since(crate::budget::Counter::RvStatsNs, stats_started);
             out.runs = plan.runs;
             parts = plan.parts;
             seen = plan.seen;

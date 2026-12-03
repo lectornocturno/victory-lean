@@ -366,9 +366,38 @@ pub enum Counter {
     WatchPiecedNs,
     /// Each frame's longest harvest (`memory::scope::Longest`), summed: the mean a frame.
     HarvestLongestNs,
+    /// The time-complexity review's instruments (2026-12-03, `docs/phase2-digest.md`): the worker's serial
+    /// segments, each step's n, and the landing's per-tile split.
+    RvBeginNs,
+    RvMappingNs,
+    RvRbRangesNs,
+    RvLabelTiles,
+    RvFetchSealedNs,
+    RvWatchOsNs,
+    RvWatchCalls,
+    RvWatchFound,
+    RvWatchWalkTiles,
+    RvViewsDirty,
+    RvViewsOut,
+    RvViewsProtects,
+    RvViewsProtectNs,
+    RvRbJoinNs,
+    RvStep3Ns,
+    RvCardScanNs,
+    RvCardScanTiles,
+    RvCardScanHits,
+    RvSnapNs,
+    RvDirtyTiles,
+    RvTailNs,
+    RvRecordNs,
+    RvBesideJoinNs,
+    RvStatsNs,
+    RvAfterNs,
+    RvLandOpenNs,
+    RvLandTileNs,
 }
 
-const COUNT: usize = Counter::HarvestLongestNs as usize + 1;
+const COUNT: usize = Counter::RvLandTileNs as usize + 1;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -516,6 +545,33 @@ const SHOWN: [(Counter, &str, Kind, Unit); COUNT] = [
     (Counter::WatchPieced, "watch_pieced", Kind::Info, Unit::N),
     (Counter::WatchPiecedNs, "watch_pieced_ms", Kind::Info, Unit::Ns),
     (Counter::HarvestLongestNs, "harvest_longest_ms", Kind::Info, Unit::Ns),
+    (Counter::RvBeginNs, "rv_begin_ms", Kind::Info, Unit::Ns),
+    (Counter::RvMappingNs, "rv_mapping_ms", Kind::Info, Unit::Ns),
+    (Counter::RvRbRangesNs, "rv_rbranges_ms", Kind::Info, Unit::Ns),
+    (Counter::RvLabelTiles, "rv_label_tiles", Kind::Info, Unit::N),
+    (Counter::RvFetchSealedNs, "rv_fetch_sealed_ms", Kind::Info, Unit::Ns),
+    (Counter::RvWatchOsNs, "rv_watch_os_ms", Kind::Info, Unit::Ns),
+    (Counter::RvWatchCalls, "rv_watch_calls", Kind::Info, Unit::N),
+    (Counter::RvWatchFound, "rv_watch_found", Kind::Info, Unit::N),
+    (Counter::RvWatchWalkTiles, "rv_watch_walk_tiles", Kind::Info, Unit::N),
+    (Counter::RvViewsDirty, "rv_views_dirty", Kind::Info, Unit::N),
+    (Counter::RvViewsOut, "rv_views_out", Kind::Info, Unit::N),
+    (Counter::RvViewsProtects, "rv_views_protects", Kind::Info, Unit::N),
+    (Counter::RvViewsProtectNs, "rv_views_protect_ms", Kind::Info, Unit::Ns),
+    (Counter::RvRbJoinNs, "rv_rbjoin_ms", Kind::Info, Unit::Ns),
+    (Counter::RvStep3Ns, "rv_step3_ms", Kind::Info, Unit::Ns),
+    (Counter::RvCardScanNs, "rv_cardscan_ms", Kind::Info, Unit::Ns),
+    (Counter::RvCardScanTiles, "rv_cardscan_tiles", Kind::Info, Unit::N),
+    (Counter::RvCardScanHits, "rv_cardscan_hits", Kind::Info, Unit::N),
+    (Counter::RvSnapNs, "rv_snap_ms", Kind::Info, Unit::Ns),
+    (Counter::RvDirtyTiles, "rv_dirty_tiles", Kind::Info, Unit::N),
+    (Counter::RvTailNs, "rv_tail_ms", Kind::Info, Unit::Ns),
+    (Counter::RvRecordNs, "rv_record_ms", Kind::Info, Unit::Ns),
+    (Counter::RvBesideJoinNs, "rv_besidejoin_ms", Kind::Info, Unit::Ns),
+    (Counter::RvStatsNs, "rv_stats_ms", Kind::Info, Unit::Ns),
+    (Counter::RvAfterNs, "rv_after_ms", Kind::Info, Unit::Ns),
+    (Counter::RvLandOpenNs, "rv_land_open_ms", Kind::Info, Unit::Ns),
+    (Counter::RvLandTileNs, "rv_land_tile_ms", Kind::Info, Unit::Ns),
 ];
 const _: () = {
     let mut i = 0;

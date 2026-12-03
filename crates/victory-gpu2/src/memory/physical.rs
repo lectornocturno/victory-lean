@@ -336,6 +336,7 @@ impl Physical {
     /// (no fault for nothing) until a harvest takes them.
     pub fn take_dirty_in(&mut self, os: &mut impl Protect, want: impl Fn(usize) -> bool, take: impl Fn(usize) -> bool) -> Vec<(Page, Vec<usize>)> {
         let mut out = Vec::new();
+        crate::budget::add(crate::budget::Counter::RvViewsDirty, self.dirty.len() as u64);
         // Only pages one of whose addresses `take` names are looked at further; the rest stay
         // dirty as they are, with nothing allocated or asked for them (a scoped harvest leaves
         // most of the dirty set to later ones: run sc-heap1 spent 1.4 ms a frame more here
@@ -379,6 +380,7 @@ impl Physical {
                 }
                 false
             } else {
+                let protect_started = std::time::Instant::now();
                 let mut all = true;
                 for &a in &addrs {
                     all &= os.protect(a, TILE as usize, true);
@@ -388,6 +390,8 @@ impl Physical {
                         os.protect(a, TILE as usize, false);
                     }
                 }
+                crate::budget::add(crate::budget::Counter::RvViewsProtects, addrs.len() as u64);
+                crate::budget::add_since(crate::budget::Counter::RvViewsProtectNs, protect_started);
                 all
             };
             if guarded {
@@ -399,6 +403,7 @@ impl Physical {
             out.push((page, wanted));
         }
         self.dirty.extend(again);
+        crate::budget::add(crate::budget::Counter::RvViewsOut, out.len() as u64);
         out
     }
 

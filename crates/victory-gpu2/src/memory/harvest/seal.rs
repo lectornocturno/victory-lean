@@ -124,6 +124,7 @@ impl Spine {
             while at < end {
                 let tile = at / TILE * TILE;
                 let to = (tile + TILE).min(end);
+                crate::budget::add(crate::budget::Counter::RvLabelTiles, 1);
                 let sealed = {
                     let (c, n) = held.visit(tile);
                     let (sealed, tried) = match c.get_mut(&tile) {

@@ -1488,15 +1488,18 @@ impl Spine {
             let blocks = &found[i..j];
             let twice = blocks.windows(2).any(|w| w[0].0 + compare::BLOCK > w[1].0);
             let pairs = blocks[0].1.len() as u64 == compare::PAIR;
+            let open_started = std::time::Instant::now();
             let opened = match open.as_mut() {
                 Some(f) if self.dir.mirror_of(tile).is_some() => f(tile),
                 _ => false,
             };
+            crate::budget::add_since(crate::budget::Counter::RvLandOpenNs, open_started);
             if opened {
                 crate::budget::add(crate::budget::Counter::LandOpen, 1);
             }
             let mut c = self.card.lock(tile, At::Land);
             crate::budget::add(crate::budget::Counter::LandTakes, 1);
+            let tile_started = std::time::Instant::now();
             let l = if twice {
                 let mut l = Landing::default();
                 for blk in blocks {
@@ -1510,6 +1513,7 @@ impl Spine {
             } else {
                 self.land_tile(&mut c, tile, blocks, after, store, &mut scratch)
             };
+            crate::budget::add_since(crate::budget::Counter::RvLandTileNs, tile_started);
             drop(c);
             // Merge mode: what the base landing asks for once the shard is let go.
             let did = std::mem::take(&mut scratch.did);
@@ -2176,6 +2180,7 @@ impl Spine {
                 continue;
             }
             let (m0, m1) = (r.mirror / TILE, r.mirror_of(r.end()) / TILE);
+            crate::budget::add(crate::budget::Counter::RvWatchWalkTiles, m1.saturating_sub(m0));
             let mut t = m0;
             let looked = |t: u64| self.dir.is_watched(t) && want.mirror_tile(&self.dir, t);
             while t < m1 {
@@ -2192,7 +2197,12 @@ impl Spine {
                 crate::budget::add(crate::budget::Counter::WatchBytes, len);
                 crate::budget::add(crate::budget::Counter::WatchTrackedBytes, self.dir.tracked_count(s, t) * TILE);
                 pages.clear();
-                if os.write_watch(at as usize, len as usize, &mut pages) {
+                let os_started = std::time::Instant::now();
+                let watched_ok = os.write_watch(at as usize, len as usize, &mut pages);
+                crate::budget::add_since(crate::budget::Counter::RvWatchOsNs, os_started);
+                crate::budget::add(crate::budget::Counter::RvWatchCalls, 1);
+                crate::budget::add(crate::budget::Counter::RvWatchFound, pages.len() as u64);
+                if watched_ok {
                     for &p in &pages {
                         let p = p as u64;
                         *tiles.entry(p / TILE * TILE).or_default() |= 1 << ((p % TILE) / PAGE);
@@ -2258,6 +2268,7 @@ impl Spine {
             }
         }
         before_forced();
+        let step3_started = std::time::Instant::now();
         // 3. Forced (read with a look at what is there: a forced tile may
         // hold pages never committed).
         let mut checked: BTreeSet<u64> = BTreeSet::new();
@@ -2339,9 +2350,13 @@ impl Spine {
         // With lanes: the card tiles of this harvest (the worker's), as of
         // the scan; every other tile is a plain one (the lanes').
         let mut card_set: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        crate::budget::add_since(crate::budget::Counter::RvStep3Ns, step3_started);
+        let cardscan_started = std::time::Instant::now();
+        let tiles_before_scan = tiles.len();
         // (Shard by shard: at one shard, one take, as before.)
         for i in 0..self.card.n() {
             let card = self.card.shard(i, At::HarvestScan);
+            crate::budget::add(crate::budget::Counter::RvCardScanTiles, card.len() as u64);
             for (&t, ct) in card.iter() {
                 // (A base tile, merge mode, keeps no "last sent": it comes when it is dirty, or when a
                 // landing left acks for its next visit.)
@@ -2353,6 +2368,10 @@ impl Spine {
                 card_set.extend(tiles.keys().copied().filter(|&t| self.card.of(t) == i && card.contains_key(&t)));
             }
         }
+        crate::budget::add(crate::budget::Counter::RvCardScanHits, (tiles.len() - tiles_before_scan) as u64);
+        crate::budget::add(crate::budget::Counter::RvDirtyTiles, tiles.len() as u64);
+        crate::budget::add_since(crate::budget::Counter::RvCardScanNs, cardscan_started);
+        let snap_started = std::time::Instant::now();
         // P (2.8k, `VICTORY_SEALED_ONCE`, on unless 0): the addresses showing a page
         // sealed for another tile, as one snapshot under one physical take,
         // after the scan let go of every shard and before any tile visit or
@@ -2436,6 +2455,7 @@ impl Spine {
         };
         // Reading, diffing and copying into the ring, tile by tile, and the
         // scatter windows' records: `harvest_read_ms` (2.8f).
+        crate::budget::add_since(crate::budget::Counter::RvSnapNs, snap_started);
         let read_started = std::time::Instant::now();
         // The lanes (2.8g): plain tiles, a few at a time off one cursor.
         let cursor = std::sync::atomic::AtomicUsize::new(0);
@@ -2968,6 +2988,7 @@ impl Spine {
         crate::budget::add(crate::budget::Counter::HarvestCardNs, card_ns);
         crate::budget::add(crate::budget::Counter::HarvestPlainNs, plain_ns);
         crate::budget::add(crate::budget::Counter::HarvestJoinNs, join_ns);
+        let tail_started = std::time::Instant::now();
         // P's check (always on): no view page was sealed while step 4 ran
         // (the snapshot would miss its aliases).
         if aliased.is_some() && self.seals_created.load(std::sync::atomic::Ordering::Acquire) != seals_at_snapshot {
@@ -3004,6 +3025,7 @@ impl Spine {
         if let super::scope::Want::Tiles(t) = &want {
             self.check_pick(epoch, crate::frame::current(), &t.ranges, &tiles, os);
         }
+        crate::budget::add_since(crate::budget::Counter::RvTailNs, tail_started);
         plan
     }
 
