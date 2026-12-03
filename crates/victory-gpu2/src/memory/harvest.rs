@@ -816,12 +816,14 @@ impl Spine {
         *e = (e.1, count);
     }
 
-    /// Merge mode: the blocks the last find over each tile of `pieces` found there (a tile once).
+    /// Merge mode: the blocks the last find over each tile of `pieces` found there (a tile once): the
+    /// size of a find whose written ranges have no key yet ([`compare_set`](Self::compare_set)).
     ///
     /// shortcut: a tile's last count stands until a find finds blocks on it again, so a tile compared in
     /// several harvests for one in which the card wrote it is counted in each (the copy is larger than
-    /// what is found, never smaller for it); a tile the card writes more than last time can overflow the
-    /// find, whose ranges are then carried as ever (ledger: merge mode).
+    /// what is found, never smaller for it); a find sized by key after two finds of its key that found
+    /// nothing is at the floor (64 blocks), so a burst there overflows; an overflowing find's ranges are
+    /// carried as ever and land a harvest later (ledger: merge mode).
     fn expected_found(&self, pieces: &[compare::Piece]) -> u64 {
         let mut c = self.card.cursor(At::CompareSplit);
         let (mut sum, mut last) = (0u64, u64::MAX);

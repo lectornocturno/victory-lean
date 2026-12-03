@@ -4418,3 +4418,156 @@ of one long run (above).
   PASS result. With the `compare` proof's 43 (above): for whoever owns those proofs.
 - **Runs of the whole session: 12** (9, the review's pair, this one); the brief expected about 4.
 
+
+## 60. Session KT: card time (2026-12-02). Ours ~11 -> 8.1-8.9 by the counters (~7.5 with the clamp stamps' own cost taken out); three exact changes built; the fold's hole alarms cost the title's lists ~6 ms: with them off the house is at 32.6-33.8 ms of card time; the alarms' default is the PM's
+
+Labels: **M** measured, **R** read from code, **I** inferred. Runs: `/mnt/M.2/gta6/victory-linux/runs/20261202-2*-kt-*`;
+scratch `/mnt/M.2/gta6/victory-lean/kt/` (check and mutation scripts, the static study `s3/`, picture pairs
+`noalarm-sbs/`); scripts `rv/rv2.py`, `rv/prof.py`. Card time is the card's own number (send stamps,
+`VICTORY_CARD_STAMPS=1`), not a frame time. "Ours" is the budget line's `card_ms`; the title's lists are the rest.
+
+### What was built (on branch `worktree-bridge-cse_01BSwhdc31XhGZVVgha7u25q`)
+
+1. **Instruments brought over** (diagnostics, off unless set): `VICTORY_CARD_STAMPS=1`, `VICTORY_CARD_PROFILE=N`
+   (`N/list/profile.rs`), and the proof **`overhead`** (`crates/victory-proof/src/proofs/overhead.rs`, synthetic;
+   `--only overhead`): card time of near-empty runs and of the clamp pass in variants.
+2. **The find's copy sized by key** (`compare::ranges_key`, `Spine::compare_set`, `found_for_key`): a find is sized by
+   the larger of the last two finds of the same written ranges; ranges not seen yet by the tiles' counts as before.
+   Only the copy's size moves: a find over its size overflows and is carried as ever (R, review).
+3. **The clamp passes' timestamps in one list of 16** (`VICTORY_CLAMP_STAMPS`, default 16, 1 = as before; lists
+   picked by a hash): `clamp_ms` is scaled from the stamped lists and still holds their stamps' own cost, so it
+   overstates the clamps now (by ~0.9 ms, below).
+4. **The find coalesced** (`compare::FIND16`, `VICTORY_FIND_SHADER=0` for the first form): 16 threads a block, one
+   16-byte load each from the mirror and the base, a group-memory flag; the block's first thread then does exactly what
+   the first form's thread did (the same hash text, read again only for a block that differs or holds a mark). The
+   first form loaded a whole block a thread, 256 bytes from its neighbours', and kept 32 values in registers.
+5. **`VICTORY_HOLE_ALARMS=0`** (a translator setting, in the translation cache's key): the fold's hole alarms left
+   out of translations. **Default unchanged** (alarms on): see "the alarms" below.
+
+Gates: Windows type check and native tests before each game run (`cargo test -p victory-gpu2 -p victory-shader --lib`:
+442 and 230 pass); card proofs `overhead` (PASS, 0 driver lines) and `spine` with merge mode and the audit on the
+coalesced find (`p2/selftest/kt-new3-spine.txt`, PASS, 0 driver lines); every game run with `VICTORY_MERGE_AUDIT=30`:
+**0 bytes off** in 28k-43k tile audits a run, every run to time, Xid 0, no hang.
+
+### Step 2: the fixed cost of a run (M, proof `overhead`, medians of 5 lists of 1,000)
+
+| One operation | Card time |
+|---|---|
+| Near-empty dispatch (1 group of 64), back to back | 0.10 us |
+| The same with a UAV barrier between (serialized) | 0.66 us |
+| Pipeline changed every dispatch (with or without a barrier) | as above: 0.10 / 0.66 |
+| Root signature and pipeline changed, barrier between | 0.66 us |
+| `ExecuteIndirect` of one dispatch, without / with a barrier | 0.11 / 0.68 us |
+| 64 groups (4,096 threads) / 1,024 groups, barrier between | 0.75 / 1.22 us |
+| A barrier alone (nothing to wait for) | 0.00 us |
+| **A timestamp after each near-empty dispatch** | **1.81 us** (a stamp ~1.7 us) |
+| The clamp pass as recorded (3 stamps) / without stamps / trivial shader / the barriers alone | 6.96 / 3.76 / 2.61 / 1.59 us |
+| Clamp variants: job table in card memory; job load ahead of the count | -0.02; -0.15 us (not worth building) |
+
+**What it says about the title's 31 ms (I, arithmetic):** ~6,400 runs a frame in 191 lists, 929 barriers. If every
+run were serialized: 6,400 x 0.66 = 4.2 ms (the bound). As the lists are (a serialized run per barrier, the rest
+pipelined): 929 x 0.66 + 5,470 x 0.10 = 1.2 ms. Pipeline changes cost nothing measurable. So **the overhead of many
+small runs is ~1-2 ms of the 31; the rest (~29) is the programs' own work as translated.** The card is not starved by
+launches; it is busy in the programs.
+
+### Step 3: the eight largest compute programs (static study, `kt/s3/`; translations by this worktree's crate)
+
+| Program | ms a frame, runs | Console: threads, wave, LDS, barriers, VGPR | Console insts | Our form; DXIL insts; barriers | Hole alarms: every lane / branched | Host regs (capture C) |
+|---|---|---|---|---|---|---|
+| 3b471c12 | 1.34, 21.5 (indirect) | 64, w64, -, 0, 33 | 2,031 | plain; 6,568; 0 | 24 / 9 | 40 |
+| 764ca63d | 1.21, 16.8 (indirect) | 64, w64, -, 0, 68 | 7,139 | plain; 23,020; 0 | 24 / 9 | 80 |
+| 5cf00dc3 | 1.07, 1 | 32, w32, 512 B, 0, 87 | 5,746 | plain w32; 13,015; 0 | 0 / 111 | **168** |
+| 776d835d | 0.94, 1 (indirect) | 32, w32, -, 0, 141 | 2,959 | plain; 7,550; 0 | - | **168** |
+| 87bf9e3f | 0.65, 16.8 (indirect) | 128, w64, 3.5 KB, 15, 24 | 785 | plain; 2,653; 15 | 14 / 10 | 64 |
+| fc5e66f8 | 0.64, 2.1 (indirect) | as 3b471c12 (same code) | 2,031 | as 3b471c12 | 24 / 9 | 40 |
+| 34fb51b8 | 0.48, 1 | 32, w32, -, 0, 63 | 1,319 | plain; 3,188; 0 | - | 70 |
+| 82a2ad6d | 0.48, 0.8 | 32, w32, -, 0, 77 | 9,240 | plain w32; 17,630; 0 | 13 / 216 | 95 |
+
+- **The 64-to-32 split costs nothing here (R/M, native):** all eight take the plain first form; knocking the split
+  out gives byte-identical DXIL; 0 exchanges, no relabelling, no added barriers, no work doubled for 32 lanes. The
+  T1 lane's ratios (sections 12, 14) do not apply to these eight.
+- **What the translation adds, by instruction counts (I, upper bounds that overlap):** the fold's hole alarms (an
+  atomic add of 0 or 1 on one dword by every lane, up to 24 a thread, in five of the eight: 4.3 ms of the 6.8);
+  exact float forms on NVIDIA (signed-zero min/max, the legacy multiply: the AMD forms would cut 21-24 % of the
+  instructions in 3b47/fc5e/764c, at most ~1.0 ms, picture risk: zero signs); guards for partly active lanes
+  (knock-out: 25-29 % in the same three, at most ~0.8 ms, needs a proof they can go); 168 registers in 5cf0 and 776d
+  (cause not found). Per-run time at the house is far above the old core's capture C for the alarmed programs
+  (fc5e 7 -> 307 us), which pointed at the alarms; the scenes differ, so only the switch could price them.
+
+### Runs and numbers (M; release, house, fresh `frozen-house1`, LEAN3, the seven switches, stamps, audit; medians t >= 120 s)
+
+| Run | Build | Card total | Ours (`card_ms`) | find | results out | clamps (`clamp_ms`) | page copies | `land_blocks` |
+|---|---|---|---|---|---|---|---|---|
+| `kt-base1` | main + instruments | (58.5: outlier, first run after the builds) | 11.07 | 3.50 | 3.17 | 3.02 | 0.8 | 18.1k |
+| `kt-base2` | main + instruments | **42.1** | **10.48** | 3.47 | 2.85 | 2.63 | 0.8 | 20.8k |
+| `kt-new1` | + sizing by key, clamp stamps 1 in 16 | 45.4 | 9.63 | 3.55 | 1.93 | 2.71 | 0.8 | 19.0k |
+| `kt-new2` | the same | 40.5 | 9.76 | 3.58 | 1.95 | 2.77 | 0.8 | 21.2k |
+| `kt-new3a` | + the coalesced find | 39.7 | 8.75 | **2.76** | 1.63 | 2.82 | 0.82 | 21.1k |
+| `kt-new3b` | the same | 38.7 | 8.33 | **2.76** | 1.37 | 2.68 | 0.75 | 20.9k |
+| `kt-noalarm-a` | + `VICTORY_HOLE_ALARMS=0` | **33.8** | 8.93 | 2.79 | 2.18 | 2.52 | 0.78 | 22.1k |
+| `kt-noalarm-b` | the same | **32.6** | 8.10 | 2.73 | 1.41 | 2.40 | 0.74 | 21.4k |
+| `kt-noalarm-pic` | the same, diag | picture (below) | | | | | | |
+
+- **Results out:** 2.85-3.17 -> 1.37-1.95 ms (readback 63-77 -> 28-33 MB a frame for 9-10 MB of pairs). Less than
+  section 59's -2.4: 13 of 31 finds a frame have no key yet and keep the tiles' sizing, and each readback list has a
+  fixed part (~0.5 ms a frame in all, I). Cost: a key whose last two finds found nothing sizes at the floor, so
+  `compare_blocks_overflowed` is ~400-750 a frame (0-5 before); those results land a harvest later; `land_ms`,
+  `title_card_wait_ms` and the audit show nothing from it.
+- **Clamps:** `clamp_ms` cannot show the removed stamps (it is scaled from the stamped lists, stamps and all). In the
+  clean pair the card total fell 1.6 ms where ours by counters fell 0.7, so the stamps removed are ~0.9 ms (I), as
+  the proof says (3.2 us a pass x 260-380 passes = 0.8-1.2). Clamp passes vary by content: 255-386 a frame.
+- **The find:** 3.5 -> 2.76 ms (M, both runs alike; 490 MB compared a frame, so ~355 GB/s of reads against ~270).
+- **Ours now:** 8.1-8.9 by the counters; ~7.5 with the stamps' share of `clamp_ms` taken out (I). **The goal "at
+  most 8" is met on the corrected figure and within a run's spread on the raw one.**
+- **The title's lists:** 31.6 (base2) -> ~30.7 with our changes (part of the clamps' saving sits inside the title's
+  lists) -> **~24.7 with the alarms off** (33.2 - 8.5).
+
+### The alarms (M)
+
+The fold's alarms (I1, N2) count a title index that falls into a hole. Where the translator can no longer branch
+(the instruction that read the descriptor has ended its block), every lane does an atomic add of 0 or 1 on one dword
+(`Lower::place_alarms`). With them left out (`VICTORY_HOLE_ALARMS=0`) the card total is **33.8 / 32.6 ms against
+39.7 / 38.7** with the same build and them on: **-6 ms, all in the title's lists**. Same-address atomics from every
+lane of every wave serialize at the card; that is the cost, not the compares. The picture run (`kt-noalarm-pic`,
+diag, 300 s) against `main`'s `mg-main-long`: identical where the timeline is the same (menus, loading art); later
+frames show other camera positions, as runs at other speeds do; geometry, textures and light look as in `main`, the
+known lilac foliage in both (`kt/noalarm-sbs/`). Not a same-camera check.
+
+**Not decided here (the PM's):** the alarms are the fold's only instrument (alarm 3 read 0 since I1; alarms 1 and 3
+fired with the chain on before N2). Three ways: off by default (`VICTORY_HOLE_ALARMS=1`-style switch for diag runs,
+the instrument then gone from timing runs); keep them but branch every one (carry the hit bit to the next place the
+translator can branch: exact, the instrument kept, a translator change of a few hundred lines with a picture check;
+gain not measured, I: most of the 6 ms, since a branch nobody takes costs ~nothing); or as today.
+
+### Step 4: the ranked table
+
+| Lever | Gain (card ms a frame) | Size | Picture risk |
+|---|---|---|---|
+| Hole alarms off, or all branched | **-6.0 (M, off)**; branched: most of it (I) | off: built (a switch); branched: medium | off: none seen (one picture run); branched: needs one |
+| Find coalesced | **-0.8 (M)** | built | none (exact; card proof) |
+| Find's copy sized by key | **-1.0 to -1.5 (M)** | built | none (exact; overflows land a harvest later) |
+| Clamp stamps 1 list in 16 | **~-0.9 (I from the pair; proof: 0.8-1.2)** | built | none |
+| Exact float forms -> AMD forms on NVIDIA (one line in `tell_translator`) | <= 1.0 (I, instruction counts in 3b47/fc5e/764c) | small switch, picture run | **medium** (zero signs) |
+| Guards for partly active lanes | <= 0.8 (I, knock-out counts) | large (a proof they can go) | medium |
+| 168 registers in 5cf0 / 776d | <= ~1 (I: half occupancy in 2.0 ms) | unknown (cause not found) | low |
+| Our layer's own stamps (~300 a frame) | <= 0.3 (I, ~1 us a stamp) | small (sample as the clamps) | none |
+| Find's copy for ranges with no key (13 of 31) | ~-0.4 (I) | small | none |
+| Bytes the find compares (490 MB a frame, a tile ~5 times for each card write) | up to ~-1.5 (I, if write sets narrowed the ranges) | large | none |
+| Fewer runs (launch overhead) | <= 1-2 exists (M x I); not removable without merging the title's runs | - | - |
+| Clamp pass internals (table on the card, loads reordered) | <= 0.05 (M) | small | none |
+
+**Is under 33 ms of card time reachable at the house? Yes.** With the three built changes and the alarms off it is
+32.6-33.8 today (two runs). Below 33 with margin it takes the alarms off or branched, plus any of the next rows:
+our layer's stamps (0.3), the find's copy for unkeyed ranges (0.4), the float forms (<= 1.0, picture risk). Without
+the alarms row it is not reachable this way: the built rows give ~39, and the rest of the table bounds ~4-5 more at
+best, with overlap.
+
+### Runs: 9 game runs (expected ~6) and 2 proofs
+
+Four for the first pair (one outlier), two for the coalesced find, three for the alarms (a pair and a picture run).
+A mutation round on the sizing (script `kt/mutate.py`): 8 mutations, all killed by a named test; one ("empty the
+map at every new key") survived the first round and a test was added for it (`finds_of_different_ranges_keep_their_own_counts`).
+A fresh-eyes review of items 2-4: no correctness finding (the coalesced find equals the first form as a set, marks and
+counter included; no stale stamps reported; nothing a size can lose); two bookkeeping fixes made: the stamped lists
+picked by a hash (a fixed modulo could stamp the same list every frame), the find counters counted once a set has its
+staging. Not reviewed or mutated: the instruments and the alarm switch (diagnostics, defaults unchanged).
