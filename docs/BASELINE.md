@@ -31,43 +31,48 @@ scripts/newcore.sh numbers <run-name>                # each layer's own numbers
 
 ## The numbers
 
-The house, release build of `main` at 2026-12-03 with the new core, no switches, per frame, medians over
-t >= 120 s. Three runs (`base-ref-a`, `-b`, `-c`; `-b` with `VICTORY_CARD_STAMPS=1` for the card's time; `-a`
-crashed at 172 s, see below, so its figures cover 47 s). The range is the three runs.
+The house, release build of `main` at 2026-12-03 with the new core, after the switches review (section 62 of
+`docs/phase2-digest.md`), no switches, per frame, medians over t >= 120 s. Two runs (`sw1-a`, `sw1-b`), the range is
+the two. The card's total is from `base-ref-b` (`VICTORY_CARD_STAMPS=1`, before the review, which changed nothing on
+the card). The column "before" is the reference before the review (`base-ref-a/b/c`, `sw-ref-a/b`, build of `9b2290b`).
 
-| The memory layer's worker (one thread; every submission waits on it) | ms a frame |
-|---|---|
-| **serial work in all** | **55.6 - 58.2** |
-| waiting on descriptor and texture work | 14.4 - 15.9 |
-| scan: which pages were written | 8.4 - 8.8 |
-| scan: shared-page protection | 8.3 - 9.1 |
-| reading and copying: card-writable tiles | 5.1 - 5.5 |
-| reading and copying: other tiles | 2.7 - 2.8 |
-| queueing the fetch of results | 8.1 - 8.9 |
-| passes a frame | 32 |
-| the longest pass of a frame | 14.4 - 16.2 |
+| The memory layer's worker (one thread; every submission waits on it) | ms a frame | before |
+|---|---|---|
+| **serial work in all** | **51.3 - 51.6** | 55.1 - 58.2 |
+| waiting on descriptor and texture work | 13.6 - 14.2 | 14.1 - 15.9 |
+| scan: which pages were written | 8.6 | 8.4 - 8.8 |
+| scan: shared-page protection | 8.5 - 8.6 | 8.0 - 9.1 |
+| reading and copying: card-writable tiles | 5.4 | 5.1 - 5.5 |
+| reading and copying: other tiles | 2.8 - 3.1 | 2.5 - 2.8 |
+| queueing the fetch of results | 8.3 - 8.4 | 8.0 - 8.9 |
+| passes a frame | 33 | 32 |
+| the longest pass of a frame | 15.2 - 15.3 | 14.3 - 16.2 |
 
-| The memory layer on other threads | ms a frame |
-|---|---|
-| descriptor and texture work, alongside the worker | 20.1 - 21.6 |
-| storing the card's results into title memory | 28.0 - 30.5 |
-| title threads waiting on the layer's locks | 14.2 - 15.6 |
+| The memory layer on other threads | ms a frame | before |
+|---|---|---|
+| descriptor and texture work, alongside the worker | 19.0 - 19.7 | 19.7 - 21.6 |
+| storing the card's results into title memory | 29.7 - 30.6 | 27.6 - 30.5 |
+| title threads waiting on the layer's locks | 15.3 - 16.5 | 13.8 - 15.6 |
 
 | The card | ms a frame |
 |---|---|
-| **card time in all** (one run, with stamps) | **32.8** |
+| **card time in all** (one run, with stamps, before the review) | **32.8** |
 | the title's own lists | 24.4 |
-| the layer's passes, with the indirect clamps | 7.9 - 8.3 |
-| of them: finding what the card wrote / copying results out / page copies / merge / ack | 2.8 / 1.3 - 1.8 / 0.7 / 0.35 / 0.12 |
-| of them: indirect clamps (not the memory layer's) | 2.2 - 2.4 |
+| the layer's passes, with the indirect clamps | 8.1 - 8.4 |
+| of them: finding what the card wrote / copying results out / page copies / merge / ack | 2.7 - 2.8 / 1.5 - 1.8 / 0.7 / 0.35 / 0.12 |
+| of them: indirect clamps (not the memory layer's) | 2.4 - 2.5 |
 
 | Other | |
 |---|---|
-| submit thread | 1.5 - 2.0 ms |
-| result blocks found a frame | 21.3k - 22.0k |
-| MB sent to the card a frame | 86 - 87 |
-| card memory used at the end, of the system's budget | 10.0 - 10.3 of 10.75 GB |
-| the frame (not a layer's number) | 61.5 - 64.0 ms |
+| submit thread | 1.5 ms |
+| result blocks found a frame | 22.3k - 22.9k (before: 20.8k - 22.0k) |
+| MB sent to the card a frame | 86.5 - 87.1 |
+| card memory used at the end, of the system's budget | 10.5 - 10.6 of 10.73 GB (before: 10.0 - 10.3) |
+| the frame (not a layer's number) | 60.5 - 60.7 ms |
+
+The landing's cost a result block did not move (1.32 - 1.37 ms a thousand blocks against 1.29 - 1.31): it stores
+more blocks because the worker now makes 33 passes a frame, and the title's waits on the card lock follow the
+landing's hold.
 
 The target is 33 ms for each layer. The old core's memory path does the same job in 42-45 ms.
 
@@ -114,6 +119,19 @@ Checks and instruments, off by default:
 | `VICTORY_SCOPE_CHECK=30` | memory a pass named is current when its batch is sent: must read 0 bytes off |
 | `VICTORY_CARD_STAMPS=1` | the card's own time over every send (`card time in all`); costs ~0.5 ms of submit thread |
 | `VICTORY_CARD_PROFILE=8` | card time by kind of call and by pipeline, on every 8th frame |
+
+Instruments on as shipped (priced 2026-12-03, digest section 62; "I" = estimated from the code, not measured):
+
+| Instrument | What it costs a frame | Why it stays |
+|---|---|---|
+| Timestamps on every list of ours (~316 and ~95 resolves a frame) | card ~0.3 - 0.6 ms (I) | every card row of `numbers`; sampling 1 in N lists (as the clamps' stamps are) is the way to remove it |
+| A clock read on every take of a watched lock (~15 - 25k takes) | ~0.3 - 0.5 ms over all threads (I) | the stall watch ("held at X for N ms") |
+| Timed lock waits (`VICTORY_LOCK_WAITS=0` turns them off) | contended takes only; the free take is cheaper than untimed | `title_card_wait_ms` and the worker's wait rows |
+| The landing's store trace (the last 4096 stores) | ~0.1 - 0.2 ms of landing threads (I) | the rare title crash is not explained yet |
+| Budget counters, the per-second lines, step 4's per-tile clock | under 0.1 ms each (I) | the numbers |
+
+`VICTORY_SYNC_JOIN=1` (the gap join, not exact) also brings back the snapshot of in-flight tiles each harvest
+(about 4 ms of the worker, measured; off by default since the review).
 
 Not settings any more (earlier run lines carried them; this tree does not read them): `VICTORY_NO_WATCHDOG`,
 `VICTORY_SHADER_LOOP_LIMIT`. `VICTORY_ROOT_VIEW_MB=1` is the default.

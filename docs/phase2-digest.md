@@ -4699,3 +4699,100 @@ read from code, **I** inferred. Runs: `/mnt/M.2/gta6/victory-linux/runs/`; scrat
 - The picture's last 400 s with the scope on.
 - Runs of the session: 11 game runs (4 `heap` timing, two of them on older commits; 2 `all` timing; 2 `wide-all`
   timing; 3 diag picture), 0 void.
+
+## 62. Session SW: the memory layer's switches and instruments (2026-12-03). One instrument cost the worker ~4 ms a frame (a snapshot built every harvest for a setting that is off); it and four smaller ones are off the path, exact; the worker 55.1-55.7 -> 51.3-51.6 ms; nothing else on as shipped costs more than ~0.6 ms
+
+Labels: **M** measured, **R** read from code, **I** estimated from the code (not measured). Runs (release, house,
+fresh `frozen-house1`, LEAN3, 300 s, no switches): `sw-ref-a`, `sw-ref-b` (build `base-ref`, `main` `9b2290b`),
+`sw1-a`, `sw1-b` (build `sw1`, this branch), interleaved ref/new; `sw1-audit` (`VICTORY_MERGE_AUDIT=30`,
+`VICTORY_SCOPE_CHECK=30`). 5 runs, 0 void. Inventory read by slice (harvest; card lists; spine, locks, descriptor and
+texture work).
+
+### What changed (exact; `cargo test -p victory-gpu2 --lib` 463 pass; audit 0 bytes off in 22,718 tile audits, scope check 0 bytes off in 4,142)
+
+1. **The in-flight snapshot** (`harvest.rs`, before step 4): every harvest put every tile of every live translation
+   and every handed range into a hashed set, under the in-flight lock (which translation and landings take). Its one
+   reader is the gap join, `VICTORY_SYNC_JOIN=1`, off by default (not exact). Now taken only with the join on. **M:
+   `harvest_ms` 36.6 / 35.6 -> 32.9 / 31.9, `harvest_busy_ms` 55.7 / 55.1 -> 51.6 / 51.3**; the named sub-steps did
+   not fall (the snapshot was in none of them).
+2. `compared_tiles` (count only: `compare_tiles`, `compare_tiles_again`): a sorted, deduplicated list, not a hashed
+   set; the same counts. ~7.6k tiles a frame (I: 0.2-0.4 ms, inside item 1's total).
+3. `compare_split`: one map look-up a tile, the merge audit's `moved` count in the same look (was two; I: ~0.1-0.2 ms).
+4. `watch_tracked_mb`: counted word by word (popcount) instead of a second walk of the ~220k watched tiles a frame
+   (I: 0.2-0.3 ms). Native test against the tile-by-tile count.
+5. The readback coverage check (every harvest, a protocol check, kept on): a binary search over the joined pieces
+   instead of ranges x pieces; native test that both forms give the same verdict.
+
+The old behaviour of 1 is reachable by `VICTORY_SYNC_JOIN=1` (where its reader is); 2-5 change no number and no
+result, so no setting.
+
+### The layer's own numbers, two runs a side (M)
+
+| | sw-ref-a | sw-ref-b | sw1-a | sw1-b |
+|---|---|---|---|---|
+| worker: serial work in all | 55.7 | 55.1 | **51.6** | **51.3** |
+| of it: the harvest's steps (`harvest_ms`) | 36.6 | 35.6 | 32.9 | 31.9 |
+| waiting on descriptor and texture work | 14.1 | 14.6 | 13.6 | 14.2 |
+| scans: written / shared-page protection | 8.5 / 8.4 | 8.5 / 8.0 | 8.6 / 8.6 | 8.6 / 8.5 |
+| reading and copying: card / other tiles | 5.1 / 2.8 | 5.1 / 2.5 | 5.4 / 3.1 | 5.4 / 2.8 |
+| queueing the fetch of results | 8.0 | 8.1 | 8.4 | 8.3 |
+| passes a frame | 32 | 32 | 33 | 33 |
+| other threads: storing the card's results | 27.6 | 27.7 | 30.6 | 29.7 |
+| title threads waiting on the layer's locks | 14.0 | 13.8 | 16.5 | 15.3 |
+| descriptor and texture work, alongside | 19.7 | 20.0 | 19.0 | 19.7 |
+| card passes (with clamps) / find / results out | 8.4 / 2.7 / 1.8 | 8.2 / 2.8 / 1.6 | 8.1 / 2.7 / 1.5 | 8.4 / 2.8 / 1.8 |
+| result blocks found a frame | 20.8k | 21.4k | 22.9k | 22.3k |
+| card memory at the end (GB) | 10.16 | 10.16 | 10.51 | 10.61 |
+
+- **The worker: -4.0 ms (M, both pairs, no overlap).** The card passes did not move (M).
+- **The landing and the title's waits rose 2-3 and 1.5-2.5 ms.** The landing's cost a block did not move (1.29-1.31
+  ms a thousand blocks before, 1.32-1.37 after, M): it stores ~1.5k more blocks a frame. With the worker faster it
+  makes 33 passes a frame, and blocks the card writes again between passes are found once a pass (I). The title's
+  waits follow the landing's hold of the card lock (`land_card_hold_ms` = `land_ms`, M). Not a cost of the
+  instruments; a consequence of more passes (I, two runs a side). All runs are in the usual content class.
+- Card memory at the end 0.35-0.45 GB higher in both new runs (10.4 in the audit run); within BASELINE's
+  run-to-run spread (several hundred MB) but on one side only: watch it in the next pairs. Not explained.
+
+### The inventory (R unless marked)
+
+Shipped: no `diagnostics` gate in the layer; every `debug_assert!` is compiled out; tests and the stress harness are
+`cfg(test)`. Counts a frame from the reference runs' lines (~33 passes, ~7.6k compared tiles, ~1.8k step-4 tile
+visits, ~220k watched tiles, ~22k result blocks, ~25k landing store calls).
+
+| Item | Default | How often | Where | Cost a frame | For / who needs it | Done |
+|---|---|---|---|---|---|---|
+| In-flight snapshot | on (read only with `SYNC_JOIN=1`) | a pass, every in-flight tile | worker, in-flight lock | **~4 ms (M)** | the gap join | built only for the join |
+| `compared_tiles` hashed set | on | ~7.6k tiles | worker | 0.2-0.4 (I) | two counters | sorted list |
+| Second look-up for the audit's `moved` | on | ~7.6k tiles | worker | 0.1-0.2 (I) | merge audit, scope check | one look-up |
+| `watch_tracked_mb` walk | on | ~220k tiles | worker | 0.2-0.3 (I) | a counter | popcount |
+| Readback coverage check | on | a pass, ranges x pieces | worker | 0.1-1 (I) | the readback protocol (must stay) | binary search |
+| Timestamps on our lists: readback 4, sync 4 (6 in merge mode), 1-2 resolves | on, no setting | ~316 stamps, ~95 resolves | card | ~0.3-0.6 (I) | every card row of `numbers` | **left**; see below |
+| Clock read on every watched-lock take (`held.rs`) | on | ~15-25k takes | all threads | 0.3-0.5 summed (I) | the stall watch | left |
+| Timed lock waits (`VICTORY_LOCK_WAITS`) | on | contended takes | all | small; the free take skips the untimed path's two atomics | wait rows | left (2.8h priced the earlier form) |
+| Step 4's per-tile clock (card / plain split) | on | ~1.8k visits x 2 | worker | < 0.1 (I) | two rows | left |
+| Landing store trace (ring of 4096) | on | ~25k stores | landing | 0.1-0.2 (I) | the rare title crash | left |
+| Merge counting (`kept`, `stored`) | on | per differing word | landing | 0.1-0.4 (I) | `merge_kept_bytes` | left |
+| Budget counters, `instr` counters | on | per pass, entry, landed tile | all | < 0.05 (I) | the lines | left |
+| Lines: `memory:` ~2.5 a second, errors rate-limited, 1 Hz `instr` line | on | | budget thread | nil | | left |
+| `VICTORY_MERGE_AUDIT`, `SCOPE_CHECK`, `INSTR`, `CLOBBER_COUNT`, `LAND_SPLIT`, `CARD_STAMPS`, `CARD_PROFILE` | off | a cached flag, or 1-2 mutex takes a pass | | ~0 off | checks | left |
+| Configuration: `COMPARE`, `MERGE`, `SEAL`, `SCOPE=wide-all`, `CARD_LOCK`, `SEALED_ONCE`, `CARD_SHARDS=16`, `HARVEST_THREADS=2`, `LAND_SLIM`, `LAND_OPEN`, `FIND_SHADER` (coalesced), `RESULTS_FIRST`, sizes | the measured faster or exact path | | | | the job | left: none has a faster exact form behind a setting (`SYNC_JOIN` is faster and not exact; lanes measured slower) |
+
+**The card's stamps (left, recommended).** Every stamp but one sits beside a barrier that already drains, so the cost
+is the stamps' own writes, not lost overlap (R). The one exception: merge mode's stamp after the merges and its
+mid-list resolve, which sit between the merges and the scatter (~0.05 ms, I). Sampling 1 list in N, as the clamps'
+stamps are since section 60, keeps the rows and takes ~0.3-0.5 ms off the card (I). It was not built: the gain is
+below a pair's card-total spread (~1 ms), so two runs a side could not show it. Build it when the card is the
+frame's limit.
+
+### Seen in passing, outside the layer (not chased)
+
+- **Texture refusals, retried on every make**: `texture_refused` 23-44k a frame, `texture_remakes` 5-15k (M, budget
+  line). Each refusal takes the card-memory and registry locks and two shared counters on the descriptor sync
+  helpers (R). These helpers are what the worker's 14 ms "waiting on descriptor and texture work" waits on. It is the
+  largest lead seen; it is the job's (T3's design), not an instrument.
+- The descriptor work's per-draw `table_reads` (the fold's alarm 2, kept by decision) and `VIEW_CALLS` (one counter a
+  view call): small next to the calls (I).
+- A UAV barrier between window dispatches of each find (`compare.rs`), which looks unneeded for the atomic counter it
+  guards (R, needs a review): 0.02-0.2 ms of card (I). It is the algorithms session's.
+
+**Merged** (see the report): the five changes and the docs.
